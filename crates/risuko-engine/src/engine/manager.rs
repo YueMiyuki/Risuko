@@ -1,8 +1,9 @@
+use risuko_bt::{FileScan, KnownFiles};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -19,22 +20,27 @@ use super::events::{EngineEvent, EventBroadcaster};
 use super::http;
 use super::media;
 use super::options::{json_bool, parse_seed_ratio, parse_seed_time, EngineOptions, SeedGoal};
-use super::part_claim::RESERVED_PARTS_OPTION;
+use super::part_claim::{claim_part, DeletedTasks, PartClaim, UsedPaths, RESERVED_PARTS_OPTION};
 use super::routing::{resolve_routing, strip_part_suffix, TaskRoutingRule};
 use super::session::SessionManager;
 use super::speed_limiter::{parse_speed_limit, SpeedLimiter};
 use super::task::{
-    generate_gid, ChunkProgress, DownloadFile, DownloadTask, Ed2kKadTaskStatus, FileUri,
-    M3u8StagingMigration, MirrorStat, PeerInfo, TaskFileStamp, TaskKind, TaskPatch, TaskStatus,
-    UpdateTaskOutcome,
+    generate_gid, BeforeCheck, ChunkProgress, DownloadFile, DownloadTask, Ed2kKadTaskStatus,
+    FileUri, M3u8StagingMigration, MirrorStat, PeerInfo, TaskFileStamp, TaskKind, TaskPatch,
+    TaskResumeRecord, TaskStatus, UpdateTaskOutcome,
 };
 use super::task::{
     UsenetRepairFailure, UsenetTaskData, UsenetTaskFile, UsenetTaskOptions, UsenetTaskSegment,
 };
 use super::torrent::{self, TorrentEngine};
+use super::torrent_paths::{
+    is_being_checked, known_metadata, NewTorrentPaths, ALREADY_REGISTERED, PATH_CONFLICT,
+};
 use super::upload::UploadFileSnapshot;
 use super::usenet::UsenetProviderProfile;
 use super::usenet_transport::{ProviderConnectionCapacityRegistry, ProviderConnectionLease};
+use super::usenet_worker::UsenetEvent;
+use std::collections::hash_map::Entry;
 use std::collections::HashSet;
 
 const MAGNET_METADATA_ATTEMPT_TIMEOUT_SECS: u64 = 60;
@@ -44,6 +50,7 @@ const P2P_RELOAD_CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 const SEED_IN_PLACE_KEY: &str = "risuko-seed-in-place";
 const WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_WORKER_WAIT: Duration = Duration::from_secs(3);
+const SCHEDULE_GRACE_SECS: u64 = 300;
 
 static WORKER_EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -100,11 +107,20 @@ fn cancel_all_starting_workers(starting: &StartingWorkers) {
     }
 }
 
-fn resource_key(uri: &str) -> &str {
+pub(super) fn resource_key(uri: &str) -> &str {
     uri.split('#').next().unwrap_or(uri)
 }
 
 async fn reserved_part_paths(tasks: &Arc<RevLock>, gid: &str, uri: Option<&str>) -> Vec<Value> {
+    reserved_part_paths_where(tasks, gid, uri, |_| true).await
+}
+
+async fn reserved_part_paths_where(
+    tasks: &Arc<RevLock>,
+    gid: &str,
+    uri: Option<&str>,
+    counts: impl Fn(&DownloadTask) -> bool,
+) -> Vec<Value> {
     let own = uri.map(resource_key);
     tasks
         .read()
@@ -114,6 +130,7 @@ async fn reserved_part_paths(tasks: &Arc<RevLock>, gid: &str, uri: Option<&str>)
             task.gid != gid
                 && task.uris.first().map(|other| resource_key(other)) != own
                 && !matches!(task.status, TaskStatus::Complete | TaskStatus::Removed)
+                && counts(task)
         })
         .filter_map(|task| {
             let uri = task.uris.first()?;
@@ -150,10 +167,70 @@ fn legacy_partial_path(uri: &str, dir: &str) -> Option<PathBuf> {
     }
 }
 
+fn recorded_ranges(map: &[u8], uri: &str) -> Option<super::gnutella::swarm::RangeSet> {
+    let (size, urn) = if super::adc::is_adc_uri(uri) {
+        super::adc::download::content_for_uri(uri)?
+    } else {
+        super::gnutella::download::content_for_uri(uri)?
+    };
+    super::gnutella::swarm::read_map(map, size, &urn)
+}
+
 async fn foreign_partial(tasks: &Arc<RevLock>, gid: &str, uri: &str, dir: &str) -> Option<PathBuf> {
     let path = legacy_partial_path(uri, dir)?;
-    let reserved = reserved_part_paths(tasks, gid, None).await;
-    (is_reserved(&reserved, &path) && path.exists()).then_some(path)
+    if !path.exists() {
+        return None;
+    }
+    let map = tokio::fs::read(super::gnutella::swarm::map_path_for(&path))
+        .await
+        .ok();
+    let map = map.as_deref();
+    let mine = map.is_some_and(|map| recorded_ranges(map, uri).is_some());
+    let holds_data = |task: &DownloadTask| match map {
+        Some(map) if matches!(task.kind, TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2) => {
+            !mine
+                && task
+                    .uris
+                    .first()
+                    .and_then(|other| recorded_ranges(map, other))
+                    .is_some_and(|done| done.total() > 0)
+        }
+        // eD2K counts only verified parts, so zero does not mean its partial is unused
+        _ => {
+            !task.seeder
+                && (task.completed_length > 0
+                    || task.kind == TaskKind::Ed2k && (!mine || task.status == TaskStatus::Active))
+        }
+    };
+    let reserved = reserved_part_paths_where(tasks, gid, Some(uri), holds_data).await;
+    is_reserved(&reserved, &path).then_some(path)
+}
+
+async fn claim_legacy_part(
+    tasks: &Arc<RevLock>,
+    gid: &str,
+    uri: &str,
+    dir: &str,
+    cancel_token: &CancellationToken,
+) -> Result<Option<PartClaim>, String> {
+    let claim = match legacy_partial_path(uri, dir) {
+        Some(path) => Some(claim_part(&path, cancel_token).await.map_err(|error| {
+            if cancel_token.is_cancelled() {
+                "cancelled".to_string()
+            } else {
+                error
+            }
+        })?),
+        None => None,
+    };
+    // checked under the claim, so a download that just let go of the file is seen
+    match foreign_partial(tasks, gid, uri, dir).await {
+        Some(path) => Err(format!(
+            "{} belongs to another unfinished download",
+            path.display()
+        )),
+        None => Ok(claim),
+    }
 }
 
 async fn worker_startup_aborted(
@@ -242,6 +319,20 @@ async fn replay_magnet_trackers(
     }
 }
 
+async fn owner_of_torrent(
+    torrent_ids: &RwLock<HashMap<String, usize>>,
+    tasks: &RevLock,
+    gid: &str,
+    torrent_id: usize,
+) -> Option<String> {
+    let ids = torrent_ids.read().await;
+    let tasks = tasks.read().await;
+    let owner = tasks.iter().find(|t| {
+        t.gid != gid && t.status != TaskStatus::Removed && ids.get(&t.gid) == Some(&torrent_id)
+    });
+    owner.map(|t| t.gid.clone())
+}
+
 fn unique_tracker_urls(tiers: &[Vec<String>]) -> Vec<String> {
     let mut seen = HashSet::new();
     tiers
@@ -321,7 +412,12 @@ fn refresh_persisted_file_paths(task: &mut DownloadTask) {
     let file_count = task.files.len();
     let task_dir = task.dir.clone();
     let task_out = task.out.clone();
+    let has_finished_files = matches!(task.kind, TaskKind::Metalink | TaskKind::Usenet);
     for file in &mut task.files {
+        // Nobody moves it, and another file may already have its name in the new folder
+        if has_finished_files && file.has_all_bytes() {
+            continue;
+        }
         let current_name = Path::new(&file.path)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -510,6 +606,9 @@ fn apply_task_patch(
             refresh_persisted_file_paths(task);
         }
     }
+    if path_changed || primary_uri_changed {
+        task.missing_parts = false;
+    }
 
     let mut tracker_urls_to_add = Vec::new();
     if !normalized_trackers.is_empty() {
@@ -680,7 +779,7 @@ struct ActiveDownload {
     connections: Arc<AtomicU32>,
     chunk_completed: Vec<Arc<AtomicU64>>,
     adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
-    metalink_files: Vec<(usize, Counters)>,
+    metalink_files: Vec<MetalinkWorkerFile>,
     kad_status: Arc<risuko_util::sync::Mutex<Option<KadLookupStatus>>>,
     ed2k_upload: Option<Arc<UploadStats>>,
     mirrors: Option<Arc<http::MirrorTracker>>,
@@ -704,6 +803,12 @@ impl Counters {
             speed: Arc::new(AtomicU64::new(0)),
             connections: Arc::new(AtomicU32::new(connections)),
         }
+    }
+
+    fn resuming(total: u64, completed: u64, connections: u32) -> Self {
+        let counters = Self::new(total, connections);
+        counters.completed.store(completed, Ordering::Relaxed);
+        counters
     }
 
     fn to_active_plain(&self, epoch: u64) -> ActiveDownload {
@@ -831,6 +936,7 @@ async fn finish_task_boxed(
             _ => (false, None),
         }
     };
+    let mut ended = false;
     let mut tasks_guard = tasks.write().await;
     if let Some(task) = tasks_guard
         .iter_mut()
@@ -851,7 +957,20 @@ async fn finish_task_boxed(
 
         match result {
             Ok(path) => {
-                if task.status != TaskStatus::Active {
+                if task.status == TaskStatus::Removed {
+                    let file_completed = on_ok(task, &path);
+                    task.completed_length = task.completed_length.max(file_completed);
+                    task.completed_before_remove = true;
+                    if task.kind != TaskKind::Usenet {
+                        task.files = single_file(task, &path, file_completed);
+                    }
+                    tracing::debug!(
+                        "[task:{}] {} worker finished after removal; recorded final file {}",
+                        gid,
+                        proto_label,
+                        path.display()
+                    );
+                } else if task.status != TaskStatus::Active {
                     tracing::debug!(
                         "[task:{}] {} worker finished after status became {:?}; ignoring result",
                         gid,
@@ -901,12 +1020,18 @@ async fn finish_task_boxed(
             }
         }
         pause_seed_clock(task, crate::engine::util::now_ms());
+        ended = matches!(task.status, TaskStatus::Complete | TaskStatus::Error);
     }
     drop(tasks_guard);
 
     let mut active_guard = active.write().await;
     if active_guard.get(gid).map(|ad| ad.epoch) == Some(worker_epoch) {
         active_guard.remove(gid);
+    }
+    drop(active_guard);
+    // A task stopped for an edit or a restart wants its slot back
+    if ended {
+        tasks.signal_slot_freed();
     }
 }
 
@@ -1067,6 +1192,33 @@ fn finish_usenet_failure(
     classify_error(error, "usenet")
 }
 
+fn apply_usenet_event(task: &mut DownloadTask, event: UsenetEvent) {
+    match event {
+        UsenetEvent::Stage(stage) => {
+            if task.status == TaskStatus::Active
+                && should_update_usenet_stage(task.usenet_stage.as_deref(), stage)
+            {
+                task.usenet_stage = Some(stage.to_string());
+            }
+        }
+        UsenetEvent::Output {
+            index,
+            path,
+            is_finished,
+        } => {
+            let number = (index + 1).to_string();
+            if let Some(file) = task.files.iter_mut().find(|file| file.index == number) {
+                file.path = path.to_string_lossy().into_owned();
+                file.completed_length = if is_finished {
+                    file.length.clone()
+                } else {
+                    "0".to_string()
+                };
+            }
+        }
+    }
+}
+
 fn usenet_stage_rank(stage: &str) -> u8 {
     match stage {
         "connecting" => 0,
@@ -1103,6 +1255,51 @@ fn metalink_mirror_label(uris: &[String]) -> &'static str {
     }
 }
 
+#[derive(Clone)]
+struct MetalinkWorkerFile {
+    index: usize,
+    counters: Counters,
+    adopted: Arc<risuko_util::sync::Mutex<Option<String>>>,
+    finished: Arc<OnceLock<PathBuf>>,
+}
+
+impl MetalinkWorkerFile {
+    fn new(index: usize, counters: Counters) -> Self {
+        Self {
+            index,
+            counters,
+            adopted: Arc::default(),
+            finished: Arc::default(),
+        }
+    }
+
+    fn write_progress(&self, files: &mut [DownloadFile]) {
+        let Some(file) = files.get_mut(self.index) else {
+            return;
+        };
+        let total = self.counters.total.load(Ordering::Relaxed);
+        let completed = self.counters.completed.load(Ordering::Relaxed);
+        if let Some(path) = self.finished.get() {
+            file.path = path.to_string_lossy().into_owned();
+            if let Some(length) = [total, completed].into_iter().find(|&bytes| bytes > 0) {
+                file.length = length.to_string();
+            }
+            file.completed_length = file.length.clone();
+            return;
+        }
+        if let Some(name) = self.adopted.lock().as_ref() {
+            let path = Path::new(&file.path).with_file_name(name);
+            file.path = path.to_string_lossy().into_owned();
+        }
+        if total > 0 {
+            file.length = total.to_string();
+        }
+        // With all its bytes it would count as finished, but it may still fail its checksum or its rename
+        let last = file.length.parse::<u64>().unwrap_or(0).checked_sub(1);
+        file.completed_length = completed.min(last.unwrap_or(completed)).to_string();
+    }
+}
+
 fn metalink_all_selected_done(task: &DownloadTask, results: &[MetalinkFileResult]) -> bool {
     let finished: HashSet<usize> = results
         .iter()
@@ -1117,9 +1314,7 @@ fn metalink_all_selected_done(task: &DownloadTask, results: &[MetalinkFileResult
     let mut any = false;
     let all = selected.all(|(i, f)| {
         any = true;
-        let len: u64 = f.length.parse().unwrap_or(0);
-        let done: u64 = f.completed_length.parse().unwrap_or(0);
-        finished.contains(&i) || (len > 0 && done >= len)
+        finished.contains(&i) || f.has_all_bytes()
     });
     any && all
 }
@@ -1130,34 +1325,29 @@ async fn metalink_finish(
     events: &EventBroadcaster,
     gid: &str,
     worker_epoch: u64,
-    file_counters: Vec<(usize, Counters)>,
+    files: &[MetalinkWorkerFile],
     results: Vec<MetalinkFileResult>,
 ) {
     // snapshot before taking tasks.write to keep the active -> tasks lock order
     let is_current = active.read().await.get(gid).map(|ad| ad.epoch) == Some(worker_epoch);
+    let mut ended = false;
     let mut tasks_guard = tasks.write().await;
     if let Some(task) = tasks_guard
         .iter_mut()
         .find(|t| t.gid == gid)
         .filter(|_| is_current)
     {
-        for (idx, c) in &file_counters {
-            if let Some(f) = task.files.get_mut(*idx) {
-                f.completed_length = c.completed.load(Ordering::Relaxed).to_string();
-                let t = c.total.load(Ordering::Relaxed);
-                if t > 0 {
-                    f.length = t.to_string();
-                }
-            }
-        }
-        for (idx, _, r, _) in &results {
-            if let (Ok(path), Some(f)) = (r, task.files.get_mut(*idx)) {
-                f.path = path.to_string_lossy().to_string();
-            }
+        for file in files {
+            file.write_progress(&mut task.files);
         }
         metalink_rollup_totals(task);
 
-        if task.status == TaskStatus::Active {
+        if task.status == TaskStatus::Removed {
+            let any_error = results.iter().any(|(_, _, r, _)| r.is_err());
+            if !any_error && metalink_all_selected_done(task, &results) {
+                task.completed_before_remove = true;
+            }
+        } else if task.status == TaskStatus::Active {
             let failures: Vec<(&str, &String, &'static str)> = results
                 .iter()
                 .filter_map(|(_, name, r, label)| match r {
@@ -1167,6 +1357,7 @@ async fn metalink_finish(
                 .collect();
             task.download_speed = 0;
             let all_done = metalink_all_selected_done(task, &results);
+            ended = all_done || !failures.is_empty();
             if failures.is_empty() && all_done {
                 task.status = TaskStatus::Complete;
                 events.send(EngineEvent::DownloadComplete {
@@ -1198,6 +1389,10 @@ async fn metalink_finish(
     let mut active_guard = active.write().await;
     if active_guard.get(gid).map(|ad| ad.epoch) == Some(worker_epoch) {
         active_guard.remove(gid);
+    }
+    drop(active_guard);
+    if ended {
+        tasks.signal_slot_freed();
     }
 }
 
@@ -1759,11 +1954,12 @@ fn deduplicate_session_gids_with_markers(
     (changed, completed_markers)
 }
 
-struct RevLock {
+pub(super) struct RevLock {
     inner: RwLock<Vec<DownloadTask>>,
     gid_index: risuko_util::sync::RwLock<GidIndex>,
     rev: AtomicU64,
     mutated: tokio::sync::Notify,
+    slot_freed: tokio::sync::Notify,
 }
 
 impl RevLock {
@@ -1779,7 +1975,12 @@ impl RevLock {
             gid_index: risuko_util::sync::RwLock::new(gid_index),
             rev: AtomicU64::new(0),
             mutated: tokio::sync::Notify::new(),
+            slot_freed: tokio::sync::Notify::new(),
         }
+    }
+
+    fn signal_slot_freed(&self) {
+        self.slot_freed.notify_one();
     }
 
     fn rev(&self) -> u64 {
@@ -1790,7 +1991,7 @@ impl RevLock {
         self.mutated.notified()
     }
 
-    async fn read(&self) -> tokio::sync::RwLockReadGuard<'_, Vec<DownloadTask>> {
+    pub(super) async fn read(&self) -> tokio::sync::RwLockReadGuard<'_, Vec<DownloadTask>> {
         self.inner.read().await
     }
 
@@ -1888,6 +2089,13 @@ impl Drop for UpdatingGuard {
     }
 }
 
+struct StartingCheck {
+    engine: TorrentEngine,
+    loaded_id: Option<usize>,
+    meta: Arc<risuko_bt::TorrentMeta>,
+    _updating: UpdatingGuard,
+}
+
 impl Drop for RevWriteGuard<'_> {
     fn drop(&mut self) {
         self.rev.fetch_add(1, Ordering::Release);
@@ -1898,6 +2106,7 @@ impl Drop for RevWriteGuard<'_> {
 pub struct TaskManager {
     config_dir: PathBuf,
     p2p_reload_lock: tokio::sync::Mutex<()>,
+    torrent_adds: Arc<tokio::sync::Mutex<()>>,
     p2p_route_generation: Arc<AtomicU64>,
     torrent_resume_seq: AtomicU64,
     tasks: Arc<RevLock>,
@@ -1909,11 +2118,13 @@ pub struct TaskManager {
     stamp_attempts: Arc<risuko_util::sync::Mutex<HashSet<String>>>,
     torrent_upload_bases: risuko_util::sync::Mutex<HashMap<String, TorrentUploadBase>>,
     torrent_ids: Arc<RwLock<HashMap<String, usize>>>,
-    pending_magnets: Arc<RwLock<HashSet<String>>>,
+    pending_magnets: Arc<RwLock<HashMap<String, CancellationToken>>>,
+    retry_magnets: Arc<risuko_util::sync::Mutex<HashSet<String>>>,
+    torrent_finished: Arc<tokio::sync::Notify>,
     options: Arc<RwLock<EngineOptions>>,
     events: EventBroadcaster,
     session: Arc<SessionManager>,
-    save_gate: tokio::sync::Mutex<()>,
+    save_gate: Arc<tokio::sync::Mutex<()>>,
     save_requested: tokio::sync::Notify,
     task_list_changed: tokio::sync::Notify,
     shutting_down: std::sync::atomic::AtomicBool,
@@ -1922,6 +2133,7 @@ pub struct TaskManager {
     global_upload_limiter: Arc<SpeedLimiter>,
     task_limiters: Arc<risuko_util::sync::Mutex<HashMap<String, Arc<SpeedLimiter>>>>,
     cookie_store: Arc<CookieStore>,
+    http_clients: Arc<http::ClientCache>,
     usenet_connection_capacity: Arc<ProviderConnectionCapacityRegistry>,
     kad_runtime: Arc<risuko_util::sync::RwLock<KadRuntime>>,
     ed2k_shares: Arc<ShareRegistry>,
@@ -2089,6 +2301,34 @@ fn seeds_in_place(options: &Map<String, Value>) -> bool {
     options.get(SEED_IN_PLACE_KEY).and_then(Value::as_bool) == Some(true)
 }
 
+struct TorrentStart {
+    options: Map<String, Value>,
+    known_files: KnownFiles,
+    initial_owned_files: Vec<usize>,
+    checks_paths: bool,
+}
+
+impl TorrentStart {
+    // Read while the lock on new torrents is held, options change under it too
+    fn of(task: &DownloadTask, engine_options: &EngineOptions) -> Self {
+        let options = engine_options.merge_task_options(&task.options);
+        Self {
+            known_files: task.known_files(),
+            initial_owned_files: task.bt_initialized_files.clone(),
+            checks_paths: task.needs_path_check() && !seeds_in_place(&options),
+            options,
+        }
+    }
+}
+
+fn adopt_earlier_layout(meta: &risuko_bt::TorrentMeta, options: &Map<String, Value>) -> usize {
+    if seeds_in_place(options) {
+        return 0;
+    }
+    torrent::adopt_legacy_disk_names(meta, options)
+        + torrent::adopt_stripped_v2_layout(meta, options)
+}
+
 fn task_requests_pause(options: &Map<String, Value>) -> bool {
     options
         .get("pause")
@@ -2108,6 +2348,34 @@ fn is_live_magnet(task: &DownloadTask, gid: &str, uri: &str) -> bool {
         && task.kind == TaskKind::Torrent
         && task.status == TaskStatus::Active
         && task.uris.iter().any(|u| u == uri)
+}
+
+async fn wait_out_magnet_backoff(
+    delay: Duration,
+    tasks: &RevLock,
+    gid: &str,
+    magnet_uri: &str,
+    retry: &risuko_util::sync::Mutex<HashSet<String>>,
+    route_generation: &AtomicU64,
+    expected_generation: u64,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + delay;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if retry.lock().remove(gid) {
+            return true;
+        }
+        if route_generation.load(Ordering::Acquire) != expected_generation
+            || !tasks
+                .read()
+                .await
+                .iter()
+                .any(|task| is_live_magnet(task, gid, magnet_uri))
+        {
+            break;
+        }
+    }
+    false
 }
 
 fn magnet_for_torrent(task: &DownloadTask) -> Option<String> {
@@ -2159,7 +2427,7 @@ fn parse_cf_host(msg: &str) -> Option<String> {
     }
 }
 
-fn saved_torrent_path_in(config_dir: &Path, info_hash: &str) -> Option<PathBuf> {
+pub(super) fn saved_torrent_path_in(config_dir: &Path, info_hash: &str) -> Option<PathBuf> {
     if info_hash.is_empty() || !info_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -2258,13 +2526,15 @@ impl TaskManager {
             Arc::new(SpeedLimiter::new(options.max_overall_download_limit()));
         let global_upload_limiter =
             Arc::new(SpeedLimiter::new(options.effective_bt_upload_limit()));
-        let tuning = super::torrent::BtTuning::from_options(
+        let torrent_finished = Arc::new(tokio::sync::Notify::new());
+        let mut tuning = super::torrent::BtTuning::from_options(
             &options,
             global_speed_limiter.clone(),
             global_upload_limiter.clone(),
             p2p_proxy,
         )
         .with_config_dir(config_dir);
+        tuning.finished_signal = Some(torrent_finished.clone());
         let torrent_engine = if p2p_proxy_invalid {
             None
         } else {
@@ -2336,11 +2606,13 @@ impl TaskManager {
             stamp_attempts: Arc::new(risuko_util::sync::Mutex::new(HashSet::new())),
             torrent_upload_bases: risuko_util::sync::Mutex::new(HashMap::new()),
             torrent_ids: Arc::new(RwLock::new(HashMap::new())),
-            pending_magnets: Arc::new(RwLock::new(HashSet::new())),
+            pending_magnets: Arc::new(RwLock::new(HashMap::new())),
+            retry_magnets: Arc::new(risuko_util::sync::Mutex::new(HashSet::new())),
+            torrent_finished,
             options: Arc::new(RwLock::new(options)),
             events,
             session: Arc::new(session),
-            save_gate: tokio::sync::Mutex::new(()),
+            save_gate: Arc::new(tokio::sync::Mutex::new(())),
             save_requested: tokio::sync::Notify::new(),
             task_list_changed: tokio::sync::Notify::new(),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
@@ -2349,9 +2621,11 @@ impl TaskManager {
             global_upload_limiter,
             task_limiters: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
             cookie_store: Arc::new(CookieStore::new(config_dir)),
+            http_clients: Arc::default(),
             usenet_connection_capacity: Arc::new(ProviderConnectionCapacityRegistry::default()),
             config_dir: config_dir.to_path_buf(),
             p2p_reload_lock: tokio::sync::Mutex::new(()),
+            torrent_adds: Arc::default(),
             p2p_route_generation: Arc::new(AtomicU64::new(0)),
             torrent_resume_seq: AtomicU64::new(0),
             kad_runtime: Arc::new(risuko_util::sync::RwLock::new(kad_runtime)),
@@ -2400,7 +2674,9 @@ impl TaskManager {
         let picked = picks_own_dir(options, &opts_guard.dir());
         drop(opts_guard);
 
-        let decision = resolve_routing(&rules, filename_hint, &raw_dir, &file_category_dirs);
+        // The app hands over names with the suffix they carry while downloading
+        let filename = strip_part_suffix(filename_hint);
+        let decision = resolve_routing(&rules, filename, &raw_dir, &file_category_dirs);
         if picked {
             return (raw_dir, decision.tag);
         }
@@ -2508,7 +2784,7 @@ impl TaskManager {
         };
 
         let (dir, tag) = self
-            .resolve_routing_for_task(&options, strip_part_suffix(&filename_hint))
+            .resolve_routing_for_task(&options, &filename_hint)
             .await;
 
         self.enqueue(DownloadTask::new_http(gid, uris, dir, tag, options))
@@ -2575,7 +2851,7 @@ impl TaskManager {
         torrent_data: Vec<u8>,
         options: Map<String, Value>,
     ) -> Result<String, String> {
-        self.add_torrent_task_with(torrent_data, options, Vec::new())
+        self.add_torrent_task_with(torrent_data, options, KnownFiles::Unchecked)
             .await
     }
 
@@ -2588,7 +2864,7 @@ impl TaskManager {
         self.add_torrent_task_with(
             torrent_data,
             Self::seed_in_place_options(dir),
-            verified_files,
+            KnownFiles::Complete(verified_files),
         )
         .await
     }
@@ -2597,7 +2873,7 @@ impl TaskManager {
         &self,
         torrent_data: Vec<u8>,
         mut options: Map<String, Value>,
-        verified_files: Vec<risuko_bt::create::FileStamp>,
+        known_files: KnownFiles,
     ) -> Result<String, String> {
         let _p2p_reload_guard = self.p2p_reload_lock.lock().await;
         let gid = generate_gid();
@@ -2619,20 +2895,30 @@ impl TaskManager {
         options.insert("dir".into(), Value::String(dir.clone()));
         normalize_seed_limits(&mut options, None);
         let merged = self.options.read().await.merge_task_options(&options);
+        let create_subfolder = merged
+            .get("bt-create-subfolder")
+            .and_then(json_bool)
+            .unwrap_or(true);
+        options.insert("bt-create-subfolder".into(), Value::Bool(create_subfolder));
 
         let mut task = DownloadTask::new_torrent(gid.clone(), dir.clone(), tag, options.clone());
 
-        // Drop the engine lock before remember_torrent_id, which also reads torrent_engine
-        let add_result = {
-            let te_guard = self.torrent_engine.read().await;
-            if let Some(ref te) = *te_guard {
-                Some(
-                    te.add_verified_torrent_bytes(&torrent_data, &merged, verified_files)
-                        .await,
-                )
-            } else {
-                None
+        let mut paths = self.new_torrent_paths(&gid);
+        paths.checks_files = !matches!(known_files, KnownFiles::Complete(_));
+        // Whoever holds the lock on new torrents reads the engine as well
+        let engine = self.torrent_engine.read().await.clone();
+        let add_result = match &engine {
+            Some(engine) => {
+                let added = engine.add_verified_torrent_bytes(
+                    &torrent_data,
+                    &merged,
+                    known_files,
+                    Vec::new(),
+                    Some(&mut paths),
+                );
+                Some(added.await)
             }
+            None => None,
         };
         match add_result {
             Some(Ok(handle)) => {
@@ -2643,20 +2929,11 @@ impl TaskManager {
                     handle.info_hash
                 );
                 if handle.already_managed {
-                    let owner = {
-                        let ids = self.torrent_ids.read().await;
-                        let tasks = self.tasks.read().await;
-                        tasks
-                            .iter()
-                            .find(|t| {
-                                t.status != TaskStatus::Removed
-                                    && ids.get(&t.gid) == Some(&handle.id)
-                            })
-                            .map(|t| t.gid.clone())
-                    };
+                    let owner =
+                        owner_of_torrent(&self.torrent_ids, &self.tasks, &gid, handle.id).await;
                     if let Some(owner) = owner {
                         return Err(format!(
-                            "InfoHash {} is already registered by task {owner}",
+                            "InfoHash {} {ALREADY_REGISTERED} {owner}",
                             handle.info_hash.as_deref().unwrap_or_default()
                         ));
                     }
@@ -2670,16 +2947,22 @@ impl TaskManager {
                 self.remember_torrent_id(&gid, handle.id).await;
                 task.info_hash_v2 = handle.info_hash_v2;
                 task.meta_version = handle.meta_version;
+                let stats = engine
+                    .as_ref()
+                    .and_then(|te| te.get_torrent_stats(handle.id));
+                describe_new_torrent(&mut task, stats, &merged);
                 task.status = TaskStatus::Active;
                 if task_requests_pause(&options) {
-                    let te = self.torrent_engine.read().await.clone();
-                    if let Some(te) = te {
+                    if let Some(te) = &engine {
                         if let Err(e) = te.pause(handle.id).await {
                             tracing::warn!("[task:{gid}] could not pause new torrent: {e}");
                         }
                     }
                     task.status = TaskStatus::Paused;
                 }
+            }
+            Some(Err(e)) if e.contains(PATH_CONFLICT) || e.contains(ALREADY_REGISTERED) => {
+                return Err(e)
             }
             Some(Err(e)) => {
                 tracing::error!("Torrent task {} failed to add: {}", gid, e);
@@ -2906,54 +3189,23 @@ impl TaskManager {
         self.enqueue(task).await
     }
 
-    pub async fn is_path_claimed_by_other_task(&self, exclude_gid: &str, path: &Path) -> bool {
-        fn strip_part(s: &str) -> Option<&str> {
-            #[cfg(any(target_os = "macos", windows))]
-            {
-                let cut = s.len().checked_sub(5)?;
-                s.get(cut..)
-                    .filter(|tail| tail.eq_ignore_ascii_case(".part"))
-                    .map(|_| &s[..cut])
-            }
-            #[cfg(not(any(target_os = "macos", windows)))]
-            {
-                s.strip_suffix(".part")
-            }
-        }
-        let target_key = super::part_claim::normalized_path_key(path);
-        let target_str = path.to_string_lossy();
-        let target_stem_key = strip_part(&target_str)
-            .map(|stem| super::part_claim::normalized_path_key(Path::new(stem)));
-        let tasks = self.tasks.read().await;
-        tasks.iter().any(|t| {
-            if t.gid == exclude_gid
-                || matches!(
-                    t.status,
-                    TaskStatus::Complete | TaskStatus::Error | TaskStatus::Removed
-                )
-            {
-                return false;
-            }
-            t.files.iter().any(|f| {
-                let fp = f.path.trim();
-                if fp.is_empty() {
-                    return false;
-                }
-                let cand_key = super::part_claim::normalized_path_key(Path::new(fp));
-                if cand_key == target_key {
-                    return true;
-                }
-                if target_stem_key
-                    .as_ref()
-                    .is_some_and(|stem| cand_key == *stem)
-                {
-                    return true;
-                }
-                strip_part(fp).is_some_and(|stem| {
-                    super::part_claim::normalized_path_key(Path::new(stem)) == target_key
-                })
-            })
-        })
+    pub async fn paths_still_used(&self, deleted: &DeletedTasks) -> UsedPaths {
+        deleted.paths_still_used(&self.tasks.read().await)
+    }
+
+    #[cfg(test)]
+    async fn is_path_claimed_by_other_task(&self, exclude_gid: &str, path: &Path) -> bool {
+        let deleted = DeletedTasks {
+            gids: vec![exclude_gid.to_string()],
+            downloads: vec![super::part_claim::DeletedDownload {
+                replaces_files: true,
+                created_at: 0,
+                info_hash: None,
+                paths: vec![path.to_string_lossy().into_owned()],
+            }],
+        };
+        let others = self.paths_still_used(&deleted).await;
+        super::part_claim::PathClaims::new(others).claims(path)
     }
 
     pub fn try_acquire_usenet_profile_connection(
@@ -2990,6 +3242,11 @@ impl TaskManager {
         options.insert("dir".into(), Value::String(dir.clone()));
         normalize_seed_limits(&mut options, None);
         let merged = self.options.read().await.merge_task_options(&options);
+        let create_subfolder = merged
+            .get("bt-create-subfolder")
+            .and_then(json_bool)
+            .unwrap_or(true);
+        options.insert("bt-create-subfolder".into(), Value::Bool(create_subfolder));
 
         let mut task = DownloadTask::new_torrent(gid.clone(), dir.clone(), tag, options.clone());
         task.uris = vec![magnet_uri.to_string()];
@@ -3020,12 +3277,8 @@ impl TaskManager {
         self.request_save();
         self.signal_task_list_change();
         if should_start_resolver {
-            self.spawn_magnet_metadata_resolver(
-                gid.clone(),
-                magnet_uri.to_string(),
-                merged.clone(),
-            )
-            .await;
+            self.spawn_magnet_metadata_resolver(gid.clone(), magnet_uri.to_string())
+                .await;
         }
         if !failed {
             self.send_download_start(&gid);
@@ -3054,25 +3307,26 @@ impl TaskManager {
             .await
     }
 
-    async fn spawn_magnet_metadata_resolver(
-        &self,
-        gid: String,
-        magnet_uri: String,
-        options: Map<String, Value>,
-    ) {
-        {
-            let mut guard = self.pending_magnets.write().await;
-            if !guard.insert(gid.clone()) {
-                return;
+    async fn spawn_magnet_metadata_resolver(&self, gid: String, magnet_uri: String) {
+        let resolver = CancellationToken::new();
+        match self.pending_magnets.write().await.entry(gid.clone()) {
+            Entry::Occupied(_) => return,
+            Entry::Vacant(slot) => {
+                slot.insert(resolver.clone());
             }
         }
+        self.retry_magnets.lock().remove(&gid);
 
         let pending = self.pending_magnets.clone();
+        let retry_magnets = self.retry_magnets.clone();
         let tasks = self.tasks.clone();
+        let options = self.options.clone();
         let torrent_ids = self.torrent_ids.clone();
         let torrent_engine = self.torrent_engine.clone();
         let stamp_attempts = self.stamp_attempts.clone();
         let events = self.events.clone();
+        let config_dir = self.config_dir.clone();
+        let mut paths = self.new_torrent_paths(&gid);
         let p2p_route_generation = self.p2p_route_generation.clone();
         let expected_route_generation =
             p2p_route_generation.load(std::sync::atomic::Ordering::Acquire);
@@ -3082,25 +3336,24 @@ impl TaskManager {
         };
 
         tokio::spawn(async move {
+            let current_start = async || {
+                let tasks = tasks.read().await;
+                let task = tasks
+                    .iter()
+                    .find(|task| is_live_magnet(task, &gid, &magnet_uri))?;
+                Some(TorrentStart::of(task, &*options.read().await))
+            };
             let mut failed_attempts: u32 = 0;
             loop {
-                if p2p_route_generation.load(Ordering::Acquire) != expected_route_generation {
+                if resolver.is_cancelled()
+                    || p2p_route_generation.load(Ordering::Acquire) != expected_route_generation
+                {
                     break;
                 }
 
-                let still_active = {
-                    let guard = tasks.read().await;
-                    guard
-                        .iter()
-                        .any(|task| is_live_magnet(task, &gid, &magnet_uri))
+                let Some(start) = current_start().await else {
+                    break;
                 };
-                if !still_active {
-                    break;
-                }
-
-                if p2p_route_generation.load(Ordering::Acquire) != expected_route_generation {
-                    break;
-                }
 
                 let engine = torrent_engine.read().await.clone();
                 let Some(engine) = engine else {
@@ -3122,93 +3375,81 @@ impl TaskManager {
                     break;
                 }
 
-                let mut resolve_options = options.clone();
-                let mut verified_files = Vec::new();
-                {
-                    let guard = tasks.read().await;
-                    if let Some(task) = guard
-                        .iter()
-                        .find(|task| is_live_magnet(task, &gid, &magnet_uri))
-                    {
-                        verified_files = task.verified_files();
-                        if task.has_initialized_bt_files() {
-                            resolve_options.insert("risuko-resumed".into(), Value::Bool(true));
-                        }
-                        if let Some(trackers) = task.options.get("bt-tracker") {
-                            resolve_options.insert("bt-tracker".to_string(), trackers.clone());
-                        }
-                        match task.options.get("select-file") {
-                            Some(selection) => {
-                                resolve_options
-                                    .insert("select-file".to_string(), selection.clone());
-                            }
-                            None => {
-                                resolve_options.remove("select-file");
-                            }
-                        }
-                    }
-                }
-
-                let result = match expected_engine_generation {
-                    Some(engine_generation) => {
+                let found = match expected_engine_generation {
+                    Some(engine_generation) => tokio::select! {
+                        biased;
+                        () = resolver.cancelled() => break,
+                        found = engine.find_magnet(
+                            &magnet_uri,
+                            &start.options,
+                            MAGNET_METADATA_ATTEMPT_TIMEOUT_SECS,
+                            engine_generation,
+                        ) => found,
+                    },
+                    None => Err("Torrent engine route unavailable".to_string()),
+                };
+                let result = match found {
+                    Ok(found) => {
+                        let meta_bytes = found.bytes().to_vec();
+                        paths.hold().await;
+                        let Some(start) = current_start().await else {
+                            break;
+                        };
+                        paths.checks_files = start.checks_paths;
                         engine
-                            .resolve_and_add_magnet_at_generation(
+                            .add_found_magnet(
                                 &magnet_uri,
-                                &resolve_options,
-                                MAGNET_METADATA_ATTEMPT_TIMEOUT_SECS,
-                                engine_generation,
-                                verified_files,
+                                &start.options,
+                                found,
+                                start.known_files,
+                                start.initial_owned_files,
+                                Some(&mut paths),
                             )
                             .await
+                            .map(|handle| (handle, meta_bytes, start.options))
                     }
-                    None => Err("Torrent engine route unavailable".to_string()),
+                    Err(e) => Err(e),
                 };
 
                 match result {
-                    Ok(handle) => {
+                    Ok((handle, meta_bytes, used_options)) => {
+                        let discard = async || {
+                            if !handle.already_managed {
+                                engine.remove(handle.id, false).await.ok();
+                            }
+                        };
                         if p2p_route_generation.load(Ordering::Acquire) != expected_route_generation
                         {
-                            if !handle.already_managed {
-                                let _ = engine.remove(handle.id, false).await;
-                            }
+                            discard().await;
                             break;
                         }
 
-                        if handle.already_managed {
-                            let other_gids: Vec<String> = torrent_ids
-                                .read()
+                        if handle.already_managed
+                            && owner_of_torrent(&torrent_ids, &tasks, &gid, handle.id)
                                 .await
-                                .iter()
-                                .filter(|(g, id)| **id == handle.id && **g != gid)
-                                .map(|(g, _)| g.clone())
-                                .collect();
-                            let mut guard = tasks.write().await;
-                            let duplicate = guard.iter().any(|t| {
-                                other_gids.contains(&t.gid) && t.status != TaskStatus::Removed
-                            });
-                            if duplicate {
-                                if let Some(task) = guard
-                                    .iter_mut()
-                                    .find(|task| is_live_magnet(task, &gid, &magnet_uri))
-                                {
-                                    let msg = "InfoHash is already registered".to_string();
-                                    task.status = TaskStatus::Error;
-                                    task.error_code =
-                                        Some(classify_error(&msg, "torrent").to_string());
-                                    task.error_message = Some(msg);
-                                    events.send(EngineEvent::DownloadError { gid: gid.clone() });
-                                }
-                                break;
-                            }
-                        }
-
-                        let mut attached = false;
+                                .is_some()
                         {
                             let mut guard = tasks.write().await;
                             if let Some(task) = guard
                                 .iter_mut()
                                 .find(|task| is_live_magnet(task, &gid, &magnet_uri))
                             {
+                                let msg = "InfoHash is already registered".to_string();
+                                task.status = TaskStatus::Error;
+                                task.error_code = Some(classify_error(&msg, "torrent").to_string());
+                                task.error_message = Some(msg);
+                                events.send(EngineEvent::DownloadError { gid: gid.clone() });
+                            }
+                            break;
+                        }
+
+                        let stats = engine.get_torrent_stats(handle.id);
+                        let attached = {
+                            let mut guard = tasks.write().await;
+                            let task = guard
+                                .iter_mut()
+                                .find(|task| is_live_magnet(task, &gid, &magnet_uri));
+                            task.map(|task| {
                                 if let Some(info_hash) = handle.info_hash.clone() {
                                     task.info_hash = Some(info_hash);
                                 }
@@ -3221,79 +3462,55 @@ impl TaskManager {
                                         .entry("select-file".to_string())
                                         .or_insert(Value::String(selection));
                                 }
-                                task.bt_file_stamps.clear();
-                                attached = true;
+                                task.forget_known_files();
+                                task.bt_paths_unchecked = false;
+                                describe_new_torrent(task, stats, &used_options);
+                            })
+                        };
+                        if attached.is_none() {
+                            discard().await;
+                            break;
+                        }
+                        stamp_attempts.lock().remove(&gid);
+                        Self::remember_torrent_id_in(
+                            &torrent_engine,
+                            &torrent_ids,
+                            &tasks,
+                            &gid,
+                            handle.id,
+                        )
+                        .await;
+                        let status_now = tasks
+                            .read()
+                            .await
+                            .iter()
+                            .find(|task| task.gid == gid)
+                            .map(|task| task.status);
+                        match status_now {
+                            Some(TaskStatus::Active) => {}
+                            Some(TaskStatus::Paused) => {
+                                engine.pause(handle.id).await.ok();
+                            }
+                            _ => {
+                                torrent_ids.write().await.remove(&gid);
+                                discard().await;
+                                paths.release();
+                                break;
                             }
                         }
-                        if attached {
-                            stamp_attempts.lock().remove(&gid);
-                        }
-
-                        if attached {
-                            let still_live = {
-                                let guard = tasks.read().await;
-                                guard
-                                    .iter()
-                                    .any(|task| is_live_magnet(task, &gid, &magnet_uri))
-                            };
-                            if still_live {
-                                Self::remember_torrent_id_in(
-                                    &torrent_engine,
-                                    &torrent_ids,
-                                    &tasks,
-                                    &gid,
-                                    handle.id,
-                                )
+                        if let Some(info_hash) = handle.info_hash.as_deref() {
+                            Self::persist_torrent_file_in(&config_dir, info_hash, &meta_bytes)
                                 .await;
-                                let status_now = tasks
-                                    .read()
-                                    .await
-                                    .iter()
-                                    .find(|task| task.gid == gid)
-                                    .map(|task| task.status);
-                                match status_now {
-                                    Some(TaskStatus::Active) => {}
-                                    Some(TaskStatus::Paused) => {
-                                        let _ = engine.pause(handle.id).await;
-                                    }
-                                    _ => {
-                                        torrent_ids.write().await.remove(&gid);
-                                        if !handle.already_managed {
-                                            let _ = engine.remove(handle.id, false).await;
-                                        }
-                                        break;
-                                    }
-                                }
-                                let applied = resolve_options
-                                    .get("select-file")
-                                    .cloned()
-                                    .or_else(|| handle.select_file.clone().map(Value::String));
-                                let latest = {
-                                    let guard = tasks.read().await;
-                                    guard
-                                        .iter()
-                                        .find(|task| task.gid == gid)
-                                        .and_then(|task| task.options.get("select-file").cloned())
-                                };
-                                if latest != applied {
-                                    let raw = latest.as_ref().and_then(Value::as_str);
-                                    if let Err(e) = engine.set_select_file(handle.id, raw).await {
-                                        tracing::warn!(
-                                            "[task:{gid}] could not apply file selection: {e}"
-                                        );
-                                    }
-                                }
-                                replay_magnet_trackers(&engine, &tasks, &gid, handle.id).await;
-                            } else if !handle.already_managed {
-                                let _ = engine.remove(handle.id, false).await;
-                            }
-                        } else if !handle.already_managed {
-                            let _ = engine.remove(handle.id, false).await;
                         }
+                        paths.release();
+                        replay_magnet_trackers(&engine, &tasks, &gid, handle.id).await;
                         break;
                     }
                     Err(e) => {
-                        if e == "P2P proxy profile changed; magnet resolution cancelled" {
+                        paths.release();
+                        if resolver.is_cancelled()
+                            || e == "P2P proxy profile changed; magnet resolution cancelled"
+                        {
                             break;
                         }
                         if !is_retryable_magnet_resolution_error(&e) {
@@ -3309,25 +3526,32 @@ impl TaskManager {
                             }
                             break;
                         }
-                        let deadline =
-                            tokio::time::Instant::now() + magnet_retry_delay(failed_attempts);
+                        let delay = magnet_retry_delay(failed_attempts);
                         failed_attempts = failed_attempts.saturating_add(1);
-                        while tokio::time::Instant::now() < deadline {
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                            let live = tasks
-                                .read()
-                                .await
-                                .iter()
-                                .any(|task| is_live_magnet(task, &gid, &magnet_uri));
-                            if !live {
-                                break;
-                            }
+                        let start_over = tokio::select! {
+                            biased;
+                            _ = resolver.cancelled() => break,
+                            start_over = wait_out_magnet_backoff(
+                                delay,
+                                &tasks,
+                                &gid,
+                                &magnet_uri,
+                                &retry_magnets,
+                                &p2p_route_generation,
+                                expected_route_generation,
+                            ) => start_over,
+                        };
+                        if start_over {
+                            failed_attempts = 0;
                         }
                     }
                 }
             }
 
-            pending.write().await.remove(&gid);
+            let mut pending = pending.write().await;
+            if !resolver.is_cancelled() {
+                pending.remove(&gid);
+            }
         });
     }
 
@@ -3403,7 +3627,7 @@ impl TaskManager {
         };
 
         let (dir, tag) = self
-            .resolve_routing_for_task(&options, strip_part_suffix(&filename_hint))
+            .resolve_routing_for_task(&options, &filename_hint)
             .await;
 
         self.enqueue(DownloadTask::new_ftp(
@@ -3509,7 +3733,12 @@ impl TaskManager {
         let rules = opts.task_routing_rules();
         let file_category_dirs = opts.file_category_dirs();
         drop(opts);
-        resolve_routing(&rules, filename, &raw_dir, &file_category_dirs)
+        resolve_routing(
+            &rules,
+            strip_part_suffix(filename),
+            &raw_dir,
+            &file_category_dirs,
+        )
     }
 
     fn spawn_legacy_p2p_download(&self, task: &DownloadTask) {
@@ -3572,20 +3801,11 @@ impl TaskManager {
                 EngineOptions { global: merged }
             };
 
-            let foreign = match kind {
-                TaskKind::Gnutella | TaskKind::G2 => {
-                    foreign_partial(&tasks, &gid, &uri, &dir).await
-                }
-                _ => None,
-            };
+            let claim = claim_legacy_part(&tasks, &gid, &uri, &dir, &counters.cancel_token).await;
             let c = counters.clone();
-            let download_result = if let Some(path) = foreign {
-                Err(format!(
-                    "{} belongs to another unfinished download",
-                    path.display()
-                ))
-            } else {
-                match kind {
+            let download_result = match claim {
+                Err(error) => Err(error),
+                Ok(_claim) => match kind {
                     TaskKind::Adc => {
                         super::adc::run_adc_download(
                             &uri,
@@ -3625,7 +3845,7 @@ impl TaskManager {
                     .await
                     .map_err(|e| e.to_string()),
                     _ => Err("Unsupported protocol".to_string()),
-                }
+                },
             };
 
             finish_task(
@@ -3700,6 +3920,19 @@ impl TaskManager {
                 counters.speed.clone(),
                 counters.cancel_token.clone(),
             );
+            let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let event_writer = tokio::spawn({
+                let tasks = tasks.clone();
+                let gid = gid.clone();
+                async move {
+                    while let Some(event) = event_rx.recv().await {
+                        let mut tasks = tasks.write().await;
+                        if let Some(task) = tasks.iter_mut().find(|task| task.gid == gid) {
+                            apply_usenet_event(task, event);
+                        }
+                    }
+                }
+            });
             let result = super::usenet_worker::run_usenet_download_with_resolver_and_capacity(
                 &task_snapshot,
                 &merged_options,
@@ -3710,30 +3943,10 @@ impl TaskManager {
                 super::usenet_credential_resolver().await,
                 connection_capacity,
                 throttle,
-                Some(Arc::new({
-                    let tasks = tasks.clone();
-                    let gid = gid.clone();
-                    move |stage: &str| {
-                        let tasks = tasks.clone();
-                        let gid = gid.clone();
-                        let stage = stage.to_string();
-                        tokio::spawn(async move {
-                            let mut tasks = tasks.write().await;
-                            if let Some(task) = tasks.iter_mut().find(|task| task.gid == gid) {
-                                if task.status == TaskStatus::Active
-                                    && should_update_usenet_stage(
-                                        task.usenet_stage.as_deref(),
-                                        &stage,
-                                    )
-                                {
-                                    task.usenet_stage = Some(stage);
-                                }
-                            }
-                        });
-                    }
-                })),
+                Some(event_tx),
             )
             .await;
+            let _ = event_writer.await;
             speed_task.abort();
             counters.speed.store(0, Ordering::Relaxed);
             let repair_failure = result
@@ -3768,7 +3981,7 @@ impl TaskManager {
         });
     }
 
-    async fn try_start_next(&self) {
+    pub(crate) async fn try_start_next(&self) {
         let _p2p_reload_guard = self.p2p_reload_lock.lock().await;
         self.try_start_next_unlocked().await;
     }
@@ -3808,6 +4021,9 @@ impl TaskManager {
 
         let slots = max_concurrent.saturating_sub(active_count);
         let mut tasks = self.tasks.write().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         let mut started = 0;
 
         for task in tasks.iter_mut() {
@@ -4092,6 +4308,7 @@ impl TaskManager {
         let tasks = self.tasks.clone();
         let active = self.active_downloads.clone();
         let cookie_store = self.cookie_store.clone();
+        let http_clients = self.http_clients.clone();
 
         let split: u32 = merged_options
             .get("split")
@@ -4109,7 +4326,7 @@ impl TaskManager {
         let task_speed_limiter = self.task_download_limiter(&gid, per_task_limit);
         let global_limiter = self.global_speed_limiter.clone();
 
-        let counters = Counters::new(0, split);
+        let counters = Counters::resuming(task.total_length, task.completed_length, split);
         let chunk_completed: Vec<Arc<AtomicU64>> =
             (0..split).map(|_| Arc::new(AtomicU64::new(0))).collect();
         let adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>> =
@@ -4164,6 +4381,7 @@ impl TaskManager {
                 chunk_completed.clone(),
                 adopted_filename,
                 &mirror_tracker,
+                &http_clients,
             )
             .await;
 
@@ -4245,27 +4463,21 @@ impl TaskManager {
         let parent = CancellationToken::new();
 
         struct Spec {
-            idx: usize,
             dir: String,
             out: String,
             uris: Vec<String>,
             checksum: Option<String>,
-            counters: Counters,
+            file: MetalinkWorkerFile,
             chunk: Vec<Arc<AtomicU64>>,
-            adopted: Arc<risuko_util::sync::Mutex<Option<String>>>,
         }
         let mut specs: Vec<Spec> = Vec::new();
-        let mut file_counters: Vec<(usize, Counters)> = Vec::new();
         let base_dir_path = Path::new(&dir);
         for (i, f) in task.files.iter().enumerate() {
-            if f.selected == "false" {
+            if f.selected == "false" || f.has_all_bytes() {
                 continue;
             }
             let len: u64 = f.length.parse().unwrap_or(0);
             let done: u64 = f.completed_length.parse().unwrap_or(0);
-            if len > 0 && done >= len {
-                continue;
-            }
             let file_uris: Vec<String> = f.uris.iter().map(|u| u.uri.clone()).collect();
             let fpath = Path::new(&f.path);
             let out = fpath
@@ -4275,31 +4487,30 @@ impl TaskManager {
             let spec_dir = safe_metalink_subdir(base_dir_path, fpath)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| dir.clone());
-            let mut counters = Counters::new(0, split);
+            let mut counters = Counters::resuming(len, done, split);
             counters.cancel_token = parent.child_token();
             let chunk: Vec<Arc<AtomicU64>> =
                 (0..split).map(|_| Arc::new(AtomicU64::new(0))).collect();
-            file_counters.push((i, counters.clone()));
             specs.push(Spec {
-                idx: i,
                 dir: spec_dir,
                 uris: file_uris,
                 out,
                 checksum: checksums.get(i).filter(|cs| !cs.is_empty()).cloned(),
-                counters,
+                file: MetalinkWorkerFile::new(i, counters),
                 chunk,
-                adopted: Arc::new(risuko_util::sync::Mutex::new(None)),
             });
         }
+        let files: Vec<MetalinkWorkerFile> = specs.iter().map(|spec| spec.file.clone()).collect();
 
         let merged_options = Arc::new(merged_options);
         let cookie_store = self.cookie_store.clone();
+        let http_clients = self.http_clients.clone();
         let agg = Counters::new(0, 0);
         let (worker_epoch, starting) = self.publish_starting_worker(&gid, parent.clone());
         tokio::spawn(async move {
             let mut ad = agg.to_active_plain(worker_epoch);
             ad.cancel_token = parent.clone();
-            ad.metalink_files = file_counters.clone();
+            ad.metalink_files = files.clone();
             register_active_download(&active, &starting, gid.clone(), ad).await;
 
             if worker_startup_aborted(&tasks, &gid, &parent).await {
@@ -4309,7 +4520,7 @@ impl TaskManager {
                     &events,
                     &gid,
                     worker_epoch,
-                    file_counters,
+                    &files,
                     Vec::new(),
                 )
                 .await;
@@ -4321,6 +4532,7 @@ impl TaskManager {
                 let tl = task_speed_limiter.clone();
                 let base_options = merged_options.clone();
                 let cookie_store = cookie_store.clone();
+                let http_clients = http_clients.clone();
                 async move {
                     let mut options = (*base_options).clone();
                     Self::apply_stored_cookies_from(&cookie_store, &spec.uris, &mut options);
@@ -4328,11 +4540,16 @@ impl TaskManager {
                     if let Some(cs) = spec.checksum {
                         options.insert("checksum".to_string(), Value::String(cs));
                     }
-                    let c = spec.counters;
+                    let MetalinkWorkerFile {
+                        index,
+                        counters: c,
+                        adopted,
+                        finished,
+                    } = spec.file;
                     let label = metalink_mirror_label(&spec.uris);
                     let r = match file_transfer_mirror(&spec.uris) {
                         Some(uri) => {
-                            let fetched = super::ftp::run_ftp_download(
+                            super::ftp::run_ftp_download(
                                 uri,
                                 &spec.dir,
                                 &spec.out,
@@ -4344,18 +4561,12 @@ impl TaskManager {
                                 c.cancel_token,
                                 gl,
                                 tl,
-                                spec.adopted,
+                                adopted,
                             )
-                            .await;
-                            match fetched {
-                                Ok(path) => http::verify_checksum_option(&path, &options)
-                                    .await
-                                    .map(|()| path),
-                                Err(e) => Err(e),
-                            }
+                            .await
                         }
                         None => {
-                            http::run_http_download_multi(
+                            http::run_http_download_tracked(
                                 &spec.uris,
                                 &spec.dir,
                                 &spec.out,
@@ -4368,12 +4579,17 @@ impl TaskManager {
                                 gl,
                                 tl,
                                 spec.chunk,
-                                spec.adopted,
+                                adopted,
+                                &http::MirrorTracker::default(),
+                                &http_clients,
                             )
                             .await
                         }
                     };
-                    (spec.idx, spec.out, r, label)
+                    if let Ok(path) = &r {
+                        let _ = finished.set(path.clone());
+                    }
+                    (index, spec.out, r, label)
                 }
             });
             use futures_util::StreamExt;
@@ -4388,7 +4604,7 @@ impl TaskManager {
                 &events,
                 &gid,
                 worker_epoch,
-                file_counters,
+                &files,
                 results,
             )
             .await;
@@ -4602,6 +4818,7 @@ impl TaskManager {
                         {
                             return Ok(path);
                         }
+                        tasks.signal_slot_freed();
                         counters.speed.store(0, Ordering::Relaxed);
                         seed_ed2k(Ok(verified), &share, &link, &path, &c.cancel_token).await
                     }
@@ -4643,22 +4860,24 @@ impl TaskManager {
         let active = self.active_downloads.clone();
         let global_limiter = self.global_speed_limiter.clone();
 
-        let counters = Counters::new(0, 1);
+        let counters = Counters::resuming(task.total_length, task.completed_length, 1);
 
-        let (dest_tx, mut dest_rx) = tokio::sync::watch::channel(String::new());
+        let (state_tx, mut state_rx) = tokio::sync::watch::channel(media::MediaState::default());
 
-        let tasks_name = tasks.clone();
-        let gid_name = gid.clone();
-        tokio::spawn(async move {
-            while dest_rx.changed().await.is_ok() {
-                let dest = dest_rx.borrow().clone();
-                if dest.is_empty() {
+        let tasks_state = tasks.clone();
+        let gid_state = gid.clone();
+        let state_writer = tokio::spawn(async move {
+            while state_rx.changed().await.is_ok() {
+                let state = state_rx.borrow().clone();
+                let mut guard = tasks_state.write().await;
+                let Some(task) = guard.iter_mut().find(|t| t.gid == gid_state) else {
                     continue;
-                }
-                let mut guard = tasks_name.write().await;
-                if let Some(t) = guard.iter_mut().find(|t| t.gid == gid_name) {
-                    if let Some(f) = t.files.get_mut(0) {
-                        f.path = dest;
+                };
+                // Kept across a pause: yt-dlp does not report the part again when it resumes
+                task.missing_parts |= state.missing_parts;
+                if !state.destination.is_empty() {
+                    if let Some(f) = task.files.get_mut(0) {
+                        f.path = state.destination;
                     }
                 }
             }
@@ -4703,9 +4922,10 @@ impl TaskManager {
                 c.speed,
                 c.connections,
                 c.cancel_token,
-                dest_tx,
+                state_tx,
             )
             .await;
+            let _ = state_writer.await;
 
             finish_task(
                 &tasks,
@@ -4718,12 +4938,10 @@ impl TaskManager {
                 download_result,
                 |_| {},
                 |task, path| {
-                    if let Ok(metadata) = std::fs::metadata(path) {
-                        let file_size = metadata.len();
-                        task.completed_length = file_size;
-                        if task.total_length == 0 {
-                            task.total_length = file_size;
-                        }
+                    // yt-dlp only estimates the size of a stream
+                    if let Some(file) = std::fs::metadata(path).ok().filter(|m| m.is_file()) {
+                        task.completed_length = file.len();
+                        task.total_length = file.len();
                     }
                     task.completed_length
                 },
@@ -4739,6 +4957,8 @@ impl TaskManager {
         let dir = task.dir.clone();
         let out = task.out.clone();
         let staging_migration = task.m3u8_staging_migration.clone();
+        let has_data = task.completed_length > 0;
+        let counters = Counters::resuming(task.total_length, task.completed_length, 0);
         let events = self.events.clone();
         let tasks = self.tasks.clone();
         let active = self.active_downloads.clone();
@@ -4750,7 +4970,6 @@ impl TaskManager {
         let task_speed_limiter = self.task_download_limiter(&gid, per_task_limit);
         let global_limiter = self.global_speed_limiter.clone();
 
-        let counters = Counters::new(0, 0);
         let (worker_epoch, starting) =
             self.publish_starting_worker(&gid, counters.cancel_token.clone());
         let resolved_dir: Arc<risuko_util::sync::Mutex<Option<super::m3u8::ResolvedM3u8TempDir>>> =
@@ -4804,10 +5023,12 @@ impl TaskManager {
                         can_adopt_source,
                         leases: Some(m3u8_leases),
                         resolved_dir: Some(resolved_dir.clone()),
+                        has_data,
                     })
                 }
                 None => Some(super::m3u8::M3u8StagingResume {
                     leases: Some(m3u8_leases),
+                    has_data,
                     ..Default::default()
                 }),
             };
@@ -4894,7 +5115,7 @@ impl TaskManager {
         let task_speed_limiter = self.task_download_limiter(&gid, per_task_limit);
         let global_limiter = self.global_speed_limiter.clone();
 
-        let counters = Counters::new(0, 1);
+        let counters = Counters::resuming(task.total_length, task.completed_length, 1);
         let (worker_epoch, starting) =
             self.publish_starting_worker(&gid, counters.cancel_token.clone());
         let adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>> =
@@ -4964,7 +5185,7 @@ impl TaskManager {
     pub async fn update_progress(&self) {
         self.enforce_result_cap().await;
 
-        {
+        let needs_sync = {
             let tasks_ro = self.tasks.read().await;
             let any_work = tasks_ro.iter().any(|t| {
                 matches!(
@@ -4975,9 +5196,12 @@ impl TaskManager {
             if !any_work {
                 return;
             }
-        }
+            tasks_ro
+                .iter()
+                .any(|t| t.status == TaskStatus::Active || t.seeding_since > 0)
+        };
 
-        {
+        if needs_sync {
             let (global_seed_goal, bt_create_subfolder_default) = {
                 let opts = self.options.read().await;
                 (
@@ -5002,25 +5226,18 @@ impl TaskManager {
                     }
                     if let Some(ad) = active.get(&task.gid) {
                         if task.kind == TaskKind::Metalink {
-                            for (idx, c) in &ad.metalink_files {
-                                if let Some(f) = task.files.get_mut(*idx) {
-                                    f.completed_length =
-                                        c.completed.load(Ordering::Relaxed).to_string();
-                                    let t = c.total.load(Ordering::Relaxed);
-                                    if t > 0 {
-                                        f.length = t.to_string();
-                                    }
-                                }
+                            for file in &ad.metalink_files {
+                                file.write_progress(&mut task.files);
                             }
                             task.download_speed = ad
                                 .metalink_files
                                 .iter()
-                                .map(|(_, c)| c.speed.load(Ordering::Relaxed))
+                                .map(|file| file.counters.speed.load(Ordering::Relaxed))
                                 .sum();
                             task.connections = ad
                                 .metalink_files
                                 .iter()
-                                .map(|(_, c)| c.connections.load(Ordering::Relaxed))
+                                .map(|file| file.counters.connections.load(Ordering::Relaxed))
                                 .sum();
                             metalink_rollup_totals(task);
                             continue;
@@ -5100,9 +5317,9 @@ impl TaskManager {
                 if !has_active_torrents {
                     HashMap::new()
                 } else {
-                    let te_guard = self.torrent_engine.read().await;
-                    let tid_guard = self.torrent_ids.read().await;
-                    if let Some(ref te) = *te_guard {
+                    let te = self.torrent_engine.read().await.clone();
+                    if let Some(ref te) = te {
+                        let tid_guard = self.torrent_ids.read().await;
                         active_torrent_gids
                             .into_iter()
                             .filter_map(|gid| {
@@ -5156,104 +5373,28 @@ impl TaskManager {
                             task.bt_peers_key = Some(peers_key);
                         }
 
-                        if let Some(ref meta) = stats.metadata {
-                            task.piece_length = meta.piece_length;
-                            task.num_pieces = meta.num_pieces;
-                            if task.bt_comment.is_none() {
-                                task.bt_comment = meta.comment.clone();
+                        sync_torrent_metadata(task, stats, bt_create_subfolder_default);
+                        let is_scanned = stats.error.is_none()
+                            && (stats.is_finished || stats.file_scan == FileScan::Done);
+                        let mut before_check = None;
+                        if !resumed_since_snapshot {
+                            task.verified_length = verified_length(task, stats);
+                            if is_scanned {
+                                before_check = task.bt_recheck.take();
                             }
-                            if task.bt_creation_date.is_none() {
-                                task.bt_creation_date = meta.creation_date;
-                            }
-                            if task.bt_announce_list.is_empty() {
-                                task.bt_announce_list = meta.announce_list.clone();
+                        }
+                        if before_check.is_some() {
+                            self.signal_task_list_change();
+                        }
+                        if let Some(before) = before_check.filter(|_| !stats.is_finished) {
+                            go_on_after_check(task, before, &self.events);
+                            if task.status == TaskStatus::Paused {
+                                halted.push(task.gid.clone());
                             }
                         }
 
-                        if task.bt_name.is_none() {
-                            if let Some(ref name) = stats.name {
-                                task.bt_name = Some(name.clone());
-                            }
-                        }
-
-                        if let Some(ref file_details) = stats.file_details {
-                            let torrent_name = task.bt_name.as_deref().unwrap_or("");
-                            let create_subfolder = task
-                                .options
-                                .get("bt-create-subfolder")
-                                .and_then(super::options::json_bool)
-                                .unwrap_or(bt_create_subfolder_default);
-                            let base_dir = if let Some(resolved_root) =
-                                stats.resolved_root.as_ref().filter(|s| !s.is_empty())
-                            {
-                                resolved_root.clone()
-                            } else if torrent_name.is_empty()
-                                || stats.single_file_mode
-                                || !create_subfolder
-                            {
-                                task.dir.clone()
-                            } else {
-                                format!("{}/{}", task.dir, torrent::disk_component(torrent_name))
-                            };
-
-                            let select_file =
-                                task.options.get("select-file").and_then(|v| v.as_str());
-                            let sig =
-                                torrent_files_signature(&base_dir, select_file, file_details.len());
-                            let cached = task
-                                .bt_files_cache
-                                .filter(|(s, _)| *s == sig)
-                                .filter(|_| task.files.len() == file_details.len());
-                            let (selected_total, selected_completed, has_selection) =
-                                if let Some((_, has_selection)) = cached {
-                                    let (t, c) = refresh_torrent_file_progress(
-                                        &mut task.files,
-                                        file_details,
-                                        &stats.file_progress,
-                                    );
-                                    (t, c, has_selection)
-                                } else {
-                                    let selected_indices = select_file
-                                        .and_then(torrent::parse_select_file)
-                                        .and_then(|indices| {
-                                            torrent::selection_within(indices, file_details.len())
-                                        });
-                                    let (t, c) = sync_torrent_files(
-                                        &mut task.files,
-                                        file_details,
-                                        &stats.file_progress,
-                                        &base_dir,
-                                        selected_indices.as_ref(),
-                                    );
-                                    task.bt_files_cache = Some((sig, selected_indices.is_some()));
-                                    (t, c, selected_indices.is_some())
-                                };
-
-                            if has_selection {
-                                task.total_length = selected_total;
-                                task.completed_length = selected_completed;
-                            }
-                        } else if task.files.is_empty() {
-                            if let Some(ref name) = stats.name {
-                                task.files = vec![DownloadFile {
-                                    index: "1".to_string(),
-                                    path: format!("{}/{}", task.dir, torrent::disk_component(name)),
-                                    length: stats.total_bytes.to_string(),
-                                    completed_length: stats.downloaded_bytes.to_string(),
-                                    selected: "true".to_string(),
-                                    uris: Vec::new(),
-                                }];
-                            }
-                        } else {
-                            if let Some(f) = task.files.first_mut() {
-                                f.length = stats.total_bytes.to_string();
-                                f.completed_length = stats.downloaded_bytes.to_string();
-                            }
-                        }
-
-                        if stats.error.is_none()
-                            && (stats.downloaded_bytes > 0 || stats.is_finished)
-                        {
+                        task.record_initialized_bt_files(&stats.owned_files);
+                        if is_scanned || (stats.error.is_none() && stats.downloaded_bytes > 0) {
                             task.bt_files_initialized = true;
                         }
                         if let Some(error) = stats.error.as_ref() {
@@ -5300,9 +5441,15 @@ impl TaskManager {
                                 halted.push(task.gid.clone());
                             }
                         } else {
-                            let downloaded = !seeds_in_place(&task.options);
-                            if should_seed(task, global_seed_goal) {
+                            let was_finished = before_check.is_some_and(BeforeCheck::was_finished);
+                            let was = |status| before_check.is_some_and(|b| b.status == status);
+                            let downloaded = !seeds_in_place(&task.options) && !was_finished;
+                            if !was(TaskStatus::Complete) && should_seed(task, global_seed_goal) {
                                 start_seeding(task);
+                                if was(TaskStatus::Paused) {
+                                    pause_after_check(task);
+                                    halted.push(task.gid.clone());
+                                }
                                 if downloaded {
                                     self.events.send(EngineEvent::BtDownloadComplete {
                                         gid: task.gid.clone(),
@@ -5325,6 +5472,13 @@ impl TaskManager {
                                     });
                                 }
                             }
+                            if was_finished {
+                                self.events.send(EngineEvent::BtFilesChecked {
+                                    gid: task.gid.clone(),
+                                    missing: 0,
+                                    paused: task.status == TaskStatus::Paused,
+                                });
+                            }
                         }
                     } else {
                         task.swarm_seeders = None;
@@ -5333,15 +5487,15 @@ impl TaskManager {
                 }
             }
             if !halted.is_empty() || !write_halted.is_empty() {
-                let (te, tids, halted_tids) = {
+                let te = self.torrent_engine.read().await.clone();
+                let (tids, halted_tids) = {
                     let tid_guard = self.torrent_ids.read().await;
-                    let te_guard = self.torrent_engine.read().await;
                     let lookup = |gids: &[String]| -> Vec<usize> {
                         gids.iter()
                             .filter_map(|gid| tid_guard.get(gid).copied())
                             .collect()
                     };
-                    (te_guard.clone(), lookup(&halted), lookup(&write_halted))
+                    (lookup(&halted), lookup(&write_halted))
                 };
                 if let Some(te) = te {
                     for tid in tids {
@@ -5377,7 +5531,7 @@ impl TaskManager {
             let torrent_ids = self.torrent_ids.read().await;
             let pending = self.pending_magnets.read().await;
             let tasks = self.tasks.read().await;
-            let options = self.options.read().await;
+            let updating = self.updating_tasks.lock();
 
             tasks
                 .iter()
@@ -5385,7 +5539,8 @@ impl TaskManager {
                     task.kind == TaskKind::Torrent
                         && task.status == TaskStatus::Active
                         && !torrent_ids.contains_key(&task.gid)
-                        && !pending.contains(&task.gid)
+                        && !pending.contains_key(&task.gid)
+                        && !updating.contains(&task.gid)
                 })
                 .filter_map(|task| {
                     let uri = task
@@ -5393,20 +5548,213 @@ impl TaskManager {
                         .iter()
                         .find(|uri| torrent::is_magnet_uri(uri))?
                         .clone();
-                    Some((
-                        task.gid.clone(),
-                        uri,
-                        options.merge_task_options(&task.options),
-                    ))
+                    Some((task.gid.clone(), uri))
                 })
                 .collect::<Vec<_>>()
         };
 
-        for (gid, uri, options) in jobs {
-            self.spawn_magnet_metadata_resolver(gid, uri, options).await;
+        for (gid, uri) in jobs {
+            self.spawn_magnet_metadata_resolver(gid, uri).await;
         }
 
         self.restore_saved_torrent_files().await;
+    }
+
+    fn new_torrent_paths(&self, gid: &str) -> NewTorrentPaths {
+        NewTorrentPaths::new(
+            self.tasks.clone(),
+            self.updating_tasks.clone(),
+            self.config_dir.clone(),
+            gid.to_string(),
+            self.torrent_adds.clone(),
+        )
+    }
+
+    // False when the files of the torrent are not known yet
+    async fn check_new_selection(
+        &self,
+        gid: &str,
+        selection: &str,
+        paths: &mut NewTorrentPaths,
+    ) -> Result<bool, String> {
+        paths.hold().await;
+        let (info_hash, mut options) = {
+            let tasks = self.tasks.read().await;
+            let task = tasks.iter().find(|task| task.gid == gid);
+            let Some((task, info_hash)) = task.and_then(|t| Some((t, t.info_hash.clone()?))) else {
+                return Ok(false);
+            };
+            (info_hash, task.options.clone())
+        };
+        if seeds_in_place(&options) {
+            return Ok(true);
+        }
+        options.insert("select-file".into(), Value::String(selection.to_string()));
+        let merged = self.options.read().await.merge_task_options(&options);
+        let Some(engine) = self.torrent_engine.read().await.clone() else {
+            return Ok(false);
+        };
+        let Some(meta) = self.known_metadata_of(&engine, info_hash).await else {
+            return Ok(false);
+        };
+        engine.check_paths(&meta, &merged, paths).await?;
+        Ok(true)
+    }
+
+    async fn known_metadata_of(
+        &self,
+        engine: &TorrentEngine,
+        info_hash: String,
+    ) -> Option<Arc<risuko_bt::TorrentMeta>> {
+        let (engine, config_dir) = (engine.clone(), self.config_dir.clone());
+        tokio::task::spawn_blocking(move || known_metadata(&engine, &config_dir, &info_hash))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub async fn check_files_again(&self, gid: &str) -> Result<(), String> {
+        let Some(check) = self.begin_check(gid).await? else {
+            return Ok(());
+        };
+        if let Some(id) = check.loaded_id {
+            // This waits for the drive of the torrent, so the other tasks must not wait for it
+            check.engine.remove(id, false).await.ok();
+        }
+        let _p2p_reload_guard = self.p2p_reload_lock.lock().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let engine = self.torrent_engine.read().await.clone();
+        let started = match &engine {
+            Some(engine) => self.start_known_torrent(gid, engine, check.meta).await,
+            None => Err("The torrent engine is not running".to_string()),
+        };
+        if let Err(e) = &started {
+            self.fail_torrent_restore(gid, e.clone()).await;
+        }
+        self.signal_task_list_change();
+        started
+    }
+
+    // None when a check is running already
+    async fn begin_check(&self, gid: &str) -> Result<Option<StartingCheck>, String> {
+        let _p2p_reload_guard = self.p2p_reload_lock.lock().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("The app is shutting down".to_string());
+        }
+        let Some((status, info_hash)) = self.checkable_torrent(gid).await? else {
+            return Ok(None);
+        };
+        if self.updating_tasks.lock().contains(gid) {
+            return Err(format!("Task {gid} is being updated; try again"));
+        }
+        let engine = self.torrent_engine.read().await.clone();
+        let engine = engine.ok_or("The torrent engine is not running")?;
+        let (options, magnet) = {
+            let tasks = self.tasks.read().await;
+            let task = tasks.iter().find(|t| t.gid == gid);
+            let task = task.ok_or_else(|| format!("Task {gid} not found"))?;
+            let magnet = task.uris.iter().find(|uri| torrent::is_magnet_uri(uri));
+            (task.options.clone(), magnet.cloned())
+        };
+        let merged = self.options.read().await.merge_task_options(&options);
+        let meta = match (self.known_metadata_of(&engine, info_hash).await, &magnet) {
+            (None, Some(uri)) => (engine.saved_magnet_metadata(uri, &merged).await).map(Arc::new),
+            (known, _) => known,
+        };
+        let meta = meta.ok_or("The torrent file is missing; add the torrent again")?;
+
+        // Held until the task is active, a new torrent may take the path of a finished one
+        let mut paths = self.new_torrent_paths(gid);
+        paths.checks_files = !seeds_in_place(&merged);
+        engine.check_paths(&meta, &merged, &mut paths).await?;
+
+        let (updating, loaded_id) = {
+            let mut torrent_ids = self.torrent_ids.write().await;
+            let mut tasks = self.tasks.write().await;
+            let info_hash_hex = meta.info_hash.to_hex();
+            let runs_elsewhere = {
+                let updating = self.updating_tasks.lock();
+                torrent_runs_elsewhere(&tasks, &torrent_ids, &updating, gid, &info_hash_hex)
+            };
+            if runs_elsewhere {
+                return Err("Another task in the list is running the same torrent".to_string());
+            }
+            let task = tasks
+                .iter_mut()
+                .find(|t| t.gid == gid && t.status == status)
+                .ok_or_else(|| format!("Task {gid} was changed before the check could start"))?;
+            let updating = self
+                .mark_updating(gid)
+                .ok_or_else(|| format!("Task {gid} is being updated; try again"))?;
+            let failed_seeding = status == TaskStatus::Error && task.seeded_ms > 0;
+            task.bt_recheck.get_or_insert(BeforeCheck {
+                status,
+                seeding: task.seeder || failed_seeding,
+            });
+            task.verified_length = Some(0);
+            task.bt_files_initialized = task.has_initialized_bt_files();
+            task.bt_paths_unchecked = false;
+            // A record that is still being made must not cut the check short
+            self.stamp_attempts.lock().remove(gid);
+            task.forget_known_files();
+            clear_seeding(task);
+            task.download_speed = 0;
+            task.error_code = None;
+            task.error_message = None;
+            task.status = TaskStatus::Active;
+            self.torrent_resume_seq.fetch_add(1, Ordering::SeqCst);
+            (updating, torrent_ids.remove(gid))
+        };
+        self.signal_task_list_change();
+        Ok(Some(StartingCheck {
+            engine,
+            loaded_id,
+            meta,
+            _updating: updating,
+        }))
+    }
+
+    fn mark_updating(&self, gid: &str) -> Option<UpdatingGuard> {
+        let is_new = self.updating_tasks.lock().insert(gid.to_string());
+        is_new.then(|| UpdatingGuard {
+            set: self.updating_tasks.clone(),
+            gid: gid.to_string(),
+        })
+    }
+
+    async fn checkable_torrent(&self, gid: &str) -> Result<Option<(TaskStatus, String)>, String> {
+        let torrent_ids = self.torrent_ids.read().await;
+        let resolving = self.pending_magnets.read().await.contains_key(gid);
+        let tasks = self.tasks.read().await;
+        let task = tasks
+            .iter()
+            .find(|t| t.gid == gid && t.kind == TaskKind::Torrent)
+            .ok_or_else(|| format!("Torrent task {gid} not found"))?;
+        match task.status {
+            TaskStatus::Active if task.bt_recheck.is_some() => return Ok(None),
+            TaskStatus::Active | TaskStatus::Paused | TaskStatus::Error | TaskStatus::Complete => {}
+            TaskStatus::Waiting | TaskStatus::Scheduled | TaskStatus::Removed => {
+                return Err(format!("Task {gid} has no files to check yet"));
+            }
+        }
+        let info_hash = task.info_hash.clone().filter(|h| !h.is_empty());
+        let Some(info_hash) = info_hash.filter(|_| !resolving) else {
+            return Err("The details of this torrent are not loaded yet".to_string());
+        };
+        let runs_elsewhere = {
+            let updating = self.updating_tasks.lock();
+            torrent_runs_elsewhere(&tasks, &torrent_ids, &updating, gid, &info_hash)
+        };
+        if runs_elsewhere {
+            return Err("Another task in the list is running the same torrent".to_string());
+        }
+        let is_untrusted = task.options.get("risuko-rpc-untrusted").and_then(json_bool);
+        if is_untrusted == Some(true) && !task.has_initialized_bt_files() {
+            return Err("The files of this torrent are not created yet".to_string());
+        }
+        Ok(Some((task.status, info_hash)))
     }
 
     fn saved_torrent_path(&self, info_hash: &str) -> Option<PathBuf> {
@@ -5414,7 +5762,11 @@ impl TaskManager {
     }
 
     async fn persist_torrent_file(&self, info_hash: &str, data: &[u8]) {
-        let Some(path) = self.saved_torrent_path(info_hash) else {
+        Self::persist_torrent_file_in(&self.config_dir, info_hash, data).await;
+    }
+
+    async fn persist_torrent_file_in(config_dir: &Path, info_hash: &str, data: &[u8]) {
+        let Some(path) = saved_torrent_path_in(config_dir, info_hash) else {
             return;
         };
         if let Some(parent) = path.parent() {
@@ -5463,18 +5815,10 @@ impl TaskManager {
     }
 
     async fn restore_saved_torrent_files(&self) {
-        type Candidate = (
-            String,
-            String,
-            Map<String, Value>,
-            Vec<risuko_bt::create::FileStamp>,
-            bool,
-            bool,
-        );
-        let candidates: Vec<Candidate> = {
+        let candidates: Vec<(String, String)> = {
             let torrent_ids = self.torrent_ids.read().await;
             let tasks = self.tasks.read().await;
-            let options = self.options.read().await;
+            let updating = self.updating_tasks.lock();
             tasks
                 .iter()
                 .filter(|task| {
@@ -5482,21 +5826,13 @@ impl TaskManager {
                         && task.status == TaskStatus::Active
                         && task.info_hash.as_ref().is_some_and(|h| !h.is_empty())
                         && !torrent_ids.contains_key(&task.gid)
+                        && !updating.contains(&task.gid)
                         && !task.uris.iter().any(|uri| torrent::is_magnet_uri(uri))
                 })
-                .map(|task| {
-                    (
-                        task.gid.clone(),
-                        task.info_hash.clone().unwrap_or_default(),
-                        options.merge_task_options(&task.options),
-                        task.verified_files(),
-                        !task.bt_file_stamps.is_empty(),
-                        task.has_initialized_bt_files(),
-                    )
-                })
+                .map(|task| (task.gid.clone(), task.info_hash.clone().unwrap_or_default()))
                 .collect()
         };
-        for (gid, info_hash, merged, verified_files, had_stamps, initialized_files) in candidates {
+        for (gid, info_hash) in candidates {
             let Some(path) = self.saved_torrent_path(&info_hash) else {
                 continue;
             };
@@ -5515,61 +5851,102 @@ impl TaskManager {
             let Some(engine) = self.torrent_engine.read().await.clone() else {
                 return;
             };
-            let moved = tokio::task::spawn_blocking({
-                let (data, merged) = (data.clone(), merged.clone());
-                move || {
-                    let renamed = if seeds_in_place(&merged) {
-                        0
-                    } else {
-                        torrent::adopt_legacy_disk_names(&data, &merged)
-                    };
-                    renamed + torrent::adopt_stripped_v2_layout(&data, &merged)
-                }
-            })
-            .await
-            .ok();
-            if let Some(moved) = moved.filter(|moved| *moved > 0) {
-                tracing::info!("[task:{gid}] moved {moved} file(s) out of an earlier layout");
-            }
-            let verified_files = if moved == Some(0) {
-                verified_files
-            } else {
-                Vec::new()
-            };
-            let mut resumed_merged = merged.clone();
-            if initialized_files {
-                resumed_merged.insert("risuko-resumed".into(), Value::Bool(true));
-            }
-            match engine
-                .add_verified_torrent_bytes(&data, &resumed_merged, verified_files)
-                .await
-            {
-                Ok(handle) => {
-                    tracing::info!("[task:{gid}] re-added saved torrent as id={}", handle.id);
-                    if had_stamps {
-                        self.use_up_file_stamps(&gid).await;
-                    }
-                    self.remember_torrent_id(&gid, handle.id).await;
-                    let still_active = self
-                        .tasks
-                        .read()
+            let started = match torrent::parse_torrent_file(&data) {
+                Ok(meta) => {
+                    self.start_known_torrent(&gid, &engine, Arc::new(meta))
                         .await
-                        .iter()
-                        .any(|t| t.gid == gid && t.status == TaskStatus::Active);
-                    if !still_active {
-                        self.torrent_ids.write().await.remove(&gid);
-                        engine.remove(handle.id, false).await.ok();
-                    }
                 }
-                Err(e) => self.fail_torrent_restore(&gid, e).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = started {
+                self.fail_torrent_restore(&gid, e).await;
             }
         }
     }
 
-    async fn use_up_file_stamps(&self, gid: &str) {
+    async fn start_known_torrent(
+        &self,
+        gid: &str,
+        engine: &TorrentEngine,
+        meta: Arc<risuko_bt::TorrentMeta>,
+    ) -> Result<(), String> {
+        let current_start = async || {
+            let tasks = self.tasks.read().await;
+            let task = tasks.iter().find(|t| t.gid == gid)?;
+            matches!(task.status, TaskStatus::Active | TaskStatus::Paused).then_some(())?;
+            Some(TorrentStart::of(task, &*self.options.read().await))
+        };
+        let Some(start) = current_start().await else {
+            return Ok(());
+        };
+        let earlier = meta.clone();
+        let moved =
+            tokio::task::spawn_blocking(move || adopt_earlier_layout(&earlier, &start.options))
+                .await
+                .ok();
+        if let Some(moved) = moved.filter(|moved| *moved > 0) {
+            tracing::info!("[task:{gid}] moved {moved} file(s) out of an earlier layout");
+        }
+
+        let mut paths = self.new_torrent_paths(gid);
+        paths.hold().await;
+        let Some(start) = current_start().await else {
+            return Ok(());
+        };
+        // The engine would take a finished torrent away from the task that has it
+        let is_loaded_elsewhere = {
+            let info_hash = meta.info_hash.to_hex();
+            let torrent_ids = self.torrent_ids.read().await;
+            let tasks = self.tasks.read().await;
+            let updating = self.updating_tasks.lock();
+            tasks.iter().any(|t| {
+                t.gid != gid
+                    && (torrent_ids.contains_key(&t.gid) || is_being_checked(t, &updating))
+                    && (t.info_hash.as_deref()).is_some_and(|h| h.eq_ignore_ascii_case(&info_hash))
+            })
+        };
+        if is_loaded_elsewhere {
+            return Err("InfoHash is already registered".to_string());
+        }
+        let known_files = if moved == Some(0) {
+            start.known_files
+        } else {
+            KnownFiles::Unchecked
+        };
+        let handle = engine
+            .add_known_torrent(
+                Arc::unwrap_or_clone(meta),
+                &start.options,
+                known_files,
+                start.initial_owned_files,
+                start.checks_paths.then_some(&mut paths),
+            )
+            .await?;
+        tracing::info!("[task:{gid}] re-added saved torrent as id={}", handle.id);
+        self.attach_torrent(gid, engine, handle.id).await;
+        Ok(())
+    }
+
+    async fn attach_torrent(&self, gid: &str, engine: &TorrentEngine, torrent_id: usize) {
         self.stamp_attempts.lock().remove(gid);
         if let Some(task) = self.tasks.write().await.iter_mut().find(|t| t.gid == gid) {
-            task.bt_file_stamps.clear();
+            task.forget_known_files();
+            task.bt_paths_unchecked = false;
+        }
+        self.remember_torrent_id(gid, torrent_id).await;
+        let status = {
+            let tasks = self.tasks.read().await;
+            tasks.iter().find(|t| t.gid == gid).map(|t| t.status)
+        };
+        match status {
+            Some(TaskStatus::Active) => {}
+            Some(TaskStatus::Paused) => {
+                engine.pause(torrent_id).await.ok();
+            }
+            _ => {
+                self.torrent_ids.write().await.remove(gid);
+                engine.remove(torrent_id, false).await.ok();
+            }
         }
     }
 
@@ -5596,6 +5973,10 @@ impl TaskManager {
                 let Some(stamps) = te.complete_file_stamps(tid).await else {
                     continue;
                 };
+                let owned = te
+                    .get_torrent_stats(tid)
+                    .map(|stats| stats.owned_files)
+                    .unwrap_or_default();
                 let stored = TaskFileStamp::from_stamps(&stamps);
                 if stored.is_empty() {
                     continue;
@@ -5606,6 +5987,7 @@ impl TaskManager {
                 }
                 if let Some(task) = tasks.iter_mut().find(|t| takes_late_file_stamps(t, &gid)) {
                     task.bt_file_stamps = stored;
+                    task.record_initialized_bt_files(&owned);
                     task.bt_files_initialized = true;
                 }
             }
@@ -5745,19 +6127,29 @@ impl TaskManager {
             };
             if is_torrent {
                 resume_seed_clock(task, crate::engine::util::now_ms());
+                task.resume_check();
             }
         }
 
         if is_torrent {
             if !has_torrent {
+                self.retry_pending_magnets([gid]).await;
                 self.ensure_active_magnet_resolvers().await;
             }
-            self.send_download_start(gid);
+            self.announce_running_torrent(gid).await;
         } else {
             self.try_start_next().await;
         }
 
         Ok(())
+    }
+
+    async fn retry_pending_magnets<'a>(&self, gids: impl IntoIterator<Item = &'a str>) {
+        let pending = self.pending_magnets.read().await;
+        let resumed = gids.into_iter().filter(|gid| pending.contains_key(*gid));
+        self.retry_magnets
+            .lock()
+            .extend(resumed.map(str::to_string));
     }
 
     pub async fn restart_task(&self, gid: &str) -> Result<(), String> {
@@ -5809,6 +6201,11 @@ impl TaskManager {
             if let Some(magnet) = rebuilt_magnet {
                 task.uris = vec![magnet];
             }
+            task.bt_recheck = None;
+            task.verified_length = None;
+            // Another torrent may have taken its files since it was removed
+            task.bt_paths_unchecked = is_torrent;
+            task.completed_before_remove = false;
             task.error_code = None;
             task.error_message = None;
             task.usenet_repair_failure = None;
@@ -5827,12 +6224,24 @@ impl TaskManager {
 
         if is_torrent {
             self.ensure_active_magnet_resolvers().await;
-            self.send_download_start(gid);
+            self.announce_running_torrent(gid).await;
         } else {
             self.try_start_next().await;
         }
 
         Ok(())
+    }
+
+    async fn announce_running_torrent(&self, gid: &str) {
+        let tasks = self.tasks.read().await;
+        let task = tasks
+            .iter()
+            .find(|t| t.gid == gid && t.status == TaskStatus::Active);
+        if task.is_some_and(|task| !task.rechecks_finished_files()) {
+            self.send_download_start(gid);
+        } else {
+            self.signal_task_list_change();
+        }
     }
 
     async fn removed_torrent_magnet(&self, gid: &str) -> Result<Option<String>, String> {
@@ -5882,7 +6291,6 @@ impl TaskManager {
     }
 
     async fn check_scheduled_tasks(&self) {
-        const GRACE_SECS: u64 = 300;
         let now = crate::engine::util::now_secs();
         {
             let tasks = self.tasks.read().await;
@@ -5895,6 +6303,7 @@ impl TaskManager {
                 return;
             }
         }
+        let mut has_missed = false;
         let mut tasks = self.tasks.write().await;
         for task in tasks.iter_mut() {
             if task.status != TaskStatus::Scheduled || task.schedule_missed {
@@ -5904,7 +6313,7 @@ impl TaskManager {
             if now < ts {
                 continue;
             }
-            if now - ts <= GRACE_SECS {
+            if now - ts <= SCHEDULE_GRACE_SECS {
                 tracing::info!(
                     "[task:{}] Scheduled task now due, promoting to Waiting (now={}, start_at={}, elapsed={}s)",
                     task.gid,
@@ -5923,7 +6332,12 @@ impl TaskManager {
                     now - ts
                 );
                 task.schedule_missed = true;
+                has_missed = true;
             }
+        }
+        drop(tasks);
+        if has_missed {
+            self.signal_task_list_change();
         }
     }
 
@@ -6137,6 +6551,9 @@ impl TaskManager {
             match tasks.iter().position(|t| t.gid == gid) {
                 Some(idx) => {
                     let task = &mut tasks[idx];
+                    if task.status == TaskStatus::Complete {
+                        task.completed_before_remove = true;
+                    }
                     task.status = TaskStatus::Removed;
                     task.download_speed = 0;
                     task.upload_speed = 0;
@@ -6163,7 +6580,9 @@ impl TaskManager {
         }
         self.torrent_ids.write().await.remove(gid);
         self.torrent_upload_bases.lock().remove(gid);
-        self.pending_magnets.write().await.remove(gid);
+        if let Some(resolver) = self.pending_magnets.write().await.remove(gid) {
+            resolver.cancel();
+        }
         if let Some(cleanup) = m3u8_cleanup {
             let _ = tokio::task::spawn_blocking(move || cleanup.execute()).await;
         }
@@ -6188,6 +6607,40 @@ impl TaskManager {
 
     pub async fn tell_status(&self, gid: &str, keys: &[String]) -> Result<Value, String> {
         let mask = super::task::RpcKeyMask::from_keys(keys);
+        self.tell_status_masked(gid, mask).await
+    }
+
+    pub async fn tell_status_detail(&self, gid: &str) -> Result<Value, String> {
+        let mask = super::task::RpcKeyMask::without_usenet_articles();
+        let tasks = self.tasks.read().await;
+        let task = self
+            .tasks
+            .find_task(&tasks, gid)
+            .ok_or_else(|| format!("GID {} not found", gid))?;
+        let mut value = task.to_rpc_status_masked(mask);
+        if let Value::Object(ref mut map) = value {
+            if task.kind == TaskKind::Torrent {
+                map.insert(
+                    "btFilesInitialized".into(),
+                    Value::Bool(task.has_initialized_bt_files()),
+                );
+                map.insert(
+                    "seedInPlace".into(),
+                    Value::Bool(seeds_in_place(&task.options)),
+                );
+            }
+            if task.completed_before_remove {
+                map.insert("completedBeforeRemove".into(), Value::Bool(true));
+            }
+        }
+        Ok(value)
+    }
+
+    async fn tell_status_masked(
+        &self,
+        gid: &str,
+        mask: super::task::RpcKeyMask,
+    ) -> Result<Value, String> {
         let tasks = self.tasks.read().await;
         self.tasks
             .find_task(&tasks, gid)
@@ -6288,12 +6741,14 @@ impl TaskManager {
     }
 
     pub async fn get_global_stat(&self) -> Value {
+        let now = crate::engine::util::now_secs();
         let tasks = self.tasks.read().await;
         let mut num_active = 0u64;
         let mut num_waiting = 0u64;
         let mut num_stopped = 0u64;
         let mut num_completed = 0u64;
         let mut num_scheduled = 0u64;
+        let mut num_missed = 0u64;
         let mut num_paused = 0u64;
         let mut dl_speed = 0u64;
         let mut ul_speed = 0u64;
@@ -6313,6 +6768,10 @@ impl TaskManager {
                 TaskStatus::Scheduled => {
                     num_waiting += 1;
                     num_scheduled += 1;
+                    let overdue = task
+                        .start_at
+                        .is_some_and(|ts| now.saturating_sub(ts) > SCHEDULE_GRACE_SECS);
+                    num_missed += u64::from(task.schedule_missed || overdue);
                 }
                 TaskStatus::Complete => {
                     num_stopped += 1;
@@ -6330,6 +6789,7 @@ impl TaskManager {
             "numCompleted": num_completed.to_string(),
             "numStoppedError": (num_stopped - num_completed).to_string(),
             "numScheduled": num_scheduled.to_string(),
+            "numScheduleMissed": num_missed.to_string(),
             "numPaused": num_paused.to_string(),
             "downloadSpeed": dl_speed.to_string(),
             "uploadSpeed": ul_speed.to_string(),
@@ -6520,10 +6980,17 @@ impl TaskManager {
             .is_some_and(|meta| meta.info.private)
     }
 
+    async fn is_torrent(&self, gid: &str) -> bool {
+        let tasks = self.tasks.read().await;
+        tasks
+            .iter()
+            .any(|t| t.gid == gid && t.kind == TaskKind::Torrent)
+    }
+
     pub async fn update_task(
         &self,
         gid: &str,
-        patch: TaskPatch,
+        mut patch: TaskPatch,
     ) -> Result<UpdateTaskOutcome, String> {
         let has_uris = patch.uris.is_some();
         let has_dir = patch.dir.is_some();
@@ -6582,6 +7049,18 @@ impl TaskManager {
         if let Some(o) = normalized_out.as_ref() {
             if o.is_empty() {
                 return Err("out must not be empty".to_string());
+            }
+        }
+
+        let mut selection = None;
+        if self.is_torrent(gid).await {
+            let options = patch.options.as_mut();
+            selection = options.and_then(|options| options.remove("select-file"));
+        }
+        if let Some(raw) = &selection {
+            if let Some(wanted) = normalize_select_file(raw)? {
+                let mut paths = self.new_torrent_paths(gid);
+                self.check_new_selection(gid, &wanted, &mut paths).await?;
             }
         }
 
@@ -6669,29 +7148,29 @@ impl TaskManager {
             }
 
             if task.kind == TaskKind::Torrent {
-                let option_dir = patch
-                    .options
-                    .as_ref()
-                    .and_then(|o| o.get("dir"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                let raw_option_dir = patch.options.as_ref().and_then(|o| o.get("dir"));
                 if normalized_dir.as_ref().is_some_and(|dir| dir != &task.dir)
-                    || option_dir.is_some_and(|d| d != task.dir)
+                    || raw_option_dir.is_some_and(|v| v.as_str().map(str::trim) != Some(&task.dir))
                 {
                     return Err("Cannot change save path on a torrent task".to_string());
                 }
-                let option_out = patch
-                    .options
-                    .as_ref()
-                    .and_then(|o| o.get("out"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| http::sanitize_filename(s.trim()))
-                    .filter(|s| !s.is_empty());
+                let raw_option_out = patch.options.as_ref().and_then(|o| o.get("out"));
                 if normalized_out.as_ref().is_some_and(|out| out != &task.out)
-                    || option_out.is_some_and(|o| o != task.out)
+                    || raw_option_out.is_some_and(|v| {
+                        v.as_str()
+                            .map(|s| http::sanitize_filename(s.trim()))
+                            .as_deref()
+                            != Some(task.out.as_str())
+                    })
                 {
                     return Err("Cannot change the file name on a torrent task".to_string());
+                }
+                if patch
+                    .options
+                    .as_ref()
+                    .is_some_and(|o| o.contains_key("bt-create-subfolder"))
+                {
+                    return Err("Cannot change subfolder layout on a torrent task".to_string());
                 }
             } else if !normalized_trackers.is_empty() {
                 return Err("Trackers can only be added to torrent tasks".to_string());
@@ -6743,11 +7222,7 @@ impl TaskManager {
                 staged.uris.first().cloned().unwrap_or_default(),
             );
             if needs_restart || moves_partial {
-                self.updating_tasks.lock().insert(gid.to_string());
-                updating_guard = Some(UpdatingGuard {
-                    set: self.updating_tasks.clone(),
-                    gid: gid.to_string(),
-                });
+                updating_guard = self.mark_updating(gid);
             }
             if needs_restart {
                 tracing::info!("[task:{}] Restarting worker to apply property edits", gid);
@@ -6774,8 +7249,8 @@ impl TaskManager {
                 ids.get(gid).copied()
             };
             if let Some(tid) = tid {
-                let te_guard = self.torrent_engine.read().await;
-                if let Some(ref te) = *te_guard {
+                let te = self.torrent_engine.read().await.clone();
+                if let Some(te) = te {
                     match te.add_trackers(tid, tracker_urls_to_add.clone()).await {
                         Ok(n) => trackers_added = n,
                         Err(e) => {
@@ -6921,9 +7396,18 @@ impl TaskManager {
             self.reconcile_active_set().await;
         }
 
+        let selected = match selection {
+            Some(raw) => {
+                let change = Map::from_iter([("select-file".to_string(), raw)]);
+                self.change_option(gid, change).await
+            }
+            None => Ok(()),
+        };
+
         if let Err(e) = self.save_session().await {
             tracing::warn!("[task:{}] save_session after update_task failed: {e}", gid);
         }
+        selected?;
 
         Ok(UpdateTaskOutcome {
             restarted,
@@ -6941,15 +7425,33 @@ impl TaskManager {
             Some(value) => normalize_select_file(&value)?,
             None => None,
         };
+        let is_torrent = self.is_torrent(gid).await;
+        if is_torrent {
+            if opts.contains_key("dir") {
+                return Err("Cannot change save path on a torrent task".to_string());
+            }
+            if opts.contains_key("out") {
+                return Err("Cannot change the file name on a torrent task".to_string());
+            }
+            if opts.contains_key("bt-create-subfolder") {
+                return Err("Cannot change subfolder layout on a torrent task".to_string());
+            }
+        }
+        let mut paths = self.new_torrent_paths(gid);
+        if is_torrent {
+            paths.hold().await;
+        }
+        let mut unchecked = false;
         if let Some(selection) = &reselect {
+            if is_torrent {
+                unchecked = !self.check_new_selection(gid, selection, &mut paths).await?;
+            }
             opts.insert("select-file".to_string(), Value::String(selection.clone()));
         }
         let mut stop_seeding = false;
         let mut tasks = self.tasks.write().await;
-        let is_torrent = tasks
-            .iter()
-            .any(|t| t.gid == gid && t.kind == TaskKind::Torrent);
         if let Some(task) = tasks.iter_mut().find(|t| t.gid == gid) {
+            task.bt_paths_unchecked |= unchecked;
             if matches!(task.kind, TaskKind::Ed2k | TaskKind::Torrent) {
                 normalize_seed_limits(&mut opts, Some(&task.options));
             }
@@ -6958,17 +7460,26 @@ impl TaskManager {
                 stop_seeding = true;
                 finish_seeding(task, &self.events);
             }
+            if let Some(before) = task.bt_recheck.as_mut().filter(|before| before.seeding) {
+                if requests_stop_seeding(&opts, &task.options) {
+                    *before = BeforeCheck {
+                        status: TaskStatus::Complete,
+                        seeding: false,
+                    };
+                }
+            }
             let touches_limits = ["max-download-limit", "max-upload-limit"]
                 .iter()
                 .any(|key| opts.contains_key(*key));
             for (k, v) in opts {
                 task.options.insert(k, v);
             }
-            if reselect.is_some()
-                && matches!(task.kind, TaskKind::Torrent | TaskKind::Metalink)
-                && task.status != TaskStatus::Active
-                && !task.files.is_empty()
-            {
+            let shows_selection = match task.kind {
+                TaskKind::Torrent => true,
+                TaskKind::Metalink => task.status != TaskStatus::Active,
+                _ => false,
+            };
+            if reselect.is_some() && shows_selection && !task.files.is_empty() {
                 apply_select_file(&mut task.files, &task.options);
                 if task.files.iter().all(|f| f.length.parse::<u64>().is_ok()) {
                     metalink_rollup_totals(task);
@@ -6976,6 +7487,7 @@ impl TaskManager {
             }
             let task_options = touches_limits.then(|| task.options.clone());
             drop(tasks);
+            drop(paths);
             if let Some(task_options) = task_options {
                 self.apply_task_limits(gid, &task_options).await;
             }
@@ -7286,7 +7798,7 @@ impl TaskManager {
                 if *kind == TaskKind::Torrent {
                     task.status = TaskStatus::Active;
                     resume_seed_clock(task, crate::engine::util::now_ms());
-                    torrent_to_resume.push(gid.clone());
+                    torrent_to_resume.push((gid.clone(), task.bt_recheck.is_some()));
                 } else {
                     task.status = TaskStatus::Waiting;
                 }
@@ -7317,7 +7829,7 @@ impl TaskManager {
             return Err(error);
         }
         if let Some(engine) = torrent_engine.as_ref() {
-            for gid in torrent_to_resume {
+            for (gid, is_checked) in torrent_to_resume {
                 if let Some(id) = torrent_ids.get(&gid) {
                     if let Err(error) = engine.unpause(*id).await {
                         if engine_was_missing {
@@ -7343,7 +7855,11 @@ impl TaskManager {
                 } else {
                     self.ensure_active_magnet_resolvers_unlocked().await;
                 }
-                self.send_download_start(&gid);
+                if is_checked {
+                    self.signal_task_list_change();
+                } else {
+                    self.send_download_start(&gid);
+                }
             }
         }
         if let Some(swap) = dht_swap.take() {
@@ -7403,13 +7919,15 @@ impl TaskManager {
         options: &EngineOptions,
         proxy: Option<risuko_http::ProxyConnector>,
     ) -> super::torrent::BtTuning {
-        super::torrent::BtTuning::from_options(
+        let mut tuning = super::torrent::BtTuning::from_options(
             options,
             self.global_speed_limiter.clone(),
             self.global_upload_limiter.clone(),
             proxy,
         )
-        .with_config_dir(&self.config_dir)
+        .with_config_dir(&self.config_dir);
+        tuning.finished_signal = Some(self.torrent_finished.clone());
+        tuning
     }
 
     async fn mark_p2p_reload_failed(&self, gids: &HashSet<String>, error: &str) {
@@ -7559,6 +8077,9 @@ impl TaskManager {
         .any(|key| opts.contains_key(*key));
 
         let touches_doh = opts.keys().any(|k| k.starts_with("doh-"));
+        let touches_proxy = ["all-proxy", "no-proxy"]
+            .iter()
+            .any(|key| opts.contains_key(*key));
 
         let touches_conns = opts.contains_key("bt-max-connections");
         let touches_ed2k_servers = opts.contains_key("ed2k-server");
@@ -7580,6 +8101,10 @@ impl TaskManager {
             }
             if touches_doh {
                 super::dns::apply_from_options(&options.global);
+            }
+            // Pooled connections were opened under the old resolver or proxy
+            if touches_doh || touches_proxy {
+                self.http_clients.clear();
             }
             if touches_limits {
                 self.apply_global_limits(&options);
@@ -7636,8 +8161,7 @@ impl TaskManager {
         &self,
         entries: Vec<String>,
     ) -> Result<risuko_bt::BlocklistApplyResult, String> {
-        let te_guard = self.torrent_engine.read().await;
-        let Some(engine) = te_guard.as_ref() else {
+        let Some(engine) = self.torrent_engine.read().await.clone() else {
             return Err("Torrent engine not initialized".to_string());
         };
         engine.set_peer_blocklist(entries).await
@@ -7805,6 +8329,14 @@ impl TaskManager {
         self.tasks.notified()
     }
 
+    pub(crate) fn slot_freed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.tasks.slot_freed.notified()
+    }
+
+    pub(crate) fn torrent_finished(&self) -> tokio::sync::futures::Notified<'_> {
+        self.torrent_finished.notified()
+    }
+
     pub(crate) fn has_unsaved_session(&self) -> bool {
         self.saved_rev.load(Ordering::Relaxed) != self.tasks.rev()
     }
@@ -7813,10 +8345,9 @@ impl TaskManager {
         let tasks = self.tasks.read().await;
         let mut stopped = 0usize;
         for t in tasks.iter() {
-            if matches!(
-                t.status,
-                TaskStatus::Active | TaskStatus::Waiting | TaskStatus::Scheduled
-            ) {
+            if matches!(t.status, TaskStatus::Active | TaskStatus::Waiting)
+                || (t.status == TaskStatus::Scheduled && !t.schedule_missed)
+            {
                 return true;
             }
             if t.status.is_stopped() {
@@ -7842,19 +8373,26 @@ impl TaskManager {
     }
 
     pub async fn save_session(&self) -> Result<(), String> {
-        let rev = self.tasks.rev();
-        if self.saved_rev.load(Ordering::Relaxed) == rev {
+        if !self.has_unsaved_session() {
             return Ok(());
         }
-        let _gate = self.save_gate.lock().await;
+        let gate = self.save_gate.clone().lock_owned().await;
+        if !self.has_unsaved_session() {
+            return Ok(());
+        }
         let (rev, data) = {
             let tasks = self.tasks.read().await;
             (self.tasks.rev(), SessionManager::encode(&tasks)?)
         };
         let session = self.session.clone();
-        tokio::task::spawn_blocking(move || session.write(&data))
-            .await
-            .map_err(|e| format!("session save task failed: {e}"))??;
+        // The write outlives a cancelled caller, so it has to own the gate
+        let (_gate, written) = tokio::task::spawn_blocking(move || {
+            let written = session.write(&data);
+            (gate, written)
+        })
+        .await
+        .map_err(|e| format!("session save task failed: {e}"))?;
+        written?;
         self.saved_rev.store(rev, Ordering::Relaxed);
         Ok(())
     }
@@ -8164,8 +8702,8 @@ impl TaskManager {
         };
         let Some(tid) = tid else { return };
 
-        let te_guard = self.torrent_engine.read().await;
-        if let Some(ref te) = *te_guard {
+        let te = self.torrent_engine.read().await.clone();
+        if let Some(te) = te {
             if let Err(e) = te.remove(tid, false).await {
                 tracing::warn!(
                     "[task:{}] failed to drop torrent engine entry (id={}): {}",
@@ -8257,7 +8795,12 @@ impl TaskManager {
                 } else if torrent_gids.contains(&task.gid) {
                     task.status = TaskStatus::Active;
                     resume_seed_clock(task, now);
-                    self.send_download_start(&task.gid);
+                    task.resume_check();
+                    if task.rechecks_finished_files() {
+                        self.signal_task_list_change();
+                    } else {
+                        self.send_download_start(&task.gid);
+                    }
                 } else {
                     continue;
                 }
@@ -8267,6 +8810,8 @@ impl TaskManager {
                 task.usenet_warning = None;
             }
         }
+        self.retry_pending_magnets(torrent_gids.iter().map(String::as_str))
+            .await;
         self.pause_finished_torrents(&finished).await;
         self.try_start_next().await;
     }
@@ -8319,48 +8864,72 @@ impl TaskManager {
         }
     }
 
-    async fn remember_flushes_failed_at_shutdown(&self, failed: &[usize]) {
-        if failed.is_empty() {
-            return;
-        }
-        let gids: HashSet<String> = self
-            .torrent_ids
-            .read()
-            .await
+    async fn remember_stopped_torrents(
+        &self,
+        stopped: torrent::StoppedTorrents,
+        torrent_ids: &HashMap<String, usize>,
+    ) {
+        let failed: HashSet<String> = torrent_ids
             .iter()
-            .filter(|(_, tid)| failed.contains(tid))
+            .filter(|(_, tid)| stopped.flush_failed.contains(tid))
             .map(|(gid, _)| gid.clone())
             .collect();
-        if !self
-            .tasks
-            .read()
-            .await
+        let resume: HashMap<usize, risuko_bt::ResumeRecord> = stopped.resume.into_iter().collect();
+        let owned: HashMap<usize, Vec<usize>> = stopped.owned_files.into_iter().collect();
+        let records: HashMap<&str, TaskResumeRecord> = torrent_ids
             .iter()
-            .any(|task| misses_flush_mark(task, &gids))
-        {
+            .filter_map(|(gid, tid)| {
+                let record = resume.get(tid)?;
+                Some((gid.as_str(), TaskResumeRecord::from_record(record)))
+            })
+            .collect();
+        let owned_by_gid: HashMap<&str, &[usize]> = torrent_ids
+            .iter()
+            .filter_map(|(gid, tid)| {
+                let files = owned.get(tid)?;
+                Some((gid.as_str(), files.as_slice()))
+            })
+            .collect();
+        let news = |task: &DownloadTask| {
+            misses_flush_mark(task, &failed)
+                || (takes_resume_record(task) && records.contains_key(task.gid.as_str()))
+                || owned_by_gid
+                    .get(task.gid.as_str())
+                    .is_some_and(|files| task.has_new_initialized_bt_files(files))
+        };
+        if !self.tasks.read().await.iter().any(news) {
             return;
         }
-        let changed = mark_flushes_failed_at_shutdown(
-            &mut self.tasks.write().await,
-            &gids,
-            super::boot_id::current(),
-        );
-        if changed {
-            if let Err(e) = self.save_session().await {
-                tracing::error!("Failed to save session after a failed flush at shutdown: {e}");
+        {
+            let mut tasks = self.tasks.write().await;
+            mark_flushes_failed_at_shutdown(&mut tasks, &failed, super::boot_id::current());
+            for task in tasks.iter_mut() {
+                if let Some(files) = owned_by_gid.get(task.gid.as_str()) {
+                    task.record_initialized_bt_files(files);
+                }
+                if takes_resume_record(task) {
+                    if let Some(record) = records.get(task.gid.as_str()) {
+                        task.bt_resume = Some(record.clone());
+                    }
+                }
             }
+        }
+        if let Err(e) = self.save_session().await {
+            tracing::error!("Failed to save session after stopping the torrents: {e}");
         }
     }
 
     pub async fn shutdown(&self) {
         tracing::info!("Engine shutting down");
         self.shutting_down.store(true, Ordering::Release);
+        // Workers are published under this lock, so none can appear after it
+        drop(self.tasks.write().await);
+        cancel_all_starting_workers(&self.starting_workers);
         let active = self.active_downloads.read().await;
         for ad in active.values() {
             ad.cancel_token.cancel();
         }
         drop(active);
-        cancel_all_starting_workers(&self.starting_workers);
 
         let deadline = tokio::time::Instant::now() + SHUTDOWN_WORKER_WAIT;
         while tokio::time::Instant::now() < deadline {
@@ -8382,11 +8951,20 @@ impl TaskManager {
             tracing::error!("Failed to save session on shutdown: {}", e);
         }
 
-        let mut te_guard = self.torrent_engine.write().await;
-        let failed = match te_guard.take() {
-            Some(mut te) => te.shutdown().await,
-            None => Vec::new(),
+        // Taken first, the tick waits for the engine while it holds the ids
+        let torrent_ids = self.torrent_ids.read().await.clone();
+        let recorded: HashSet<usize> = {
+            let tasks = self.tasks.read().await;
+            let recorded = tasks.iter().filter(|task| takes_resume_record(task));
+            recorded
+                .filter_map(|task| torrent_ids.get(&task.gid).copied())
+                .collect()
         };
+        let te = self.torrent_engine.write().await.take();
+        if let Some(mut te) = te {
+            let stopped = te.shutdown(|tid| recorded.contains(&tid)).await;
+            self.remember_stopped_torrents(stopped, &torrent_ids).await;
+        }
 
         drop(self.stop_uploader().await);
 
@@ -8394,9 +8972,24 @@ impl TaskManager {
         if let KadRuntime::Running(service) = &runtime {
             service.shutdown().await;
         }
-        drop(te_guard);
-        self.remember_flushes_failed_at_shutdown(&failed).await;
     }
+}
+
+fn torrent_runs_elsewhere(
+    tasks: &[DownloadTask],
+    torrent_ids: &HashMap<String, usize>,
+    updating: &HashSet<String>,
+    gid: &str,
+    info_hash: &str,
+) -> bool {
+    tasks.iter().any(|t| {
+        t.gid != gid
+            && t.kind == TaskKind::Torrent
+            && (t.status == TaskStatus::Active
+                || torrent_ids.contains_key(&t.gid)
+                || is_being_checked(t, updating))
+            && (t.info_hash.as_deref()).is_some_and(|h| h.eq_ignore_ascii_case(info_hash))
+    })
 }
 
 fn infer_m3u8_output_name(uri: &str) -> String {
@@ -8425,11 +9018,12 @@ fn looks_like_url(path: &str) -> bool {
 
 fn is_retryable_magnet_resolution_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
-    lower.contains("failed to fetch metadata")
-        || lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("no peers")
-        || lower.contains("no seeds")
+    !err.contains(PATH_CONFLICT)
+        && (lower.contains("failed to fetch metadata")
+            || lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("no peers")
+            || lower.contains("no seeds"))
 }
 
 fn wants_file_stamps(
@@ -8453,7 +9047,7 @@ fn remember_failed_flush(task: &mut DownloadTask, flush_failed: bool, boot: Opti
         return false;
     }
     task.bt_flush_failed_boot = Some(boot.unwrap_or(super::boot_id::UNKNOWN).to_string());
-    task.bt_file_stamps.clear();
+    task.forget_known_files();
     true
 }
 
@@ -8462,6 +9056,13 @@ fn takes_late_file_stamps(task: &DownloadTask, gid: &str) -> bool {
         && task.kind == TaskKind::Torrent
         && task.bt_file_stamps.is_empty()
         && task.bt_flush_failed_boot.is_none()
+}
+
+fn takes_resume_record(task: &DownloadTask) -> bool {
+    task.kind == TaskKind::Torrent
+        && task.bt_file_stamps.is_empty()
+        && task.bt_flush_failed_boot.is_none()
+        && task.has_initialized_bt_files()
 }
 
 fn misses_flush_mark(task: &DownloadTask, gids: &HashSet<String>) -> bool {
@@ -8529,7 +9130,8 @@ fn checkpoint_seed_clock(task: &mut DownloadTask, now: u64) {
             pause_seed_clock(task, now);
         }
     } else if task.seeding_since == 0
-        || now.saturating_sub(task.seeding_since) >= SEED_CLOCK_CHECKPOINT_MS
+        // Wall-clock boundaries, so that all seeders dirty the session on the same tick
+        || now / SEED_CLOCK_CHECKPOINT_MS > task.seeding_since / SEED_CLOCK_CHECKPOINT_MS
     {
         pause_seed_clock(task, now);
         resume_seed_clock(task, now);
@@ -8555,6 +9157,45 @@ fn clear_seeding(task: &mut DownloadTask) {
     pause_seed_clock(task, crate::engine::util::now_ms());
     task.seeder = false;
     task.upload_speed = 0;
+}
+
+fn pause_after_check(task: &mut DownloadTask) {
+    pause_seed_clock(task, crate::engine::util::now_ms());
+    task.status = TaskStatus::Paused;
+    task.download_speed = 0;
+    task.upload_speed = 0;
+}
+
+fn go_on_after_check(task: &mut DownloadTask, before: BeforeCheck, events: &EventBroadcaster) {
+    let paused = before.status == TaskStatus::Paused;
+    if paused {
+        pause_after_check(task);
+    }
+    if paused || before.was_finished() {
+        events.send(EngineEvent::BtFilesChecked {
+            gid: task.gid.clone(),
+            missing: task.total_length.saturating_sub(task.completed_length),
+            paused,
+        });
+    } else if before.status == TaskStatus::Error {
+        events.send(EngineEvent::DownloadStart {
+            gid: task.gid.clone(),
+        });
+    }
+}
+
+fn verified_length(task: &DownloadTask, stats: &torrent::TorrentStats) -> Option<u64> {
+    match stats.file_scan {
+        // The files that are not selected are read as well
+        FileScan::Reading(read) => {
+            let share = u128::from(read) * u128::from(task.total_length);
+            u64::try_from(share / u128::from(stats.total_bytes.max(1))).ok()
+        }
+        FileScan::Pending if task.bt_recheck.is_some() && !stats.is_finished => {
+            task.verified_length.or(Some(0))
+        }
+        FileScan::Pending | FileScan::Done => None,
+    }
 }
 
 fn surfaces_torrent_error(
@@ -8772,6 +9413,113 @@ fn sync_peer_infos(target: &mut Vec<PeerInfo>, peers: &[torrent::PeerSnapshot], 
         .collect();
 }
 
+fn sync_torrent_metadata(
+    task: &mut DownloadTask,
+    stats: &torrent::TorrentStats,
+    bt_create_subfolder_default: bool,
+) {
+    if let Some(ref meta) = stats.metadata {
+        task.piece_length = meta.piece_length;
+        task.num_pieces = meta.num_pieces;
+        if task.bt_comment.is_none() {
+            task.bt_comment = meta.comment.clone();
+        }
+        if task.bt_creation_date.is_none() {
+            task.bt_creation_date = meta.creation_date;
+        }
+        if task.bt_announce_list.is_empty() {
+            task.bt_announce_list = meta.announce_list.clone();
+        }
+    }
+
+    if task.bt_name.is_none() {
+        if let Some(ref name) = stats.name {
+            task.bt_name = Some(name.clone());
+        }
+    }
+
+    if let Some(ref file_details) = stats.file_details {
+        let torrent_name = task.bt_name.as_deref().unwrap_or("");
+        let create_subfolder = task
+            .options
+            .get("bt-create-subfolder")
+            .and_then(super::options::json_bool)
+            .unwrap_or(bt_create_subfolder_default);
+        let base_dir =
+            if let Some(resolved_root) = stats.resolved_root.as_ref().filter(|s| !s.is_empty()) {
+                resolved_root.clone()
+            } else if torrent_name.is_empty() || stats.single_file_mode || !create_subfolder {
+                task.dir.clone()
+            } else {
+                format!("{}/{}", task.dir, torrent::disk_component(torrent_name))
+            };
+
+        let select_file = task.options.get("select-file").and_then(|v| v.as_str());
+        let sig = torrent_files_signature(&base_dir, select_file, file_details.len());
+        let cached = task
+            .bt_files_cache
+            .filter(|(s, _)| *s == sig)
+            .filter(|_| task.files.len() == file_details.len());
+        let (selected_total, selected_completed, has_selection) = if let Some((_, has_selection)) =
+            cached
+        {
+            let (t, c) =
+                refresh_torrent_file_progress(&mut task.files, file_details, &stats.file_progress);
+            (t, c, has_selection)
+        } else {
+            let selected_indices = select_file
+                .and_then(torrent::parse_select_file)
+                .and_then(|indices| torrent::selection_within(indices, file_details.len()));
+            let (t, c) = sync_torrent_files(
+                &mut task.files,
+                file_details,
+                &stats.file_progress,
+                &base_dir,
+                selected_indices.as_ref(),
+            );
+            task.bt_files_cache = Some((sig, selected_indices.is_some()));
+            (t, c, selected_indices.is_some())
+        };
+
+        if has_selection {
+            task.total_length = selected_total;
+            task.completed_length = selected_completed;
+        }
+    } else if task.files.is_empty() {
+        if let Some(ref name) = stats.name {
+            task.files = vec![DownloadFile {
+                index: "1".to_string(),
+                path: format!("{}/{}", task.dir, torrent::disk_component(name)),
+                length: stats.total_bytes.to_string(),
+                completed_length: stats.downloaded_bytes.to_string(),
+                selected: "true".to_string(),
+                uris: Vec::new(),
+            }];
+        }
+    } else {
+        if let Some(f) = task.files.first_mut() {
+            f.length = stats.total_bytes.to_string();
+            f.completed_length = stats.downloaded_bytes.to_string();
+        }
+    }
+}
+
+fn describe_new_torrent(
+    task: &mut DownloadTask,
+    stats: Option<torrent::TorrentStats>,
+    options: &Map<String, Value>,
+) {
+    let Some(stats) = stats.filter(|_| task.files.is_empty()) else {
+        return;
+    };
+    let create_subfolder = options
+        .get("bt-create-subfolder")
+        .and_then(json_bool)
+        .unwrap_or(true);
+    task.total_length = stats.total_bytes;
+    sync_torrent_metadata(task, &stats, create_subfolder);
+}
+
 fn torrent_files_signature(base_dir: &str, select_file: Option<&str>, file_count: usize) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
@@ -8845,6 +9593,7 @@ mod tests {
         assert_eq!(metalink_file_concurrency(&o), 1);
     }
 
+    use super::super::part_claim::DeletedDownload;
     use super::*;
     use base64::Engine as _;
 
@@ -9130,6 +9879,7 @@ mod tests {
         TaskManager {
             config_dir: dir.path().to_path_buf(),
             p2p_reload_lock: tokio::sync::Mutex::new(()),
+            torrent_adds: Arc::default(),
             p2p_route_generation: Arc::new(AtomicU64::new(0)),
             torrent_resume_seq: AtomicU64::new(0),
             tasks: Arc::new(RevLock::new(tasks)),
@@ -9141,11 +9891,13 @@ mod tests {
             stamp_attempts: Arc::new(risuko_util::sync::Mutex::new(HashSet::new())),
             torrent_upload_bases: risuko_util::sync::Mutex::new(HashMap::new()),
             torrent_ids: Arc::new(RwLock::new(HashMap::new())),
-            pending_magnets: Arc::new(RwLock::new(HashSet::new())),
+            pending_magnets: Arc::new(RwLock::new(HashMap::new())),
+            retry_magnets: Arc::new(risuko_util::sync::Mutex::new(HashSet::new())),
+            torrent_finished: Arc::new(tokio::sync::Notify::new()),
             options: Arc::new(RwLock::new(options)),
             events,
             session: Arc::new(session),
-            save_gate: tokio::sync::Mutex::new(()),
+            save_gate: Arc::new(tokio::sync::Mutex::new(())),
             save_requested: tokio::sync::Notify::new(),
             task_list_changed: tokio::sync::Notify::new(),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
@@ -9154,6 +9906,7 @@ mod tests {
             global_upload_limiter: Arc::new(SpeedLimiter::new(0)),
             task_limiters: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
             cookie_store,
+            http_clients: Arc::default(),
             usenet_connection_capacity: Arc::new(ProviderConnectionCapacityRegistry::default()),
             kad_runtime: Arc::new(risuko_util::sync::RwLock::new(KadRuntime::Disabled {
                 port: 4672,
@@ -9163,6 +9916,23 @@ mod tests {
             ed2k_upload: risuko_util::sync::RwLock::new(UploadRuntime::Disabled),
             ed2k_port_mapper: Arc::new(risuko_util::sync::Mutex::new(None)),
             task_upload_limiters: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_the_proxy_or_dns_drops_the_shared_http_clients() {
+        let mgr = make_test_manager(Vec::new());
+        for key in ["all-proxy", "no-proxy", "doh-enable"] {
+            mgr.http_clients.range_client(&Map::new()).unwrap();
+            let mut opts = Map::new();
+            opts.insert("max-download-limit".into(), Value::from("0"));
+            mgr.change_global_option(opts).await;
+            assert_eq!(mgr.http_clients.len(), 1);
+
+            let mut opts = Map::new();
+            opts.insert(key.into(), Value::from(""));
+            mgr.change_global_option(opts).await;
+            assert_eq!(mgr.http_clients.len(), 0, "{key}");
         }
     }
 
@@ -9337,6 +10107,19 @@ mod tests {
         checkpoint_seed_clock(&mut task, at);
         assert_eq!((task.seeded_ms, task.seeding_since), (10 * 60_000, at));
         assert_eq!(task.seeding_total_ms(at), total);
+    }
+
+    #[test]
+    fn seeders_started_apart_checkpoint_on_the_same_tick() {
+        let boundary = 1_800_000_000_000;
+        for seeded_for in [60_000, 200_000] {
+            let since = boundary - seeded_for;
+            let mut task = seeder_with_earlier_seeding(since);
+            checkpoint_seed_clock(&mut task, boundary - 1);
+            assert_eq!(task.seeding_since, since);
+            checkpoint_seed_clock(&mut task, boundary);
+            assert_eq!(task.seeding_since, boundary);
+        }
     }
 
     #[test]
@@ -9709,6 +10492,19 @@ mod tests {
                 });
         task.status = status;
         task
+    }
+
+    #[tokio::test]
+    async fn task_detail_leaves_the_usenet_article_list_out() {
+        let task = usenet_task_with_segments("ugid", TaskStatus::Paused);
+        let mgr = make_test_manager(vec![task]);
+
+        let detail = mgr.tell_status_detail("ugid").await.unwrap();
+        let full = mgr.tell_status("ugid", &[]).await.unwrap();
+
+        assert!(detail.get("usenet").is_none());
+        assert_eq!(detail["kind"], "usenet");
+        assert!(full.get("usenet").is_some());
     }
 
     #[test]
@@ -10549,6 +11345,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stream_stopped_before_its_playlist_arrives_keeps_its_progress() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut stream = DownloadTask::new_simple_protocol(
+            "hls".into(),
+            TaskKind::M3u8,
+            "http://127.0.0.1:1/p.m3u8".into(),
+            "video.ts".into(),
+            40,
+            dir.path().to_string_lossy().into(),
+            None,
+            Map::new(),
+        );
+        stream.status = TaskStatus::Waiting;
+        stream.completed_length = 10;
+        let mgr = make_test_manager(vec![stream]);
+
+        mgr.try_start_next().await;
+        wait_for("the worker to start", async || {
+            !mgr.active_downloads.read().await.is_empty()
+        })
+        .await;
+        mgr.pause("hls").await.unwrap();
+        wait_for_workers_to_exit(&mgr).await;
+
+        let tasks = mgr.tasks.read().await;
+        assert_eq!((tasks[0].total_length, tasks[0].completed_length), (40, 10));
+    }
+
+    #[tokio::test]
     async fn a_waiting_task_the_queue_cannot_start_does_not_push_back_a_running_one() {
         let mut stuck = queued_task("stuck", TaskStatus::Waiting);
         stuck.uris.clear();
@@ -10899,6 +11724,52 @@ mod tests {
         task
     }
 
+    #[tokio::test]
+    async fn a_download_whose_server_is_gone_keeps_its_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("f.bin.part");
+        std::fs::write(&part, vec![7; 100_000]).unwrap();
+        for (gid, uri) in [
+            ("http", "http://127.0.0.1:1/f.bin"),
+            ("ftp", "ftp://127.0.0.1:1/f.bin"),
+        ] {
+            let mut task = make_task(gid, TaskStatus::Active);
+            if gid == "ftp" {
+                task.kind = TaskKind::Ftp;
+            }
+            task.uris = vec![uri.into()];
+            task.dir = dir.path().to_string_lossy().into_owned();
+            (task.total_length, task.completed_length) = (400_000, 100_000);
+            let mut options = Map::new();
+            for (key, value) in [("max-worker-retries", "1"), ("max-tries", "1")] {
+                options.insert(key.into(), value.into());
+            }
+            let mgr = make_test_manager(vec![task.clone()]);
+            if gid == "ftp" {
+                mgr.spawn_ftp_download(&task, options);
+            } else {
+                mgr.spawn_http_download(&task, options);
+            }
+            let failed = async {
+                while mgr.tasks.read().await[0].status != TaskStatus::Error {
+                    mgr.update_progress().await;
+                    let task = &mgr.tasks.read().await[0];
+                    assert_eq!(
+                        (task.total_length, task.completed_length),
+                        (400_000, 100_000),
+                        "{gid}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), failed)
+                .await
+                .unwrap();
+            let reserved = reserved_part_paths(&mgr.tasks, "other", Some("http://x/f.bin")).await;
+            assert_eq!(reserved, [Value::from(part.to_string_lossy())], "{gid}");
+        }
+    }
+
     fn part_in_dl(name: &str) -> Value {
         Value::String(Path::new("/dl").join(name).to_string_lossy().into_owned())
     }
@@ -11038,6 +11909,121 @@ mod tests {
         assert_eq!(foreign_partial(&mgr.tasks, "gn", uri, &dl).await, None);
     }
 
+    #[tokio::test]
+    async fn a_partial_belongs_to_the_file_its_map_names() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dl = dir.path().to_string_lossy().into_owned();
+        let part = dir.path().join("a.bin.part");
+        let link = |hub: &str, letter: &str| {
+            let tth = letter.repeat(39);
+            format!("adc://{hub}:411/?TTH={tth}&xl=10&dn=a.bin")
+        };
+        let (mine, mirror, theirs) = (link("h", "A"), link("other", "A"), link("h", "B"));
+        let task =
+            |gid: &str, uri: &str| legacy_task(gid, TaskKind::Adc, uri, &dl, TaskStatus::Paused);
+        let mgr = make_test_manager(vec![task("mine", &mine), task("theirs", &theirs)]);
+        let refused = |gid: &'static str, uri: &str| {
+            let (tasks, uri, dl) = (mgr.tasks.clone(), uri.to_string(), dl.clone());
+            async move { foreign_partial(&tasks, gid, &uri, &dl).await.is_some() }
+        };
+        let map = |letter: &str, done: &str| {
+            let urn = format!("urn:tree:tiger:{}", letter.repeat(39));
+            let body = format!(r#"{{"size":10,"urn":"{urn}","done":{done}}}"#);
+            std::fs::write(dir.path().join("a.bin.part.map"), body).unwrap();
+        };
+        std::fs::write(&part, b"0123456789").unwrap();
+
+        assert!(!refused("mine", &mine).await);
+        mgr.tasks.write().await[1].completed_length = 5;
+        assert!(refused("mine", &mine).await);
+
+        map("A", "[[0,5]]");
+        assert!(!refused("mine", &mine).await);
+        assert!(refused("theirs", &theirs).await);
+        mgr.tasks.write().await[1] = task("mirror", &mirror);
+        assert!(!refused("mine", &mine).await);
+        assert!(!refused("mirror", &mirror).await);
+
+        mgr.tasks.write().await[1] = task("theirs", &theirs);
+        map("A", "[]");
+        assert!(!refused("theirs", &theirs).await);
+
+        let ed2k = |status: TaskStatus| {
+            let mut task = ed2k_task_in(dir.path(), "ed2k", status);
+            task.out = "a.bin".into();
+            task
+        };
+        mgr.tasks.write().await[1] = ed2k(TaskStatus::Paused);
+        assert!(!refused("mine", &mine).await);
+        assert!(refused("theirs", &theirs).await);
+        mgr.tasks.write().await[1] = ed2k(TaskStatus::Active);
+        assert!(refused("mine", &mine).await);
+        mgr.tasks.write().await[1].seeder = true;
+        assert!(!refused("theirs", &theirs).await);
+
+        let mut http = make_task("http", TaskStatus::Paused);
+        http.uris = vec!["http://example.com/a.bin".into()];
+        http.dir = dl.clone();
+        mgr.tasks.write().await[1] = http;
+        assert!(!refused("mine", &mine).await);
+        mgr.tasks.write().await[1].completed_length = 5;
+        assert!(refused("mine", &mine).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_legacy_download_waits_for_the_writer_of_its_partial_and_then_refuses() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dl = dir.path().to_string_lossy().into_owned();
+        let part = dir.path().join("a.bin.part");
+        let tth = "A".repeat(39);
+        let uri = format!("adc://127.0.0.1:1/?TTH={tth}&xl=10&dn=a.bin");
+        let mgr = make_test_manager(vec![legacy_task(
+            "adc",
+            TaskKind::Adc,
+            &uri,
+            &dl,
+            TaskStatus::Waiting,
+        )]);
+        let _writer = PartClaim::acquire(&part).unwrap();
+
+        mgr.try_start_next().await;
+        for _ in 0..1000 {
+            if mgr.tasks.read().await[0].status == TaskStatus::Error {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let message = mgr.tasks.read().await[0].error_message.clone().unwrap();
+        assert!(message.contains("is already writing"), "{message}");
+        assert!(!part.exists());
+
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let claimed = claim_legacy_part(&mgr.tasks, "adc", &uri, &dl, &stopped).await;
+        assert_eq!(claimed.err().as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn a_legacy_download_checks_the_owner_of_the_partial_once_it_holds_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dl = dir.path().to_string_lossy().into_owned();
+        let link = |letter: &str| format!("adc://h:411/?TTH={}&xl=10&dn=a.bin", letter.repeat(39));
+        let mut owner = legacy_task("owner", TaskKind::Adc, &link("A"), &dl, TaskStatus::Paused);
+        owner.completed_length = 5;
+        let mgr = make_test_manager(vec![owner]);
+        std::fs::write(dir.path().join("a.bin.part"), b"theirs").unwrap();
+        let go = CancellationToken::new();
+
+        let error = claim_legacy_part(&mgr.tasks, "me", &link("B"), &dl, &go).await;
+        assert!(error
+            .err()
+            .unwrap()
+            .contains("belongs to another unfinished download"));
+        let claim = claim_legacy_part(&mgr.tasks, "owner", &link("A"), &dl, &go).await;
+        assert!(claim.unwrap().is_some());
+    }
+
     #[test]
     fn only_a_folder_that_differs_from_the_default_counts_as_picked() {
         let with_dir = |dir: &str| {
@@ -11065,12 +12051,10 @@ mod tests {
                 .insert("dir".into(), Value::String(default_dir.clone()));
             options.global.insert(
                 "task-routing-rules".into(),
-                serde_json::json!([{
-                    "id": "all",
-                    "label": "Everything",
-                    "pattern": "*",
-                    "dir": routed_dir,
-                }]),
+                serde_json::json!([
+                    { "pattern": "*.mkv" },
+                    { "label": "Films", "pattern": "*.mkv", "dir": routed_dir },
+                ]),
             );
         }
         let with_dir = |dir: &str| {
@@ -11082,13 +12066,15 @@ mod tests {
         let picked = mgr
             .resolve_routing_for_task(&with_dir(&picked_dir), "film.mkv")
             .await;
-        assert_eq!(picked, (picked_dir, Some("Everything".to_string())));
+        assert_eq!(picked, (picked_dir, Some("Films".to_string())));
         let untouched = mgr
             .resolve_routing_for_task(&with_dir(&default_dir), "film.mkv")
             .await;
         assert_eq!(untouched.0, routed_dir);
-        let unset = mgr.resolve_routing_for_task(&Map::new(), "film.mkv").await;
-        assert_eq!(unset.0, routed_dir);
+        for name in ["film.mkv", "film.mkv.part"] {
+            let unset = mgr.resolve_routing_for_task(&Map::new(), name).await;
+            assert_eq!(unset.0, routed_dir, "{name}");
+        }
     }
 
     #[test]
@@ -11376,6 +12362,8 @@ mod tests {
         task.uris = vec![magnet.clone()];
         task.options
             .insert("select-file".into(), Value::String("1,3".into()));
+        task.bt_recheck = check_from(TaskStatus::Complete);
+        task.verified_length = Some(9);
         let options = task.options.clone();
         mgr.tasks.write().await.push(task);
 
@@ -11384,13 +12372,15 @@ mod tests {
         let tasks = mgr.tasks.read().await;
         let t = tasks.iter().find(|t| t.gid == "bt").unwrap();
         assert_eq!(t.status, TaskStatus::Active);
+        assert_eq!((t.bt_recheck, t.verified_length), (None, None));
+        assert!(t.bt_paths_unchecked);
         assert!(t.error_code.is_none());
         assert!(t.error_message.is_none());
         assert_eq!(t.uris, vec![magnet]);
         assert_eq!(t.options, options);
         drop(tasks);
         assert_eq!(mgr.torrent_resume_seq.load(Ordering::SeqCst), 1);
-        assert!(mgr.pending_magnets.read().await.contains("bt"));
+        assert!(mgr.pending_magnets.read().await.contains_key("bt"));
     }
 
     #[tokio::test]
@@ -11426,7 +12416,7 @@ mod tests {
             "{uri}"
         );
         drop(tasks);
-        assert!(mgr.pending_magnets.read().await.contains("bt"));
+        assert!(mgr.pending_magnets.read().await.contains_key("bt"));
     }
 
     #[tokio::test]
@@ -11622,7 +12612,7 @@ mod tests {
             vec!["udp://tracker.example:6969/announce".to_string()]
         );
         drop(tasks);
-        assert!(mgr.pending_magnets.read().await.contains("bt"));
+        assert!(mgr.pending_magnets.read().await.contains_key("bt"));
     }
 
     #[tokio::test]
@@ -11737,6 +12727,9 @@ mod tests {
 
         let mgr = make_test_manager(vec![due, missed, future]);
         mgr.check_scheduled_tasks().await;
+        let announced =
+            tokio::time::timeout(Duration::from_millis(100), mgr.wait_for_task_list_change());
+        assert!(announced.await.is_ok());
 
         let tasks = mgr.tasks.read().await;
         let get = |gid: &str| tasks.iter().find(|t| t.gid == gid).unwrap();
@@ -11746,6 +12739,285 @@ mod tests {
         assert!(get("missed").schedule_missed);
         assert_eq!(get("future").status, TaskStatus::Scheduled);
         assert!(!get("future").schedule_missed);
+    }
+
+    async fn next_task_starts_after_an_exit(status: TaskStatus) -> bool {
+        let mut queued = make_task("queued", TaskStatus::Waiting);
+        queued.uris = vec!["http://127.0.0.1:1/f".into()];
+        let running = make_task("running", TaskStatus::Active);
+        let mgr = Arc::new(make_test_manager(vec![running, queued]));
+        mgr.options
+            .write()
+            .await
+            .set("max-concurrent-downloads".into(), Value::from(1));
+        let counters = Counters::new(0, 0);
+        mgr.active_downloads
+            .write()
+            .await
+            .insert("running".into(), counters.to_active_plain(1));
+        let (progress, save) = crate::engine::spawn_maintenance_loops(&mgr);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        mgr.tasks.write().await[0].status = status;
+        finish_task(
+            &mgr.tasks,
+            &mgr.active_downloads,
+            &mgr.events,
+            "running",
+            1,
+            "http",
+            &counters,
+            Err("boom".to_string()),
+            |_| {},
+            |task, _| task.total_length,
+            |_, e| classify_error(e, "http"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = mgr.tasks.read().await[1].status != TaskStatus::Waiting;
+        progress.abort();
+        save.abort();
+        started
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_worker_hands_its_slot_on_before_the_next_tick() {
+        assert!(next_task_starts_after_an_exit(TaskStatus::Active).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_stopped_for_a_restart_does_not_hand_its_slot_on() {
+        assert!(!next_task_starts_after_an_exit(TaskStatus::Paused).await);
+    }
+
+    async fn completed_after_signals(
+        signal: impl Fn(&TaskManager),
+        times: u32,
+        gap: Duration,
+    ) -> u64 {
+        let mgr = Arc::new(make_test_manager(vec![make_task("a", TaskStatus::Active)]));
+        let counters = Counters::new(10, 0);
+        counters.completed.store(7, Ordering::Relaxed);
+        mgr.active_downloads
+            .write()
+            .await
+            .insert("a".into(), counters.to_active_plain(1));
+        let (progress, save) = crate::engine::spawn_maintenance_loops(&mgr);
+        for _ in 0..times {
+            tokio::time::sleep(gap).await;
+            signal(&mgr);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        progress.abort();
+        save.abort();
+        let completed = mgr.tasks.read().await[0].completed_length;
+        completed
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_of_worker_exits_does_not_postpone_the_tick() {
+        let completed = completed_after_signals(
+            |mgr| mgr.tasks.signal_slot_freed(),
+            20,
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(completed, 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_torrent_is_picked_up_before_the_next_tick() {
+        let completed = completed_after_signals(
+            |mgr| mgr.torrent_finished.notify_one(),
+            1,
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(completed, 7);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_was_waiting_for_the_lock_gives_up_on_shutdown() {
+        let mut queued = make_task("queued", TaskStatus::Waiting);
+        queued.uris = vec!["http://127.0.0.1:1/f".into()];
+        let mgr = Arc::new(make_test_manager(vec![queued]));
+        let held = mgr.tasks.read().await;
+        let start = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.try_start_next().await }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        mgr.shutting_down.store(true, Ordering::Release);
+        drop(held);
+        start.await.unwrap();
+        assert_eq!(mgr.tasks.read().await[0].status, TaskStatus::Waiting);
+        assert!(mgr.starting_workers.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_missed_schedule_leaves_the_engine_idle() {
+        let mut task = make_task("s", TaskStatus::Scheduled);
+        task.start_at = Some(crate::engine::util::now_secs() + 3600);
+        let mgr = make_test_manager(vec![task]);
+        assert!(mgr.has_progress_work().await);
+        let rev = mgr.tasks.rev();
+        mgr.update_progress().await;
+        assert_eq!(
+            mgr.tasks.rev(),
+            rev,
+            "waiting for a schedule writes nothing"
+        );
+        mgr.tasks.write().await[0].schedule_missed = true;
+        assert!(!mgr.has_progress_work().await);
+    }
+
+    #[tokio::test]
+    async fn a_queued_save_skips_what_the_previous_one_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = make_test_manager(vec![make_task("a", TaskStatus::Paused)]);
+        mgr.session = Arc::new(SessionManager::new(dir.path()));
+        let mgr = Arc::new(mgr);
+        let gate = mgr.save_gate.clone().lock_owned().await;
+        let saver = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.save_session().await }
+        });
+        tokio::task::yield_now().await;
+        mgr.saved_rev.store(mgr.tasks.rev(), Ordering::Relaxed);
+        drop(gate);
+        saver.await.unwrap().unwrap();
+        assert!(!dir.path().join(crate::engine::SESSION_FILENAME).exists());
+    }
+
+    #[test]
+    fn a_cancelled_save_keeps_the_gate_until_its_write_ends() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let mut mgr = make_test_manager(Vec::new());
+            mgr.session = Arc::new(SessionManager::new(dir.path()));
+            let mgr = Arc::new(mgr);
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            let saver = tokio::spawn({
+                let mgr = mgr.clone();
+                async move { mgr.save_session().await }
+            });
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            saver.abort();
+            assert!(saver.await.unwrap_err().is_cancelled());
+            assert!(mgr.save_gate.try_lock().is_err());
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            drop(mgr.save_gate.lock().await);
+            assert!(dir.path().join(crate::engine::SESSION_FILENAME).exists());
+        });
+    }
+
+    #[tokio::test]
+    async fn resuming_flags_a_magnet_that_is_still_backing_off() {
+        let mgr = make_test_manager(vec![
+            make_torrent_task("one", TaskStatus::Paused),
+            make_torrent_task("all", TaskStatus::Paused),
+        ]);
+        mgr.pending_magnets
+            .write()
+            .await
+            .extend(["one", "all"].map(|gid| (gid.to_string(), CancellationToken::new())));
+        mgr.unpause("one").await.unwrap();
+        assert_eq!(
+            *mgr.retry_magnets.lock(),
+            HashSet::from(["one".to_string()])
+        );
+        mgr.unpause_all().await;
+        assert!(mgr.retry_magnets.lock().contains("all"));
+    }
+
+    #[tokio::test]
+    async fn removing_a_magnet_stops_its_resolver() {
+        let mgr = make_test_manager(vec![make_torrent_task("m", TaskStatus::Active)]);
+        let resolver = CancellationToken::new();
+        mgr.pending_magnets
+            .write()
+            .await
+            .insert("m".into(), resolver.clone());
+        mgr.remove("m").await.unwrap();
+        assert!(resolver.is_cancelled());
+        assert!(mgr.pending_magnets.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn removing_a_magnet_ends_its_running_lookup() {
+        let (mgr, _dir) = make_test_manager_with_engine().await;
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker = format!("http://{}/announce", silent.local_addr().unwrap());
+        let options = task_options(&[("bt-tracker", Value::from(tracker))]);
+        let magnet = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+        let gid = mgr.add_magnet_task(&magnet, options).await.unwrap();
+        let asked = tokio::time::timeout(Duration::from_secs(20), silent.accept()).await;
+        let _connection = asked.unwrap().unwrap();
+        mgr.remove(&gid).await.unwrap();
+        let ended = wait_for("the lookup to end", async || {
+            Arc::strong_count(&mgr.pending_magnets) == 1
+        });
+        tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replaced_magnet_resolver_leaves_the_new_one_alone() {
+        let mut task = make_torrent_task("m", TaskStatus::Active);
+        task.uris = vec!["magnet:?x".into()];
+        let mgr = make_test_manager(vec![task]);
+        mgr.spawn_magnet_metadata_resolver("m".into(), "magnet:?x".into())
+            .await;
+        {
+            let mut pending = mgr.pending_magnets.write().await;
+            pending.remove("m").unwrap().cancel();
+            pending.insert("m".into(), CancellationToken::new());
+        }
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(Arc::strong_count(&mgr.pending_magnets), 1);
+        assert!(mgr.pending_magnets.read().await.contains_key("m"));
+        assert_eq!(mgr.tasks.read().await[0].status, TaskStatus::Active);
+    }
+
+    #[test]
+    fn a_path_conflict_is_not_retried_like_a_lookup() {
+        assert!(is_retryable_magnet_resolution_error("Request timed out"));
+        let conflict = format!("{PATH_CONFLICT}: /downloads/timed out, no peers.bin");
+        assert!(!is_retryable_magnet_resolution_error(&conflict));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn magnet_backoff_ends_early_on_a_resume_or_a_new_route() {
+        let mut task = make_torrent_task("m", TaskStatus::Active);
+        task.uris = vec!["magnet:?x".into()];
+        let tasks = RevLock::new(vec![task]);
+        let retry = risuko_util::sync::Mutex::new(HashSet::new());
+        let route = AtomicU64::new(0);
+        let wait = || async {
+            let start = tokio::time::Instant::now();
+            let delay = Duration::from_secs(600);
+            let reset =
+                wait_out_magnet_backoff(delay, &tasks, "m", "magnet:?x", &retry, &route, 0).await;
+            (reset, start.elapsed().as_secs())
+        };
+        retry.lock().insert("m".to_string());
+        assert_eq!(wait().await, (true, 5));
+        route.store(1, Ordering::Release);
+        assert_eq!(wait().await, (false, 5));
     }
 
     #[tokio::test]
@@ -12148,7 +13420,7 @@ mod tests {
 
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(!mgr.torrent_ids.read().await.contains_key(&gid));
-        assert!(mgr.pending_magnets.read().await.contains(&gid));
+        assert!(mgr.pending_magnets.read().await.contains_key(&gid));
 
         let tasks = mgr.tasks.read().await;
         let task = tasks.iter().find(|task| task.gid == gid).unwrap();
@@ -12482,12 +13754,18 @@ mod tests {
 
     async fn run_metalink_finish(mgr: &TaskManager, gid: &str, results: Vec<MetalinkFileResult>) {
         let epoch = next_worker_epoch();
-        let fc: Vec<(usize, Counters)> = results
+        let files: Vec<_> = results
             .iter()
-            .map(|(i, _, _, _)| (*i, Counters::new(0, 1)))
+            .map(|(i, _, result, _)| {
+                let file = MetalinkWorkerFile::new(*i, Counters::new(0, 1));
+                if let Ok(path) = result {
+                    file.finished.set(path.clone()).unwrap();
+                }
+                file
+            })
             .collect();
         let mut ad = Counters::new(0, 0).to_active_plain(epoch);
-        ad.metalink_files = fc.clone();
+        ad.metalink_files = files.clone();
         mgr.active_downloads
             .write()
             .await
@@ -12498,10 +13776,176 @@ mod tests {
             &mgr.events,
             gid,
             epoch,
-            fc,
+            &files,
             results,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_metalink_file_that_failed_at_the_end_is_not_finished() {
+        let mut task = DownloadTask::new_metalink(
+            "gm".into(),
+            "/dl".into(),
+            None,
+            Map::new(),
+            vec![mk_metalink_file("1", 100, 0), mk_metalink_file("2", 100, 0)],
+        );
+        task.status = TaskStatus::Active;
+        let mgr = make_test_manager(vec![task]);
+        let epoch = next_worker_epoch();
+        let files: Vec<_> = [100, 40]
+            .into_iter()
+            .map(|done| Counters::resuming(100, done, 1))
+            .enumerate()
+            .map(|(i, counters)| MetalinkWorkerFile::new(i, counters))
+            .collect();
+        let mut active = Counters::new(0, 0).to_active_plain(epoch);
+        active.metalink_files = files.clone();
+        mgr.active_downloads
+            .write()
+            .await
+            .insert("gm".into(), active);
+
+        metalink_finish(
+            &mgr.tasks,
+            &mgr.active_downloads,
+            &mgr.events,
+            "gm",
+            epoch,
+            &files,
+            vec![
+                (0, "a".into(), Err("rename failed".into()), "http"),
+                (1, "b".into(), Err("all mirrors failed".into()), "http"),
+            ],
+        )
+        .await;
+
+        let task = &mgr.tasks.read().await[0];
+        let done: Vec<&str> = task.files.iter().map(|f| &*f.completed_length).collect();
+        assert_eq!(done, ["99", "40"]);
+        assert_eq!(task.status, TaskStatus::Paused);
+    }
+
+    #[test]
+    fn a_metalink_file_counts_as_finished_only_after_its_last_step() {
+        let mut files = vec![mk_metalink_file("1", 100, 0)];
+        let worker = MetalinkWorkerFile::new(0, Counters::resuming(100, 100, 1));
+        worker.write_progress(&mut files);
+        assert!(!files[0].has_all_bytes());
+        assert_eq!(files[0].path, "/dl/1.bin");
+
+        *worker.adopted.lock() = Some("1.1.bin".into());
+        worker.write_progress(&mut files);
+        assert!(!files[0].has_all_bytes());
+        assert_eq!(Path::new(&files[0].path), Path::new("/dl/1.1.bin"));
+
+        worker.finished.set("/dl/1.2.bin".into()).unwrap();
+        worker.write_progress(&mut files);
+        assert!(files[0].has_all_bytes());
+        assert_eq!(files[0].path, "/dl/1.2.bin");
+    }
+
+    struct HaltingServer {
+        port: u16,
+        halts: Arc<std::sync::atomic::AtomicBool>,
+        starts: Arc<risuko_util::sync::Mutex<Vec<usize>>>,
+    }
+
+    // Stops in the middle of the file for as long as it halts
+    async fn halting_server(data: Arc<Vec<u8>>) -> HaltingServer {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = HaltingServer {
+            port: listener.local_addr().unwrap().port(),
+            halts: Arc::new(true.into()),
+            starts: Arc::default(),
+        };
+        let (halts, starts) = (server.halts.clone(), server.starts.clone());
+        let answer = move |mut stream: tokio::net::TcpStream| {
+            let (data, halts, starts) = (data.clone(), halts.clone(), starts.clone());
+            async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await?);
+                }
+                let head = String::from_utf8_lossy(&head).to_lowercase();
+                let range = head.split("range: bytes=").nth(1).unwrap_or("0-");
+                let (start, end) = range.split_once('-').unwrap();
+                let start: usize = start.parse().unwrap();
+                let end = end.split_whitespace().next().and_then(|n| n.parse().ok());
+                let end = end.map_or(data.len(), |last: usize| (last + 1).min(data.len()));
+                starts.lock().push(start);
+                let answer = format!(
+                    "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\n\
+                     Content-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\n\
+                     Connection: close\r\n\r\n",
+                    end - start,
+                    end - 1,
+                    data.len(),
+                );
+                stream.write_all(answer.as_bytes()).await?;
+                if head.starts_with("head") {
+                    return Ok(());
+                }
+                let middle = (data.len() / 2).clamp(start, end);
+                stream.write_all(&data[start..middle]).await?;
+                while halts.load(Ordering::Relaxed) && middle < end {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                stream.write_all(&data[middle..end]).await
+            }
+        };
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(answer(stream));
+            }
+        });
+        server
+    }
+
+    #[tokio::test]
+    async fn a_metalink_file_that_took_another_name_goes_on_after_a_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let data: Arc<Vec<u8>> = Arc::new((0..400_000u32).map(|i| (i % 251) as u8).collect());
+        let server = halting_server(data.clone()).await;
+        let wanted = dir.path().join("film.bin");
+        let taken = dir.path().join("film.1.bin");
+        let mut file = mk_metalink_file("1", data.len() as u64, 0);
+        file.path = wanted.to_string_lossy().into_owned();
+        file.uris[0].uri = format!("http://127.0.0.1:{}/film.bin", server.port);
+        let save_dir = dir.path().to_string_lossy().into_owned();
+        let task = DownloadTask::new_metalink("gm".into(), save_dir, None, Map::new(), vec![file]);
+        let mgr = make_test_manager(vec![task]);
+        let other = PartClaim::acquire(&dir.path().join("film.bin.part")).unwrap();
+
+        mgr.try_start_next().await;
+        wait_for("half of the file", async || {
+            mgr.update_progress().await;
+            task_of(&mgr, "gm").await.completed_length >= 200_000
+        })
+        .await;
+        mgr.pause("gm").await.unwrap();
+        wait_for_workers_to_exit(&mgr).await;
+        let paused = task_of(&mgr, "gm").await;
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(Path::new(&paused.files[0].path), taken);
+
+        drop(other);
+        server.halts.store(false, Ordering::Relaxed);
+        server.starts.lock().clear();
+        mgr.unpause("gm").await.unwrap();
+        mgr.try_start_next().await;
+        wait_for("the whole file", async || {
+            task_of(&mgr, "gm").await.status == TaskStatus::Complete
+        })
+        .await;
+        let done = &task_of(&mgr, "gm").await.files[0];
+        assert!(done.has_all_bytes() && Path::new(&done.path) == taken);
+        assert_eq!(std::fs::read(&taken).unwrap(), *data);
+        assert!(!wanted.exists());
+        let starts = server.starts.lock().clone();
+        assert!(starts.iter().any(|start| *start > 0), "{starts:?}");
     }
 
     #[tokio::test]
@@ -12760,8 +14204,14 @@ mod tests {
 
     #[tokio::test]
     async fn get_global_stat_split_counts() {
+        let mut missed = make_task("s2", TaskStatus::Scheduled);
+        missed.schedule_missed = true;
+        let mut overdue = make_task("s3", TaskStatus::Scheduled);
+        overdue.start_at = Some(crate::engine::util::now_secs() - SCHEDULE_GRACE_SECS - 60);
         let mgr = make_test_manager(vec![
             make_task("s1", TaskStatus::Scheduled),
+            missed,
+            overdue,
             make_task("w1", TaskStatus::Waiting),
             make_task("c1", TaskStatus::Complete),
             make_task("e1", TaskStatus::Error),
@@ -12769,8 +14219,9 @@ mod tests {
         ]);
 
         let stat = mgr.get_global_stat().await;
-        assert_eq!(stat.get("numWaiting").unwrap(), "2");
-        assert_eq!(stat.get("numScheduled").unwrap(), "1");
+        assert_eq!(stat.get("numWaiting").unwrap(), "4");
+        assert_eq!(stat.get("numScheduled").unwrap(), "3");
+        assert_eq!(stat.get("numScheduleMissed").unwrap(), "2");
         assert_eq!(stat.get("numStopped").unwrap(), "3");
         assert_eq!(stat.get("numCompleted").unwrap(), "1");
         assert_eq!(stat.get("numStoppedError").unwrap(), "2");
@@ -13950,6 +15401,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_folder_does_not_apply_to_files_that_are_finished() {
+        let file = |index: &str, path: &str, completed: &str| DownloadFile {
+            index: index.into(),
+            path: path.into(),
+            length: "4".into(),
+            completed_length: completed.into(),
+            selected: "true".into(),
+            uris: Vec::new(),
+        };
+        let files = vec![file("1", "/old/a.zip", "4"), file("2", "/old/b.zip", "1")];
+        let mut task =
+            DownloadTask::new_metalink("m".into(), "/old".into(), None, Map::new(), files);
+        task.status = TaskStatus::Paused;
+        let mgr = make_test_manager(vec![task]);
+
+        let edit = TaskPatch {
+            dir: Some("/new".into()),
+            ..Default::default()
+        };
+        mgr.update_task("m", edit).await.unwrap();
+
+        let files = task_of(&mgr, "m").await.files;
+        let paths = [&files[0], &files[1]].map(|file| file.path.as_str());
+        assert_eq!(paths, ["/old/a.zip", "/new/b.zip"]);
+    }
+
+    #[tokio::test]
     async fn update_task_appends_trackers_and_persists_bt_tracker() {
         let mut task = DownloadTask::new_torrent("bt3".into(), "/dl".into(), None, Map::new());
         task.status = TaskStatus::Paused;
@@ -14005,6 +15483,342 @@ mod tests {
             ),
             (b"info".to_vec(), Bencode::Dict(info)),
         ]))
+    }
+
+    fn torrent_of(files: &[(&str, &[u8])], source: &str) -> Vec<u8> {
+        use risuko_bt::create::{create_torrent, CreateOptions};
+        let dir = tempfile::TempDir::new().unwrap();
+        for (path, data) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+        let top = files[0].0.split('/').next().unwrap();
+        let options = CreateOptions {
+            version: risuko_bt::core::MetaVersion::V1,
+            piece_length: Some(STAMPED_PIECE as u32),
+            source: Some(source.to_string()),
+            ..Default::default()
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        create_torrent(&dir.path().join(top), &options, |_, _| {}, &stop)
+            .unwrap()
+            .bytes
+    }
+
+    fn task_options(entries: &[(&str, Value)]) -> Map<String, Value> {
+        entries
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect()
+    }
+
+    async fn add_finished_file(mgr: &TaskManager, dir: &Path, data: &[u8]) -> (String, PathBuf) {
+        let path = dir.join("downloads").join("setup.bin");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, data).unwrap();
+        let gid = mgr
+            .add_torrent_task(torrent_of(&[("setup.bin", data)], "first"), Map::new())
+            .await
+            .unwrap();
+        restored_stats(mgr, &gid, "the file to be found", |stats| stats.is_finished).await;
+        (gid, path)
+    }
+
+    #[tokio::test]
+    async fn a_torrent_cannot_overwrite_a_file_of_another_one() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let data = vec![1u8; 40_000];
+        let (_, path) = add_finished_file(&mgr, dir.path(), &data).await;
+        for newer in [vec![1u8; 20_000], vec![2u8; 40_000]] {
+            let torrent = torrent_of(&[("setup.bin", &newer)], "second");
+            let error = mgr.add_torrent_task(torrent, Map::new()).await.unwrap_err();
+            assert!(error.contains(PATH_CONFLICT), "{error}");
+            assert!(error.contains(&path.display().to_string()), "{error}");
+        }
+        assert_eq!(mgr.tasks.read().await.len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+
+        let same = torrent_of(&[("setup.bin", &data)], "third");
+        mgr.add_torrent_task(same, Map::new()).await.unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        let options = task_options(&[("dir", Value::from(elsewhere.to_string_lossy()))]);
+        let other = torrent_of(&[("setup.bin", &[2u8; 40_000])], "second");
+        mgr.add_torrent_task(other, options).await.unwrap();
+        assert_eq!(mgr.tasks.read().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_finished_torrent_that_is_not_loaded_keeps_its_file() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let data = vec![1u8; 40_000];
+        let (gid, path) = add_finished_file(&mgr, dir.path(), &data).await;
+        forget_torrent_like_a_restart(&mgr, &gid).await;
+        mgr.tasks.write().await[0].status = TaskStatus::Complete;
+        let other = || torrent_of(&[("setup.bin", &[2u8; 40_000])], "second");
+        let error = mgr.add_torrent_task(other(), Map::new()).await.unwrap_err();
+        assert!(error.contains(PATH_CONFLICT), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+
+        std::fs::remove_file(&path).unwrap();
+        mgr.add_torrent_task(other(), Map::new()).await.unwrap();
+    }
+
+    async fn add_saved_magnet(mgr: &TaskManager, dir: &Path, torrent: &[u8]) -> String {
+        let hash = risuko_bt::parse_torrent(torrent)
+            .unwrap()
+            .info_hash
+            .to_hex();
+        let downloads = dir.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(downloads.join(format!("{hash}.torrent")), torrent).unwrap();
+        let options = task_options(&[("bt-load-saved-metadata", Value::Bool(true))]);
+        mgr.add_magnet_task(&format!("magnet:?xt=urn:btih:{hash}"), options)
+            .await
+            .unwrap()
+    }
+
+    async fn magnet_error(mgr: &TaskManager, gid: &str) -> (Option<String>, Option<String>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while mgr.pending_magnets.read().await.contains_key(gid) {
+            assert!(std::time::Instant::now() < deadline, "still resolving");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.iter().find(|t| t.gid == gid).unwrap();
+        (task.error_code.clone(), task.error_message.clone())
+    }
+
+    #[tokio::test]
+    async fn a_magnet_cannot_overwrite_a_file_of_another_torrent() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let data = vec![1u8; 40_000];
+        let (_, path) = add_finished_file(&mgr, dir.path(), &data).await;
+        let torrent = torrent_of(&[("setup.bin", &[2u8; 40_000])], "second");
+        let gid = add_saved_magnet(&mgr, dir.path(), &torrent).await;
+        let (code, message) = magnet_error(&mgr, &gid).await;
+        assert_eq!(code.as_deref(), Some("504"));
+        assert!(message.unwrap().contains(PATH_CONFLICT));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+
+        for task in mgr.tasks.write().await.iter_mut().filter(|t| t.gid == gid) {
+            task.bt_files_initialized = true;
+            task.status = TaskStatus::Removed;
+        }
+        mgr.restart_task(&gid).await.unwrap();
+        assert_eq!(magnet_error(&mgr, &gid).await.0.as_deref(), Some("504"));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn a_magnet_waits_for_a_torrent_that_is_still_being_added() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let adding = mgr.torrent_adds.clone().lock_owned().await;
+        let torrent = torrent_of(&[("setup.bin", &[2u8; 40_000])], "second");
+        let gid = add_saved_magnet(&mgr, dir.path(), &torrent).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let mut first = make_torrent_task("first", TaskStatus::Active);
+        first.info_hash = Some("ab".repeat(20));
+        first.files = vec![DownloadFile {
+            index: "1".into(),
+            path: format!("{}/downloads/setup.bin", dir.path().display()),
+            length: "10".into(),
+            completed_length: "0".into(),
+            selected: "true".into(),
+            uris: Vec::new(),
+        }];
+        mgr.tasks.write().await.push(first);
+        drop(adding);
+        assert_eq!(magnet_error(&mgr, &gid).await.0.as_deref(), Some("504"));
+    }
+
+    #[tokio::test]
+    async fn a_torrent_holds_up_the_next_ones_until_it_is_added() {
+        let mgr = make_test_manager(Vec::new());
+        let mut paths = mgr.new_torrent_paths("first");
+        assert!(mgr.torrent_adds.try_lock().is_ok());
+        paths.hold().await;
+        assert!(mgr.torrent_adds.try_lock().is_err());
+        drop(paths);
+        assert!(mgr.torrent_adds.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn selecting_a_file_of_another_torrent_is_refused() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let pack = dir.path().join("downloads").join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let theirs = vec![1u8; STAMPED_PIECE];
+        std::fs::write(pack.join("b.bin"), &theirs).unwrap();
+        mgr.add_torrent_task(torrent_of(&[("pack/b.bin", &theirs)], "first"), Map::new())
+            .await
+            .unwrap();
+        let ours = vec![2u8; STAMPED_PIECE];
+        let both = [("pack/a.bin", &ours[..]), ("pack/b.bin", &ours[..])];
+        let options = task_options(&[("select-file", Value::from("1"))]);
+        let gid = mgr
+            .add_torrent_task(torrent_of(&both, "second"), options)
+            .await
+            .unwrap();
+        let selection = |value: &str| task_options(&[("select-file", Value::from(value))]);
+        for all in ["1,2", ""] {
+            let error = mgr.change_option(&gid, selection(all)).await.unwrap_err();
+            assert!(error.contains(PATH_CONFLICT), "{error}");
+        }
+        {
+            let tasks = mgr.tasks.read().await;
+            let task = tasks.iter().find(|t| t.gid == gid).unwrap();
+            assert_eq!(task.options.get("select-file"), Some(&Value::from("1")));
+        }
+        mgr.change_option(&gid, selection("1")).await.unwrap();
+        assert_eq!(std::fs::read(pack.join("b.bin")).unwrap(), theirs);
+    }
+
+    #[tokio::test]
+    async fn an_edit_checks_and_applies_a_new_file_selection() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let pack = dir.path().join("downloads").join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let theirs = vec![1u8; STAMPED_PIECE];
+        std::fs::write(pack.join("b.bin"), &theirs).unwrap();
+        mgr.add_torrent_task(torrent_of(&[("pack/b.bin", &theirs)], "first"), Map::new())
+            .await
+            .unwrap();
+        let ours = vec![2u8; STAMPED_PIECE];
+        let files = ["pack/a.bin", "pack/b.bin", "pack/c.bin"].map(|path| (path, &ours[..]));
+        let options = task_options(&[("select-file", Value::from("1"))]);
+        let gid = mgr
+            .add_torrent_task(torrent_of(&files, "second"), options)
+            .await
+            .unwrap();
+        let edited = |selection: &str| TaskPatch {
+            options: Some(task_options(&[
+                ("select-file", Value::from(selection)),
+                ("max-upload-limit", Value::from("7K")),
+            ])),
+            ..Default::default()
+        };
+
+        let error = mgr.update_task(&gid, edited("1,2")).await.unwrap_err();
+        assert!(error.contains(PATH_CONFLICT), "{error}");
+        let task = task_of(&mgr, &gid).await;
+        assert_eq!(task.options["select-file"], "1");
+        assert!(!task.options.contains_key("max-upload-limit"));
+
+        mgr.update_task(&gid, edited("1,3")).await.unwrap();
+        let task = task_of(&mgr, &gid).await;
+        assert_eq!(task.options["select-file"], "1,3");
+        assert_eq!(task.options["max-upload-limit"], "7K");
+        let selected = Vec::from_iter(task.files.iter().map(|file| file.selected.as_str()));
+        assert_eq!(selected, ["true", "false", "true"]);
+        wait_for("the new file", async || pack.join("c.bin").exists()).await;
+        assert_eq!(std::fs::read(pack.join("b.bin")).unwrap(), theirs);
+    }
+
+    #[tokio::test]
+    async fn a_file_chosen_before_the_details_are_known_is_checked_at_the_start() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let downloads = dir.path().join("downloads");
+        let pack = downloads.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let theirs = vec![1u8; STAMPED_PIECE];
+        std::fs::write(pack.join("b.bin"), &theirs).unwrap();
+        mgr.add_torrent_task(torrent_of(&[("pack/b.bin", &theirs)], "first"), Map::new())
+            .await
+            .unwrap();
+        let ours = vec![2u8; STAMPED_PIECE];
+        let files = ["pack/a.bin", "pack/b.bin"].map(|path| (path, &ours[..]));
+        let torrent = torrent_of(&files, "second");
+        let hash = risuko_bt::parse_torrent(&torrent).unwrap().info_hash;
+        let hash = hash.to_hex();
+        let mut magnet = saved_torrent_task("magnet", TaskStatus::Paused, &hash);
+        magnet.uris = vec![format!("magnet:?xt=urn:btih:{hash}")];
+        magnet.bt_files_initialized = true;
+        magnet.options = task_options(&[
+            ("dir", Value::from(downloads.to_string_lossy())),
+            ("bt-load-saved-metadata", Value::Bool(true)),
+            ("select-file", Value::from("1")),
+        ]);
+        mgr.tasks.write().await.push(magnet);
+
+        let both = task_options(&[("select-file", Value::from("1,2"))]);
+        mgr.change_option("magnet", both).await.unwrap();
+        std::fs::write(downloads.join(format!("{hash}.torrent")), &torrent).unwrap();
+        mgr.unpause("magnet").await.unwrap();
+
+        let (code, _) = magnet_error(&mgr, "magnet").await;
+        assert_eq!(code.as_deref(), Some("504"));
+        assert_eq!(std::fs::read(pack.join("b.bin")).unwrap(), theirs);
+    }
+
+    #[tokio::test]
+    async fn a_new_torrent_has_its_name_and_files_before_the_first_update() {
+        for paused in [true, false] {
+            let (mgr, dir) = make_test_manager_with_engine().await;
+            let options = task_options(&[("pause", Value::Bool(paused))]);
+            let gid = mgr
+                .add_torrent_task(torrent_file_bytes("named", false), options)
+                .await
+                .unwrap();
+            let tasks = mgr.tasks.read().await;
+            let task = tasks.iter().find(|t| t.gid == gid).unwrap();
+            assert_eq!(task.status == TaskStatus::Paused, paused);
+            assert_eq!(task.bt_name.as_deref(), Some("named"));
+            assert_eq!((task.total_length, task.completed_length), (1024, 0));
+            assert_eq!((task.piece_length, task.num_pieces), (1024, 1));
+            assert_eq!(task.bt_announce_list, [["http://own.example/announce"]]);
+            assert_eq!(task.files.len(), 1);
+            let expected = dir.path().join("downloads").join("named");
+            assert_eq!(Path::new(&task.files[0].path), expected);
+            assert!(!task.has_initialized_bt_files());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resolved_magnet_has_its_files_before_the_first_update() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let torrent = torrent_of(&[("setup.bin", &[2u8; 40_000])], "magnet");
+        let gid = add_saved_magnet(&mgr, dir.path(), &torrent).await;
+        assert_eq!(magnet_error(&mgr, &gid).await, (None, None));
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.iter().find(|t| t.gid == gid).unwrap();
+        assert_eq!(task.total_length, 40_000);
+        let expected = dir.path().join("downloads").join("setup.bin");
+        assert_eq!(Path::new(&task.files[0].path), expected);
+    }
+
+    #[tokio::test]
+    async fn a_torrent_added_paused_keeps_its_files_across_a_restart() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mgr = make_test_manager_with_engine_in(&dir).await;
+        let files = [
+            ("pack/a.bin", &[1u8; 40_000][..]),
+            ("pack/b.bin", &[2u8; 30_000][..]),
+        ];
+        let options = task_options(&[
+            ("pause", Value::Bool(true)),
+            ("select-file", Value::from("2")),
+        ]);
+        let gid = mgr
+            .add_torrent_task(torrent_of(&files, "paused"), options)
+            .await
+            .unwrap();
+        mgr.save_session().await.unwrap();
+        mgr.shutdown().await;
+        drop(mgr);
+
+        let mgr = make_test_manager_with_engine_in(&dir).await;
+        assert!(mgr.torrent_ids.read().await.is_empty());
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.iter().find(|t| t.gid == gid).unwrap();
+        assert_eq!(task.status, TaskStatus::Paused);
+        let selected: Vec<_> = task.files.iter().map(|f| f.selected.as_str()).collect();
+        assert_eq!(selected, ["false", "true"]);
+        assert_eq!(task.total_length, 30_000);
+        let pack = dir.path().join("downloads").join("pack");
+        assert_eq!(Path::new(&task.files[1].path), pack.join("b.bin"));
+        let status = task.to_rpc_status(&[]);
+        assert_eq!(status["bittorrent"]["info"]["name"], "pack");
     }
 
     #[tokio::test]
@@ -14199,11 +16013,22 @@ mod tests {
         add_complete_torrent_with_rule(mgr, dir, &[("keep-seeding", "true")]).await
     }
 
+    async fn add_unfinished_torrent(mgr: &TaskManager, dir: &Path) -> (String, PathBuf) {
+        let (torrent, pack) = pack_torrent(dir);
+        std::fs::remove_file(pack.join("b.bin")).unwrap();
+        (add_pack(mgr, torrent, &pack, &[]).await, pack)
+    }
+
     async fn add_complete_torrent_with_rule(
         mgr: &TaskManager,
         dir: &Path,
         rule: &[(&str, &str)],
     ) -> (String, PathBuf) {
+        let (torrent, pack) = pack_torrent(dir);
+        (add_pack(mgr, torrent, &pack, rule).await, pack)
+    }
+
+    fn pack_torrent(dir: &Path) -> (Vec<u8>, PathBuf) {
         use risuko_bt::create::{create_torrent, CreateOptions};
         let source = dir.join("source");
         let pack = source.join("pack");
@@ -14220,14 +16045,23 @@ mod tests {
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
+        (created.bytes, pack)
+    }
+
+    async fn add_pack(
+        mgr: &TaskManager,
+        torrent: Vec<u8>,
+        pack: &Path,
+        rule: &[(&str, &str)],
+    ) -> String {
+        let source = pack.parent().unwrap().to_string_lossy();
         let mut options = Map::new();
-        options.insert("dir".into(), Value::from(source.to_string_lossy().as_ref()));
+        options.insert("dir".into(), Value::from(source.as_ref()));
         options.extend(
             rule.iter()
                 .map(|&(key, value)| (key.to_string(), Value::from(value))),
         );
-        let gid = mgr.add_torrent_task(created.bytes, options).await.unwrap();
-        (gid, pack)
+        mgr.add_torrent_task(torrent, options).await.unwrap()
     }
 
     async fn task_stamps(mgr: &TaskManager, gid: &str) -> Vec<TaskFileStamp> {
@@ -14302,6 +16136,716 @@ mod tests {
             .unwrap()
             .set_modified(time)
             .unwrap();
+    }
+
+    async fn task_of(mgr: &TaskManager, gid: &str) -> DownloadTask {
+        let tasks = mgr.tasks.read().await;
+        tasks.iter().find(|t| t.gid == gid).unwrap().clone()
+    }
+
+    fn check_from(status: TaskStatus) -> Option<BeforeCheck> {
+        Some(BeforeCheck {
+            status,
+            seeding: false,
+        })
+    }
+
+    fn heard(events: &mut tokio::sync::broadcast::Receiver<EngineEvent>) -> Vec<EngineEvent> {
+        std::iter::from_fn(|| events.try_recv().ok()).collect()
+    }
+
+    fn files_checked(gid: &str, missing: u64, paused: bool) -> EngineEvent {
+        EngineEvent::BtFilesChecked {
+            gid: gid.to_string(),
+            missing,
+            paused,
+        }
+    }
+
+    async fn is_checking(mgr: &TaskManager, gid: &str) -> bool {
+        let keys = ["verifiedLength".to_string()];
+        let status = mgr.tell_status(gid, &keys).await.unwrap();
+        status.get("verifiedLength").is_some()
+    }
+
+    async fn tick_until_checked(mgr: &TaskManager, gid: &str) {
+        wait_for("the check to end", async || {
+            mgr.update_progress().await;
+            !is_checking(mgr, gid).await
+        })
+        .await;
+    }
+
+    async fn tick_until(mgr: &TaskManager, gid: &str, want: (TaskStatus, bool)) {
+        wait_for("the task to settle", async || {
+            mgr.update_progress().await;
+            seeding_state(mgr, gid).await == want
+        })
+        .await;
+    }
+
+    async fn finished_pack(mgr: &TaskManager, dir: &Path) -> (String, PathBuf) {
+        switch_seeding(mgr, false).await;
+        let added = add_complete_torrent_with_rule(mgr, dir, &[]).await;
+        tick_until(mgr, &added.0, (TaskStatus::Complete, false)).await;
+        added
+    }
+
+    async fn seed_in_place(mgr: &TaskManager, dir: &Path, data: &[u8]) -> (String, PathBuf) {
+        use risuko_bt::create::{create_torrent, CreateOptions};
+        let source = dir.join("source");
+        let file = source.join("mine.bin");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(&file, data).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let created = create_torrent(&file, &CreateOptions::default(), |_, _| {}, &stop).unwrap();
+        let gid = mgr
+            .seed_created_torrent(created.bytes, &source.to_string_lossy(), created.stamps)
+            .await
+            .unwrap();
+        tick_until_seeding(mgr, &gid).await;
+        (gid, file)
+    }
+
+    #[test]
+    fn a_check_is_measured_in_bytes_of_the_selected_files() {
+        let mut task = make_torrent_task("t", TaskStatus::Active);
+        task.total_length = 50;
+        let mut stats = torrent::TorrentStats {
+            total_bytes: 200,
+            file_scan: FileScan::Reading(100),
+            ..Default::default()
+        };
+        assert_eq!(verified_length(&task, &stats), Some(25));
+        stats.file_scan = FileScan::Done;
+        assert_eq!(verified_length(&task, &stats), None);
+
+        stats.file_scan = FileScan::Pending;
+        assert_eq!(verified_length(&task, &stats), None);
+        task.bt_recheck = check_from(TaskStatus::Active);
+        assert_eq!(verified_length(&task, &stats), Some(0));
+        task.verified_length = Some(25);
+        assert_eq!(verified_length(&task, &stats), Some(25));
+    }
+
+    #[tokio::test]
+    async fn checking_an_intact_finished_torrent_changes_nothing() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (gid, _) = finished_pack(&mgr, dir.path()).await;
+        let mut events = mgr.events.subscribe();
+
+        mgr.check_files_again(&gid).await.unwrap();
+        mgr.wait_for_task_list_change().await;
+        assert!(is_checking(&mgr, &gid).await);
+        let torrent = mgr.torrent_ids.read().await[&gid];
+        mgr.check_files_again(&gid).await.unwrap();
+        assert_eq!(mgr.torrent_ids.read().await[&gid], torrent);
+        tick_until(&mgr, &gid, (TaskStatus::Complete, false)).await;
+
+        let changed = mgr.wait_for_task_list_change();
+        assert!(tokio::time::timeout(Duration::from_secs(1), changed)
+            .await
+            .is_ok());
+        assert_eq!(heard(&mut events), [files_checked(&gid, 0, false)]);
+        let task = task_of(&mgr, &gid).await;
+        assert_eq!(task.bt_recheck, None);
+        assert_eq!(task.completed_length, task.total_length);
+    }
+
+    #[tokio::test]
+    async fn other_tasks_go_on_while_a_check_waits_for_its_drive() {
+        for (is_magnet, quits) in [(false, false), (true, false), (false, true)] {
+            let (mgr, dir) = make_test_manager_with_engine().await;
+            let (gid, _) = finished_pack(&mgr, dir.path()).await;
+            if is_magnet {
+                let mut tasks = mgr.tasks.write().await;
+                let task = tasks.iter_mut().find(|t| t.gid == gid).unwrap();
+                let hash = task.info_hash.as_deref().unwrap();
+                task.uris = vec![format!("magnet:?xt=urn:btih:{hash}")];
+            }
+
+            let busy = mgr.p2p_reload_lock.lock().await;
+            let mut check = std::pin::pin!(mgr.check_files_again(&gid));
+            assert!(futures_util::poll!(&mut check).is_pending());
+            let mut other = std::pin::pin!(mgr.p2p_reload_lock.lock());
+            assert!(futures_util::poll!(&mut other).is_pending());
+            drop(busy);
+            let turn = tokio::select! {
+                biased;
+                _ = &mut check => panic!("nothing else had a turn before the check was started"),
+                turn = &mut other => turn,
+            };
+
+            mgr.ensure_active_magnet_resolvers_unlocked().await;
+            assert!(mgr.pending_magnets.read().await.is_empty());
+            assert!(mgr.torrent_ids.read().await.is_empty());
+            let limit = Map::from_iter([("max-download-limit".into(), "1M".into())]);
+            let edit = TaskPatch {
+                options: Some(limit),
+                ..Default::default()
+            };
+            let edited = mgr.update_task(&gid, edit).await;
+            assert!(edited.unwrap_err().contains("is being updated"));
+
+            mgr.shutting_down.store(quits, Ordering::Release);
+            drop(turn);
+            check.await.unwrap();
+            assert!(mgr.updating_tasks.lock().is_empty());
+            assert_eq!(mgr.torrent_ids.read().await.contains_key(&gid), !quits);
+            if quits {
+                let task = task_of(&mgr, &gid).await;
+                assert_eq!(task.bt_recheck, check_from(TaskStatus::Complete));
+            } else {
+                tick_until(&mgr, &gid, (TaskStatus::Complete, false)).await;
+            }
+        }
+    }
+
+    // With the returned lock the check cannot go on, like on a drive that is slow to answer
+    async fn waiting_check<'a>(
+        mgr: &'a TaskManager,
+        gid: &'a str,
+    ) -> (
+        futures_util::future::LocalBoxFuture<'a, Result<(), String>>,
+        tokio::sync::MutexGuard<'a, ()>,
+    ) {
+        let mut check: futures_util::future::LocalBoxFuture<'a, _> =
+            Box::pin(mgr.check_files_again(gid));
+        let mut turn = std::pin::pin!(async {
+            tokio::task::yield_now().await;
+            mgr.p2p_reload_lock.lock().await
+        });
+        let turn = tokio::select! {
+            biased;
+            _ = &mut check => panic!("nothing else had a turn before the check was started"),
+            turn = &mut turn => turn,
+        };
+        (check, turn)
+    }
+
+    #[tokio::test]
+    async fn a_removed_task_does_not_hold_its_torrent_while_its_check_waits() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (gid, pack) = finished_pack(&mgr, dir.path()).await;
+        let hash = task_of(&mgr, &gid).await.info_hash.unwrap();
+        let torrent = std::fs::read(mgr.saved_torrent_path(&hash).unwrap()).unwrap();
+
+        let (check, turn) = waiting_check(&mgr, &gid).await;
+        mgr.remove(&gid).await.unwrap();
+        let mut add = std::pin::pin!(add_pack(&mgr, torrent, &pack, &[]));
+        assert!(futures_util::poll!(&mut add).is_pending());
+        drop(turn);
+        let (_, added) = tokio::join!(check, add);
+
+        assert!(mgr.updating_tasks.lock().is_empty());
+        assert!(mgr.torrent_ids.read().await.contains_key(&added));
+        assert_eq!(task_of(&mgr, &gid).await.status, TaskStatus::Removed);
+        tick_until(&mgr, &added, (TaskStatus::Complete, false)).await;
+    }
+
+    #[tokio::test]
+    async fn a_magnet_copy_cannot_take_a_torrent_that_is_being_checked() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (gid, _) = finished_pack(&mgr, dir.path()).await;
+        let mut copy = task_of(&mgr, &gid).await;
+        let hash = copy.info_hash.clone().unwrap();
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        copy.gid = "copy".into();
+        copy.status = TaskStatus::Active;
+        copy.uris = vec![magnet.clone()];
+        let load_saved = ("bt-load-saved-metadata".into(), Value::Bool(true));
+        copy.options.extend([load_saved]);
+        assert!(!copy.needs_path_check());
+
+        let (check, turn) = waiting_check(&mgr, &gid).await;
+        // Only the search for the details finds them now
+        let saved = mgr.saved_torrent_path(&hash).unwrap();
+        std::fs::rename(saved, Path::new(&copy.dir).join(format!("{hash}.torrent"))).unwrap();
+        mgr.tasks.write().await.push(copy);
+        mgr.spawn_magnet_metadata_resolver("copy".into(), magnet)
+            .await;
+        wait_for("the copy to be refused", async || {
+            task_of(&mgr, "copy").await.status == TaskStatus::Error
+        })
+        .await;
+        let refusal = task_of(&mgr, "copy").await.error_message.unwrap();
+        assert!(refusal.contains(ALREADY_REGISTERED), "{refusal}");
+        drop(turn);
+        check.await.unwrap();
+        tick_until(&mgr, &gid, (TaskStatus::Complete, false)).await;
+    }
+
+    #[tokio::test]
+    async fn a_torrent_belongs_to_its_task_while_its_check_waits_for_the_drive() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (gid, _) = finished_pack(&mgr, dir.path()).await;
+        let mut copy = task_of(&mgr, &gid).await;
+        let hash = copy.info_hash.clone().unwrap();
+        let saved = mgr.saved_torrent_path(&hash).unwrap();
+        let torrent = std::fs::read(&saved).unwrap();
+        copy.gid = "copy".into();
+        copy.status = TaskStatus::Active;
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.iter_mut().find(|t| t.gid == gid).unwrap();
+            task.uris = vec![format!("magnet:?xt=urn:btih:{hash}")];
+        }
+
+        let (check, turn) = waiting_check(&mgr, &gid).await;
+        mgr.tasks.write().await.push(copy);
+        mgr.ensure_active_magnet_resolvers_unlocked().await;
+        let copy = task_of(&mgr, "copy").await;
+        assert!(copy.error_message.unwrap().contains("already registered"));
+
+        std::fs::remove_file(saved).unwrap();
+        mgr.pause(&gid).await.unwrap();
+        let mut again = std::pin::pin!(mgr.check_files_again(&gid));
+        assert!(futures_util::poll!(&mut again).is_pending());
+        let mut of_copy = std::pin::pin!(mgr.check_files_again("copy"));
+        assert!(futures_util::poll!(&mut of_copy).is_pending());
+        let mut add = std::pin::pin!(mgr.add_torrent_task(torrent, Map::new()));
+        assert!(futures_util::poll!(&mut add).is_pending());
+        drop(turn);
+        let (check, again, of_copy, added) = tokio::join!(check, again, of_copy, add);
+
+        check.unwrap();
+        assert!(again.unwrap_err().contains("is being updated"));
+        assert!(of_copy.unwrap_err().contains("running the same torrent"));
+        let expected = format!("InfoHash {hash} {ALREADY_REGISTERED} {gid}");
+        assert!(added.unwrap_err().contains(&expected));
+        assert_eq!(mgr.tasks.read().await.len(), 2);
+        mgr.unpause(&gid).await.unwrap();
+        tick_until(&mgr, &gid, (TaskStatus::Complete, false)).await;
+    }
+
+    #[tokio::test]
+    async fn a_damaged_file_found_by_a_check_is_downloaded_again() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (gid, pack) = finished_pack(&mgr, dir.path()).await;
+        let damaged = pack.join("b.bin");
+        let time = damaged.metadata().unwrap().modified().unwrap();
+        std::fs::write(&damaged, vec![9u8; 30_000]).unwrap();
+        set_modified(&damaged, time);
+        let mut events = mgr.events.subscribe();
+
+        mgr.check_files_again(&gid).await.unwrap();
+        tick_until_checked(&mgr, &gid).await;
+
+        let task = task_of(&mgr, &gid).await;
+        assert_eq!((task.status, task.bt_recheck), (TaskStatus::Active, None));
+        let missing = task.total_length - task.completed_length;
+        assert!(missing > 0);
+        assert_eq!(heard(&mut events), [files_checked(&gid, missing, false)]);
+        mgr.update_progress().await;
+        assert_eq!(heard(&mut events), []);
+    }
+
+    #[tokio::test]
+    async fn a_checked_seeder_keeps_its_upload_total_and_its_seeding_time() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        switch_seeding(&mgr, true).await;
+        let rule = [("keep-seeding", "true")];
+        let gid = seed_complete_torrent(&mgr, dir.path(), &rule).await;
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.iter_mut().find(|t| t.gid == gid).unwrap();
+            task.upload_length = 1234;
+            task.seeded_ms = 5000;
+        }
+        mgr.torrent_upload_bases.lock().remove(&gid);
+        mgr.update_progress().await;
+        let mut events = mgr.events.subscribe();
+
+        mgr.check_files_again(&gid).await.unwrap();
+        assert!(!task_of(&mgr, &gid).await.seeder);
+        tick_until(&mgr, &gid, (TaskStatus::Active, true)).await;
+
+        let task = task_of(&mgr, &gid).await;
+        assert_eq!(task.upload_length, 1234);
+        assert!(task.seeding_total_ms(crate::engine::util::now_ms()) >= 5000);
+        assert_eq!(heard(&mut events), [files_checked(&gid, 0, false)]);
+    }
+
+    #[tokio::test]
+    async fn a_check_that_was_paused_goes_on_without_announcing_the_download() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (gid, _) = finished_pack(&mgr, dir.path()).await;
+        for all in [false, true] {
+            mgr.check_files_again(&gid).await.unwrap();
+            mgr.pause(&gid).await.unwrap();
+            let mut events = mgr.events.subscribe();
+            if all {
+                mgr.unpause_all().await;
+            } else {
+                mgr.unpause(&gid).await.unwrap();
+            }
+            tick_until(&mgr, &gid, (TaskStatus::Complete, false)).await;
+            let expected = [files_checked(&gid, 0, false)];
+            assert_eq!(heard(&mut events), expected, "all: {all}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_cut_short_by_a_restart_goes_on_without_announcing_the_download() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gid = {
+            let mgr = make_test_manager_with_engine_in(&dir).await;
+            let (gid, _) = finished_pack(&mgr, dir.path()).await;
+            mgr.check_files_again(&gid).await.unwrap();
+            mgr.shutdown().await;
+            gid
+        };
+        let mgr = make_test_manager_with_engine_in(&dir).await;
+        let mut events = mgr.events.subscribe();
+
+        mgr.unpause(&gid).await.unwrap();
+        assert!(is_checking(&mgr, &gid).await);
+        tick_until(&mgr, &gid, (TaskStatus::Complete, false)).await;
+
+        assert_eq!(heard(&mut events), [files_checked(&gid, 0, false)]);
+    }
+
+    #[tokio::test]
+    async fn changed_files_that_seed_in_place_stop_the_torrent_and_stay_as_they_are() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let original = vec![1u8; 40_000];
+        let edited = vec![7u8; 50_000];
+        let (gid, file) = seed_in_place(&mgr, dir.path(), &original).await;
+        for check in [false, true] {
+            std::fs::write(&file, &edited).unwrap();
+            if check {
+                mgr.check_files_again(&gid).await.unwrap();
+            } else {
+                mgr.pause(&gid).await.unwrap();
+                forget_torrent_like_a_restart(&mgr, &gid).await;
+                mgr.unpause(&gid).await.unwrap();
+            }
+            tick_until(&mgr, &gid, (TaskStatus::Error, false)).await;
+            let code = task_of(&mgr, &gid).await.error_code;
+            assert_eq!(code.as_deref(), Some("505"), "check: {check}");
+            assert!(std::fs::read(&file).unwrap() == edited, "check: {check}");
+
+            std::fs::write(&file, &original).unwrap();
+            mgr.unpause(&gid).await.unwrap();
+            tick_until(&mgr, &gid, (TaskStatus::Active, true)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_does_not_seed_files_again_that_were_stopped() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (gid, _) = seed_in_place(&mgr, dir.path(), &[1u8; 40_000]).await;
+        let stop = || task_options(&[("seed-time", Value::from(0))]);
+        mgr.check_files_again(&gid).await.unwrap();
+        mgr.change_option(&gid, stop()).await.unwrap();
+        tick_until_checked(&mgr, &gid).await;
+        assert_eq!(
+            seeding_state(&mgr, &gid).await,
+            (TaskStatus::Complete, false)
+        );
+
+        mgr.check_files_again(&gid).await.unwrap();
+        tick_until_checked(&mgr, &gid).await;
+        assert_eq!(
+            seeding_state(&mgr, &gid).await,
+            (TaskStatus::Complete, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_magnet_is_checked_with_or_without_its_saved_details() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        switch_seeding(&mgr, false).await;
+        let data = vec![1u8; 40_000];
+        let downloads = dir.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(downloads.join("setup.bin"), &data).unwrap();
+        let torrent = torrent_of(&[("setup.bin", &data)], "first");
+        let gid = add_saved_magnet(&mgr, dir.path(), &torrent).await;
+        tick_until(&mgr, &gid, (TaskStatus::Complete, false)).await;
+        let hash = task_of(&mgr, &gid).await.info_hash.unwrap();
+        let saved = downloads.join(format!("{hash}.torrent"));
+        let persisted = mgr.saved_torrent_path(&hash).unwrap();
+        assert!(persisted.exists());
+
+        for (loaded, is_saved) in [(true, false), (false, true)] {
+            if is_saved {
+                std::fs::write(&saved, &torrent).unwrap();
+            } else {
+                std::fs::remove_file(&saved).unwrap();
+            }
+            if !loaded {
+                std::fs::remove_file(&persisted).ok();
+                forget_torrent_like_a_restart(&mgr, &gid).await;
+            }
+            mgr.check_files_again(&gid).await.unwrap();
+            assert!(mgr.torrent_ids.read().await.contains_key(&gid));
+            tick_until(&mgr, &gid, (TaskStatus::Complete, false)).await;
+        }
+
+        forget_torrent_like_a_restart(&mgr, &gid).await;
+        std::fs::remove_file(&saved).unwrap();
+        std::fs::remove_file(&persisted).ok();
+        let error = mgr.check_files_again(&gid).await.unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+        assert_eq!(
+            seeding_state(&mgr, &gid).await,
+            (TaskStatus::Complete, false)
+        );
+    }
+
+    async fn keeps_a_peer(mgr: &TaskManager, gid: &str) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hash = task_of(mgr, gid).await.info_hash.unwrap();
+        let hash = (0..40)
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hash[at..at + 2], 16).unwrap());
+        let engine = mgr.torrent_engine.read().await.clone().unwrap();
+        let port = engine.health_snapshot().unwrap().listen_port;
+        let mut peer = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut hello = vec![19];
+        hello.extend(b"BitTorrent protocol");
+        hello.extend([0; 8]);
+        hello.extend(hash);
+        hello.extend(b"-XX0000-abcdefghijkl");
+        peer.write_all(&hello).await.unwrap();
+        // A torrent that is paused hangs up after the handshake
+        let mut answer = [0; 68 + 1];
+        let answer = peer.read_exact(&mut answer);
+        let answer = tokio::time::timeout(Duration::from_secs(1), answer).await;
+        answer.is_ok_and(|answer| answer.is_ok())
+    }
+
+    fn damage(pack: &Path) {
+        std::fs::write(pack.join("b.bin"), vec![9u8; 30_000]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_paused_torrent_is_paused_again_after_its_check() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        switch_seeding(&mgr, true).await;
+        let rule = [("keep-seeding", "true")];
+        let (gid, pack) = add_complete_torrent_with_rule(&mgr, dir.path(), &rule).await;
+        tick_until_seeding(&mgr, &gid).await;
+        assert!(keeps_a_peer(&mgr, &gid).await);
+        mgr.pause(&gid).await.unwrap();
+        for is_damaged in [false, true] {
+            if is_damaged {
+                damage(&pack);
+            }
+            let mut events = mgr.events.subscribe();
+            mgr.check_files_again(&gid).await.unwrap();
+            assert!(is_checking(&mgr, &gid).await);
+            tick_until(&mgr, &gid, (TaskStatus::Paused, !is_damaged)).await;
+
+            let task = task_of(&mgr, &gid).await;
+            let missing = task.total_length - task.completed_length;
+            assert_eq!(missing > 0, is_damaged);
+            assert_eq!(heard(&mut events), [files_checked(&gid, missing, true)]);
+            assert_eq!((task.bt_recheck, task.seeding_since), (None, 0));
+            wait_for("the engine to pause", async || {
+                !keeps_a_peer(&mgr, &gid).await
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paused_download_whose_files_turn_out_complete_is_finished() {
+        for seeds in [false, true] {
+            let (mgr, dir) = make_test_manager_with_engine().await;
+            switch_seeding(&mgr, seeds).await;
+            let rule = [("pause", "true"), ("keep-seeding", "true")];
+            let (gid, _) =
+                add_complete_torrent_with_rule(&mgr, dir.path(), &rule[..1 + usize::from(seeds)])
+                    .await;
+            assert_eq!(task_of(&mgr, &gid).await.status, TaskStatus::Paused);
+            let mut events = mgr.events.subscribe();
+
+            mgr.check_files_again(&gid).await.unwrap();
+            let ends_as = if seeds {
+                (TaskStatus::Paused, true)
+            } else {
+                (TaskStatus::Complete, false)
+            };
+            tick_until(&mgr, &gid, ends_as).await;
+
+            let mut expected = vec![EngineEvent::BtDownloadComplete {
+                gid: gid.clone(),
+                seeding: seeds,
+            }];
+            if !seeds {
+                expected.push(EngineEvent::DownloadComplete {
+                    gid: gid.clone(),
+                    seeded: false,
+                });
+            }
+            assert_eq!(heard(&mut events), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_download_goes_on_after_its_check() {
+        for (status, resumed) in [
+            (TaskStatus::Active, false),
+            (TaskStatus::Error, false),
+            (TaskStatus::Paused, true),
+        ] {
+            let (mgr, dir) = make_test_manager_with_engine().await;
+            let (torrent, pack) = pack_torrent(dir.path());
+            damage(&pack);
+            let gid = add_pack(&mgr, torrent, &pack, &[]).await;
+            restored_stats(&mgr, &gid, "the first scan", |stats| {
+                stats.file_scan == FileScan::Done
+            })
+            .await;
+            mgr.update_progress().await;
+            mgr.tasks.write().await[0].status = status;
+            let mut events = mgr.events.subscribe();
+
+            mgr.check_files_again(&gid).await.unwrap();
+            let start = EngineEvent::DownloadStart { gid: gid.clone() };
+            if resumed {
+                mgr.pause(&gid).await.unwrap();
+                mgr.unpause(&gid).await.unwrap();
+                let pause = EngineEvent::DownloadPause { gid: gid.clone() };
+                assert_eq!(heard(&mut events), [pause, start.clone()]);
+            }
+            tick_until_checked(&mgr, &gid).await;
+
+            assert_eq!(task_of(&mgr, &gid).await.status, TaskStatus::Active);
+            let expected = Vec::from_iter((status == TaskStatus::Error).then_some(start));
+            assert_eq!(heard(&mut events), expected, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_torrent_of_an_rpc_client_survives_a_check_before_its_first_piece() {
+        let (mgr, _dir) = make_test_manager_with_engine().await;
+        let options = task_options(&[("risuko-rpc-untrusted", Value::Bool(true))]);
+        let torrent = torrent_of(&[("setup.bin", &[1u8; 40_000])], "rpc");
+        let gid = mgr.add_torrent_task(torrent, options).await.unwrap();
+        restored_stats(&mgr, &gid, "its file", |stats| {
+            stats.file_scan == FileScan::Done
+        })
+        .await;
+        mgr.update_progress().await;
+
+        mgr.check_files_again(&gid).await.unwrap();
+        tick_until_checked(&mgr, &gid).await;
+
+        let task = task_of(&mgr, &gid).await;
+        assert_eq!(
+            (task.status, task.error_message),
+            (TaskStatus::Active, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_task_of_a_loaded_torrent_is_refused() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (gid, _) = add_finished_file(&mgr, dir.path(), &[1u8; 40_000]).await;
+        let mut copy = task_of(&mgr, &gid).await;
+        copy.gid = "copy".into();
+        mgr.tasks.write().await.push(copy);
+
+        mgr.update_progress().await;
+
+        let copy = task_of(&mgr, "copy").await;
+        assert_eq!(copy.status, TaskStatus::Error);
+        assert!(copy.error_message.unwrap().contains("already registered"));
+        let torrent_ids = mgr.torrent_ids.read().await.clone();
+        assert_eq!(Vec::from_iter(torrent_ids.keys()), [&gid]);
+        assert!(
+            restored_stats(&mgr, &gid, "the first one", |_| true)
+                .await
+                .is_finished
+        );
+    }
+
+    #[tokio::test]
+    async fn a_torrent_paused_while_it_starts_stays_loaded() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (gid, _) = add_finished_file(&mgr, dir.path(), &[1u8; 40_000]).await;
+        let (engine, id) = mgr.torrent_target(&gid).await.unwrap();
+        mgr.torrent_ids.write().await.remove(&gid);
+        mgr.tasks.write().await[0].status = TaskStatus::Paused;
+
+        mgr.attach_torrent(&gid, &engine, id).await;
+
+        assert_eq!(mgr.torrent_ids.read().await.get(&gid), Some(&id));
+        assert!(engine.get_torrent_stats(id).is_some());
+        assert!(!keeps_a_peer(&mgr, &gid).await);
+    }
+
+    #[tokio::test]
+    async fn a_check_leaves_a_file_alone_that_another_torrent_took() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        switch_seeding(&mgr, false).await;
+        let (old, path) = add_finished_file(&mgr, dir.path(), &[1u8; 40_000]).await;
+        tick_until(&mgr, &old, (TaskStatus::Complete, false)).await;
+        std::fs::write(&path, [2u8; 40_000]).unwrap();
+        forget_torrent_like_a_restart(&mgr, &old).await;
+        std::fs::remove_file(&path).unwrap();
+        let newer = torrent_of(&[("setup.bin", &[2u8; 40_000])], "second");
+        mgr.add_torrent_task(newer, Map::new()).await.unwrap();
+        wait_for("the newer file", async || path.exists()).await;
+
+        let error = mgr.check_files_again(&old).await.unwrap_err();
+
+        assert!(error.contains(PATH_CONFLICT), "{error}");
+        assert_eq!(
+            seeding_state(&mgr, &old).await,
+            (TaskStatus::Complete, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_torrent_with_known_files_can_be_checked() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (running, _) = finished_pack(&mgr, dir.path()).await;
+        wait_for("the record of its files", async || {
+            !task_of(&mgr, &running).await.bt_file_stamps.is_empty()
+        })
+        .await;
+        let hash = task_of(&mgr, &running).await.info_hash;
+        let with_hash = |gid: &str, status, hash: Option<String>| {
+            let mut task = make_torrent_task(gid, status);
+            task.info_hash = hash;
+            task
+        };
+        let known = || Some("a".repeat(40));
+        mgr.tasks.write().await.extend([
+            with_hash("waiting", TaskStatus::Waiting, known()),
+            with_hash("scheduled", TaskStatus::Scheduled, known()),
+            with_hash("removed", TaskStatus::Removed, known()),
+            with_hash("not saved", TaskStatus::Complete, Some("b".repeat(40))),
+            with_hash("no details", TaskStatus::Paused, None),
+            with_hash("same torrent", TaskStatus::Complete, hash),
+            make_task("web", TaskStatus::Complete),
+        ]);
+        let mut not_created = with_hash("not created", TaskStatus::Active, known());
+        let untrusted = ("risuko-rpc-untrusted", Value::Bool(true));
+        not_created.options = task_options(&[untrusted]);
+        mgr.tasks.write().await.push(not_created);
+        let before = serde_json::to_value(&*mgr.tasks.read().await).unwrap();
+        for gid in [
+            "waiting",
+            "scheduled",
+            "removed",
+            "not saved",
+            "no details",
+            "same torrent",
+            "web",
+            "not created",
+            "unknown",
+        ] {
+            assert!(mgr.check_files_again(gid).await.is_err(), "{gid}");
+        }
+        let after = serde_json::to_value(&*mgr.tasks.read().await).unwrap();
+        assert_eq!(after, before);
     }
 
     #[test]
@@ -14781,6 +17325,69 @@ mod tests {
         assert!(task_stamps(&mgr, &gid).await.is_empty());
     }
 
+    async fn task_record(mgr: &TaskManager, gid: &str) -> Option<TaskResumeRecord> {
+        let tasks = mgr.tasks.read().await;
+        tasks.iter().find(|t| t.gid == gid)?.bt_resume.clone()
+    }
+
+    async fn resume_after_a_restart(mgr: &TaskManager, gid: &str) {
+        mgr.unpause(gid).await.unwrap();
+        mgr.restore_saved_torrent_files().await;
+    }
+
+    async fn settled_progress(mgr: &TaskManager, gid: &str, expected: u64) {
+        restored_stats(mgr, gid, &format!("{expected} bytes"), |stats| {
+            stats.downloaded_bytes == expected
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (te, tid) = mgr.torrent_target(gid).await.unwrap();
+        let stats = te.get_torrent_stats(tid).unwrap();
+        assert_eq!(stats.downloaded_bytes, expected);
+        assert!(!stats.is_finished);
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_torrent_skips_the_check_only_after_a_clean_quit() {
+        const HAVE: u64 = 3 * STAMPED_PIECE as u64;
+        let dir = tempfile::TempDir::new().unwrap();
+        let mgr = make_test_manager_with_engine_in(&dir).await;
+        let (gid, pack) = add_unfinished_torrent(&mgr, dir.path()).await;
+        settled_progress(&mgr, &gid, HAVE).await;
+        mgr.update_progress().await;
+        assert_eq!(task_record(&mgr, &gid).await, None);
+        mgr.shutdown().await;
+        let record = task_record(&mgr, &gid).await;
+        assert!(record.is_some());
+        assert_eq!(mgr.saved_rev.load(Ordering::Relaxed), mgr.tasks.rev());
+
+        let a = pack.join("a.bin");
+        let date = std::fs::metadata(&a).unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&a).unwrap();
+        bytes[..STAMPED_PIECE].fill(0);
+        std::fs::write(&a, &bytes).unwrap();
+        set_modified(&a, date);
+
+        let mgr = make_test_manager_with_engine_in(&dir).await;
+        mgr.shutdown().await;
+        let mgr = make_test_manager_with_engine_in(&dir).await;
+        assert_eq!(
+            task_record(&mgr, &gid).await,
+            record,
+            "a paused torrent keeps its record"
+        );
+        resume_after_a_restart(&mgr, &gid).await;
+        assert_eq!(task_record(&mgr, &gid).await, None);
+        settled_progress(&mgr, &gid, HAVE).await;
+        mgr.save_session().await.unwrap();
+        drop(mgr);
+
+        let mgr = make_test_manager_with_engine_in(&dir).await;
+        resume_after_a_restart(&mgr, &gid).await;
+        settled_progress(&mgr, &gid, HAVE - STAMPED_PIECE as u64).await;
+        mgr.shutdown().await;
+    }
+
     #[tokio::test]
     async fn restoring_uses_the_stamps_up_and_the_tick_records_new_ones() {
         let (mgr, dir) = make_test_manager_with_engine().await;
@@ -14837,23 +17444,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_flush_failed_at_shutdown_is_saved_once_more_only_when_it_marks_a_task() {
+    async fn stopped_torrents_are_saved_once_more_only_when_they_bring_news() {
         let (mgr, dir) = make_test_manager_with_engine().await;
         let mut failed = make_torrent_task("failed", TaskStatus::Paused);
         failed.bt_file_stamps = vec![TaskFileStamp::default()];
-        let other = make_torrent_task("other", TaskStatus::Complete);
-        mgr.tasks.write().await.extend([failed, other]);
-        mgr.torrent_ids
-            .write()
-            .await
-            .extend([("failed".to_string(), 5), ("other".to_string(), 6)]);
+        let mut other = make_torrent_task("other", TaskStatus::Complete);
+        other.bt_files_initialized = true;
+        let untouched = make_torrent_task("untouched", TaskStatus::Active);
+        mgr.tasks.write().await.extend([failed, other, untouched]);
+        let ids = HashMap::from(
+            [("failed", 5), ("other", 6), ("untouched", 8)].map(|(gid, id)| (gid.to_string(), id)),
+        );
+        let record = risuko_bt::ResumeRecord {
+            pieces: vec![0x80],
+            disk_state: [7; 32],
+        };
+        let stopped = |flush_failed: &[usize], recorded: &[usize]| torrent::StoppedTorrents {
+            flush_failed: flush_failed.to_vec(),
+            resume: recorded.iter().map(|id| (*id, record.clone())).collect(),
+            owned_files: Vec::new(),
+        };
         mgr.save_session().await.unwrap();
         let rev = mgr.tasks.rev();
 
-        mgr.remember_flushes_failed_at_shutdown(&[7]).await;
+        mgr.remember_stopped_torrents(stopped(&[7], &[5, 7, 8]), &ids)
+            .await;
         assert_eq!(mgr.tasks.rev(), rev);
 
-        mgr.remember_flushes_failed_at_shutdown(&[5]).await;
+        mgr.remember_stopped_torrents(stopped(&[5], &[5, 6]), &ids)
+            .await;
         assert_ne!(mgr.tasks.rev(), rev);
         assert_eq!(mgr.saved_rev.load(Ordering::Relaxed), mgr.tasks.rev());
         let saved = SessionManager::new(dir.path()).load();
@@ -14862,11 +17481,16 @@ mod tests {
             task("failed").bt_flush_failed_boot.as_deref(),
             Some(super::super::boot_id::current().unwrap_or("unknown"))
         );
-        assert!(task("failed").bt_file_stamps.is_empty());
+        assert_eq!(task("failed").known_files(), KnownFiles::Unchecked);
         assert_eq!(task("other").bt_flush_failed_boot, None);
+        assert_eq!(
+            task("other").known_files(),
+            KnownFiles::Resumed(record.clone())
+        );
 
         let rev = mgr.tasks.rev();
-        mgr.remember_flushes_failed_at_shutdown(&[5]).await;
+        mgr.remember_stopped_torrents(stopped(&[5], &[]), &ids)
+            .await;
         assert_eq!(mgr.tasks.rev(), rev);
     }
 
@@ -14977,7 +17601,7 @@ mod tests {
 
         let tasks = mgr.tasks.read().await;
         let task = tasks.iter().find(|t| t.gid == gid).unwrap();
-        assert!(task.bt_announce_list.is_empty());
+        assert_eq!(task.bt_announce_list, [["http://own.example/announce"]]);
         assert!(!task.options.contains_key("bt-tracker"));
     }
 
@@ -15009,7 +17633,10 @@ mod tests {
         let task = tasks.iter().find(|t| t.gid == gid).unwrap();
         assert_eq!(
             task.bt_announce_list,
-            vec![vec!["http://b.example/announce".to_string()]]
+            [
+                ["http://own.example/announce"],
+                ["http://b.example/announce"]
+            ]
         );
     }
 
@@ -15586,6 +18213,24 @@ mod tests {
         assert!(task.mirror_progress.is_empty());
     }
 
+    #[test]
+    fn missing_parts_are_forgotten_only_when_an_edit_starts_a_new_file() {
+        let mut task = make_task("v", TaskStatus::Paused);
+        task.uris = vec!["https://a.test/watch".into()];
+        task.missing_parts = true;
+        let limit = Map::from_iter([("max-download-limit".to_string(), Value::from("1M"))]);
+        apply_task_patch(&mut task, None, None, None, &[], Some(limit));
+        assert!(task.missing_parts);
+
+        apply_task_patch(&mut task, None, Some("/elsewhere".into()), None, &[], None);
+        assert!(!task.missing_parts);
+
+        task.missing_parts = true;
+        let other = vec!["https://a.test/other".into()];
+        apply_task_patch(&mut task, Some(other), None, None, &[], None);
+        assert!(!task.missing_parts);
+    }
+
     #[tokio::test]
     async fn worker_finish_after_a_uri_edit_keeps_mirror_stats_cleared() {
         let stat = |uri: &str| MirrorStat {
@@ -15704,6 +18349,31 @@ mod tests {
             t.options.get("cookie").and_then(Value::as_str),
             Some("kept=1")
         );
+    }
+
+    #[test]
+    fn a_usenet_file_takes_the_name_and_the_state_it_has_on_disk() {
+        let mut task = make_task("u", TaskStatus::Active);
+        task.kind = TaskKind::Usenet;
+        task.files = vec![mk_metalink_file("1", 10, 0), mk_metalink_file("2", 20, 0)];
+        let mut told = |is_finished| {
+            let output = UsenetEvent::Output {
+                index: 1,
+                path: "/dl/2 (1).bin".into(),
+                is_finished,
+            };
+            apply_usenet_event(&mut task, output);
+            (task.files.iter())
+                .map(|file| (file.path.clone(), file.completed_length.clone()))
+                .collect::<Vec<_>>()
+        };
+        let files = |second: &str| {
+            [("/dl/1.bin", "0"), ("/dl/2 (1).bin", second)]
+                .map(|(path, bytes)| (path.to_string(), bytes.to_string()))
+        };
+        assert_eq!(told(false), files("0"));
+        assert_eq!(told(true), files("20"));
+        assert_eq!(told(false), files("0"));
     }
 
     #[tokio::test]
@@ -16372,6 +19042,7 @@ mod tests {
         let sub = dir.path().join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         let mut task = make_task("owner", TaskStatus::Active);
+        task.kind = TaskKind::Torrent;
         task.files = vec![DownloadFile {
             index: "1".into(),
             path: format!("{}/./Report.bin.part", sub.display()),
@@ -16400,8 +19071,97 @@ mod tests {
         assert_eq!(
             mgr.is_path_claimed_by_other_task("other", &sub.join("report.bin"))
                 .await,
-            cfg!(any(target_os = "macos", windows))
+            cfg!(any(target_os = "macos", target_os = "android", windows))
         );
+    }
+
+    #[tokio::test]
+    async fn stopped_tasks_keep_their_files_when_another_one_is_deleted() {
+        let listed = |gid: &str, created_at, status, hash: Option<&str>, files: &[(&str, &str)]| {
+            let mut task = make_task(gid, status);
+            task.created_at = created_at;
+            if hash.is_some() {
+                task.kind = TaskKind::Torrent;
+            }
+            task.info_hash = hash.map(str::to_string);
+            task.completed_length = 1;
+            let file = task.files[0].clone();
+            task.files = files
+                .iter()
+                .map(|&(path, selected)| DownloadFile {
+                    path: path.into(),
+                    selected: selected.into(),
+                    ..file.clone()
+                })
+                .collect();
+            task
+        };
+        let one = |created_at, status, hash: Option<&str>, path: &str| {
+            listed(path, created_at, status, hash, &[(path, "true")])
+        };
+        use TaskStatus::{Complete, Error, Paused, Removed};
+        let several = [
+            ("/dl/Pack/done", "true"),
+            ("/dl/Pack/skipped", "false"),
+            ("/dl/Elsewhere/done", "true"),
+        ];
+        let mut never_started = one(5, Error, Some("e1"), "/dl/Pack/never-started");
+        never_started.completed_length = 0;
+        let mut failed_link = one(5, Error, None, "/dl/newer.bin");
+        failed_link.completed_length = 0;
+        let mgr = make_test_manager(vec![
+            one(5, Complete, Some("a1"), "/dl/Pack/deleted"),
+            listed("complete", 5, Complete, Some("b1"), &several),
+            one(5, Error, Some("c1"), "/dl/Pack/failed"),
+            one(5, Paused, Some("a1"), "/dl/Pack/cross-seeded"),
+            one(5, Complete, Some("d1"), "/dl/Pack/shared"),
+            never_started,
+            one(15, Removed, None, "/dl/Pack/removed"),
+            one(5, Complete, None, "/dl/report.pdf"),
+            one(5, Error, None, "/dl/half.pdf"),
+            failed_link,
+            one(15, Complete, None, "/dl/newer.bin"),
+            one(5, Complete, None, "/dl/again.bin"),
+        ]);
+
+        let gone = |replaces_files, hash: Option<&str>, paths: &[&str]| DeletedDownload {
+            replaces_files,
+            created_at: 10,
+            info_hash: hash.map(str::to_string),
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+        };
+        let pack = ["/dl/Pack/deleted", "/dl/Pack/shared", "/dl/Pack"];
+        let mut used = mgr
+            .paths_still_used(&DeletedTasks {
+                gids: vec!["deleted".into()],
+                downloads: vec![
+                    gone(true, Some("A1"), &pack),
+                    gone(
+                        true,
+                        None,
+                        &["/dl/report.pdf", "/dl/newer.bin", "/dl/half.pdf"],
+                    ),
+                    gone(false, None, &["/dl/again.bin"]),
+                ],
+            })
+            .await;
+
+        used.finished.sort();
+        used.unfinished.sort();
+        assert_eq!(
+            used.finished,
+            [
+                "/dl/Pack/done",
+                "/dl/Pack/shared",
+                "/dl/again.bin",
+                "/dl/newer.bin",
+            ]
+        );
+        assert_eq!(
+            used.unfinished,
+            ["/dl/Pack/cross-seeded", "/dl/Pack/failed"]
+        );
+        assert_eq!(used.parts, ["/dl/half.pdf"]);
     }
 
     #[tokio::test]
@@ -16460,6 +19220,25 @@ mod tests {
             t.error_code = None;
             t.error_message = None;
             t.bt_files_initialized = true;
+        }
+        mgr.restore_saved_torrent_files().await;
+        let stats = restored_stats(
+            &mgr,
+            "rpc-new",
+            "boolean flag alone must not authorize unowned files",
+            |s| s.error.is_some(),
+        )
+        .await;
+        assert!(stats.error.is_some(), "expected AlreadyExists error");
+
+        forget_torrent_like_a_restart(&mgr, "rpc-new").await;
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let t = tasks.iter_mut().find(|t| t.gid == "rpc-new").unwrap();
+            t.status = TaskStatus::Active;
+            t.error_code = None;
+            t.error_message = None;
+            t.bt_initialized_files = vec![0];
         }
         mgr.restore_saved_torrent_files().await;
         let stats = restored_stats(&mgr, "rpc-new", "initialized torrent to resume", |s| {
@@ -16539,5 +19318,343 @@ mod tests {
         assert_eq!(cookie_for(&uris[2]).as_deref(), Some("shared=ok"));
         assert_eq!(cookie_for(&uris[3]).as_deref(), Some("m2=v2"));
         assert_eq!(cookie_for(&uris[4]), None);
+    }
+
+    #[tokio::test]
+    async fn change_option_rejects_dir_out_and_bt_create_subfolder_on_torrents() {
+        let mut task = DownloadTask::new_torrent("bt-opt".into(), "/dl".into(), None, Map::new());
+        task.status = TaskStatus::Paused;
+        let mgr = make_test_manager(vec![task]);
+
+        for (key, value) in [
+            ("dir", Value::String("/elsewhere".into())),
+            ("out", Value::String("renamed.bin".into())),
+            ("bt-create-subfolder", Value::Bool(false)),
+        ] {
+            let err = mgr
+                .change_option("bt-opt", task_options(&[(key, value)]))
+                .await
+                .unwrap_err();
+            assert!(err.contains("torrent"), "{key}: {err}");
+        }
+
+        let stored = task_of(&mgr, "bt-opt").await;
+        assert_eq!(stored.dir, "/dl");
+        assert!(!stored.options.contains_key("dir"));
+        assert!(!stored.options.contains_key("out"));
+        assert!(!stored.options.contains_key("bt-create-subfolder"));
+    }
+
+    #[tokio::test]
+    async fn update_task_rejects_bt_create_subfolder_on_torrent() {
+        let mut task = DownloadTask::new_torrent("bt-sub".into(), "/dl".into(), None, Map::new());
+        task.status = TaskStatus::Paused;
+        let mgr = make_test_manager(vec![task]);
+
+        let err = mgr
+            .update_task(
+                "bt-sub",
+                TaskPatch {
+                    options: Some(task_options(&[("bt-create-subfolder", Value::Bool(false))])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("subfolder") || err.contains("torrent"),
+            "{err}"
+        );
+
+        let err_null_dir = mgr
+            .update_task(
+                "bt-sub",
+                TaskPatch {
+                    options: Some(task_options(&[("dir", Value::Null)])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_null_dir.contains("save path") || err_null_dir.contains("torrent"),
+            "{err_null_dir}"
+        );
+    }
+
+    #[tokio::test]
+    async fn torrent_creation_freezes_bt_create_subfolder_from_global_options() {
+        let (mgr, _dir) = make_test_manager_with_engine().await;
+        mgr.change_global_option(task_options(&[("bt-create-subfolder", Value::Bool(false))]))
+            .await;
+
+        let bt_gid = mgr
+            .add_torrent_task(torrent_of(&[("a.bin", &[1u8; 64])], "pack"), Map::new())
+            .await
+            .unwrap();
+        let magnet_gid = mgr
+            .add_magnet_task(
+                &format!("magnet:?xt=urn:btih:{}", "ab".repeat(20)),
+                task_options(&[("pause", Value::Bool(true))]),
+            )
+            .await
+            .unwrap();
+
+        mgr.change_global_option(task_options(&[("bt-create-subfolder", Value::Bool(true))]))
+            .await;
+
+        for gid in [&bt_gid, &magnet_gid] {
+            let task = task_of(&mgr, gid).await;
+            assert_eq!(
+                task.options.get("bt-create-subfolder"),
+                Some(&Value::Bool(false)),
+                "{gid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn untrusted_rpc_torrent_select_file_expansion_rejects_preexisting_file_after_restart() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let downloads = dir.path().join("downloads");
+        let pack = downloads.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let victim = pack.join("b.bin");
+        let victim_data = vec![0x99u8; STAMPED_PIECE];
+        std::fs::write(&victim, &victim_data).unwrap();
+
+        let data = vec![0x42u8; STAMPED_PIECE];
+        let torrent = torrent_of(&[("pack/a.bin", &data), ("pack/b.bin", &data)], "untrusted");
+        let options = task_options(&[
+            (
+                "dir",
+                Value::String(downloads.to_string_lossy().into_owned()),
+            ),
+            ("select-file", Value::String("1".into())),
+            ("risuko-rpc-untrusted", Value::Bool(true)),
+        ]);
+        let gid = mgr.add_torrent_task(torrent, options).await.unwrap();
+        restored_stats(&mgr, &gid, "first file prepared", |s| {
+            s.file_scan == FileScan::Done && s.owned_files == [0]
+        })
+        .await;
+        mgr.update_progress().await;
+
+        let task = task_of(&mgr, &gid).await;
+        assert_eq!(task.bt_initialized_files, vec![0]);
+        assert!(task.has_initialized_bt_files());
+
+        forget_torrent_like_a_restart(&mgr, &gid).await;
+        mgr.change_option(
+            &gid,
+            task_options(&[("select-file", Value::String("1,2".into()))]),
+        )
+        .await
+        .unwrap();
+        mgr.restore_saved_torrent_files().await;
+        let stats = restored_stats(&mgr, &gid, "AlreadyExists on unowned file 2", |s| {
+            s.error.is_some()
+        })
+        .await;
+        assert!(stats.error.is_some(), "expected AlreadyExists error");
+        assert_eq!(std::fs::read(&victim).unwrap(), victim_data);
+        assert_eq!(task_of(&mgr, &gid).await.bt_initialized_files, vec![0]);
+
+        forget_torrent_like_a_restart(&mgr, &gid).await;
+        std::fs::remove_file(&victim).unwrap();
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let t = tasks.iter_mut().find(|t| t.gid == gid).unwrap();
+            t.status = TaskStatus::Active;
+            t.error_code = None;
+            t.error_message = None;
+        }
+        mgr.restore_saved_torrent_files().await;
+        let stats = restored_stats(&mgr, &gid, "file 2 created cleanly", |s| {
+            s.file_scan == FileScan::Done && s.owned_files == [0, 1]
+        })
+        .await;
+        assert!(stats.error.is_none());
+        mgr.update_progress().await;
+        assert_eq!(task_of(&mgr, &gid).await.bt_initialized_files, vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn tell_status_detail_exposes_bt_cleanup_flags_and_completed_before_remove() {
+        let mut bt = DownloadTask::new_torrent("bt-flag".into(), "/dl".into(), None, Map::new());
+        bt.options
+            .insert(SEED_IN_PLACE_KEY.into(), Value::Bool(true));
+        let mut http = make_task("http-done", TaskStatus::Complete);
+        http.completed_length = 42;
+        let mgr = make_test_manager(vec![bt, http]);
+
+        let bt_detail = mgr.tell_status_detail("bt-flag").await.unwrap();
+        assert_eq!(bt_detail["btFilesInitialized"], Value::Bool(false));
+        assert_eq!(bt_detail["seedInPlace"], Value::Bool(true));
+        assert!(bt_detail.get("completedBeforeRemove").is_none());
+
+        let bt_rpc = mgr.tell_status("bt-flag", &[]).await.unwrap();
+        assert!(bt_rpc.get("btFilesInitialized").is_none());
+        assert!(bt_rpc.get("seedInPlace").is_none());
+
+        mgr.tasks.write().await[0].record_initialized_bt_files(&[0]);
+        let bt_detail = mgr.tell_status_detail("bt-flag").await.unwrap();
+        assert_eq!(bt_detail["btFilesInitialized"], Value::Bool(true));
+
+        mgr.remove("http-done").await.unwrap();
+        let http_detail = mgr.tell_status_detail("http-done").await.unwrap();
+        assert_eq!(http_detail["status"], Value::String("removed".into()));
+        assert_eq!(http_detail["completedBeforeRemove"], Value::Bool(true));
+        let http_rpc = mgr.tell_status("http-done", &[]).await.unwrap();
+        assert!(http_rpc.get("completedBeforeRemove").is_none());
+    }
+
+    #[tokio::test]
+    async fn finish_task_on_removed_task_records_final_file_and_completed_before_remove() {
+        let mut task = make_task("race-gid", TaskStatus::Removed);
+        task.total_length = 128;
+        let mgr = make_test_manager(vec![task]);
+        let counters = Counters::new(128, 128);
+        mgr.active_downloads
+            .write()
+            .await
+            .insert("race-gid".into(), counters.to_active_plain(1));
+        let final_path = PathBuf::from("/dl/renamed.1.bin");
+
+        finish_task(
+            &mgr.tasks,
+            &mgr.active_downloads,
+            &mgr.events,
+            "race-gid",
+            1,
+            "http",
+            &counters,
+            Ok(final_path.clone()),
+            |_| {},
+            |t, path| {
+                t.out = path.file_name().unwrap().to_string_lossy().into_owned();
+                t.total_length
+            },
+            |_, e| classify_error(e, "http"),
+        )
+        .await;
+
+        let detail = mgr.tell_status_detail("race-gid").await.unwrap();
+        assert_eq!(detail["status"], "removed");
+        assert_eq!(detail["completedBeforeRemove"], Value::Bool(true));
+        assert_eq!(detail["completedLength"], "128");
+        assert_eq!(detail["files"][0]["path"], "/dl/renamed.1.bin");
+        assert_eq!(detail["files"][0]["completedLength"], "128");
+    }
+
+    #[tokio::test]
+    async fn resolved_magnet_persists_metadata_for_conflict_checks_after_unload() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        switch_seeding(&mgr, false).await;
+        let data = vec![1u8; STAMPED_PIECE];
+        let downloads = dir.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(downloads.join("setup.bin"), &data).unwrap();
+        let first = torrent_of(&[("setup.bin", &data)], "first");
+        let gid = add_saved_magnet(&mgr, dir.path(), &first).await;
+        tick_until(&mgr, &gid, (TaskStatus::Complete, false)).await;
+
+        let hash = task_of(&mgr, &gid).await.info_hash.unwrap();
+        assert!(mgr.saved_torrent_path(&hash).unwrap().exists());
+
+        forget_torrent_like_a_restart(&mgr, &gid).await;
+        let same_copy = torrent_of(&[("setup.bin", &data)], "same-copy");
+        let second_gid = mgr
+            .add_torrent_task(same_copy, Map::new())
+            .await
+            .expect("persisted magnet metadata lets cross-seeding succeed");
+        assert_ne!(second_gid, gid);
+    }
+
+    #[test]
+    fn adopt_earlier_layout_skips_v2_adoption_when_seeding_in_place() {
+        use risuko_bt::core::MetaVersion;
+        use risuko_bt::create::{create_torrent, CreateOptions};
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source/Pack");
+        std::fs::create_dir_all(source.join("Pack")).unwrap();
+        std::fs::write(source.join("Pack/a.bin"), b"aaaa").unwrap();
+        std::fs::write(source.join("c.bin"), b"cc").unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let created = create_torrent(
+            &source,
+            &CreateOptions {
+                version: MetaVersion::V2,
+                ..Default::default()
+            },
+            |_, _| {},
+            &stop,
+        )
+        .unwrap();
+        let meta = risuko_bt::parse_torrent(&created.bytes).unwrap();
+
+        let downloads = tmp.path().join("downloads");
+        let root = downloads.join("Pack");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.bin"), b"aaaa").unwrap();
+        std::fs::write(root.join("c.bin"), b"cc").unwrap();
+
+        let opts = TaskManager::seed_in_place_options(&downloads.to_string_lossy());
+        assert_eq!(adopt_earlier_layout(&meta, &opts), 0);
+        assert!(root.join("a.bin").exists());
+        assert!(!root.join("Pack/a.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn seed_created_torrent_uses_new_torrent_paths_and_rejects_checked_duplicate() {
+        use risuko_bt::create::{create_torrent, CreateOptions};
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let source = dir.path().join("source");
+        let file = source.join("mine.bin");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(&file, vec![3u8; STAMPED_PIECE]).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let created = create_torrent(&file, &CreateOptions::default(), |_, _| {}, &stop).unwrap();
+        let hash = created.info_hash_v1.unwrap().to_hex();
+
+        let mut checking = saved_torrent_task("checking", TaskStatus::Active, &hash);
+        checking.bt_recheck = check_from(TaskStatus::Complete);
+        mgr.tasks.write().await.push(checking);
+        let _guard = mgr.mark_updating("checking").unwrap();
+
+        let err = mgr
+            .seed_created_torrent(
+                created.bytes.clone(),
+                &source.to_string_lossy(),
+                created.stamps.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains(ALREADY_REGISTERED), "{err}");
+        drop(_guard);
+
+        let source_dir = source.to_string_lossy().into_owned();
+        let held = mgr.torrent_adds.clone().lock_owned().await;
+        let mut seed_fut =
+            std::pin::pin!(mgr.seed_created_torrent(created.bytes, &source_dir, created.stamps,));
+        assert!(futures_util::poll!(&mut seed_fut).is_pending());
+        drop(held);
+        let gid = seed_fut.await.unwrap();
+        assert!(!gid.is_empty());
+    }
+
+    #[tokio::test]
+    async fn begin_check_holds_paths_for_seed_in_place_and_rechecks_duplicate_owner() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (gid, _) = seed_in_place(&mgr, dir.path(), &[5u8; STAMPED_PIECE]).await;
+        mgr.pause(&gid).await.unwrap();
+        forget_torrent_like_a_restart(&mgr, &gid).await;
+
+        let held = mgr.torrent_adds.clone().lock_owned().await;
+        let mut check = std::pin::pin!(mgr.begin_check(&gid));
+        assert!(futures_util::poll!(&mut check).is_pending());
+        drop(held);
+        let started = check.await.unwrap();
+        assert!(started.is_some());
     }
 }

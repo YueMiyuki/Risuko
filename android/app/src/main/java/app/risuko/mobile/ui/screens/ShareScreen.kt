@@ -74,6 +74,7 @@ import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.optCleanString
 import app.risuko.mobile.bridge.optNullableString
+import app.risuko.mobile.ui.ProgressBar
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
@@ -409,7 +410,7 @@ fun ShareScreen(
                                             verticalArrangement = Arrangement.spacedBy(Gap.Group),
                                         ) {
                                             Text(
-                                                text = "${sess.optCleanString("deviceCode")} · ${state.tArgs("share.n-files", "{{count}} files", "count" to filesArr.length())} · ${RisukoViewModel.formatBytes(totalBytes)}",
+                                                text = "${state.isolate(sess.optCleanString("deviceCode"))} · ${state.tArgs("share.n-files", "{{count}} files", "count" to filesArr.length())} · ${state.size(totalBytes)}",
                                                 style = MaterialTheme.typography.titleSmall,
                                                 fontWeight = FontWeight.SemiBold,
                                             )
@@ -417,7 +418,7 @@ fun ShareScreen(
                                                 val f = filesArr.optJSONObject(i) ?: continue
                                                 val fname = f.optNullableString("relPath") ?: f.optCleanString("name")
                                                 Text(
-                                                    text = "$fname (${RisukoViewModel.formatBytes(f.optLong("size", 0L))})",
+                                                    text = "${state.isolate(fname)} (${state.size(f.optLong("size", 0L))})",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
@@ -562,9 +563,8 @@ private fun ShareTransferCard(
     val total = transfer.optLong("total", 0L)
     val speed = transfer.optDouble("speedBps", 0.0).toLong()
     val error = transfer.optNullableString("error")
-    val files = transfer.optJSONArray("files")
-    val fileCount = files?.length() ?: 0
-    val firstName = files?.optJSONObject(0)?.optNullableString("name")
+    val fileCount = transfer.optInt("fileCount", 0)
+    val firstName = transfer.optNullableString("firstFile")
         ?: if (direction == "send") state.t("share.send-title", "Send files") else state.t("share.receive-title", "Receive files")
     val rawProgress = if (total > 0L) (transferred.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
     val animatedProgress by animateFloatAsState(targetValue = rawProgress, label = "share-progress")
@@ -610,7 +610,7 @@ private fun ShareTransferCard(
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Gap.Bound)) {
                     Text(
-                        text = if (fileCount > 1) "$firstName (+${fileCount - 1})" else firstName,
+                        text = shareCardTitle(state, firstName, fileCount),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -660,7 +660,7 @@ private fun ShareTransferCard(
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     ) {
                         Text(
-                            text = code,
+                            text = state.isolate(code),
                             style = MaterialTheme.typography.headlineMedium,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
@@ -710,13 +710,12 @@ private fun ShareTransferCard(
                             strokeCap = StrokeCap.Round,
                         )
                     } else {
-                        LinearProgressIndicator(
+                        ProgressBar(
                             progress = { animatedProgress },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(6.dp)
                                 .clip(RoundedCornerShape(3.dp)),
-                            strokeCap = StrokeCap.Round,
                         )
                     }
                     Row(
@@ -746,7 +745,7 @@ private fun ShareTransferCard(
                             if (total > 0L) {
                                 val pct = (rawProgress * 100f).toInt()
                                 Text(
-                                    text = "$pct% · ${RisukoViewModel.formatBytes(transferred)} / ${RisukoViewModel.formatBytes(total)}",
+                                    text = "$pct% · ${state.sizeOf(transferred, total)}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -754,7 +753,7 @@ private fun ShareTransferCard(
                         }
                         if (speed > 0L && status == "transferring") {
                             Text(
-                                text = "${RisukoViewModel.formatBytes(speed)}/s",
+                                text = state.speed(speed),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.primary,
@@ -766,7 +765,7 @@ private fun ShareTransferCard(
 
             if (error != null) {
                 Text(
-                    text = error,
+                    text = state.isolate(error),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -804,3 +803,6 @@ private fun QrCanvas(qr: QrData, modifier: Modifier = Modifier) {
         }
     }
 }
+
+internal fun shareCardTitle(state: RisukoUiState, firstName: String, fileCount: Int): String =
+    state.isolate(firstName) + if (fileCount > 1) " ${state.isolate("(+${fileCount - 1})")}" else ""

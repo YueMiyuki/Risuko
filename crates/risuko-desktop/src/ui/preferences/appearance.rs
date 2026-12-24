@@ -20,7 +20,7 @@ use std::time::Duration;
 use crate::ui::control_select;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{apply_risuko_theme, font_family_for_pref, sp, RisukoPalette};
-use crate::ui::widgets::{chip_btn, segmented_tabs, SegTabItem};
+use crate::ui::widgets::{chip_btn, narrow_control, segmented_tabs, SegTabItem};
 
 use super::helpers::{
     cfg_bool, cfg_str, checkbox_row, section_card, section_card_full, SectionHeaderSpec,
@@ -662,6 +662,7 @@ impl PreferencesView {
             )
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .id("pref-font-sample")
                     .flex_1()
                     .min_w_0()
@@ -791,7 +792,7 @@ impl PreferencesView {
             )
             .icon(IconName::LayoutGrid),
         ];
-        let body = div().w(px(280.)).child(segmented_tabs(
+        let tabs = segmented_tabs(
             "pref-task-style-pill",
             active_idx,
             items,
@@ -799,7 +800,8 @@ impl PreferencesView {
             palette,
             window,
             cx,
-        ));
+        );
+        let body = narrow_control(px(280.), tabs, cx);
         section_card(
             SectionHeaderSpec {
                 icon: IconName::LayoutList,

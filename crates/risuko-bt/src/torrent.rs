@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use rand::RngExt;
@@ -16,7 +16,7 @@ use sha1::{Digest, Sha1};
 use super::blocklist::BlockList;
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::AbortHandle;
-use tokio::time::{interval, MissedTickBehavior};
+use tokio::time::{interval, interval_at, MissedTickBehavior};
 
 use super::core::{
     build_v2_tables, Id20, Lengths, MerkleProofTable, PieceVerifier, TorrentMeta, VerifyError,
@@ -29,7 +29,10 @@ use super::peer::{
 };
 use super::peer_priority::PeerRanker;
 use super::piece::{ChunkTracker, PieceTracker};
-use super::storage::{FileSet, FilesystemStorage, StorageError};
+use super::resume::{KnownFiles, ResumeRecord};
+use super::storage::{
+    FileInfo, FileSet, FilesystemStorage, PlainDirs, StorageError, KEPT_FILES_CHANGED,
+};
 use super::tracker::{AnnounceEvent, AnnounceRequest, AnnounceResponse, RetryIn, TrackerError};
 use super::utp::UtpSocket;
 use super::wire::extended::{
@@ -40,7 +43,7 @@ use super::wire::extended::{
 use super::wire::{Message, MessageEncoder};
 
 pub use stats::{
-    AggregatedLiveStats, LiveStats, PeerSnapshot, Snapshot, SpeedSample, TorrentStats,
+    AggregatedLiveStats, FileScan, LiveStats, PeerSnapshot, Snapshot, SpeedSample, TorrentStats,
 };
 
 const DEFAULT_MAX_OUTSTANDING_PER_PEER: usize = 6;
@@ -50,6 +53,7 @@ const TORRENT_REQUEST_BUDGET: usize = 2048;
 const DEFAULT_MAX_PEERS: usize = 100;
 const MAX_PENDING_DIALS: usize = 48;
 const PRIORITY_DIAL_RESERVE: usize = 12;
+const HOLEPUNCH_DIAL_RESERVE: usize = 4;
 const MAX_BITFIELD_MESSAGES: u8 = 4;
 const MAX_PEER_BACKLOG: usize = 1024;
 const MAX_PEX_BACKLOG: usize = MAX_PEER_BACKLOG * 3 / 4;
@@ -62,6 +66,7 @@ const UNPRODUCTIVE_PEER_LIFETIME: Duration = Duration::from_secs(30);
 const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const USEFUL_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const ANSWER_ORDER_SLACK: Duration = Duration::from_secs(1);
 const TRACKER_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(30);
 const TRACKER_SHUTDOWN_GRACE: Duration =
     super::tracker::STOPPED_ANNOUNCE_TIMEOUT.saturating_add(Duration::from_secs(1));
@@ -69,6 +74,10 @@ const TRACKER_MAX_CONCURRENT_ANNOUNCES: usize = 8;
 const TRACKER_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const TRACKER_MAX_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 const TRACKER_TRANSPORT_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
+const STARVED_TRACKER_RETRY_MAX: Duration = Duration::from_secs(2 * 60);
+const STARVED_FAILURE_LIMIT: u8 = 10;
+const SLEEP_GAP_FLOOR: Duration = Duration::from_secs(2);
+const SLEEP_CATCH_UP: Duration = Duration::from_secs(60);
 
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -84,6 +93,9 @@ const MAX_DHT_BURST: usize = 128;
 const MIN_UPLOAD_SLOTS: usize = 4;
 const MAX_UPLOAD_SLOTS: usize = 12;
 const SLOT_RATE_STEP_BPS: u64 = 1024;
+const TICK: Duration = Duration::from_millis(500);
+const IDLE_SEED_TICK: Duration = Duration::from_secs(2);
+const PAUSED_TICK: Duration = Duration::from_secs(30);
 const CHOKE_EVAL_INTERVAL: Duration = Duration::from_secs(10);
 const OPTIMISTIC_ROTATE_INTERVAL: Duration = Duration::from_secs(30);
 const PIPELINE_TARGET_SECS: f32 = 4.0;
@@ -91,10 +103,13 @@ const PIPELINE_RATE_WINDOW: Duration = Duration::from_secs(1);
 const PIPELINE_SLOW_START_MIN_GAIN: f32 = 1.25;
 const PIPELINE_ADDITIVE_GROWTH: usize = 8;
 
+const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
+
 const DHT_POLL_INTERVAL: Duration = Duration::from_secs(120);
 const DHT_LOOKUP_BUDGET: Duration = Duration::from_secs(60);
 const DHT_RELAXED_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const DHT_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const DHT_EMPTY_RETRIES: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(30)];
 const PEX_INTERVAL: Duration = Duration::from_secs(60);
 const PEX_MIN_INBOUND_GAP: Duration = Duration::from_secs(20);
 const MAX_PEX_ADDED_PER_MSG: usize = 50;
@@ -129,14 +144,17 @@ const WEBSEED_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBSEED_RETRY_BASE: Duration = Duration::from_secs(5);
 const WEBSEED_RETRY_MAX: Duration = Duration::from_secs(600);
 const MAX_QUEUED_DISK_BYTES: u64 = 64 * 1024 * 1024;
+const RESUME_RECORD_LIMIT: Duration = Duration::from_secs(2);
 
 pub struct TorrentInit {
-    pub meta: TorrentMeta,
+    pub meta: Arc<TorrentMeta>,
     pub lengths: Lengths,
     pub root_dir: PathBuf,
     pub only_files: Option<Vec<usize>>,
-    pub verified_files: Vec<super::create::FileStamp>,
+    pub known_files: KnownFiles,
     pub allow_existing_files: bool,
+    pub initial_owned_files: Vec<usize>,
+    pub keep_files: bool,
     pub max_outstanding_per_peer: Option<usize>,
     pub max_peers: Option<usize>,
     pub hash_fail_ban_strikes: Option<u8>,
@@ -152,6 +170,8 @@ pub struct TorrentInit {
     pub tracker_source_addr: Option<SocketAddr>,
     pub blocklist: Arc<RwLock<BlockList>>,
     pub conn_budget: Arc<super::conn_budget::ConnBudget>,
+    pub finished_signal: Option<Arc<tokio::sync::Notify>>,
+    pub previous_removal: Option<watch::Receiver<()>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -294,7 +314,20 @@ pub enum TorrentCommand {
         ack: oneshot::Sender<(u32, u32)>,
     },
     FileStamps(oneshot::Sender<Option<Vec<super::create::FileStamp>>>),
-    Stop(oneshot::Sender<()>),
+    Stop {
+        record: bool,
+        ack: oneshot::Sender<Option<ResumeRecord>>,
+    },
+    Remove(oneshot::Sender<()>, watch::Sender<()>),
+}
+
+enum Ending {
+    Dropped,
+    Stopped {
+        record: bool,
+        ack: oneshot::Sender<Option<ResumeRecord>>,
+    },
+    Removed(oneshot::Sender<()>),
 }
 
 pub struct MetadataSlot(Option<Arc<TorrentMeta>>);
@@ -325,6 +358,7 @@ pub struct ManagedTorrent {
     pub p2p_proxy_is_task_override: bool,
     pub(crate) cmd_tx: mpsc::Sender<TorrentCommand>,
     pub(crate) stats: Arc<Mutex<TorrentStats>>,
+    pub(crate) owned_files: Arc<Mutex<Vec<bool>>>,
     #[cfg(test)]
     pub(crate) upload_read_failures: Arc<AtomicU32>,
     pub(crate) limits: TorrentLimits,
@@ -353,7 +387,9 @@ impl ManagedTorrent {
         self.name.clone()
     }
     pub fn stats(&self) -> TorrentStats {
-        self.stats.lock().clone()
+        let mut stats = self.stats.lock().clone();
+        stats.owned_files = owned_file_indices_from(&self.owned_files);
+        stats
     }
     pub fn with_metadata<T>(&self, f: impl FnOnce(&TorrentMeta) -> T) -> Result<T, &'static str> {
         match self.metadata.load().as_ref() {
@@ -461,19 +497,21 @@ pub async fn spawn(
     let name = Some(init.meta.info.name.clone());
     let (cmd_tx, cmd_rx) = mpsc::channel::<TorrentCommand>(64);
     let file_lens: Vec<u64> = init.meta.info.iter_file_details().map(|f| f.len).collect();
+    let owned_files = Arc::new(Mutex::new(initial_owned_flags(
+        &init.initial_owned_files,
+        file_lens.len(),
+    )));
     let wanted = wanted_pieces(
         &FileSet::from_meta(&init.meta.info, &init.root_dir),
         &init.lengths,
         init.only_files.as_deref(),
     );
     let left_bytes = PieceTracker::bytes_of(&init.lengths, |i| wanted[i]);
-    let stats = Arc::new(Mutex::new(TorrentStats::initial(
-        init.lengths.total_length(),
-        left_bytes,
-        file_lens,
-    )));
-    let meta_arc = Arc::new(init.meta.clone());
-    let metadata_swap = MetadataSlot::new(Some(meta_arc));
+    let mut initial = TorrentStats::initial(init.lengths.total_length(), left_bytes, file_lens);
+    initial.owned_files = owned_file_indices_from(&owned_files);
+    initial.finished_signal = init.finished_signal.clone();
+    let stats = Arc::new(Mutex::new(initial));
+    let metadata_swap = MetadataSlot::new(Some(Arc::clone(&init.meta)));
     let upload_only_flag = Arc::new(AtomicBool::new(false));
     let ext_handshake_builder: crate::peer::ExtHandshakeBuilder = {
         let ext = OurExtHandshake {
@@ -509,6 +547,7 @@ pub async fn spawn(
         p2p_proxy_is_task_override: init.p2p_proxy_is_task_override,
         cmd_tx,
         stats: stats.clone(),
+        owned_files: Arc::clone(&owned_files),
         #[cfg(test)]
         upload_read_failures: Arc::clone(&upload_read_failures),
         limits: init.limits.clone(),
@@ -520,12 +559,32 @@ pub async fn spawn(
         listen_port,
         cmd_rx,
         stats,
+        owned_files,
         upload_read_failures,
         advertise_v2_flag,
         upload_only_flag,
         handle.ext_handshake_builder.clone(),
     ));
     Ok(handle)
+}
+
+fn initial_owned_flags(indices: &[usize], file_count: usize) -> Vec<bool> {
+    let mut flags = vec![false; file_count];
+    for &idx in indices {
+        if let Some(slot) = flags.get_mut(idx) {
+            *slot = true;
+        }
+    }
+    flags
+}
+
+fn owned_file_indices_from(owned_files: &Mutex<Vec<bool>>) -> Vec<usize> {
+    owned_files
+        .lock()
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &owned)| owned.then_some(idx))
+        .collect()
 }
 
 struct OurExtHandshake {
@@ -841,8 +900,9 @@ fn holepunch_supported(private: bool, utp: Option<&Arc<UtpSocket>>, listen_port:
 
 #[derive(Default, Debug)]
 struct OutstandingRequests {
-    entries: HashMap<(u32, u32), u32>,
+    entries: HashMap<(u32, u32), (u32, Instant)>,
     by_piece: HashMap<u32, u32>,
+    newest_answered: Option<Instant>,
 }
 
 impl OutstandingRequests {
@@ -855,7 +915,8 @@ impl OutstandingRequests {
     }
 
     fn insert(&mut self, piece: u32, begin: u32, length: u32) {
-        if self.entries.insert((piece, begin), length).is_none() {
+        let asked = (length, Instant::now());
+        if self.entries.insert((piece, begin), asked).is_none() {
             *self.by_piece.entry(piece).or_insert(0) += 1;
         }
     }
@@ -865,7 +926,7 @@ impl OutstandingRequests {
     }
 
     fn remove_exact(&mut self, piece: u32, begin: u32, length: u32) -> bool {
-        if self.entries.get(&(piece, begin)) != Some(&length) {
+        if self.entries.get(&(piece, begin)).map(|asked| asked.0) != Some(length) {
             return false;
         }
         self.entries.remove(&(piece, begin));
@@ -873,10 +934,43 @@ impl OutstandingRequests {
         true
     }
 
-    fn remove_chunk(&mut self, piece: u32, begin: u32) -> Option<(u32, u32, u32)> {
-        let length = self.entries.remove(&(piece, begin))?;
-        self.dec_piece(piece);
-        Some((piece, begin, length))
+    fn answer(&mut self, piece: u32, begin: u32, length: u32) -> bool {
+        let asked = self.entries.get(&(piece, begin)).map(|asked| asked.1);
+        let is_asked = self.remove_exact(piece, begin, length);
+        if is_asked {
+            self.newest_answered = self.newest_answered.max(asked);
+        }
+        is_asked
+    }
+
+    // Peers answer in order, so a request well before an answered one was skipped
+    fn skipped(&self, now: Instant, timeout: Duration) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let newest = self.newest_answered;
+        self.entries
+            .iter()
+            .filter(move |(_, (_, asked))| {
+                now.saturating_duration_since(*asked) >= timeout
+                    && newest.is_some_and(|newest| *asked + ANSWER_ORDER_SLACK < newest)
+            })
+            .map(|(block, _)| *block)
+    }
+
+    fn take_overdue(
+        &mut self,
+        now: Instant,
+        patience: impl Fn((u32, u32)) -> Duration,
+    ) -> Vec<(u32, u32, u32)> {
+        let overdue: Vec<_> = self
+            .entries
+            .extract_if(|block, (_, asked)| {
+                now.saturating_duration_since(*asked) >= patience(*block)
+            })
+            .map(|((piece, begin), (length, _))| (piece, begin, length))
+            .collect();
+        for &(piece, _, _) in &overdue {
+            self.dec_piece(piece);
+        }
+        overdue
     }
 
     fn take_piece(&mut self, piece: u32) -> Vec<(u32, u32, u32)> {
@@ -884,7 +978,7 @@ impl OutstandingRequests {
             return Vec::new();
         };
         let mut removed = Vec::with_capacity(count as usize);
-        self.entries.retain(|&(p, b), &mut l| {
+        self.entries.retain(|&(p, b), &mut (l, _)| {
             if p == piece {
                 removed.push((p, b, l));
                 false
@@ -897,7 +991,10 @@ impl OutstandingRequests {
 
     fn drain_all(&mut self) -> Vec<(u32, u32, u32)> {
         self.by_piece.clear();
-        self.entries.drain().map(|((p, b), l)| (p, b, l)).collect()
+        self.entries
+            .drain()
+            .map(|((p, b), (l, _))| (p, b, l))
+            .collect()
     }
 
     #[cfg(test)]
@@ -925,7 +1022,7 @@ impl PartialEq<Vec<(u32, u32, u32)>> for OutstandingRequests {
         }
         other
             .iter()
-            .all(|&(p, b, l)| self.entries.get(&(p, b)) == Some(&l))
+            .all(|&(p, b, l)| self.entries.get(&(p, b)).is_some_and(|asked| asked.0 == l))
     }
 }
 
@@ -950,6 +1047,8 @@ struct Peer {
 
     snubbing: bool,
     last_recv: Instant,
+    last_block: Option<Instant>,
+    slow: bool,
     snub_since: Option<Instant>,
     consecutive_rejects: u32,
     reqq_cap: Option<usize>,
@@ -986,6 +1085,7 @@ struct Peer {
     remote_allowed_fast: HashSet<u32>,
     choke_rejected: HashSet<(u32, u32)>,
     reject_backoff: HashMap<u32, Instant>,
+    failed_rest: HashMap<u32, Instant>,
     sent_allowed_fast: HashSet<u32>,
     fast_served: HashMap<u32, u64>,
     leaf_slots: Arc<Semaphore>,
@@ -1060,6 +1160,8 @@ impl Peer {
             optimistic_tried: false,
             snubbing: false,
             last_recv: Instant::now(),
+            last_block: None,
+            slow: false,
             snub_since: None,
             consecutive_rejects: 0,
             reqq_cap: None,
@@ -1096,6 +1198,7 @@ impl Peer {
             remote_allowed_fast: HashSet::new(),
             choke_rejected: HashSet::new(),
             reject_backoff: HashMap::new(),
+            failed_rest: HashMap::new(),
             sent_allowed_fast: HashSet::new(),
             fast_served: HashMap::new(),
             leaf_slots: Arc::new(Semaphore::new(MAX_PEER_QUEUED_LEAF_JOBS)),
@@ -1117,14 +1220,23 @@ impl Peer {
     }
 
     fn back_off_piece(&mut self, index: u32) {
-        let now = Instant::now();
-        if self.reject_backoff.len() >= MAX_CHOKE_REJECTED {
-            self.reject_backoff.retain(|_, until| *until > now);
-        }
-        if self.reject_backoff.len() < MAX_CHOKE_REJECTED {
-            self.reject_backoff
-                .insert(index, now + REJECT_RETRY_BACKOFF);
-        }
+        rest_piece(&mut self.reject_backoff, index, REJECT_RETRY_BACKOFF);
+    }
+
+    // Apart from the rejects, which an unchoke forgets
+    fn rest_failed_piece(&mut self, index: u32, rest: Duration) {
+        rest_piece(&mut self.failed_rest, index, rest);
+    }
+
+    fn rests_from(&self, index: u32, now: Instant) -> bool {
+        [&self.reject_backoff, &self.failed_rest]
+            .iter()
+            .any(|rests| rests.get(&index).is_some_and(|&until| now < until))
+    }
+
+    fn delivers(&self, now: Instant, timeout: Duration) -> bool {
+        self.last_block
+            .is_some_and(|at| now.saturating_duration_since(at) < timeout)
     }
 
     fn mark_snubbed(&mut self) {
@@ -1133,6 +1245,30 @@ impl Peer {
         self.snub_since = Some(now);
         self.delivered_window = 0;
         self.window_start = now;
+    }
+
+    fn unchoked(&mut self) {
+        if self.peer_choking {
+            self.window_start = Instant::now();
+            self.delivered_window = 0;
+            self.delivered_since_growth = 0;
+            if self.slow_start {
+                self.slow_start_rate = 0.0;
+            }
+        }
+        self.peer_choking = false;
+        self.choke_rejected.clear();
+        self.reject_backoff.clear();
+    }
+}
+
+fn rest_piece(rests: &mut HashMap<u32, Instant>, index: u32, rest: Duration) {
+    let now = Instant::now();
+    if rests.len() >= MAX_CHOKE_REJECTED {
+        rests.retain(|_, until| *until > now);
+    }
+    if rests.len() < MAX_CHOKE_REJECTED {
+        rests.insert(index, now + rest);
     }
 }
 
@@ -1162,6 +1298,8 @@ struct PendingUploads {
     live: usize,
     live_bytes: u64,
     owed: VecDeque<(u32, u32, u32)>,
+    turn: Arc<tokio::sync::Mutex<()>>,
+    paid: usize,
 }
 
 impl PendingUploads {
@@ -1318,10 +1456,14 @@ fn differing_sources(failed: &[ChunkDigest], good: &[ChunkDigest]) -> Vec<IpAddr
     out
 }
 
+const QUICK_REFETCHES: usize = 3;
+const MAX_FAILED_REST: Duration = Duration::from_secs(600);
+
 struct CorruptionTracker {
     ban_after: Option<u8>,
     strikes: HashMap<IpAddr, u8>,
     copies: SharedFailedCopies,
+    failures: HashMap<u32, usize>,
 }
 
 impl CorruptionTracker {
@@ -1330,7 +1472,29 @@ impl CorruptionTracker {
             ban_after: ban_after.map(|n| n.max(1)),
             strikes: HashMap::new(),
             copies: Arc::new(Mutex::new(FailedCopies::default())),
+            failures: HashMap::new(),
         }
+    }
+
+    // Without a rest, a piece that no peer has right is fetched for ever at full speed
+    fn peers_to_rest(&mut self, vr: &VerifyResult) -> Vec<IpAddr> {
+        let failures = self.failures.entry(vr.piece_index).or_insert(0);
+        *failures += 1;
+        let peers = &vr.contributors;
+        if *failures < QUICK_REFETCHES {
+            return Vec::new();
+        }
+        let half = peers.len().div_ceil(2);
+        (0..half)
+            .map(|i| peers[(*failures * half + i) % peers.len()])
+            .collect()
+    }
+
+    // A fixed rest can end before slow peers finish the piece, so a bad one spoils it for ever
+    fn rest_for(&self, piece: u32) -> Duration {
+        let failures = self.failures.get(&piece).copied().unwrap_or(0);
+        let doublings = failures.saturating_sub(QUICK_REFETCHES).min(5) as u32;
+        (REJECT_RETRY_BACKOFF * 2u32.pow(doublings)).min(MAX_FAILED_REST)
     }
 
     fn copies_handle(&self) -> Option<SharedFailedCopies> {
@@ -1338,6 +1502,9 @@ impl CorruptionTracker {
     }
 
     fn record_result(&mut self, vr: &VerifyResult) -> Vec<IpAddr> {
+        if vr.verify_ok {
+            self.failures.remove(&vr.piece_index);
+        }
         if self.ban_after.is_none() || vr.hash_conflict {
             return Vec::new();
         }
@@ -1511,8 +1678,7 @@ struct WebSeedContext {
     disabled: Arc<Mutex<HashSet<usize>>>,
     disabled_files: Arc<Mutex<HashSet<(usize, usize)>>>,
     backoff: Arc<Mutex<HashMap<usize, (u32, Instant)>>>,
-    info: Arc<super::core::ValidatedTorrentMetaV1Info>,
-    layout: FileSet,
+    meta: Arc<TorrentMeta>,
     storage: Arc<FilesystemStorage>,
     verifier: PieceVerifier,
     lengths: Lengths,
@@ -1525,7 +1691,7 @@ impl WebSeedContext {
     fn new(
         client: risuko_http::Client,
         bases: Vec<String>,
-        info: Arc<super::core::ValidatedTorrentMetaV1Info>,
+        meta: Arc<TorrentMeta>,
         storage: Arc<FilesystemStorage>,
         verifier: PieceVerifier,
         lengths: Lengths,
@@ -1538,8 +1704,7 @@ impl WebSeedContext {
             disabled: Default::default(),
             disabled_files: Default::default(),
             backoff: Default::default(),
-            info,
-            layout: storage.layout().clone(),
+            meta,
             storage,
             verifier,
             lengths,
@@ -1574,11 +1739,11 @@ impl WebSeedContext {
         if disabled.is_empty() {
             return true;
         }
-        let files: Vec<usize> = self
-            .layout
+        let layout = self.storage.layout();
+        let files: Vec<usize> = layout
             .spans_for(offset, len)
             .map(|span| span.file_index)
-            .filter(|&file| !self.layout.files()[file].padding)
+            .filter(|&file| !layout.files()[file].padding)
             .collect();
         (0..self.bases.len()).any(|mirror| {
             self.mirror_usable(mirror)
@@ -1661,7 +1826,7 @@ struct TorrentCtx<'a> {
     generation: &'a GenerationToken,
     verifier: &'a PieceVerifier,
     failed_copies: Option<&'a SharedFailedCopies>,
-    info_bytes: &'a Arc<Vec<u8>>,
+    info_bytes: &'a [u8],
     hash_tables: Option<&'a Arc<Vec<MerkleProofTable>>>,
     leaf_pool: &'a LeafHashPool,
     pipeline_floor: usize,
@@ -1680,14 +1845,14 @@ async fn torrent_loop(
     listen_port: u16,
     mut cmd_rx: mpsc::Receiver<TorrentCommand>,
     stats: Arc<Mutex<TorrentStats>>,
+    owned_files: Arc<Mutex<Vec<bool>>>,
     upload_read_failures: Arc<AtomicU32>,
     advertise_v2_flag: Arc<AtomicBool>,
     upload_only_flag: Arc<AtomicBool>,
     ext_handshake_builder: crate::peer::ExtHandshakeBuilder,
 ) {
-    let info = Arc::new(init.meta.info.clone());
+    let info = &init.meta.info;
     let info_hash = init.meta.info_hash;
-    let info_bytes: Arc<Vec<u8>> = Arc::new(init.meta.info_bytes.clone());
     let lengths = init.lengths;
     let encryption = init.encryption;
     let utp = init.utp.clone();
@@ -1738,8 +1903,10 @@ async fn torrent_loop(
         max_peers
     );
     let storage = Arc::new(
-        FilesystemStorage::new(&info, &init.root_dir)
+        FilesystemStorage::new(info, &init.root_dir)
             .with_allow_existing_files(init.allow_existing_files)
+            .with_shared_owned_files(owned_files)
+            .with_keep_files(init.keep_files)
             .with_parts_dir(super::storage::parts_dir_for(
                 &init.root_dir,
                 &info_hash.to_hex(),
@@ -1766,25 +1933,47 @@ async fn torrent_loop(
     let mut scan_rx = Some(scan_rx);
     let mut scanning = true;
     let mut recheck_on_resume = false;
+    let (scan_hold, _) = watch::channel(false);
+    let selection = Arc::new(Mutex::new(selected_file_set(only_files.as_deref())));
     let mut scan_task = Some({
         let verifier = verifier.clone();
         let storage = Arc::clone(&storage);
-        let info = Arc::clone(&info);
-        let stamps = init.verified_files;
+        let meta = Arc::clone(&init.meta);
+        let known_files = init.known_files;
+        let selection = Arc::clone(&selection);
+        let stats = Arc::clone(&stats);
+        let hold = scan_hold.subscribe();
         tokio::spawn(async move {
-            if !storage.allows_existing_files() {
-                return;
+            // The torrent stays scanning until this closes, after the files are prepared
+            let open = scan_tx.clone();
+            let mut complete = false;
+            if storage.allows_existing_files() || storage.has_any_owned_files() {
+                let known = known_pieces(&storage, &meta.info, &lengths, known_files).await;
+                complete = known.len() == lengths.total_pieces() as usize;
+                mark_pieces_found(&known, &scan_tx).await;
+                if !complete && storage.has_existing_payload_files().await {
+                    scan_existing_pieces(
+                        &SCAN_BUDGET,
+                        &verifier,
+                        &storage,
+                        &lengths,
+                        &known,
+                        hold.clone(),
+                        &stats,
+                        scan_tx,
+                    )
+                    .await;
+                }
             }
-            if stamped_files_unchanged(&storage, &info, stamps).await {
-                mark_all_pieces_found(&lengths, scan_tx).await;
-            } else if storage.has_existing_payload_files().await {
-                scan_existing_pieces(&verifier, &storage, &lengths, scan_tx).await;
-            }
+            let prepared = prepare_files(&storage, &selection, complete, hold).await;
+            drop(open);
+            prepared
         })
     });
     {
         let mut s = stats.lock();
         s.file_progress = Arc::new(vec![0; storage.layout().files().len()]);
+        s.owned_files = storage.owned_file_indices();
         s.progress_bytes = 0;
         s.left_bytes = piece_tracker.bytes_left();
         s.finished = false;
@@ -1844,9 +2033,11 @@ async fn torrent_loop(
     let mut useful_peers: HashMap<SocketAddr, usize> = HashMap::new();
     let registry_scope = Arc::new(());
     let mut paused = false;
-    let mut tick = interval(Duration::from_millis(500));
+    let mut tick = interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut slow_tick: Option<Duration> = None;
     let mut last_tick = Instant::now();
+    let mut sleep_watch = SleepWatch::new(SystemTime::now());
     let mut last_keepalive = Instant::now();
     let mut last_peer_snapshot = Instant::now()
         .checked_sub(PEER_SNAPSHOT_INTERVAL)
@@ -1884,7 +2075,7 @@ async fn torrent_loop(
             Ok(client) => Some(WebSeedContext::new(
                 client,
                 init.meta.url_list.clone(),
-                Arc::clone(&info),
+                Arc::clone(&init.meta),
                 Arc::clone(&storage),
                 verifier.clone(),
                 lengths,
@@ -1901,8 +2092,15 @@ async fn torrent_loop(
     };
     let mut outbound_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let mut outbound_aborts: HashMap<u32, AbortHandle> = HashMap::new();
-    let dht_relaxed = Arc::new(AtomicBool::new(false));
-    let mut tracker_stop: Option<tokio::task::JoinHandle<()>> = None;
+    let dht_pace = watch::channel(DhtPace::default()).0;
+    let mut removal: Option<watch::Sender<()>> = None;
+    let mut tracker_stop: Option<tokio::task::JoinHandle<()>> =
+        init.previous_removal.map(|mut removed| {
+            tracker_state.lock().stopping = Some(removed.clone());
+            tokio::spawn(async move {
+                let _ = removed.changed().await;
+            })
+        });
     let mut dht_poll_handle: Option<tokio::task::JoinHandle<()>> = dht.clone().map(|initial_dht| {
         initial_dht.set_private(info_hash, private_torrent);
         initial_dht.add_bootstrap_nodes(init.meta.bootstrap_nodes.clone());
@@ -1914,7 +2112,7 @@ async fn torrent_loop(
             Route::of(p2p_proxy.as_ref()),
             peer_src_tx.clone(),
             generation.clone(),
-            Arc::clone(&dht_relaxed),
+            dht_pace.subscribe(),
         )
     });
     let torrent_ctx = TorrentCtx {
@@ -1932,7 +2130,7 @@ async fn torrent_loop(
         generation: &generation,
         verifier: &verifier,
         failed_copies: failed_copies.as_ref(),
-        info_bytes: &info_bytes,
+        info_bytes: &init.meta.info_bytes,
         hash_tables: hash_tables.as_ref(),
         leaf_pool: &leaf_pool,
         pipeline_floor,
@@ -1970,14 +2168,38 @@ async fn torrent_loop(
         };
     }
 
-    let stop_ack = 'torrent: loop {
+    macro_rules! quiet_tick {
+        () => {
+            if last_finished != stats.lock().finished {
+                None
+            } else if paused {
+                Some(PAUSED_TICK)
+            } else if scanning {
+                None
+            } else {
+                (piece_tracker.is_complete()
+                    && peers.is_empty()
+                    && pending_dials.is_empty()
+                    && queues.len() == 0
+                    && write_tasks.is_empty())
+                .then_some(IDLE_SEED_TICK)
+            }
+        };
+    }
+
+    let ending = 'torrent: loop {
         conn_lease.sync(peers.len() + pending_dials.len());
+        if slow_tick.is_some() && quiet_tick!() != slow_tick {
+            slow_tick = None;
+            tick = interval(TICK);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        }
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else {
                     tracing::debug!("torrent {torrent_id} command channel closed; shutting down");
                     generation.bump();
-                    break 'torrent None;
+                    break 'torrent Ending::Dropped;
                 };
                 match cmd {
                 TorrentCommand::AddPeer(PeerCandidate { addr, source }) => {
@@ -2083,6 +2305,7 @@ async fn torrent_loop(
                 TorrentCommand::Pause(ack) | TorrentCommand::PauseIfHalted(ack) => {
                     generation.bump();
                     paused = true;
+                    scan_hold.send_replace(true);
                     let mut stopping = std::mem::replace(&mut tracker_tasks, TrackerPollers::idle());
                     stopping.signal_shutdown(true);
                     let previous = tracker_stop.take();
@@ -2171,11 +2394,13 @@ async fn torrent_loop(
                         tracing::warn!("failed to close storage handles on pause: {e}");
                         recheck_on_resume = true;
                     }
+                    sync_owned_files(&storage, &stats);
                     note_failed_flush(&storage, &stats);
                     let _ = ack.send(());
                 }
                 TorrentCommand::Unpause(ack) => {
                     paused = false;
+                    scan_hold.send_replace(false);
                     write_tasks.resume();
                     stats.lock().clear_error();
                     upload_read_failures.store(0, Ordering::Relaxed);
@@ -2199,6 +2424,7 @@ async fn torrent_loop(
                             write_tasks.halted.is_some(),
                         )
                         .await;
+                        *selection.lock() = selected_file_set(only_files.as_deref());
                         if let Err(e) = applied {
                             tracing::warn!("file selection for {info_hash}: {e}");
                             let error = format!("Could not prepare the selected files: {e}");
@@ -2217,7 +2443,7 @@ async fn torrent_loop(
                         }
                     }
                     if std::mem::take(&mut recheck_on_resume) {
-                        tracing::info!("re-verifying {info_hash} after a failed flush");
+                        tracing::info!("re-verifying the files of {info_hash}");
                         restart_verification(
                             &verifier,
                             &storage,
@@ -2229,6 +2455,8 @@ async fn torrent_loop(
                             &mut piece_assemblies,
                             &mut scan_task,
                             &mut scan_rx,
+                            scan_hold.subscribe(),
+                            &selection,
                         )
                         .await;
                         scanning = true;
@@ -2266,7 +2494,7 @@ async fn torrent_loop(
                                 Route::of(p2p_proxy.as_ref()),
                                 peer_src_tx.clone(),
                                 generation.clone(),
-                                Arc::clone(&dht_relaxed),
+                                dht_pace.subscribe(),
                             ));
                         }
                     }
@@ -2286,7 +2514,7 @@ async fn torrent_loop(
                                 WebSeedContext::new(
                                     client,
                                     init.meta.url_list.clone(),
-                                    Arc::clone(&info),
+                                    Arc::clone(&init.meta),
                                     Arc::clone(&storage),
                                     verifier.clone(),
                                     lengths,
@@ -2318,7 +2546,7 @@ async fn torrent_loop(
                                 Route::of(p2p_proxy.as_ref()),
                                 peer_src_tx.clone(),
                                 generation.clone(),
-                                Arc::clone(&dht_relaxed),
+                                dht_pace.subscribe(),
                             ));
                         }
                     }
@@ -2354,6 +2582,7 @@ async fn torrent_loop(
                         write_tasks.halted.is_some(),
                     )
                     .await;
+                    *selection.lock() = selected_file_set(only_files.as_deref());
                     if applied.is_ok() {
                         selection_error = None;
                     }
@@ -2422,15 +2651,22 @@ async fn torrent_loop(
                     {
                         None
                     } else {
-                        stamp_complete_files(&storage, &info).await
+                        stamp_complete_files(&storage, info).await
                     };
+                    sync_owned_files(&storage, &stats);
                     note_failed_flush(&storage, &stats);
                     let _ = ack.send(stamps);
                 }
-                TorrentCommand::Stop(ack) => {
+                TorrentCommand::Stop { record, ack } => {
                     storage.invalidate_read_cache();
                     generation.bump();
-                    break 'torrent Some(ack)
+                    break 'torrent Ending::Stopped { record, ack }
+                },
+                TorrentCommand::Remove(ack, done) => {
+                    removal = Some(done);
+                    storage.invalidate_read_cache();
+                    generation.bump();
+                    break 'torrent Ending::Removed(ack)
                 },
                 }
             },
@@ -2514,28 +2750,47 @@ async fn torrent_loop(
                     }
                     None => {
                         scan_rx = None;
-                        if let Some(task) = scan_task.take() {
-                            let _ = task.await;
-                        }
-                        if let Err(e) = storage
-                            .preallocate_selected(selected_file_set(only_files.as_deref()).as_ref())
-                            .await
-                        {
-                            tracing::warn!("preallocate failed for {info_hash}: {e}");
-                            if let StorageError::Io(ref io_err) = e {
-                                if matches!(
-                                    io_err.kind(),
-                                    std::io::ErrorKind::AlreadyExists
-                                        | std::io::ErrorKind::InvalidInput
-                                ) {
-                                    let msg = format!("Could not prepare download files: {io_err}");
-                                    stats.lock().error = Some(msg.clone());
-                                    write_tasks.halt(msg);
+                        let prepared = match scan_task.take() {
+                            Some(task) => task.await.map_err(|e| {
+                                tracing::warn!("file check for {info_hash} failed: {e}");
+                            }).ok(),
+                            None => None,
+                        };
+                        if let Some((used, result)) = prepared {
+                            if used != selected_file_set(only_files.as_deref()) {
+                                let (tx, rx) = mpsc::channel(1);
+                                scan_rx = Some(rx);
+                                let storage = Arc::clone(&storage);
+                                let selection = Arc::clone(&selection);
+                                let hold = scan_hold.subscribe();
+                                let only_empty = has_every_piece(&piece_tracker, &lengths);
+                                scan_task = Some(tokio::spawn(async move {
+                                    let prepared =
+                                        prepare_files(&storage, &selection, only_empty, hold).await;
+                                    drop(tx);
+                                    prepared
+                                }));
+                                continue;
+                            }
+                            if let Err(e) = result {
+                                tracing::warn!("preallocate failed for {info_hash}: {e}");
+                                if let StorageError::Io(ref io_err) = e {
+                                    if matches!(
+                                        io_err.kind(),
+                                        std::io::ErrorKind::AlreadyExists
+                                            | std::io::ErrorKind::InvalidInput
+                                    ) {
+                                        let msg =
+                                            format!("Could not prepare download files: {io_err}");
+                                        stats.lock().error = Some(msg.clone());
+                                        write_tasks.halt(msg);
+                                    }
                                 }
                             }
                         }
                         scanning = false;
                         stats.lock().left_bytes = piece_tracker.bytes_left();
+                        sync_owned_files(&storage, &stats);
                         note_failed_flush(&storage, &stats);
                         if let Some(error) = finish_if_complete(
                             &storage,
@@ -2549,6 +2804,8 @@ async fn torrent_loop(
                             write_tasks.halt(error);
                             recheck_on_resume = true;
                         }
+                        // After the finished flag, or a poll in between would miss it
+                        stats.lock().file_scan = FileScan::Done;
                         piece_tracker.refresh_order();
                         for peer in peers.values_mut() {
                             refresh_peer_needs(peer, &piece_tracker, &lengths);
@@ -2571,6 +2828,7 @@ async fn torrent_loop(
             }
             Some((first_pid, first_ev)) = peer_event_rx.recv() => {
                 let mut kicked: Vec<u32> = Vec::new();
+                let mut slots_dirty = false;
                 let mut current = Some((first_pid, first_ev));
                 let mut batch_count = 0usize;
                 while let Some((pid, ev)) = current {
@@ -2595,7 +2853,7 @@ async fn torrent_loop(
                             pex_source: &mut pex_source,
                             holepunch: &mut holepunch,
                             ip_budgets: &mut ip_budgets,
-                            choke_dirty: &mut choke_dirty,
+                            choke_dirty: &mut slots_dirty,
                         },
                         dht.as_ref(),
                         &tracker_authorized,
@@ -2609,6 +2867,10 @@ async fn torrent_loop(
                         break;
                     }
                     current = peer_event_rx.try_recv().ok();
+                }
+                if slots_dirty && !paused {
+                    choke_dirty = true;
+                    fill_choke_slots(&mut peers, piece_tracker.is_complete(), optimistic_pid);
                 }
                 if !kicked.is_empty() && !(paused || scanning) && !write_tasks.is_full() {
                     let mut load = RequestLoad::measure(&peers);
@@ -2732,8 +2994,15 @@ async fn torrent_loop(
                         }
                     }
                 }
-                let dt = now.duration_since(last_tick).as_secs_f32().max(0.001);
+                let awake = now.duration_since(last_tick);
+                let dt = awake.as_secs_f32().max(0.001);
                 last_tick = now;
+                if let Some(slept) = sleep_watch.observe(SystemTime::now(), awake) {
+                    let delay = Duration::from_secs(rand::rng().random_range(10..=40));
+                    tracker_state.lock().advance(slept, delay);
+                    let resume_at = tokio::time::Instant::now() + delay;
+                    dht_pace.send_modify(|pace| pace.resume_at = Some(resume_at));
+                }
                 if now.duration_since(last_keepalive) >= Duration::from_secs(90) {
                     last_keepalive = now;
                     for p in peers.values() {
@@ -2748,36 +3017,14 @@ async fn torrent_loop(
                     ),
                     queued_chunks,
                 );
-                let reclaimed = chunk_tracker.reclaim_stale(request_timeout);
-                let mut reclaimed_requests = 0usize;
-                if !reclaimed.is_empty() {
-                    let mut unblocked_pieces: HashSet<u32> = HashSet::new();
-                    for r in &reclaimed {
-                        if let Some(p) = peers.get_mut(&r.peer) {
-                            if !p.snubbing {
-                                p.mark_snubbed();
-                                p.shrink_window(pipeline_floor, pipeline_cap);
-                            }
-                            if let Some((index, begin, length)) =
-                                p.outstanding.remove_chunk(r.piece, r.begin)
-                            {
-                                remember_canceled_request(p, (index, begin, length));
-                                let _ = p.cmd_tx.try_send(PeerCommand::Send(Message::Cancel {
-                                    index,
-                                    begin,
-                                    length,
-                                }));
-                                reclaimed_requests += 1;
-                            }
-                        }
-                        unblocked_pieces.insert(r.piece);
-                    }
-                    for pi in unblocked_pieces {
-                        if let Ok(vpi) = lengths.validate_piece(pi) {
-                            piece_tracker.clear_in_flight(vpi);
-                        }
-                    }
-                }
+                let reclaimed_requests = reclaim_overdue_requests(
+                    &mut peers,
+                    &mut piece_tracker,
+                    &mut chunk_tracker,
+                    now,
+                    request_timeout,
+                    (pipeline_floor, pipeline_cap),
+                );
                 {
                     let mut to_evict: Vec<u32> = Vec::new();
                     let mut recycled: HashSet<u32> = HashSet::new();
@@ -2841,10 +3088,11 @@ async fn torrent_loop(
                                     failures = failures.max(2);
                                 }
                                 if known_useful || failures < MAX_DIAL_FAILURES {
+                                    let starved = peers.is_empty() && !stats.lock().finished;
                                     schedule_peer_retry(
                                         dial_addr,
                                         known_useful,
-                                        failures,
+                                        retry_failures(known_useful, starved, failures),
                                         &mut queues,
                                     );
                                 }
@@ -2887,10 +3135,10 @@ async fn torrent_loop(
                         }));
                     }
                 }
-                dht_relaxed.store(
-                    finished_now || peers.len() * 2 >= max_peers,
-                    Ordering::Relaxed,
-                );
+                let relaxed = finished_now || peers.len() * 2 >= max_peers;
+                dht_pace.send_if_modified(|pace| {
+                    std::mem::replace(&mut pace.relaxed, relaxed) != relaxed
+                });
                 for p in peers.values_mut() {
                     if !p.pending_haves.is_empty() {
                         flush_pending_haves(p);
@@ -2976,6 +3224,7 @@ async fn torrent_loop(
                 } else {
                     None
                 };
+                sync_owned_files(&storage, &stats);
                 note_failed_flush(&storage, &stats);
                 {
                     let mut s = stats.lock();
@@ -3050,6 +3299,20 @@ async fn torrent_loop(
                         );
                     }
                 }
+                if slow_tick.is_none() {
+                    slow_tick = quiet_tick!();
+                    if let Some(period) = slow_tick {
+                        tick = interval_at(tokio::time::Instant::now() + period, period);
+                        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                        let mut s = stats.lock();
+                        s.live = Some(LiveStats::default());
+                        s.clear_peers();
+                        drop(s);
+                        if paused {
+                            storage.invalidate_read_cache();
+                        }
+                    }
+                }
             }
         }
     };
@@ -3060,6 +3323,7 @@ async fn torrent_loop(
     if let Some(task) = scan_task.take() {
         task.abort();
         let _ = task.await;
+        storage.stop_preparing().await;
     }
 
     for (pid, peer) in peers.drain() {
@@ -3091,7 +3355,8 @@ async fn torrent_loop(
     pex_source.clear();
     holepunch.clear();
 
-    let drain_writes = async {
+    let wants_record = matches!(ending, Ending::Stopped { record: true, .. });
+    let finish_files = async {
         while let Some(result) = write_tasks.join_next().await {
             match result {
                 Ok(vr) => {
@@ -3119,26 +3384,90 @@ async fn torrent_loop(
                 Err(_) => {}
             }
         }
-    };
-    let pending_stop = async {
-        if let Some(stopping) = tracker_stop.take() {
-            let _ = stopping.await;
+        if let Err(e) = storage.close_handles().await {
+            tracing::warn!("failed to close storage handles on shutdown: {e}");
+        }
+        let settled =
+            !recheck_on_resume && write_tasks.halted.is_none() && !storage.flush_has_failed();
+        if wants_record && settled {
+            resume_record(&storage, &lengths, piece_tracker.bitfield()).await
+        } else {
+            None
         }
     };
-    tokio::join!(tracker_tasks.shutdown(true), pending_stop, drain_writes);
-
-    if let Err(e) = storage.close_handles().await {
-        tracing::warn!("failed to close storage handles on shutdown: {e}");
-    }
+    let previous_stop = tracker_stop.take();
+    let stop_trackers = async move {
+        let pending_stop = async {
+            if let Some(stopping) = previous_stop {
+                let _ = stopping.await;
+            }
+        };
+        tokio::join!(tracker_tasks.shutdown(true), pending_stop);
+    };
+    // A tracker that does not answer may use up the time there is for a quit
+    let record = if let Some(done) = removal {
+        tokio::spawn(async move {
+            let _done = done;
+            stop_trackers.await;
+        });
+        finish_files.await
+    } else {
+        tokio::join!(finish_files, stop_trackers).0
+    };
+    sync_owned_files(&storage, &stats);
     note_failed_flush(&storage, &stats);
     {
         let mut stats = stats.lock();
         stats.live_mut().snapshot.peer_stats.live = 0;
         stats.clear_peers();
     }
-    if let Some(ack) = stop_ack {
-        let _ = ack.send(());
+    match ending {
+        Ending::Dropped => {}
+        Ending::Stopped { ack, .. } => {
+            let _ = ack.send(record);
+        }
+        Ending::Removed(ack) => {
+            let _ = ack.send(());
+        }
     }
+}
+
+async fn resume_record(
+    storage: &FilesystemStorage,
+    lengths: &Lengths,
+    mut pieces: Vec<u8>,
+) -> Option<ResumeRecord> {
+    let has_any = |pieces: &[u8]| pieces.iter().any(|byte| *byte != 0);
+    if !has_any(&pieces) {
+        return None;
+    }
+    let needed = verified_file_lengths(storage.layout(), lengths, &pieces);
+    let state = storage.settled_disk_state(needed, Instant::now() + RESUME_RECORD_LIMIT);
+    // The deadline alone would not end one lookup that hangs
+    let (disk_state, doubtful) = tokio::time::timeout(RESUME_RECORD_LIMIT, state)
+        .await
+        .ok()??;
+    let doubtful = wanted_pieces(storage.layout(), lengths, Some(&doubtful));
+    for (index, _) in doubtful.iter().enumerate().filter(|(_, lost)| **lost) {
+        pieces[index / 8] &= !(0x80 >> (index % 8));
+    }
+    has_any(&pieces).then_some(ResumeRecord { pieces, disk_state })
+}
+
+fn verified_file_lengths(layout: &FileSet, lengths: &Lengths, pieces: &[u8]) -> Vec<u64> {
+    let piece_length = u64::from(lengths.piece_length());
+    let verified = |file: &FileInfo| {
+        if file.padding || file.length == 0 {
+            return 0;
+        }
+        let end = file.offset + file.length;
+        let spanned = (file.offset / piece_length) as u32..=((end - 1) / piece_length) as u32;
+        let last = spanned.rev().find(|&index| bitfield_has(pieces, index));
+        last.map_or(0, |index| {
+            end.min((u64::from(index) + 1) * piece_length) - file.offset
+        })
+    };
+    layout.files().iter().map(verified).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3147,16 +3476,19 @@ async fn restart_verification(
     storage: &Arc<FilesystemStorage>,
     lengths: Lengths,
     only_files: Option<&[usize]>,
-    stats: &Mutex<TorrentStats>,
+    stats: &Arc<Mutex<TorrentStats>>,
     piece_tracker: &mut PieceTracker,
     chunk_tracker: &mut ChunkTracker,
     piece_assemblies: &mut HashMap<u32, PieceAssembly>,
-    scan_task: &mut Option<tokio::task::JoinHandle<()>>,
+    scan_task: &mut Option<tokio::task::JoinHandle<Prepared>>,
     scan_rx: &mut Option<mpsc::Receiver<Vec<u32>>>,
+    hold: watch::Receiver<bool>,
+    selection: &Arc<Mutex<Option<HashSet<usize>>>>,
 ) {
     if let Some(task) = scan_task.take() {
         task.abort();
         let _ = task.await;
+        storage.stop_preparing().await;
     }
     *piece_tracker = PieceTracker::new(lengths).with_order_salt(rand::rng().random::<u64>());
     piece_tracker.set_wanted(wanted_pieces(storage.layout(), &lengths, only_files));
@@ -3167,15 +3499,56 @@ async fn restart_verification(
         s.file_progress = Arc::new(vec![0; storage.layout().files().len()]);
         s.progress_bytes = 0;
         s.left_bytes = piece_tracker.bytes_left();
+        s.file_scan = FileScan::Pending;
         s.finished = false;
     }
+    storage.watch_files();
     let (tx, rx) = mpsc::channel::<Vec<u32>>(16);
     *scan_rx = Some(rx);
     let verifier = verifier.clone();
     let storage = Arc::clone(storage);
+    let selection = Arc::clone(selection);
+    let stats = Arc::clone(stats);
     *scan_task = Some(tokio::spawn(async move {
-        scan_existing_pieces(&verifier, &storage, &lengths, tx).await;
+        let open = tx.clone();
+        let scan_hold = hold.clone();
+        scan_existing_pieces(
+            &SCAN_BUDGET,
+            &verifier,
+            &storage,
+            &lengths,
+            &[],
+            scan_hold,
+            &stats,
+            tx,
+        )
+        .await;
+        let prepared = prepare_files(&storage, &selection, false, hold).await;
+        drop(open);
+        prepared
     }));
+}
+
+type Prepared = (Option<HashSet<usize>>, Result<(), StorageError>);
+
+async fn prepare_files(
+    storage: &FilesystemStorage,
+    selection: &Mutex<Option<HashSet<usize>>>,
+    only_empty: bool,
+    mut hold: watch::Receiver<bool>,
+) -> Prepared {
+    loop {
+        let selected = selection.lock().clone();
+        let watched = hold.clone();
+        let paused = move || *watched.borrow();
+        let result = storage
+            .preallocate_selected(selected.as_ref(), only_empty, paused)
+            .await;
+        match result {
+            Ok(false) if hold.wait_for(|held| !*held).await.is_ok() => {}
+            result => return (selected, result.map(drop)),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3197,21 +3570,17 @@ async fn select_files(
         only_files.as_deref(),
     ));
     drop_unwanted_partial_pieces(piece_tracker, chunk_tracker, piece_assemblies, lengths);
-    if !scanning {
-        let file_progress = Arc::clone(&stats.lock().file_progress);
-        storage
-            .settle_promoted_files(&promoted, &file_progress)
-            .await;
-    }
     stats.lock().left_bytes = piece_tracker.bytes_left();
-    let flush_error = finish_if_complete(
-        storage,
-        stats,
-        !scanning && piece_tracker.is_complete(),
-        halted,
-    )
-    .await;
-    (only_files, applied, flush_error)
+    sync_owned_files(storage, stats);
+    if scanning {
+        return (only_files, applied, None);
+    }
+    let file_progress = Arc::clone(&stats.lock().file_progress);
+    storage
+        .settle_promoted_files(&promoted, &file_progress)
+        .await;
+    let error = finish_if_complete(storage, stats, piece_tracker.is_complete(), halted).await;
+    (only_files, applied, error)
 }
 
 fn dht_announce_due(last_announce: Option<Instant>, now: Instant) -> bool {
@@ -3285,6 +3654,74 @@ async fn dht_poll_round(
     Some(announced)
 }
 
+#[derive(Clone, Copy, Default)]
+struct DhtPace {
+    relaxed: bool,
+    resume_at: Option<tokio::time::Instant>,
+}
+
+async fn wait_for_dht_round(
+    pace: &mut watch::Receiver<DhtPace>,
+    resumed_at: &mut Option<tokio::time::Instant>,
+    early_retry: Option<Duration>,
+) -> Option<bool> {
+    let ended = tokio::time::Instant::now();
+    let jittered = |base: Duration, spread: u64| {
+        base + Duration::from_secs(rand::rng().random_range(0..=spread))
+    };
+    let normal = jittered(DHT_POLL_INTERVAL, 30);
+    let mut due = ended
+        + if pace.borrow().relaxed {
+            jittered(DHT_RELAXED_INTERVAL, 60)
+        } else {
+            early_retry.unwrap_or(normal)
+        };
+    let mut resumed = false;
+    loop {
+        let current = *pace.borrow_and_update();
+        if !current.relaxed && !resumed {
+            due = due.min(ended + normal);
+        }
+        if current.resume_at != *resumed_at {
+            *resumed_at = current.resume_at;
+            if let Some(at) = current.resume_at {
+                // A device dozing in short slices signals again before the delay is over
+                due = if resumed { due.min(at) } else { at };
+                resumed = true;
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until(due) => return Some(resumed),
+            changed = pace.changed() => changed.ok()?,
+        }
+    }
+}
+
+struct SleepWatch {
+    wall: SystemTime,
+    slept: Duration,
+}
+
+impl SleepWatch {
+    fn new(wall: SystemTime) -> Self {
+        Self {
+            wall,
+            slept: Duration::ZERO,
+        }
+    }
+
+    // Instant stops during suspend on Unix, and Android suspends in many short slices
+    fn observe(&mut self, wall: SystemTime, awake: Duration) -> Option<Duration> {
+        let passed = wall.duration_since(self.wall).unwrap_or_default();
+        self.wall = wall;
+        let gap = passed.saturating_sub(awake);
+        if gap >= SLEEP_GAP_FLOOR {
+            self.slept = self.slept.saturating_add(gap);
+        }
+        (self.slept >= SLEEP_CATCH_UP).then(|| std::mem::take(&mut self.slept))
+    }
+}
+
 fn spawn_dht_poller(
     dht: Arc<super::dht::Dht>,
     info_hashes: Vec<Id20>,
@@ -3292,18 +3729,24 @@ fn spawn_dht_poller(
     route: Route,
     peer_tx: mpsc::Sender<PeerEnvelope>,
     generation: GenerationToken,
-    relaxed: Arc<AtomicBool>,
+    mut pace: watch::Receiver<DhtPace>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last_announce: Vec<Option<Instant>> = vec![None; info_hashes.len()];
+        let mut resumed_at = pace.borrow().resume_at;
+        let mut empty_rounds = 0;
         loop {
             let targets =
                 dht_announce_targets(&info_hashes, &last_announce, listen_port, Instant::now());
+            let found = AtomicBool::new(false);
             let Some(announced) = dht_poll_round(
                 &targets,
                 &peer_tx,
                 &generation,
-                |burst| PeerRanker::observed(route, listen_port).order_batch(burst),
+                |burst| {
+                    found.store(true, Ordering::Relaxed);
+                    PeerRanker::observed(route, listen_port).order_batch(burst)
+                },
                 |info_hash, port| dht.get_peers_announced(info_hash, DHT_LOOKUP_BUDGET, port),
             )
             .await
@@ -3311,13 +3754,22 @@ fn spawn_dht_poller(
                 return;
             };
             record_dht_announces(&mut last_announce, &targets, &announced, Instant::now());
-            let (base, jitter) = if relaxed.load(Ordering::Relaxed) {
-                (DHT_RELAXED_INTERVAL, 60)
+            let early_retry = if found.into_inner() {
+                empty_rounds = 0;
+                None
             } else {
-                (DHT_POLL_INTERVAL, 30)
+                let retry = DHT_EMPTY_RETRIES.get(empty_rounds).copied();
+                empty_rounds += 1;
+                retry
             };
-            let jitter = rand::rng().random_range(0..=jitter);
-            tokio::time::sleep(base + Duration::from_secs(jitter)).await;
+            let Some(resumed) = wait_for_dht_round(&mut pace, &mut resumed_at, early_retry).await
+            else {
+                return;
+            };
+            if resumed {
+                last_announce.fill(None);
+                empty_rounds = 0;
+            }
         }
     })
 }
@@ -3805,14 +4257,48 @@ async fn serve_upload(job: UploadJob) {
     } = job;
     let (index, begin, length) = request_key;
     let upload_len = length as u64;
-    limiter.acquire(piece_frame_cost(length as usize)).await;
-    if !pending.lock().contains(&request_key) {
-        return;
-    }
     let Ok(permit) = lane.reserve().await else {
         pending.lock().remove(&request_key);
         return;
     };
+    let turn = Arc::clone(&pending.lock().turn);
+    {
+        // One block per peer books the limiter at a time, so canceled ones use no upload budget
+        let _turn = turn.lock().await;
+        if !lane.is_closed() && pending.lock().contains(&request_key) {
+            let cost = piece_frame_cost(length as usize);
+            let mut paid = {
+                let mut pending = pending.lock();
+                let prepaid = pending.paid.min(cost);
+                pending.paid -= prepaid;
+                prepaid
+            };
+            while paid < cost {
+                if !pending.lock().contains(&request_key) {
+                    break;
+                }
+                let slice = (cost - paid).min(limiter.quantum());
+                tokio::select! {
+                    biased;
+                    () = lane.closed() => break,
+                    () = limiter.acquire(slice) => {
+                        paid += slice;
+                    }
+                }
+            }
+            // What was paid for a block canceled during the wait goes to the next one
+            if !lane.is_closed() {
+                let mut pending = pending.lock();
+                if !pending.contains(&request_key) {
+                    pending.paid += paid;
+                }
+            }
+        }
+    }
+    if lane.is_closed() {
+        pending.lock().remove(&request_key);
+        return;
+    }
     if !pending.lock().contains(&request_key) {
         return;
     }
@@ -3832,6 +4318,7 @@ async fn serve_upload(job: UploadJob) {
     };
     record_upload_read(read.as_ref().map(|_| ()), wanted, &read_failures, &stats);
     let Ok(data) = read else {
+        storage.distrust(offset, upload_len);
         if pending.lock().remove(&request_key) && supports_fast {
             permit.send(Message::RejectRequest {
                 index,
@@ -3866,6 +4353,20 @@ impl UploadLane {
         match piece_tx {
             Some(tx) => Self::Piece(tx.clone()),
             None => Self::Control(cmd_tx.clone()),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Piece(tx) => tx.is_closed(),
+            Self::Control(tx) => tx.is_closed(),
+        }
+    }
+
+    async fn closed(&self) {
+        match self {
+            Self::Piece(tx) => tx.closed().await,
+            Self::Control(tx) => tx.closed().await,
         }
     }
 
@@ -4321,21 +4822,19 @@ async fn process_peer_event(
                     }
                 }
                 Message::Unchoke => {
-                    peer.peer_choking = false;
-                    peer.choke_rejected.clear();
-                    peer.reject_backoff.clear();
-                    if peer.slow_start {
-                        peer.window_start = Instant::now();
-                        peer.delivered_since_growth = 0;
-                        peer.slow_start_rate = 0.0;
-                    }
+                    peer.unchoked();
                     kick = true;
                 }
                 Message::Interested => {
                     peer.peer_interested = true;
                     *choke_dirty = true;
                 }
-                Message::NotInterested => peer.peer_interested = false,
+                Message::NotInterested => {
+                    if peer.peer_interested && !peer.am_choking {
+                        *choke_dirty = true;
+                    }
+                    peer.peer_interested = false;
+                }
                 Message::Have { piece_index } => {
                     if let Ok(vpi) = lengths.validate_piece(piece_index) {
                         piece_tracker.update_peer_have(&mut peer.bitfield, vpi);
@@ -4488,15 +4987,8 @@ async fn process_peer_event(
                         abort_peer_io(peer.io_abort.as_ref(), &peer.cmd_tx);
                         return false;
                     };
-                    if !peer.outstanding.contains_chunk(index, begin)
-                        || !peer.outstanding.remove_exact(index, begin, data_len_u32)
-                    {
-                        let late_key = (index, begin, data_len_u32);
-                        if peer.canceled_requests.remove(&late_key) {
-                            peer.snubbing = false;
-                            peer.snub_since = None;
-                            return false;
-                        }
+                    let late = !peer.outstanding.answer(index, begin, data_len_u32);
+                    if late && !peer.canceled_requests.remove(&(index, begin, data_len_u32)) {
                         abort_peer_io(peer.io_abort.as_ref(), &peer.cmd_tx);
                         return false;
                     }
@@ -4507,6 +4999,7 @@ async fn process_peer_event(
                     }
                     peer.snubbing = false;
                     peer.snub_since = None;
+                    peer.last_block = Some(Instant::now());
                     peer.consecutive_rejects = 0;
                     peer.choke_rejected.clear();
                     peer.downloaded_window += data.len() as u64;
@@ -4514,7 +5007,8 @@ async fn process_peer_event(
                     peer.delivered_window += 1;
                     peer.delivered_since_growth = peer.delivered_since_growth.saturating_add(1);
                     let peer_cap = peer.reqq_cap.unwrap_or(pipeline_cap).min(pipeline_cap);
-                    let peer_floor = pipeline_floor.min(peer_cap);
+                    let peer_floor = if peer.slow { 1 } else { pipeline_floor };
+                    let peer_floor = peer_floor.min(peer_cap);
                     let window = peer.window_start.elapsed();
                     match pipeline_adjustment(
                         peer.slow_start,
@@ -4556,13 +5050,31 @@ async fn process_peer_event(
                                 );
                             }
                             peer.max_outstanding = target;
+                            peer.slow &= target < pipeline_floor;
                             peer.delivered_since_growth = 0;
                             peer.delivered_window = 0;
                             peer.window_start = Instant::now();
                         }
                         None => {}
                     }
+                    let chunk_index = begin / super::core::CHUNK_SIZE;
                     if piece_tracker.has_local(vpi) {
+                        kick = true;
+                        return kick;
+                    }
+                    if !piece_tracker.is_useful(vpi) {
+                        chunk_tracker.reject_chunk(vpi, chunk_index, pid);
+                        if !chunk_tracker.has_live_requests(index) {
+                            piece_assemblies.remove(&index);
+                            chunk_tracker.forget_piece(vpi);
+                        }
+                        if chunk_tracker.has_missing(vpi) {
+                            piece_tracker.clear_in_flight(vpi);
+                        }
+                        kick = true;
+                        return kick;
+                    }
+                    if late && peer.rests_from(index, Instant::now()) {
                         kick = true;
                         return kick;
                     }
@@ -4579,7 +5091,6 @@ async fn process_peer_event(
                                 .collect(),
                             completed: false,
                         });
-                    let chunk_index = begin / super::core::CHUNK_SIZE;
                     let begin_usz = begin as usize;
                     let end_usz = begin_usz + data.len();
                     let chunk_len = data.len();
@@ -4591,16 +5102,20 @@ async fn process_peer_event(
                         assembly.buf[begin_usz..end_usz].copy_from_slice(&data);
                         bytes_this_tick.0 += chunk_len as u64;
                     }
-                    if accepted && chunk_tracker.endgame() {
+                    let overdue = chunk_tracker.take_overdue(vpi, chunk_index);
+                    if accepted && (late || overdue || chunk_tracker.endgame()) {
                         cancel_outstanding(peers, pid, index, begin, chunk_len as u32);
                     }
                     let cinfo = super::core::ChunkInfo {
                         piece_index: vpi,
-                        chunk_index: begin / super::core::CHUNK_SIZE,
+                        chunk_index,
                         size: data.len() as u32,
                         offset: begin,
                     };
                     let piece_done = chunk_tracker.mark_received(cinfo);
+                    if !chunk_tracker.has_missing(vpi) {
+                        piece_tracker.mark_in_flight(vpi);
+                    }
                     kick = true;
                     if piece_done {
                         let Some(assembly) = piece_assemblies.get_mut(&index) else {
@@ -4902,7 +5417,9 @@ async fn process_peer_event(
                 }
                 let known_useful = useful_bytes > 0 || useful_peers.contains_key(&a);
                 if allowed && (known_useful || failures < MAX_DIAL_FAILURES) {
-                    schedule_peer_retry(a, known_useful, failures, queues);
+                    let starved = peers.is_empty() && !stats.lock().finished;
+                    let delay_failures = retry_failures(known_useful, starved, failures);
+                    schedule_peer_retry(a, known_useful, delay_failures, queues);
                     if known_useful {
                         tracing::debug!(
                             "scheduled useful peer {a} redial (delivered {useful_bytes} bytes, {failures} failed dials)"
@@ -4953,7 +5470,9 @@ async fn process_verify_result(
     let Ok(vpi) = lengths.validate_piece(vr.piece_index) else {
         return None;
     };
-    piece_tracker.clear_in_flight(vpi);
+    if vr.write_error.is_some() || !vr.verify_ok {
+        piece_tracker.clear_in_flight(vpi);
+    }
     let ban = corruption.record_result(&vr);
     if !ban.is_empty() {
         ban_peers(&ban, blocklist, peers);
@@ -5003,6 +5522,7 @@ async fn process_verify_result(
                 Vec::new()
             };
             s.left_bytes = piece_tracker.bytes_left();
+            s.owned_files = storage.owned_file_indices();
             completed
         };
         storage.files_completed(&completed_files).await;
@@ -5012,6 +5532,13 @@ async fn process_verify_result(
         cancel_piece_outstanding(peers, vr.piece_index);
         chunk_tracker.reset_piece(vpi);
         reinterest_holders(peers, vr.piece_index);
+        let resting = corruption.peers_to_rest(&vr);
+        let rest = corruption.rest_for(vr.piece_index);
+        for peer in peers.values_mut() {
+            if resting.contains(&peer.addr.ip()) {
+                peer.rest_failed_piece(vr.piece_index, rest);
+            }
+        }
         None
     }
 }
@@ -5022,24 +5549,40 @@ async fn finish_if_complete(
     complete: bool,
     halted: bool,
 ) -> Option<String> {
-    if complete && !halted {
+    let error = if halted {
+        None
+    } else if complete {
         let flushed = storage.sync_written().await;
         note_failed_flush(storage, stats);
-        if let Err(e) = flushed {
-            let error = format!("Could not flush downloaded data to disk: {e}");
-            let mut s = stats.lock();
-            s.set_error(error.clone(), true);
-            s.finished = false;
-            return Some(error);
+        (flushed.err()).map(|e| format!("Could not flush downloaded data to disk: {e}"))
+    } else {
+        (storage.keeps_files()).then(|| KEPT_FILES_CHANGED.to_string())
+    };
+    let mut s = stats.lock();
+    if let Some(error) = &error {
+        s.set_error(error.clone(), true);
+    }
+    let finished = complete && !halted && error.is_none();
+    if finished && !s.finished {
+        if let Some(signal) = &s.finished_signal {
+            signal.notify_one();
         }
     }
-    stats.lock().finished = complete && !halted;
-    None
+    s.finished = finished;
+    error
 }
 
 fn note_failed_flush(storage: &FilesystemStorage, stats: &Mutex<TorrentStats>) {
     if !stats.lock().flush_failed && storage.flush_has_failed() {
         stats.lock().flush_failed = true;
+    }
+}
+
+fn sync_owned_files(storage: &FilesystemStorage, stats: &Mutex<TorrentStats>) {
+    let owned = storage.owned_file_indices();
+    let mut s = stats.lock();
+    if s.owned_files != owned {
+        s.owned_files = owned;
     }
 }
 
@@ -5135,10 +5678,16 @@ async fn fetch_webseed_batch(ctx: WebSeedContext, piece_indices: Vec<u32>) -> We
         .piece_offset(last)
         .saturating_add(ctx.lengths.piece_length_of(last) as u64)
         .saturating_sub(offset);
-    let spans = webseed_piece_spans(&ctx.layout, offset, batch_len);
+    let layout = ctx.storage.layout();
+    let info = &ctx.meta.info;
+    let spans = webseed_piece_spans(layout, offset, batch_len);
     if spans.is_empty() {
         return webseed_failed_batch(generation, &piece_indices);
     }
+    let direct = matches!(
+        spans.as_slice(),
+        [(file, _, len)] if !layout.files()[*file].padding && *len <= WEBSEED_MAX_RANGE_BYTES
+    );
     let mirrors = ctx.bases.len();
     let first_mirror = first_index as usize % mirrors.max(1);
     for mirror_idx in (0..mirrors).map(|k| (first_mirror + k) % mirrors) {
@@ -5148,26 +5697,27 @@ async fn fetch_webseed_batch(ctx: WebSeedContext, piece_indices: Vec<u32>) -> We
         let missing_file = {
             let disabled = ctx.disabled_files.lock();
             spans.iter().any(|(file, _, _)| {
-                !ctx.layout.files()[*file].padding && disabled.contains(&(mirror_idx, *file))
+                !layout.files()[*file].padding && disabled.contains(&(mirror_idx, *file))
             })
         };
         if missing_file {
             continue;
         }
-        let mut batch = BytesMut::zeroed(batch_len as usize);
+        let mut batch = BytesMut::zeroed(if direct { 0 } else { batch_len as usize });
+        let mut whole = None;
         let mut cursor = 0usize;
         let mut mirror_ok = true;
         for (file_idx, file_offset, span_len) in &spans {
-            let file = &ctx.layout.files()[*file_idx];
+            let file = &layout.files()[*file_idx];
             if file.padding {
                 cursor = cursor.saturating_add(*span_len as usize);
                 continue;
             }
             let url = match super::webseed::build_file_url(
                 &ctx.bases[mirror_idx],
-                &ctx.info.name,
-                &ctx.info.files[*file_idx].path,
-                ctx.info.single_file_mode,
+                &info.name,
+                &info.files[*file_idx].path,
+                info.single_file_mode,
             ) {
                 Ok(url) => url,
                 Err(_) => {
@@ -5253,12 +5803,16 @@ async fn fetch_webseed_batch(ctx: WebSeedContext, piece_indices: Vec<u32>) -> We
                     break;
                 };
                 let end_cursor = cursor.saturating_add(bytes.len());
-                if end_cursor > batch.len() || bytes.len() as u64 != request_len {
+                if end_cursor as u64 > batch_len || bytes.len() as u64 != request_len {
                     ctx.disable(mirror_idx);
                     mirror_ok = false;
                     break;
                 }
-                batch[cursor..end_cursor].copy_from_slice(&bytes);
+                if direct {
+                    whole = Some(bytes);
+                } else {
+                    batch[cursor..end_cursor].copy_from_slice(&bytes);
+                }
                 cursor = end_cursor;
                 span_cursor += request_len;
             }
@@ -5266,12 +5820,12 @@ async fn fetch_webseed_batch(ctx: WebSeedContext, piece_indices: Vec<u32>) -> We
                 break;
             }
         }
-        if !mirror_ok || cursor != batch.len() {
+        if !mirror_ok || cursor as u64 != batch_len {
             continue;
         }
         ctx.mirror_succeeded(mirror_idx);
 
-        let batch = batch.freeze();
+        let batch = whole.unwrap_or_else(|| batch.freeze());
         let mut pieces = Vec::with_capacity(piece_indices.len());
         let mut piece_cursor = 0usize;
         for &piece_index in &piece_indices {
@@ -5876,6 +6430,14 @@ fn remember_useful_peer(
     useful_peers.insert(addr, window);
 }
 
+fn retry_failures(useful: bool, starved: bool, failures: u8) -> u8 {
+    if useful && starved && failures < STARVED_FAILURE_LIMIT {
+        failures.min(1)
+    } else {
+        failures
+    }
+}
+
 fn schedule_peer_retry(addr: SocketAddr, useful: bool, failures: u8, queues: &mut PeerQueues) {
     let backoff = 3u32.pow(u32::from(failures.min(MAX_DIAL_FAILURES)));
     let insert = |queue: &mut VecDeque<(SocketAddr, Instant)>, delay: Duration| {
@@ -5905,6 +6467,19 @@ fn dial_slot_available(
     session_has_room
         && live_peers.saturating_add(pending_dials) < max_peers
         && pending_dials < pending_limit
+}
+
+fn cold_dial_cap(live_peers: usize, has_useful: bool, holepunch: bool) -> usize {
+    let reserve = if live_peers >= 8 {
+        0
+    } else if has_useful {
+        PRIORITY_DIAL_RESERVE
+    } else if holepunch && live_peers > 0 {
+        HOLEPUNCH_DIAL_RESERVE
+    } else {
+        0
+    };
+    MAX_PENDING_DIALS.saturating_sub(reserve)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6027,11 +6602,7 @@ fn drain_peer_backlog(
         );
     }
 
-    let cold_cap = if live_peers < 8 {
-        MAX_PENDING_DIALS.saturating_sub(PRIORITY_DIAL_RESERVE)
-    } else {
-        MAX_PENDING_DIALS
-    };
+    let cold_cap = cold_dial_cap(live_peers, !useful_peers.is_empty(), holepunch.enabled);
     while dial_slot_available(
         live_peers,
         pending_dials.len(),
@@ -6302,7 +6873,7 @@ fn pipeline_target(
 ) -> usize {
     let secs = window.as_secs_f32().max(0.001);
     let rate = delivered_chunks as f32 / secs;
-    let raw = ((rate * PIPELINE_TARGET_SECS) as usize).clamp(floor, cap);
+    let raw = ((rate * PIPELINE_TARGET_SECS).ceil() as usize).clamp(floor, cap);
     if raw > current {
         current
             .saturating_add(current.max(PIPELINE_ADDITIVE_GROWTH))
@@ -6604,6 +7175,75 @@ fn cancel_piece_outstanding(peers: &mut HashMap<u32, Peer>, piece_index: u32) {
     }
 }
 
+fn reclaim_overdue_requests(
+    peers: &mut HashMap<u32, Peer>,
+    piece_tracker: &mut PieceTracker,
+    chunk_tracker: &mut ChunkTracker,
+    now: Instant,
+    timeout: Duration,
+    pipeline: (usize, usize),
+) -> usize {
+    let mut unblocked: HashSet<u32> = HashSet::new();
+    for chunk in chunk_tracker.reclaim_stale(now, timeout) {
+        unblocked.insert(chunk.piece);
+        if let Some(peer) = peers.get_mut(&chunk.peer) {
+            if peer.delivers(now, timeout) {
+                peer.slow = true;
+                peer.slow_start = false;
+            }
+        }
+    }
+    for index in unblocked {
+        if let Ok(piece) = piece_tracker.lengths().validate_piece(index) {
+            piece_tracker.clear_in_flight(piece);
+        }
+    }
+    // A skipped block goes to another source, and back to the same peer only without one
+    let mut asked_again: HashSet<(u32, (u32, u32))> = HashSet::new();
+    for (&pid, peer) in peers.iter() {
+        for block in peer.outstanding.skipped(now, timeout) {
+            let has_other_source = peers.iter().any(|(&other, source)| {
+                other != pid
+                    && !source.peer_choking
+                    && !source.snubbing
+                    && bitfield_has(&source.bitfield, block.0)
+            });
+            if !has_other_source {
+                asked_again.insert((pid, block));
+            }
+        }
+    }
+    let mut canceled = 0;
+    for (&pid, peer) in peers.iter_mut() {
+        let delivers = peer.delivers(now, timeout);
+        // Canceling what a slow peer is about to send wastes its bandwidth
+        let overdue = peer.outstanding.take_overdue(now, |block| {
+            if delivers && !asked_again.contains(&(pid, block)) {
+                timeout * 4
+            } else {
+                timeout
+            }
+        });
+        if overdue.is_empty() {
+            continue;
+        }
+        if !delivers && !peer.snubbing {
+            peer.mark_snubbed();
+            peer.shrink_window(pipeline.0, pipeline.1);
+        }
+        canceled += overdue.len();
+        for (index, begin, length) in overdue {
+            remember_canceled_request(peer, (index, begin, length));
+            let _ = peer.cmd_tx.try_send(PeerCommand::Send(Message::Cancel {
+                index,
+                begin,
+                length,
+            }));
+        }
+    }
+    canceled
+}
+
 fn remember_canceled_request(peer: &mut Peer, request: (u32, u32, u32)) {
     peer.canceled_requests.insert(request);
 }
@@ -6666,7 +7306,7 @@ enum PickStage {
     Done,
 }
 
-fn bitfield_has(bitfield: &[u8], index: u32) -> bool {
+pub(crate) fn bitfield_has(bitfield: &[u8], index: u32) -> bool {
     let i = index as usize;
     bitfield
         .get(i / 8)
@@ -6764,10 +7404,7 @@ fn drive_peer_with(
                     };
                     if exhausted.contains(&index)
                         || !bitfield_has(&peer.bitfield, index)
-                        || peer
-                            .reject_backoff
-                            .get(&index)
-                            .is_some_and(|&until| now < until)
+                        || peer.rests_from(index, now)
                     {
                         continue;
                     }
@@ -6910,8 +7547,12 @@ fn apply_request_reject(
     pipeline: (usize, usize),
 ) -> Option<bool> {
     let (index, begin, length) = key;
+    // Peers answer in order, so this is the canceled request even if it was sent again since
+    if peer.canceled_requests.remove(&key) {
+        return Some(false);
+    }
     if !peer.outstanding.remove_exact(index, begin, length) {
-        return peer.canceled_requests.remove(&key).then_some(false);
+        return None;
     }
     if let Ok(vpi) = lengths.validate_piece(index) {
         chunk_tracker.reject_chunk(vpi, begin / super::core::CHUNK_SIZE, pid);
@@ -6957,63 +7598,167 @@ async fn recv_scan_batch(rx: &mut Option<mpsc::Receiver<Vec<u32>>>) -> Option<Ve
     }
 }
 
+static SCAN_BUDGET: Semaphore = Semaphore::const_new(MAX_SCAN_BYTES);
+static SCAN_POOL: Mutex<ScanPool> = Mutex::new(ScanPool {
+    running: 0,
+    bufs: Vec::new(),
+});
+
+struct ScanPool {
+    running: usize,
+    bufs: Vec<Vec<u8>>,
+}
+
+struct RunningScan;
+
+impl RunningScan {
+    fn start() -> Self {
+        SCAN_POOL.lock().running += 1;
+        Self
+    }
+}
+
+impl Drop for RunningScan {
+    fn drop(&mut self) {
+        let mut pool = SCAN_POOL.lock();
+        pool.running -= 1;
+        if pool.running == 0 {
+            pool.bufs = Vec::new();
+        }
+    }
+}
+
+fn take_scan_buf(len: usize) -> Vec<u8> {
+    let mut pool = SCAN_POOL.lock();
+    if let Some(i) = pool.bufs.iter().position(|buf| buf.len() == len) {
+        return pool.bufs.swap_remove(i);
+    }
+    // Idle buffers of other sizes stay only while they fit in the unused budget
+    let unused = SCAN_BUDGET.available_permits();
+    while pool.bufs.iter().map(Vec::len).sum::<usize>() > unused {
+        pool.bufs.pop();
+    }
+    drop(pool);
+    vec![0u8; len]
+}
+
+fn zero_sha1(len: usize) -> Id20 {
+    let zeros = [0u8; 16 * 1024];
+    let mut hash = Sha1::new();
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(zeros.len());
+        hash.update(&zeros[..n]);
+        left -= n;
+    }
+    Id20(hash.finalize().into())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn scan_existing_pieces(
+    budget: &'static Semaphore,
     verifier: &PieceVerifier,
     storage: &Arc<FilesystemStorage>,
     lengths: &Lengths,
+    known: &[u32],
+    mut hold: watch::Receiver<bool>,
+    stats: &Mutex<TorrentStats>,
     found: mpsc::Sender<Vec<u32>>,
 ) {
     use tokio::task::JoinSet;
-    const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
     const MAX_BATCH: usize = 64;
     const BATCH_INTERVAL: Duration = Duration::from_millis(250);
+    const BUDGET_WAIT: Duration = Duration::from_secs(3);
     let total = lengths.total_pieces();
     if total == 0 {
         return;
     }
-    let plen_hint = lengths
-        .validate_piece(0)
-        .map(|vpi| lengths.piece_length_of(vpi) as usize)
-        .unwrap_or(0)
-        .max(1);
+    let length_of = |i: u32| {
+        lengths
+            .validate_piece(i)
+            .map(|vpi| lengths.piece_length_of(vpi) as usize)
+            .unwrap_or(0)
+    };
+    let plen_hint = length_of(0).max(1);
+    let last_len = length_of(total - 1);
+    let zero_hashes =
+        tokio::task::spawn_blocking(move || (zero_sha1(plen_hint), zero_sha1(last_len)))
+            .await
+            .ok();
     let concurrency = (MAX_SCAN_BYTES / plen_hint).clamp(1, 16);
-    let mut set: JoinSet<(Option<u32>, Vec<u8>)> = JoinSet::new();
-    let mut spare_bufs: Vec<Vec<u8>> = Vec::with_capacity(concurrency);
+    let mut read: u64 = known.iter().map(|&i| length_of(i) as u64).sum();
+    stats.lock().file_scan = FileScan::Reading(read);
+    let mut set: JoinSet<(u32, bool)> = JoinSet::new();
     let mut next: u32 = 0;
     let mut batch: Vec<u32> = Vec::new();
     let mut last_flush = Instant::now();
+    let mut running = RunningScan::start();
+    let mut starved = false;
     loop {
-        while next < total && set.len() < concurrency {
+        while next < total && set.len() < concurrency && !*hold.borrow() {
             let i = next;
-            next += 1;
-            let Ok(vpi) = lengths.validate_piece(i) else {
+            let unknown = known.binary_search(&i).is_err();
+            let Some(vpi) = lengths.validate_piece(i).ok().filter(|_| unknown) else {
+                next += 1;
                 continue;
             };
             let plen = lengths.piece_length_of(vpi) as usize;
             let offset = lengths.piece_offset(vpi);
+            // A piece over the whole budget takes all of it and runs alone
+            let share = budget.acquire_many(plen.min(MAX_SCAN_BYTES) as u32);
+            let wait = if starved { Duration::ZERO } else { BUDGET_WAIT };
+            let permit = tokio::time::timeout(wait, share).await.ok();
+            // Reads stuck on a hung share must not stop the checks of other torrents
+            starved = permit.is_none();
+            if *hold.borrow() || (starved && !set.is_empty()) {
+                break;
+            }
+            next += 1;
+            let skip_holes = zero_hashes.is_some_and(|(full, last)| {
+                let zeros = if plen == plen_hint { full } else { last };
+                verifier.rejects(i, &zeros)
+            });
             let storage = storage.clone();
             let verifier = verifier.clone();
-            let buf = spare_bufs.pop().unwrap_or_else(|| vec![0u8; plen]);
             set.spawn(async move {
-                match storage
-                    .read_and_verify(offset, plen, buf, move |slice| {
-                        verifier.verify(i, slice).is_ok()
-                    })
-                    .await
-                {
-                    Ok((ok, buf)) => (ok.then_some(i), buf),
-                    Err(_) => (None, Vec::new()),
+                let _permit = permit;
+                let checked = storage
+                    .read_and_verify(
+                        offset,
+                        plen,
+                        take_scan_buf(plen),
+                        skip_holes,
+                        move |slice| verifier.verify(i, slice).is_ok(),
+                    )
+                    .await;
+                let Ok((ok, buf)) = checked else {
+                    return (i, false);
+                };
+                let mut pool = SCAN_POOL.lock();
+                if pool.running > 0 {
+                    pool.bufs.push(buf);
                 }
+                (i, ok)
             });
+        }
+        if set.is_empty() && next < total {
+            if !batch.is_empty() && found.send(std::mem::take(&mut batch)).await.is_err() {
+                return;
+            }
+            drop(running);
+            if hold.wait_for(|held| !*held).await.is_err() {
+                return;
+            }
+            running = RunningScan::start();
+            continue;
         }
         let Some(res) = set.join_next().await else {
             break;
         };
-        if let Ok((hit, buf)) = res {
-            if buf.capacity() >= plen_hint && spare_bufs.len() < concurrency {
-                spare_bufs.push(buf);
-            }
-            if let Some(i) = hit {
+        if let Ok((i, ok)) = res {
+            read += length_of(i) as u64;
+            stats.lock().file_scan = FileScan::Reading(read);
+            if ok {
                 batch.push(i);
             }
         }
@@ -7025,9 +7770,11 @@ async fn scan_existing_pieces(
             last_flush = Instant::now();
         }
     }
+    drop(running);
     if !batch.is_empty() {
         let _ = found.send(batch).await;
     }
+    stats.lock().file_scan = FileScan::Pending;
 }
 
 async fn stamped_files_unchanged(
@@ -7045,10 +7792,13 @@ async fn stamped_files_unchanged(
         .files()
         .iter()
         .zip(&info.files)
-        .filter(|(file, _)| !file.padding && file.length > 0)
-        .map(|(file, meta)| {
-            by_path
-                .get(meta.path.as_slice())
+        .enumerate()
+        .filter(|(_, (file, _))| !file.padding && file.length > 0)
+        .map(|(idx, (file, meta))| {
+            storage
+                .can_open_existing(idx)
+                .then(|| by_path.get(meta.path.as_slice()))
+                .flatten()
                 .filter(|stamp| stamp.length == file.length)
                 .map(|stamp| (file.path.clone(), stamp.length, stamp.modified))
         })
@@ -7056,10 +7806,14 @@ async fn stamped_files_unchanged(
     else {
         return false;
     };
+    let root = storage.layout().root().to_path_buf();
     tokio::task::spawn_blocking(move || {
+        let mut plain_dirs = PlainDirs::default();
         expected.iter().all(|(path, length, modified)| {
-            std::fs::metadata(path)
-                .is_ok_and(|m| m.len() == *length && m.modified().ok() == Some(*modified))
+            plain_dirs.lead_to(path, &root)
+                && std::fs::symlink_metadata(path).is_ok_and(|m| {
+                    m.is_file() && m.len() == *length && m.modified().ok() == Some(*modified)
+                })
         })
     })
     .await
@@ -7083,6 +7837,15 @@ async fn stamp_complete_files(
     }
     if let Err(e) = storage.sync_written().await {
         tracing::warn!("could not flush a finished torrent before stamping its files: {e}");
+        return None;
+    }
+    if storage
+        .layout()
+        .files()
+        .iter()
+        .enumerate()
+        .any(|(idx, file)| !file.padding && file.length > 0 && !storage.can_open_existing(idx))
+    {
         return None;
     }
     let files: Vec<(PathBuf, u64, Vec<String>)> = storage
@@ -7114,12 +7877,35 @@ async fn stamp_complete_files(
     .filter(|stamps| !stamps.is_empty())
 }
 
-async fn mark_all_pieces_found(lengths: &Lengths, found: mpsc::Sender<Vec<u32>>) {
-    const BATCH: u32 = 4096;
+async fn known_pieces(
+    storage: &FilesystemStorage,
+    info: &super::core::metainfo::ValidatedTorrentMetaV1Info,
+    lengths: &Lengths,
+    known: KnownFiles,
+) -> Vec<u32> {
     let total = lengths.total_pieces();
-    for start in (0..total).step_by(BATCH as usize) {
-        let batch = (start..total.min(start.saturating_add(BATCH))).collect();
-        if found.send(batch).await.is_err() {
+    match known {
+        KnownFiles::Unchecked => Vec::new(),
+        KnownFiles::Complete(stamps) => {
+            if !stamped_files_unchanged(storage, info, stamps).await {
+                return Vec::new();
+            }
+            storage.stop_watching();
+            (0..total).collect()
+        }
+        KnownFiles::Resumed(record) => {
+            let pieces = record.piece_indices(total).unwrap_or_default();
+            if storage.disk_state().await != Some(record.disk_state) {
+                return Vec::new();
+            }
+            pieces
+        }
+    }
+}
+
+async fn mark_pieces_found(pieces: &[u32], found: &mpsc::Sender<Vec<u32>>) {
+    for batch in pieces.chunks(4096) {
+        if found.send(batch.to_vec()).await.is_err() {
             return;
         }
     }
@@ -7648,6 +8434,11 @@ impl TrackerCtx {
         .await
     }
 
+    fn starved(&self) -> bool {
+        let stats = self.stats.lock();
+        !stats.finished && stats.peers.is_empty()
+    }
+
     async fn forward_peers(
         &self,
         shutdown: &mut watch::Receiver<Option<bool>>,
@@ -7730,7 +8521,12 @@ impl TrackerUrlState {
         self.leechers = resp.leechers;
     }
 
-    fn record_failure(&mut self, error: &TrackerError, now: Instant) -> Option<Duration> {
+    fn record_failure(
+        &mut self,
+        error: &TrackerError,
+        now: Instant,
+        starved: bool,
+    ) -> Option<Duration> {
         self.failures = self.failures.saturating_add(1);
         let backoff = tracker_retry_delay(self.failures);
         let delay = match error {
@@ -7750,7 +8546,16 @@ impl TrackerUrlState {
                 backoff.max(*wait)
             }
             TrackerError::Io(_) | TrackerError::Timeout | TrackerError::Http(_) => {
-                backoff.min(TRACKER_TRANSPORT_RETRY_MAX)
+                // A tracker that answers with a status may be throttling us
+                let answered =
+                    matches!(error, TrackerError::Http(e) if e.starts_with("HTTP status "));
+                let hurry =
+                    starved && !answered && self.failures <= u32::from(STARVED_FAILURE_LIMIT);
+                backoff.min(if hurry {
+                    STARVED_TRACKER_RETRY_MAX
+                } else {
+                    TRACKER_TRANSPORT_RETRY_MAX
+                })
             }
             _ => backoff,
         };
@@ -7763,6 +8568,7 @@ impl TrackerUrlState {
 struct TrackerRunState {
     tiers: Vec<Vec<TrackerUrlState>>,
     last_successful_tier: Option<usize>,
+    starved: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -7831,7 +8637,7 @@ impl TrackerRunState {
             .get_mut(tier)?
             .iter_mut()
             .find(|entry| entry.url == url)?
-            .record_failure(error, now)
+            .record_failure(error, now, self.starved)
     }
 }
 
@@ -7900,6 +8706,23 @@ impl TrackerLifecycle {
         self.wake.send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    fn advance(&mut self, slept: Duration, delay: Duration) {
+        let now = Instant::now();
+        let sooner = |at: Instant| now + at.saturating_duration_since(now).saturating_sub(slept);
+        for state in self.by_info_hash.values_mut() {
+            for entry in state.tiers.iter_mut().flatten() {
+                if !entry.disabled {
+                    entry.min_next_at = sooner(entry.min_next_at);
+                    let due = sooner(entry.next_at)
+                        .max(now + delay)
+                        .max(entry.min_next_at);
+                    entry.next_at = entry.next_at.min(due);
+                }
+            }
+        }
+        self.wake.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
     fn swarm_counts(&self) -> (Option<u32>, Option<u32>) {
         self.by_info_hash
             .values()
@@ -7921,6 +8744,7 @@ impl TrackerLifecycle {
                     .map(|tier| tracker_url_states(tier, now))
                     .collect(),
                 last_successful_tier: None,
+                starved: false,
             }
         })
     }
@@ -7977,6 +8801,7 @@ fn publish_swarm_counts(lifecycle: &Mutex<TrackerLifecycle>, stats: &Mutex<Torre
 
 async fn announce_stopped(ctx: &TrackerCtx, tiers: &[Vec<String>], info_hash: Id20) {
     let now = Instant::now();
+    let finished = ctx.stats.lock().finished;
     let started = {
         let mut lifecycle = ctx.lifecycle.lock();
         let mut started = Vec::new();
@@ -7991,6 +8816,7 @@ async fn announce_stopped(ctx: &TrackerCtx, tiers: &[Vec<String>], info_hash: Id
                     entry.url.clone(),
                     tier < ctx.obfuscated_tiers,
                     entry.tracker_id.clone(),
+                    finished && !entry.completed_sent,
                 ));
                 entry.started_sent = false;
                 if entry.failures == 0 {
@@ -8001,11 +8827,26 @@ async fn announce_stopped(ctx: &TrackerCtx, tiers: &[Vec<String>], info_hash: Id
         started
     };
     let mut stops = tokio::task::JoinSet::new();
-    for (url, obfuscate, tracker_id) in started {
+    for (url, obfuscate, tracker_id, owes_completed) in started {
+        // A pause can arrive before the next tick has announced the completion
+        let completed = owes_completed.then(|| {
+            let event = AnnounceEvent::Completed;
+            ctx.request(info_hash, event, 0, obfuscate, tracker_id.clone())
+        });
         let stopped = ctx.request(info_hash, AnnounceEvent::Stopped, 0, obfuscate, tracker_id);
         let ctx = ctx.clone();
         stops.spawn(async move {
             let shown = super::tracker::redacted_tracker_url(&url);
+            if let Some(completed) = completed {
+                // STOPPED still needs time for a lost datagram in each phase
+                let timeout = Duration::from_millis(1500);
+                if let Err(e) = ctx.announce(&url, &completed, timeout).await {
+                    tracing::debug!(
+                        "tracker COMPLETED failed url={shown}: {}",
+                        redacted_tracker_error(&e, &url)
+                    );
+                }
+            }
             match ctx
                 .announce(&url, &stopped, super::tracker::STOPPED_ANNOUNCE_TIMEOUT)
                 .await
@@ -8128,11 +8969,13 @@ async fn run_tracker_tier_poller(
                 }
             }
             Err(e) => {
-                let retry = ctx
-                    .lifecycle
-                    .lock()
-                    .run_state(info_hash, tiers)
-                    .settle_tier_failure(tier, &selected.url, &e, Instant::now());
+                let starved = ctx.starved();
+                let retry = {
+                    let mut lifecycle = ctx.lifecycle.lock();
+                    let state = lifecycle.run_state(info_hash, tiers);
+                    state.starved = starved;
+                    state.settle_tier_failure(tier, &selected.url, &e, Instant::now())
+                };
                 tracing::info!(target: "diag", "tracker ANNOUNCE fail url={shown} event={event:?} retry_s={} err={}", retry.map_or_else(|| "never".to_string(), |delay| delay.as_secs().to_string()), redacted_tracker_error(&e, &selected.url));
             }
         }
@@ -8169,38 +9012,42 @@ async fn run_tracker_swarm_poller(
             let now = Instant::now();
             let mut lifecycle = ctx.lifecycle.lock();
             let state = lifecycle.run_state(info_hash, tiers);
+            let mut due = Vec::new();
             for (ti, tier) in state.tiers.iter().enumerate() {
                 for (ui, entry) in tier.iter().enumerate() {
                     if entry.disabled || inflight.contains(&(ti, ui)) {
                         continue;
                     }
-                    if entry.next_at > now || inflight.len() >= TRACKER_MAX_CONCURRENT_ANNOUNCES {
-                        if entry.next_at > now {
-                            next_due =
-                                Some(next_due.map_or(entry.next_at, |d| d.min(entry.next_at)));
-                        }
-                        continue;
+                    if entry.next_at > now {
+                        next_due = Some(next_due.map_or(entry.next_at, |d| d.min(entry.next_at)));
+                    } else {
+                        due.push((entry.failures, ti, ui));
                     }
-                    let event = announce_event(entry, finished);
-                    let obfuscate = ti < ctx.obfuscated_tiers;
-                    let req =
-                        ctx.request(info_hash, event, 200, obfuscate, entry.tracker_id.clone());
-                    let url = entry.url.clone();
-                    let request_generation = ctx.generation.current();
-                    let ctx = ctx.clone();
-                    inflight.insert((ti, ui));
-                    announces.spawn(async move {
-                        let result = ctx.announce(&url, &req, TRACKER_ANNOUNCE_TIMEOUT).await;
-                        let shown = super::tracker::redacted_tracker_url(&url);
-                        match &result {
-                            Ok(resp) => log_announce_ok(&shown, event, resp),
-                            Err(e) => {
-                                tracing::info!(target: "diag", "tracker ANNOUNCE fail url={shown} event={event:?} err={}", redacted_tracker_error(e, &url));
-                            }
-                        }
-                        (ti, ui, url, event, result, request_generation, finished)
-                    });
                 }
+            }
+            // Retries must not take the slots ahead of trackers never tried
+            due.sort_unstable();
+            let free = TRACKER_MAX_CONCURRENT_ANNOUNCES.saturating_sub(inflight.len());
+            for (_, ti, ui) in due.into_iter().take(free) {
+                let entry = &state.tiers[ti][ui];
+                let event = announce_event(entry, finished);
+                let obfuscate = ti < ctx.obfuscated_tiers;
+                let req = ctx.request(info_hash, event, 200, obfuscate, entry.tracker_id.clone());
+                let url = entry.url.clone();
+                let request_generation = ctx.generation.current();
+                let ctx = ctx.clone();
+                inflight.insert((ti, ui));
+                announces.spawn(async move {
+                    let result = ctx.announce(&url, &req, TRACKER_ANNOUNCE_TIMEOUT).await;
+                    let shown = super::tracker::redacted_tracker_url(&url);
+                    match &result {
+                        Ok(resp) => log_announce_ok(&shown, event, resp),
+                        Err(e) => {
+                            tracing::info!(target: "diag", "tracker ANNOUNCE fail url={shown} event={event:?} err={}", redacted_tracker_error(e, &url));
+                        }
+                    }
+                    (ti, ui, url, event, result, request_generation, finished)
+                });
             }
         }
 
@@ -8244,10 +9091,11 @@ async fn run_tracker_swarm_poller(
                 }
             }
             Err(e) => {
+                let starved = ctx.starved();
                 let mut lifecycle = ctx.lifecycle.lock();
                 let state = lifecycle.run_state(info_hash, tiers);
                 if let Some(entry) = state.tiers.get_mut(ti).and_then(|t| t.get_mut(ui)) {
-                    entry.record_failure(&e, Instant::now());
+                    entry.record_failure(&e, Instant::now(), starved);
                 }
             }
         }
@@ -8695,7 +9543,7 @@ fn accept_dht_port(seen: &mut bool, port: u16) -> bool {
     true
 }
 
-fn serve_ut_metadata(peer: &Peer, payload: &Bytes, info_bytes: &Arc<Vec<u8>>, limiter: &Throttle) {
+fn serve_ut_metadata(peer: &Peer, payload: &Bytes, info_bytes: &[u8], limiter: &Throttle) {
     let Some(msg) = super::wire::extended::parse_ut_metadata(payload.clone()) else {
         return;
     };
@@ -9011,6 +9859,115 @@ mod tests {
         .await
         .expect("round did not finish");
         assert_eq!(announced, None);
+    }
+
+    async fn dht_wait_secs(
+        pace: &watch::Sender<DhtPace>,
+        early_retry: Option<u64>,
+        change_after: u64,
+        change: impl FnOnce(&mut DhtPace),
+    ) -> (bool, u64) {
+        let mut rx = pace.subscribe();
+        let mut resumed_at = pace.borrow().resume_at;
+        let started = tokio::time::Instant::now();
+        let early_retry = early_retry.map(Duration::from_secs);
+        let wait = wait_for_dht_round(&mut rx, &mut resumed_at, early_retry);
+        tokio::pin!(wait);
+        let resumed = tokio::select! {
+            resumed = &mut wait => resumed,
+            _ = tokio::time::sleep(Duration::from_secs(change_after)) => {
+                pace.send_modify(change);
+                wait.await
+            }
+        };
+        (resumed.unwrap(), started.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relaxed_dht_poller_looks_again_once_its_swarm_collapses() {
+        let pace = watch::channel(DhtPace::default()).0;
+        pace.send_modify(|pace| pace.relaxed = true);
+        let (_, took) = dht_wait_secs(&pace, None, 60, |pace| pace.relaxed = false).await;
+        assert!((120..=150).contains(&took), "{took}");
+
+        pace.send_modify(|pace| pace.relaxed = true);
+        let (_, took) = dht_wait_secs(&pace, None, 400, |pace| pace.relaxed = false).await;
+        assert_eq!(took, 400);
+
+        pace.send_modify(|pace| pace.relaxed = true);
+        let (_, took) = dht_wait_secs(&pace, Some(10), 3600, |_| {}).await;
+        assert!((900..=960).contains(&took), "{took}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_dht_round_is_retried_early() {
+        let pace = watch::channel(DhtPace::default()).0;
+        let (_, took) = dht_wait_secs(&pace, Some(10), 3600, |_| {}).await;
+        assert_eq!(took, 10);
+        let (_, took) = dht_wait_secs(&pace, None, 3600, |_| {}).await;
+        assert!((120..=150).contains(&took), "{took}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waking_from_sleep_brings_the_next_dht_round_forward() {
+        let pace = watch::channel(DhtPace::default()).0;
+        pace.send_modify(|pace| pace.relaxed = true);
+        let resume_at = tokio::time::Instant::now() + Duration::from_secs(80);
+        let (resumed, took) = dht_wait_secs(&pace, None, 60, |pace| {
+            pace.resume_at = Some(resume_at);
+        })
+        .await;
+        assert!(resumed);
+        assert_eq!(took, 80);
+
+        let mut rx = pace.subscribe();
+        let mut resumed_at = None;
+        let resumed = wait_for_dht_round(&mut rx, &mut resumed_at, None).await;
+        assert_eq!(resumed, Some(true), "woke while the round was running");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_wake_does_not_put_off_the_dht_round() {
+        let pace = watch::channel(DhtPace::default()).0;
+        let mut rx = pace.subscribe();
+        let mut resumed_at = None;
+        let started = tokio::time::Instant::now();
+        let wait = wait_for_dht_round(&mut rx, &mut resumed_at, None);
+        let wakes = async {
+            loop {
+                let resume_at = tokio::time::Instant::now() + Duration::from_secs(30);
+                pace.send_modify(|pace| pace.resume_at = Some(resume_at));
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        };
+        tokio::select! {
+            resumed = wait => assert_eq!(resumed, Some(true)),
+            _ = wakes => {}
+            _ = tokio::time::sleep(Duration::from_secs(3600)) => panic!("the round was put off"),
+        }
+        assert_eq!(started.elapsed().as_secs(), 30);
+    }
+
+    #[test]
+    fn suspended_time_is_noticed_even_when_it_comes_in_short_slices() {
+        let secs = Duration::from_secs;
+        let tick = Duration::from_millis(500);
+        let mut wall = SystemTime::UNIX_EPOCH + secs(1_000_000);
+        let mut watch = SleepWatch::new(wall);
+        let mut pass = |by: Duration| {
+            wall += by;
+            watch.observe(wall, tick)
+        };
+        assert_eq!(pass(tick), None);
+        assert_eq!(pass(secs(3600) + tick), Some(secs(3600)));
+        assert_eq!(pass(secs(25) + tick), None);
+        assert_eq!(pass(secs(25) + tick), None);
+        assert_eq!(pass(secs(25) + tick), Some(secs(75)));
+        for _ in 0..100 {
+            assert_eq!(pass(secs(1) + tick), None, "clock jitter is not sleep");
+        }
+        let earlier = SystemTime::UNIX_EPOCH;
+        assert_eq!(watch.observe(earlier, tick), None, "the clock stepped back");
     }
 
     #[test]
@@ -11428,6 +12385,7 @@ mod tests {
     fn pipeline_target_tracks_delivery_rate() {
         assert_eq!(pipeline_target(128, Duration::from_secs(2), 6, 256, 6), 14);
         assert_eq!(pipeline_target(2, Duration::from_secs(2), 6, 256, 6), 6);
+        assert_eq!(pipeline_target(3, Duration::from_secs(8), 1, 256, 6), 2);
         assert_eq!(pipeline_target(20, Duration::from_secs(2), 6, 256, 6), 14);
         assert_eq!(pipeline_target(128, Duration::from_secs(2), 32, 32, 32), 32);
         assert_eq!(pipeline_target(128, Duration::from_secs(2), 6, 256, 14), 28);
@@ -11563,6 +12521,62 @@ mod tests {
         assert!(!assemblies.contains_key(&0));
         assert!(chunks.has_missing(piece));
         assert!(blocklist.read().contains("192.0.2.9".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn only_a_failed_piece_makes_the_picker_rewalk_its_dead_prefix() {
+        let info = ValidatedTorrentMetaV1Info {
+            name: "d.bin".into(),
+            piece_length: 4,
+            pieces: vec![0; 80],
+            private: false,
+            files: vec![TorrentMetaInfo {
+                path: vec!["d.bin".into()],
+                length: 16,
+                padding: false,
+                executable: false,
+            }],
+            single_file_mode: true,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&info, tmp.path()));
+        let lengths = Lengths::new(16, 4).unwrap();
+        let mut pieces = PieceTracker::new(lengths);
+        let mut chunks = ChunkTracker::new(lengths);
+        pieces.mark_in_flight(lengths.validate_piece(0).unwrap());
+        pieces.mark_in_flight(lengths.validate_piece(1).unwrap());
+        let mut cursor = 0;
+        pieces.next_requestable(&[0xf0], &mut cursor);
+        assert_eq!(pieces.dead_prefix(), 2);
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(16, 16, vec![16])));
+        let mut peers = HashMap::new();
+        let mut assemblies = HashMap::new();
+        let mut corruption = CorruptionTracker::new(Some(1));
+        let blocklist = RwLock::new(BlockList::default());
+
+        for (piece_index, verify_ok, dead_prefix) in [(1, true, 2), (0, false, 0)] {
+            let result = VerifyResult {
+                piece_index,
+                verify_ok,
+                ..Default::default()
+            };
+            process_verify_result(
+                result,
+                &lengths,
+                &mut pieces,
+                &mut chunks,
+                &mut peers,
+                &storage,
+                &stats,
+                &mut assemblies,
+                &mut corruption,
+                &blocklist,
+                false,
+            )
+            .await;
+            assert_eq!(pieces.dead_prefix(), dead_prefix);
+        }
+        assert!(pieces.is_requestable(lengths.validate_piece(0).unwrap()));
     }
 
     #[tokio::test]
@@ -11821,6 +12835,90 @@ mod tests {
             assert!(corruption.record_strikes(&[a]).is_empty());
         }
         assert!(corruption.strikes.is_empty());
+    }
+
+    #[test]
+    fn a_piece_that_keeps_failing_rests_its_peers_in_turn() {
+        let mut corruption = CorruptionTracker::new(None);
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let b: IpAddr = "192.0.2.2".parse().unwrap();
+        let failed = |peers: &[IpAddr]| piece_result(false, peers, None, Vec::new());
+        let rested: Vec<Vec<IpAddr>> = (0..4)
+            .map(|_| corruption.peers_to_rest(&failed(&[a, b])))
+            .collect();
+        assert_eq!(rested, [vec![], vec![], vec![b], vec![a]]);
+        assert_eq!(corruption.peers_to_rest(&failed(&[a])), [a]);
+        assert!(corruption.peers_to_rest(&failed(&[])).is_empty());
+
+        corruption.record_result(&piece_result(true, &[a], None, Vec::new()));
+        assert!(corruption.peers_to_rest(&failed(&[a])).is_empty());
+    }
+
+    #[test]
+    fn a_piece_that_keeps_failing_rests_longer_each_time() {
+        let mut corruption = CorruptionTracker::new(None);
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let rest_after_a_failure = |corruption: &mut CorruptionTracker| {
+            corruption.peers_to_rest(&piece_result(false, &[a], None, Vec::new()));
+            corruption.rest_for(3).as_secs()
+        };
+        let rests: Vec<u64> = (0..10)
+            .map(|_| rest_after_a_failure(&mut corruption))
+            .collect();
+        assert_eq!(rests, [20, 20, 20, 40, 80, 160, 320, 600, 600, 600]);
+
+        corruption.record_result(&piece_result(true, &[a], None, Vec::new()));
+        assert_eq!(rest_after_a_failure(&mut corruption), 20);
+    }
+
+    #[tokio::test]
+    async fn a_peer_rests_from_a_failing_piece_longer_than_once_and_through_an_unchoke() {
+        let (mut peers, mut pieces, mut chunks, mut rx) = driven_peer(4);
+        let lengths = *pieces.lengths();
+        let size = lengths.total_length();
+        let info = ValidatedTorrentMetaV1Info {
+            name: "f".into(),
+            piece_length: lengths.piece_length(),
+            pieces: vec![0; 4 * 20],
+            private: false,
+            files: vec![TorrentMetaInfo {
+                path: vec!["f".into()],
+                length: size,
+                padding: false,
+                executable: false,
+            }],
+            single_file_mode: true,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&info, tmp.path()));
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(size, size, vec![size])));
+        let mut corruption = CorruptionTracker::new(None);
+        let ip = peers[&1].addr.ip();
+        for _ in 0..4 {
+            process_verify_result(
+                piece_result(false, &[ip], None, Vec::new()),
+                &lengths,
+                &mut pieces,
+                &mut chunks,
+                &mut peers,
+                &storage,
+                &stats,
+                &mut HashMap::new(),
+                &mut corruption,
+                &RwLock::new(BlockList::default()),
+                false,
+            )
+            .await;
+        }
+
+        let peer = peers.get_mut(&1).unwrap();
+        peer.unchoked();
+        assert!(peer.rests_from(3, Instant::now() + REJECT_RETRY_BACKOFF));
+        sent_requests(&mut rx);
+        drive_peer(1, &mut peers, &mut pieces, &mut chunks, &HashSet::new());
+        let mut asked = sent_requests(&mut rx);
+        asked.sort_unstable();
+        assert_eq!(asked, [(0, 0), (1, 0), (2, 0)]);
     }
 
     #[test]
@@ -13189,6 +14287,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_slow_peer_keeps_its_requests_as_long_as_it_delivers() {
+        let timeout = Duration::from_secs(8);
+        for delivers in [true, false] {
+            let (mut peers, mut pt, mut ct, mut rx) = driven_peer(3);
+            drive_peer(1, &mut peers, &mut pt, &mut ct, &HashSet::new());
+            assert_eq!(sent_requests(&mut rx).len(), 3);
+            assert_eq!(pt.requestable_remaining(), 0);
+
+            let mut reclaim_at = |after: u32, peers: &mut HashMap<u32, Peer>| {
+                let now = Instant::now() + timeout * after;
+                if delivers {
+                    peers.get_mut(&1).unwrap().last_block = Some(now - timeout / 2);
+                }
+                reclaim_overdue_requests(peers, &mut pt, &mut ct, now, timeout, (6, 256))
+            };
+            assert_eq!(reclaim_at(1, &mut peers), if delivers { 0 } else { 3 });
+            let peer = &peers[&1];
+            assert_eq!((peer.slow, peer.snubbing), (delivers, !delivers));
+            assert_eq!(peer.outstanding.len(), if delivers { 3 } else { 0 });
+            assert_eq!(reclaim_at(4, &mut peers), if delivers { 3 } else { 0 });
+            assert_eq!(pt.requestable_remaining(), 3);
+        }
+    }
+
+    #[test]
+    fn a_skipped_request_is_repeated_to_the_same_peer_only_without_another_source() {
+        let timeout = Duration::from_secs(8);
+        let (mut peers, mut pt, mut ct, mut rx) = driven_peer(3);
+        drive_peer(1, &mut peers, &mut pt, &mut ct, &HashSet::new());
+        let asked = sent_requests(&mut rx);
+        let (tx, _rx) = mpsc::channel(64);
+        let mut second = Peer::connected(test_peer(52_101), tx, 1, 4, 8, true, true, None);
+        second.bitfield = vec![0xff];
+        second.peer_choking = false;
+        peers.insert(2, second);
+
+        let now = Instant::now() + timeout;
+        let peer = peers.get_mut(&1).unwrap();
+        assert!(peer.outstanding.answer(asked[1].0, asked[1].1, 16384));
+        peer.last_block = Some(now);
+        let mut canceled = |peers: &mut HashMap<u32, Peer>| {
+            reclaim_overdue_requests(peers, &mut pt, &mut ct, now, timeout, (6, 256))
+        };
+        peers.get_mut(&2).unwrap().peer_choking = true;
+        assert_eq!(
+            canceled(&mut peers),
+            0,
+            "sent together, so it may still come"
+        );
+
+        let peer = peers.get_mut(&1).unwrap();
+        peer.outstanding.newest_answered = Some(now);
+        peer.outstanding.entries.get_mut(&asked[2]).unwrap().1 = now;
+        peers.get_mut(&2).unwrap().peer_choking = false;
+        assert_eq!(canceled(&mut peers), 0, "the second peer sends it");
+
+        peers.get_mut(&2).unwrap().peer_choking = true;
+        assert_eq!(canceled(&mut peers), 1);
+        let left = &peers[&1].outstanding;
+        assert!(!left.contains_chunk(asked[0].0, asked[0].1));
+        assert!(left.contains_chunk(asked[2].0, asked[2].1));
+        assert!(!peers[&1].snubbing);
+    }
+
+    #[test]
+    fn the_reject_of_a_canceled_request_leaves_the_new_one_alone() {
+        let (mut peers, mut pt, mut ct, _rx) = driven_peer(1);
+        let lengths = *pt.lengths();
+        remember_canceled_request(peers.get_mut(&1).unwrap(), (0, 0, 16384));
+        drive_peer(1, &mut peers, &mut pt, &mut ct, &HashSet::new());
+        let peer = peers.get_mut(&1).unwrap();
+        for (outcome, left) in [(Some(false), 1), (Some(true), 0)] {
+            let kick =
+                apply_request_reject(1, peer, &mut pt, &mut ct, &lengths, (0, 0, 16384), (4, 8));
+            assert_eq!((kick, peer.outstanding.len()), (outcome, left));
+            assert_eq!(peer.reject_backoff.len(), 1 - left);
+        }
+    }
+
     #[tokio::test]
     async fn owed_rejects_survive_a_full_channel() {
         let (tx, mut rx) = mpsc::channel(1);
@@ -13446,6 +14624,43 @@ mod tests {
         assert_eq!(unchoked, vec![1, 2, 3, 6]);
         fill_choke_slots(&mut peers, false, None);
         assert_eq!((1..=6).filter(|pid| !peers[pid].am_choking).count(), 4);
+    }
+
+    #[test]
+    fn unchoke_restarts_the_rate_window_only_after_a_choke() {
+        let (tx, _rx) = mpsc::channel(8);
+        let mut peer = Peer::connected(test_peer(52_201), tx, 1, 200, 500, true, true, None);
+        peer.slow_start = false;
+        peer.delivered_window = 3;
+        peer.window_start = Instant::now() - Duration::from_secs(30);
+
+        peer.unchoked();
+        peer.delivered_window += 1;
+        assert!(pipeline_adjustment(
+            peer.slow_start,
+            peer.delivered_since_growth,
+            peer.delivered_window,
+            peer.window_start.elapsed(),
+            6,
+            500,
+            peer.max_outstanding,
+        )
+        .is_none());
+
+        peer.window_start = Instant::now() - Duration::from_secs(2);
+        peer.unchoked();
+        assert!(peer.window_start.elapsed() >= Duration::from_secs(2));
+        assert_eq!(peer.delivered_window, 1);
+    }
+
+    #[test]
+    fn dial_slots_are_held_back_only_for_dials_that_can_use_them() {
+        assert_eq!(cold_dial_cap(0, false, true), 48);
+        assert_eq!(cold_dial_cap(0, true, true), 36);
+        assert_eq!(cold_dial_cap(3, false, true), 44);
+        assert_eq!(cold_dial_cap(3, false, false), 48);
+        assert_eq!(cold_dial_cap(7, true, false), 36);
+        assert_eq!(cold_dial_cap(8, true, true), 48);
     }
 
     #[test]
@@ -14247,6 +15462,7 @@ mod tests {
                 })
                 .collect(),
             last_successful_tier: None,
+            starved: false,
         }
     }
 
@@ -14642,6 +15858,138 @@ mod tests {
             assert!(lines.try_recv().is_err());
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn a_tracker_never_tried_is_announced_before_retries_of_dead_ones() {
+        let (hung, hung_task) = hung_tracker().await;
+        let (good, mut lines, server) = recording_tracker().await;
+        let mut urls: Vec<String> = (0..TRACKER_MAX_CONCURRENT_ANNOUNCES)
+            .map(|n| format!("http://{hung}/announce?n={n}"))
+            .collect();
+        urls.push(format!("http://{good}/announce"));
+        let tiers = vec![urls];
+        let hash = Id20::new([1; 20]);
+        let lifecycle = Arc::new(Mutex::new(TrackerLifecycle::default()));
+        for entry in &mut lifecycle.lock().run_state(hash, &tiers).tiers[0]
+            [..TRACKER_MAX_CONCURRENT_ANNOUNCES]
+        {
+            entry.failures = 1;
+        }
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(0, 0, vec![])));
+        let mut pollers = spawn_tracker_tier_pollers(
+            tracker_ctx(mpsc::channel(8).0, stats, lifecycle, None),
+            tiers,
+            &[hash],
+        );
+        tokio::time::timeout(Duration::from_secs(5), lines.recv())
+            .await
+            .expect("retries held every announce slot")
+            .expect("line");
+        tokio::time::timeout(Duration::from_secs(10), pollers.shutdown(false))
+            .await
+            .unwrap();
+        hung_task.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn both_pollers_retry_sooner_for_a_download_with_no_peers() {
+        for private in [false, true] {
+            let closed = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let url = format!("http://{closed}/announce");
+            let tiers = vec![vec![url]];
+            let hash = Id20::new([1; 20]);
+            let lifecycle = Arc::new(Mutex::new(TrackerLifecycle::default()));
+            lifecycle.lock().run_state(hash, &tiers).tiers[0][0].failures = 5;
+            let stats = Arc::new(Mutex::new(TorrentStats::initial(0, 0, vec![])));
+            let (tier_tx, _tier_rx) = mpsc::channel(1);
+            let mut pollers = spawn_tracker_tier_pollers(
+                tracker_ctx(
+                    mpsc::channel(8).0,
+                    stats,
+                    Arc::clone(&lifecycle),
+                    private.then_some(tier_tx),
+                ),
+                tiers.clone(),
+                &[hash],
+            );
+            let next_at = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    {
+                        let mut lifecycle = lifecycle.lock();
+                        let entry = &lifecycle.run_state(hash, &tiers).tiers[0][0];
+                        if entry.failures == 6 {
+                            break entry.next_at;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("announce never failed");
+            assert!(
+                next_at <= Instant::now() + STARVED_TRACKER_RETRY_MAX,
+                "private={private}"
+            );
+            tokio::time::timeout(Duration::from_secs(10), pollers.shutdown(false))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn only_unreachable_trackers_are_hurried_and_only_for_a_while() {
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+        let mut state = run_state_of(&[&["net", "busy", "rej"]], t0);
+        state.starved = true;
+        let busy = TrackerError::Http("HTTP status 429 Too Many Requests".into());
+        for _ in 0..STARVED_FAILURE_LIMIT {
+            let delay = state.settle_tier_failure(0, "net", &failure(), t0).unwrap();
+            assert!(delay <= STARVED_TRACKER_RETRY_MAX, "{delay:?}");
+        }
+        assert_eq!(
+            state.settle_tier_failure(0, "net", &failure(), t0),
+            Some(secs(600))
+        );
+        for _ in 0..5 {
+            state.settle_tier_failure(0, "busy", &busy, t0);
+            state.settle_tier_failure(0, "rej", &TrackerError::rejected("no"), t0);
+        }
+        assert_eq!(state.tiers[0][1].next_at, t0 + secs(300));
+        assert_eq!(state.tiers[0][2].next_at, t0 + secs(300));
+    }
+
+    #[test]
+    fn trackers_fall_due_by_wall_clock_after_a_sleep() {
+        let t0 = Instant::now();
+        let mins = |m: u64| Duration::from_secs(m * 60);
+        let hash = Id20::new([1; 20]);
+        let mut state = run_state_of(&[&["soon", "later", "told", "off"]], t0);
+        state.tiers[0][0].next_at = t0 + mins(20);
+        state.tiers[0][1].next_at = t0 + mins(120);
+        state.tiers[0][2].next_at = t0 + mins(90);
+        state.tiers[0][2].min_next_at = t0 + mins(90);
+        state.tiers[0][3].next_at = t0 + mins(20);
+        state.tiers[0][3].disabled = true;
+        let mut lifecycle = TrackerLifecycle::default();
+        lifecycle.by_info_hash.insert(hash, state);
+        let wake = lifecycle.subscribe();
+        let delay = Duration::from_secs(20);
+
+        lifecycle.advance(mins(60), delay);
+
+        assert!(wake.has_changed().unwrap());
+        let entries = &lifecycle.by_info_hash[&hash].tiers[0];
+        assert!(entries[0].next_at >= t0 + delay && entries[0].next_at <= Instant::now() + delay);
+        assert_eq!(entries[1].next_at, t0 + mins(60));
+        assert_eq!(entries[2].next_at, t0 + mins(30));
+        assert_eq!(entries[2].min_next_at, t0 + mins(30));
+        assert_eq!(entries[3].next_at, t0 + mins(20));
     }
 
     #[tokio::test]
@@ -15111,6 +16459,20 @@ mod tests {
     }
 
     #[test]
+    fn a_download_with_no_peers_redials_its_useful_ones_sooner() {
+        for failures in 1..STARVED_FAILURE_LIMIT {
+            assert_eq!(retry_failures(true, true, failures), 1);
+        }
+        assert_eq!(retry_failures(true, true, 0), 0);
+        assert_eq!(
+            retry_failures(true, true, STARVED_FAILURE_LIMIT),
+            STARVED_FAILURE_LIMIT
+        );
+        assert_eq!(retry_failures(true, false, 3), 3);
+        assert_eq!(retry_failures(false, true, 3), 3);
+    }
+
+    #[test]
     fn fd_exhaustion_is_not_charged_as_a_dial_failure() {
         let mut failures = HashMap::new();
         let a = test_peer(53_101);
@@ -15378,6 +16740,26 @@ mod tests {
         );
     }
 
+    fn meta_of(info: &ValidatedTorrentMetaV1Info) -> Arc<TorrentMeta> {
+        Arc::new(TorrentMeta {
+            info: info.clone(),
+            announce: None,
+            announce_list: Vec::new(),
+            obfuscate_announce_list: Vec::new(),
+            url_list: Vec::new(),
+            bootstrap_nodes: Vec::new(),
+            bootstrap_hosts: Vec::new(),
+            comment: None,
+            creation_date: None,
+            info_hash: Id20::new([0; 20]),
+            info_v2: None,
+            info_hash_v2: None,
+            meta_version: crate::core::MetaVersion::V1,
+            piece_layers: Default::default(),
+            info_bytes: Vec::new(),
+        })
+    }
+
     fn four_byte_piece_info(payload: &[u8]) -> (Arc<ValidatedTorrentMetaV1Info>, Vec<u8>) {
         let mut piece_hashes = Vec::new();
         for piece in payload.chunks(4) {
@@ -15433,7 +16815,7 @@ mod tests {
         let ctx = WebSeedContext::new(
             build_webseed_client(None).unwrap(),
             vec![format!("http://{addr}/")],
-            info,
+            meta_of(&info),
             Arc::clone(&storage),
             PieceVerifier::V1Sha1 {
                 pieces: Arc::new(piece_hashes),
@@ -15484,7 +16866,7 @@ mod tests {
                     socket.write_all(&payload[start..=end]).await.unwrap();
                 }
             });
-            let ctx = WebSeedContext::new(build_webseed_client(None).unwrap(), vec![format!("http://{addr}/")], info, Arc::clone(&storage), PieceVerifier::V1Sha1 { pieces: Arc::new(piece_hashes) }, Lengths::new(payload.len() as u64, 4).unwrap(), GenerationToken::new(), Throttle::unlimited());
+            let ctx = WebSeedContext::new(build_webseed_client(None).unwrap(), vec![format!("http://{addr}/")], meta_of(&info), Arc::clone(&storage), PieceVerifier::V1Sha1 { pieces: Arc::new(piece_hashes) }, Lengths::new(payload.len() as u64, 4).unwrap(), GenerationToken::new(), Throttle::unlimited());
 
             let first = fetch_webseed_batch(ctx.clone(), vec![0]).await;
             let second = fetch_webseed_batch(ctx.clone(), vec![1]).await;
@@ -15542,7 +16924,7 @@ mod tests {
         let ctx = WebSeedContext::new(
             build_webseed_client(None).unwrap(),
             vec![format!("http://{addr}/")],
-            info,
+            meta_of(&info),
             Arc::clone(&storage),
             PieceVerifier::V1Sha1 {
                 pieces: Arc::new(piece_hashes),
@@ -15631,7 +17013,17 @@ mod tests {
         };
         let mut piece_tracker = PieceTracker::new(lengths);
         let (tx, mut rx) = mpsc::channel(16);
-        scan_existing_pieces(&verifier, &storage, &lengths, tx).await;
+        scan_existing_pieces(
+            &SCAN_BUDGET,
+            &verifier,
+            &storage,
+            &lengths,
+            &[],
+            watch::channel(false).1,
+            &Mutex::new(TorrentStats::initial(30, 30, vec![15, 15])),
+            tx,
+        )
+        .await;
         while let Some(found) = rx.recv().await {
             for index in found {
                 piece_tracker.set_local(lengths.validate_piece(index).unwrap(), true);
@@ -16106,6 +17498,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completion_is_signalled_only_when_a_torrent_turns_finished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (storage, _) = two_single_piece_files(tmp.path());
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let mut initial = TorrentStats::initial(32, 0, vec![16, 16]);
+        initial.finished_signal = Some(Arc::clone(&signal));
+        let stats = Mutex::new(initial);
+        let signalled = || tokio::time::timeout(Duration::ZERO, signal.notified());
+
+        finish_if_complete(&storage, &stats, false, false).await;
+        assert!(signalled().await.is_err());
+        finish_if_complete(&storage, &stats, true, false).await;
+        assert!(signalled().await.is_ok());
+        finish_if_complete(&storage, &stats, true, false).await;
+        assert!(signalled().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_session_signal_reaches_its_torrents() {
+        use crate::bencode::{encode_to_vec, Value};
+        use crate::session::{AddTorrentOptions, ListenerOptions, Session, SessionOptions};
+
+        let payload = vec![7u8; 1024];
+        let info = Value::Dict(vec![
+            (b"length".to_vec(), Value::Int(1024)),
+            (b"name".to_vec(), Value::Bytes(b"done.bin".to_vec())),
+            (b"piece length".to_vec(), Value::Int(1024)),
+            (
+                b"pieces".to_vec(),
+                Value::Bytes(crate::core::hash::sha1(&payload).as_bytes().to_vec()),
+            ),
+        ]);
+        let bytes = encode_to_vec(&Value::Dict(vec![(b"info".to_vec(), info)]));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("done.bin"), &payload).unwrap();
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let opts = SessionOptions {
+            disable_dht: true,
+            disable_local_service_discovery: true,
+            listen: Some(ListenerOptions {
+                listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+                enable_upnp_port_forwarding: false,
+                ..Default::default()
+            }),
+            finished_signal: Some(Arc::clone(&signal)),
+            ..Default::default()
+        };
+        let session = Session::new_with_opts(dir.path().to_path_buf(), opts)
+            .await
+            .unwrap();
+        session
+            .add_from_meta(
+                crate::parse_torrent(&bytes).unwrap(),
+                AddTorrentOptions::default(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), signal.notified())
+            .await
+            .expect("no completion signal");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_torrent_paused_as_soon_as_it_finishes_still_tells_the_tracker() {
+        use crate::bencode::{encode_to_vec, Value};
+        use crate::session::{AddTorrentOptions, AddTorrentResponse, ListenerOptions};
+        use crate::session::{Session, SessionOptions};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let announce = format!("http://{}/announce", listener.local_addr().unwrap());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..read]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                let event = ["started", "completed", "stopped"]
+                    .into_iter()
+                    .find(|event| request.contains(&format!("event={event}")));
+                seen.lock().extend(event);
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 27\r\nConnection: close\r\n\r\nd8:intervali1800e5:peers0:e")
+                    .await;
+            }
+        });
+
+        let payload = vec![7u8; 1024];
+        let info = Value::Dict(vec![
+            (b"length".to_vec(), Value::Int(1024)),
+            (b"name".to_vec(), Value::Bytes(b"done.bin".to_vec())),
+            (b"piece length".to_vec(), Value::Int(1024)),
+            (
+                b"pieces".to_vec(),
+                Value::Bytes(crate::core::hash::sha1(&payload).as_bytes().to_vec()),
+            ),
+        ]);
+        let plain = encode_to_vec(&Value::Dict(vec![(b"info".to_vec(), info.clone())]));
+        let tracked = encode_to_vec(&Value::Dict(vec![
+            (b"announce".to_vec(), Value::Bytes(announce.into_bytes())),
+            (b"info".to_vec(), info),
+        ]));
+        let (seed_dir, leech_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(seed_dir.path().join("done.bin"), &payload).unwrap();
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let opts = SessionOptions {
+            disable_dht: true,
+            disable_local_service_discovery: true,
+            listen: Some(ListenerOptions {
+                listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+                enable_upnp_port_forwarding: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let seed = Session::new_with_opts(seed_dir.path().to_path_buf(), opts.clone())
+            .await
+            .unwrap();
+        let leech = Session::new_with_opts(
+            leech_dir.path().to_path_buf(),
+            SessionOptions {
+                finished_signal: Some(Arc::clone(&signal)),
+                ..opts
+            },
+        )
+        .await
+        .unwrap();
+        let add = |session: Arc<Session>, bytes: Vec<u8>| async move {
+            let meta = crate::parse_torrent(&bytes).unwrap();
+            match session
+                .add_from_meta(meta, AddTorrentOptions::default())
+                .await
+                .unwrap()
+            {
+                AddTorrentResponse::Added(_, handle) => handle,
+                _ => panic!("expected Added"),
+            }
+        };
+        let seeding = add(Arc::clone(&seed), plain).await;
+        eventually("the seed to verify", || seeding.stats().finished).await;
+        let handle = add(Arc::clone(&leech), tracked).await;
+        eventually("the first announce", || events.lock().contains(&"started")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let seed_addr: SocketAddr = format!("127.0.0.1:{}", seed.listen_port()).parse().unwrap();
+        leech.add_peer(handle.info_hash(), seed_addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), signal.notified())
+            .await
+            .expect("no completion signal");
+        leech.pause(&handle).await.unwrap();
+        eventually("the stop announce", || events.lock().contains(&"stopped")).await;
+
+        assert_eq!(*events.lock(), ["started", "completed", "stopped"]);
+        leech.shutdown().await;
+        seed.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn finishing_reports_a_failed_flush_in_the_stats_for_good() {
         let tmp = tempfile::tempdir().unwrap();
         let (storage, _) = two_single_piece_files(tmp.path());
@@ -16307,6 +17865,147 @@ mod tests {
         }
     }
 
+    pub(super) async fn ticks_in(handle: &ManagedTorrent, time: Duration) -> u32 {
+        handle.stats.lock().live_mut().download_speed.mbps = 1.0;
+        tokio::time::sleep(time).await;
+        let left = handle.stats.lock().live_mut().download_speed.mbps;
+        (left.ln() / 0.7f32.ln()).round() as u32
+    }
+
+    async fn fake_leecher(
+        handle: &ManagedTorrent,
+        n: u8,
+    ) -> (
+        crate::peer::connection::PeerEventSink,
+        mpsc::Receiver<PeerCommand>,
+        mpsc::Receiver<Message>,
+    ) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (piece_tx, piece_rx) = mpsc::channel(8);
+        let (bind, bound) = oneshot::channel();
+        handle
+            .cmd_tx()
+            .send(TorrentCommand::AddInboundPeer {
+                addr: SocketAddr::from(([127, 0, 0, n], 40_000)),
+                cmd_tx,
+                piece_tx,
+                bind,
+                reserved: [0; 8],
+                peer_id: Id20::new([n; 20]),
+                io_abort: tokio::spawn(async {}).abort_handle(),
+                encrypted: false,
+                utp: false,
+            })
+            .await
+            .unwrap();
+        (bound.await.unwrap(), cmd_rx, piece_rx)
+    }
+
+    async fn unchoke_delay(commands: &mut mpsc::Receiver<PeerCommand>) -> Duration {
+        let asked = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                commands.recv().await.expect("peer dropped"),
+                PeerCommand::Send(Message::Unchoke)
+            ) {}
+        })
+        .await
+        .expect("never unchoked");
+        asked.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_and_idle_seeding_torrents_tick_slowly() {
+        let (_tmp, session, handle, _root, _) = two_stamped_files(Some(4), None).await;
+        eventually("the payload to verify", || handle.stats().finished).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(ticks_in(&handle, Duration::from_secs(20)).await <= 11);
+
+        let (sink, _commands, _pieces) = fake_leecher(&handle, 2).await;
+        assert!(ticks_in(&handle, Duration::from_secs(5)).await >= 9);
+        let gone = PeerEvent::Disconnected {
+            reason: "gone".into(),
+        };
+        assert!(sink.send(gone).await);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(ticks_in(&handle, Duration::from_secs(20)).await <= 11);
+
+        session.pause(&handle).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(ticks_in(&handle, Duration::from_secs(61)).await <= 3);
+
+        session.unpause(&handle).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!((8..=11).contains(&ticks_in(&handle, Duration::from_secs(20)).await));
+        session.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_block_that_arrives_after_its_cancel_is_used() {
+        let (_tmp, session, handle, _root, _) = two_stamped_files(None, None).await;
+        let (sink, mut commands, _pieces) = fake_leecher(&handle, 2).await;
+        for message in [
+            Message::Bitfield(vec![0b1100_0000].into()),
+            Message::Unchoke,
+        ] {
+            assert!(sink.send(PeerEvent::Message(message)).await);
+        }
+        let (index, begin, length) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(PeerCommand::Send(Message::Request {
+                    index,
+                    begin,
+                    length,
+                })) = commands.recv().await
+                {
+                    return (index, begin, length);
+                }
+            }
+        })
+        .await
+        .expect("never asked");
+        let data = vec![4u8; length as usize].into();
+        for message in [Message::Choke, Message::Piece { index, begin, data }] {
+            assert!(sink.send(PeerEvent::Message(message)).await);
+        }
+        eventually("the late block to finish the torrent", || {
+            handle.stats().finished
+        })
+        .await;
+        session.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_free_upload_slot_is_filled_without_waiting() {
+        let (_tmp, session, handle, _root, _) = two_stamped_files(Some(4), None).await;
+        eventually("the payload to verify", || handle.stats().finished).await;
+        let mut leechers = Vec::new();
+        for n in 2..8 {
+            leechers.push(fake_leecher(&handle, n).await);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let interested = || PeerEvent::Message(Message::Interested);
+        for (sink, commands, _) in &mut leechers[..4] {
+            assert!(sink.send(interested()).await);
+            assert_eq!(unchoke_delay(commands).await, Duration::ZERO);
+        }
+        for (sink, _, _) in &leechers[4..] {
+            assert!(sink.send(interested()).await);
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        let lost_interest = PeerEvent::Message(Message::NotInterested);
+        assert!(leechers[0].0.send(lost_interest).await);
+        assert_eq!(unchoke_delay(&mut leechers[4].1).await, Duration::ZERO);
+
+        let gone = PeerEvent::Disconnected {
+            reason: "gone".into(),
+        };
+        assert!(leechers[1].0.send(gone).await);
+        assert_eq!(unchoke_delay(&mut leechers[5].1).await, Duration::ZERO);
+        session.shutdown().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_complete_torrent_stamps_every_file() {
         let (_tmp, session, handle, root, _) = two_stamped_files(Some(4), None).await;
@@ -16408,13 +18107,13 @@ mod tests {
         let add = || {
             let meta = crate::parse_torrent(&bytes).unwrap();
             let session = Arc::clone(&session);
-            let verified_files = stamps.clone();
+            let known_files = KnownFiles::Complete(stamps.clone());
             async move {
                 match session
                     .add_from_meta(
                         meta,
                         AddTorrentOptions {
-                            verified_files,
+                            known_files,
                             ..Default::default()
                         },
                     )
@@ -16599,6 +18298,7 @@ mod tests {
 #[cfg(test)]
 mod tracker_list_tests {
     use super::*;
+    use crate::test_util::eventually;
 
     #[test]
     fn split_tracker_lists_dedupes_in_first_seen_order() {
@@ -16756,6 +18456,93 @@ mod tracker_list_tests {
             MIN_PIECE_FRAME_COST + PIECE_FRAME_OVERHEAD
         );
         assert_eq!(piece_frame_cost(16384), 16384 + PIECE_FRAME_OVERHEAD);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_requests_do_not_book_the_upload_limiter() {
+        let piece = 512 * 1024;
+        let payload = vec![7u8; piece];
+        for lane_slots in [1, crate::peer::connection::PIECE_LANE_SLOTS] {
+            let (_tmp, storage, pending, _tx, _rx) = upload_fixture(piece, &payload).await;
+            let stats = Arc::new(Mutex::new(TorrentStats::initial(piece as u64, 0, vec![])));
+            let one_block_a_second = Arc::new(RateLimiter::new(piece_frame_cost(16384) as u64));
+            let limiter = Throttle::new(one_block_a_second, Arc::new(RateLimiter::unlimited()));
+            let (tx, mut rx) = mpsc::channel(lane_slots);
+            for block in 0..20u32 {
+                let mut job =
+                    upload_job(&storage, &pending, &tx, &stats, block * 16384, piece as u64);
+                job.limiter = limiter.clone();
+                tokio::spawn(serve_upload(job));
+                tokio::task::yield_now().await;
+            }
+            for block in 1..19u32 {
+                pending.lock().remove(&(0, block * 16384, 16384));
+            }
+
+            let started = tokio::time::Instant::now();
+            for expected in [0, 19 * 16384] {
+                let Some(Message::Piece { begin, .. }) = rx.recv().await else {
+                    panic!("expected a piece");
+                };
+                assert_eq!(begin, expected);
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{lane_slots} slots: {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_block_canceled_during_the_limiter_wait_pays_for_the_next_one() {
+        let piece = 64 * 1024;
+        let payload = vec![7u8; piece];
+        let (_tmp, storage, pending, tx, mut rx) = upload_fixture(piece, &payload).await;
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(piece as u64, 0, vec![])));
+        let cost = piece_frame_cost(16384);
+        let slow = Arc::new(RateLimiter::new(cost as u64 / 10));
+        slow.acquire(cost / 10).await;
+        let limiter = Throttle::new(slow, Arc::new(RateLimiter::unlimited()));
+        let mut first = upload_job(&storage, &pending, &tx, &stats, 0, piece as u64);
+        first.limiter = limiter.clone();
+        let started = tokio::time::Instant::now();
+        tokio::spawn(serve_upload(first));
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert!(pending.lock().remove(&(0, 0, 16384)));
+        for (block, by) in [(1, 12), (2, 22)] {
+            let begin = block * 16384;
+            let mut next = upload_job(&storage, &pending, &tx, &stats, begin, piece as u64);
+            next.limiter = limiter.clone();
+            tokio::spawn(serve_upload(next));
+            let Some(Message::Piece { begin: sent, .. }) = rx.recv().await else {
+                panic!("expected a piece");
+            };
+            let took = started.elapsed().as_secs();
+            assert_eq!(sent, begin);
+            assert!((by - 4..by).contains(&took), "block {block} took {took} s");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_leaves_during_the_limiter_wait_is_not_credited() {
+        let piece = 64 * 1024;
+        let payload = vec![7u8; piece];
+        let (_tmp, storage, pending, tx, rx) = upload_fixture(piece, &payload).await;
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(piece as u64, 0, vec![])));
+        let mut job = upload_job(&storage, &pending, &tx, &stats, 0, piece as u64);
+        let slow = Arc::new(RateLimiter::new(1024));
+        job.limiter = Throttle::new(slow, Arc::new(RateLimiter::unlimited()));
+        let tick = job.upload_tick.clone();
+        let served = tokio::spawn(serve_upload(job));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(rx);
+        served.await.unwrap();
+
+        assert_eq!(tick.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.lock().uploaded_bytes, 0);
+        assert_eq!(storage.read_cache_loads(), 0);
+        assert!(pending.lock().keys.is_empty());
     }
 
     #[tokio::test]
@@ -17047,6 +18834,34 @@ mod tracker_list_tests {
     }
 
     #[tokio::test]
+    async fn a_failed_read_leaves_only_its_own_file_in_doubt() {
+        let (tmp, storage, _) = two_file_upload_storage(true).await;
+        let second = [7; 16384];
+        storage.write_at(SPLIT_PIECE as u64, &second).await.unwrap();
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(0, 0, vec![])));
+        let (tx, _rx) = mpsc::channel(64);
+        let path = storage.layout().files()[0].path.clone();
+        let moved = tmp.path().join("moved");
+        for (is_gone, doubtful) in [(false, vec![]), (true, vec![0])] {
+            storage.close_handles().await.unwrap();
+            if is_gone {
+                std::fs::rename(&path, &moved).unwrap();
+            }
+            let pending = Arc::new(Mutex::new(PendingUploads::default()));
+            let mut job = upload_job(&storage, &pending, &tx, &stats, 0, SPLIT_PIECE as u64);
+            job.extent = None;
+            serve_upload(job).await;
+            if is_gone {
+                std::fs::rename(&moved, &path).unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let needed = vec![SPLIT_PIECE as u64, second.len() as u64];
+            let settled = storage.settled_disk_state(needed, deadline).await;
+            assert_eq!(settled.unwrap().1, doubtful);
+        }
+    }
+
+    #[tokio::test]
     async fn failed_reads_of_unwanted_data_are_rejected_without_an_error() {
         let (_tmp, storage, _) = two_file_upload_storage(false).await;
         let stats = Arc::new(Mutex::new(TorrentStats::initial(
@@ -17065,5 +18880,1149 @@ mod tracker_list_tests {
         assert!(rx.try_recv().is_err());
         assert_eq!(failures.load(Ordering::Relaxed), MAX_READ_FAILURES - 1);
         assert_eq!(stats.lock().error, None);
+    }
+
+    async fn quiet_session(dir: &std::path::Path) -> Arc<crate::session::Session> {
+        crate::session::Session::new_with_opts(
+            dir.to_path_buf(),
+            crate::session::SessionOptions {
+                disable_dht: true,
+                disable_local_service_discovery: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    fn files_torrent(contents: &[&[u8]], piece_length: usize) -> TorrentMeta {
+        use crate::bencode::{encode_to_vec, Value};
+        let files = contents
+            .iter()
+            .enumerate()
+            .map(|(i, data)| {
+                let name = Value::Bytes(format!("f{i}").into_bytes());
+                Value::Dict(vec![
+                    (b"length".to_vec(), Value::Int(data.len() as i64)),
+                    (b"path".to_vec(), Value::List(vec![name])),
+                ])
+            })
+            .collect();
+        let pieces: Vec<u8> = contents
+            .concat()
+            .chunks(piece_length)
+            .flat_map(|piece| *crate::core::hash::sha1(piece).as_bytes())
+            .collect();
+        let info = Value::Dict(vec![
+            (b"files".to_vec(), Value::List(files)),
+            (b"name".to_vec(), Value::Bytes(b"t".to_vec())),
+            (b"piece length".to_vec(), Value::Int(piece_length as i64)),
+            (b"pieces".to_vec(), Value::Bytes(pieces)),
+        ]);
+        let top = Value::Dict(vec![(b"info".to_vec(), info)]);
+        crate::parse_torrent(&encode_to_vec(&top)).unwrap()
+    }
+
+    async fn add_flat(
+        session: &Arc<crate::session::Session>,
+        meta: TorrentMeta,
+        opts: crate::session::AddTorrentOptions,
+    ) -> (usize, Arc<ManagedTorrent>) {
+        let opts = crate::session::AddTorrentOptions {
+            create_subfolder: false,
+            ..opts
+        };
+        match session.add_from_meta(meta, opts).await.unwrap() {
+            crate::session::AddTorrentResponse::Added(id, handle) => (id, handle),
+            crate::session::AddTorrentResponse::AlreadyManaged(..) => panic!("expected Added"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pausing_stops_the_check_and_resuming_finishes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = [7u8; 4096];
+        std::fs::write(tmp.path().join("f0"), data).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let budget = SCAN_BUDGET
+            .acquire_many(MAX_SCAN_BYTES as u32)
+            .await
+            .unwrap();
+        let (_, handle) =
+            add_flat(&session, files_torrent(&[&data], 1024), Default::default()).await;
+        session.pause(&handle).await.unwrap();
+        drop(budget);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(super::tests::ticks_in(&handle, Duration::from_secs(2)).await <= 1);
+        assert_eq!(handle.stats().progress_bytes, 0);
+
+        session.unpause(&handle).await.unwrap();
+        eventually("the check to finish", || handle.stats().finished).await;
+        session.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_torrent_answers_and_can_be_deleted_while_its_files_are_prepared() {
+        use crate::storage::HOLD_PREPARE_UNDER;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = quiet_session(tmp.path()).await;
+        HOLD_PREPARE_UNDER.lock().push(tmp.path().to_path_buf());
+        let meta = files_torrent(&[&[1u8; 100]], 1024);
+        let (id, handle) = add_flat(&session, meta, Default::default()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            session.pause(&handle).await.unwrap();
+            session
+                .delete(crate::TorrentIdOrHash::Id(id), true)
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("pause and delete must not wait for the files");
+        HOLD_PREPARE_UNDER.lock().retain(|dir| dir != tmp.path());
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!tmp.path().join("f0").exists());
+        session.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pausing_stops_the_preparation_until_resumed() {
+        use crate::storage::HOLD_PREPARE_UNDER;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = quiet_session(tmp.path()).await;
+        HOLD_PREPARE_UNDER.lock().push(tmp.path().to_path_buf());
+        let meta = files_torrent(&[&[1u8; 100]], 1024);
+        let (_, handle) = add_flat(&session, meta, Default::default()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        session.pause(&handle).await.unwrap();
+        HOLD_PREPARE_UNDER.lock().retain(|dir| dir != tmp.path());
+
+        let file = tmp.path().join("f0");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!file.exists());
+
+        session.unpause(&handle).await.unwrap();
+        eventually("the file to be prepared", || {
+            std::fs::metadata(&file).is_ok_and(|m| m.len() == 100)
+        })
+        .await;
+        session.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_selected_while_preparing_is_prepared_too() {
+        use crate::storage::HOLD_PREPARE_UNDER;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = quiet_session(tmp.path()).await;
+        HOLD_PREPARE_UNDER.lock().push(tmp.path().to_path_buf());
+        let meta = files_torrent(&[&[1u8; 100], &[2u8; 100]], 100);
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            ..Default::default()
+        };
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(5), handle.set_only_files(None))
+            .await
+            .expect("selection must not wait for the files")
+            .unwrap();
+        HOLD_PREPARE_UNDER.lock().retain(|dir| dir != tmp.path());
+
+        let second = tmp.path().join("f1");
+        eventually("the second file", || {
+            std::fs::metadata(&second).is_ok_and(|m| m.len() == 100)
+        })
+        .await;
+        session.shutdown().await;
+    }
+
+    const RESUMED: [[u8; 1024]; 3] = [[1; 1024], [2; 1024], [3; 1024]];
+
+    fn resumed_torrent() -> TorrentMeta {
+        files_torrent(&[&RESUMED[0], &RESUMED[1], &RESUMED[2]], 1024)
+    }
+
+    async fn stopped_with_one_of_three_files(
+        tmp: &std::path::Path,
+    ) -> Option<crate::resume::ResumeRecord> {
+        std::fs::write(tmp.join("f0"), RESUMED[0]).unwrap();
+        let session = quiet_session(tmp).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            ..Default::default()
+        };
+        let (id, handle) = add_flat(&session, resumed_torrent(), opts).await;
+        eventually("the selected file to verify", || handle.stats().finished).await;
+        handle.set_only_files(None).await.unwrap();
+        assert!(!handle.stats().finished);
+        let mut records = session.shutdown_with_records(|_| true).await;
+        let (stopped, record) = records.pop()?;
+        assert_eq!((stopped, records.len()), (id, 0));
+        Some(record)
+    }
+
+    async fn progress_after_restart(
+        tmp: &std::path::Path,
+        record: &crate::resume::ResumeRecord,
+        only_files: Option<Vec<usize>>,
+    ) -> u64 {
+        let session = quiet_session(tmp).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files,
+            known_files: KnownFiles::Resumed(record.clone()),
+            ..Default::default()
+        };
+        let (_, handle) = add_flat(&session, resumed_torrent(), opts).await;
+        eventually("the files to be prepared", || {
+            ["f0", "f1", "f2"]
+                .iter()
+                .all(|name| std::fs::metadata(tmp.join(name)).is_ok_and(|m| m.len() == 1024))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let progress = handle.stats().progress_bytes;
+        session.shutdown().await;
+        progress
+    }
+
+    fn overwrite_keeping_the_date(path: &std::path::Path, data: &[u8]) {
+        let date = std::fs::metadata(path).unwrap().modified().unwrap();
+        std::fs::write(path, data).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(date).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clean_stop_lets_an_unfinished_torrent_skip_the_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let record = stopped_with_one_of_three_files(tmp.path()).await.unwrap();
+        assert_eq!(record.pieces, [0b1000_0000]);
+        overwrite_keeping_the_date(&tmp.path().join("f0"), &[9; 1024]);
+        let progress = progress_after_restart(tmp.path(), &record, None).await;
+        assert_eq!(progress, 1024, "the data was read again");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_changed_file_brings_the_full_check_back() {
+        for change in ["date", "length", "vanished", "extra part file"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let record = stopped_with_one_of_three_files(tmp.path()).await.unwrap();
+            let (f0, f1) = (tmp.path().join("f0"), tmp.path().join("f1"));
+            overwrite_keeping_the_date(&f0, &[9; 1024]);
+            match change {
+                "date" => {
+                    let file = std::fs::File::options().write(true).open(&f0).unwrap();
+                    let date = file.metadata().unwrap().modified().unwrap();
+                    file.set_modified(date + Duration::from_secs(5)).unwrap();
+                }
+                "length" => std::fs::write(&f1, [2; 512]).unwrap(),
+                "vanished" => std::fs::remove_file(&f1).unwrap(),
+                _ => {
+                    let hash = resumed_torrent().info_hash.to_hex();
+                    let parts = crate::storage::parts_dir_for(tmp.path(), &hash);
+                    std::fs::create_dir_all(&parts).unwrap();
+                    std::fs::write(parts.join("2"), [3; 10]).unwrap();
+                }
+            }
+            let progress = progress_after_restart(tmp.path(), &record, None).await;
+            assert_eq!(progress, 0, "{change}: the wrong data was trusted");
+        }
+    }
+
+    async fn loaded_with_files(
+        tmp: &std::path::Path,
+        names: &[&str],
+    ) -> (Arc<crate::session::Session>, Arc<ManagedTorrent>) {
+        for name in names {
+            let index: usize = name[1..].parse().unwrap();
+            std::fs::write(tmp.join(name), RESUMED[index]).unwrap();
+        }
+        let session = quiet_session(tmp).await;
+        let (_, handle) = add_flat(&session, resumed_torrent(), Default::default()).await;
+        eventually("the files to be checked and prepared", || {
+            handle.stats().progress_bytes == 1024 * names.len() as u64
+                && std::fs::metadata(tmp.join("f2")).is_ok_and(|m| m.len() == 1024)
+        })
+        .await;
+        (session, handle)
+    }
+
+    async fn pieces_on_record(session: &crate::session::Session) -> Option<Vec<u8>> {
+        let mut records = session.shutdown_with_records(|_| true).await;
+        records.pop().map(|(_, record)| record.pieces)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_leaves_out_the_files_that_somebody_touched() {
+        for change in ["none", "deleted", "shortened", "edited"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let f0 = tmp.path().join("f0");
+            let (session, _handle) = loaded_with_files(tmp.path(), &["f0", "f1"]).await;
+            match change {
+                "none" => {}
+                "deleted" => std::fs::remove_file(&f0).unwrap(),
+                "shortened" => overwrite_keeping_the_date(&f0, &RESUMED[0][..512]),
+                _ => std::fs::write(&f0, [9; 1024]).unwrap(),
+            }
+            let expected = if change == "none" {
+                0b1100_0000
+            } else {
+                0b0100_0000
+            };
+            let pieces = pieces_on_record(&session).await;
+            assert_eq!(pieces, Some(vec![expected]), "{change}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_torrent_whose_only_data_is_gone_leaves_no_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (session, _handle) = loaded_with_files(tmp.path(), &["f0"]).await;
+        std::fs::remove_file(tmp.path().join("f0")).unwrap();
+        assert_eq!(pieces_on_record(&session).await, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn data_that_turned_up_while_running_is_found_at_the_next_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (session, _handle) = loaded_with_files(tmp.path(), &["f0"]).await;
+        std::fs::write(tmp.path().join("f1"), RESUMED[1]).unwrap();
+        let mut records = session.shutdown_with_records(|_| true).await;
+        let record = records.pop().unwrap().1;
+        assert_eq!(record.pieces, [0b1000_0000]);
+        let progress = progress_after_restart(tmp.path(), &record, None).await;
+        assert_eq!(progress, 2048);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_the_check_keeps_what_it_found() {
+        use crate::storage::HOLD_PREPARE_UNDER;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        std::fs::write(dir.join("f0"), RESUMED[0]).unwrap();
+        HOLD_PREPARE_UNDER.lock().push(dir.clone());
+        let session = quiet_session(&dir).await;
+        let (_, handle) = add_flat(&session, resumed_torrent(), Default::default()).await;
+        eventually("the first file", || handle.stats().progress_bytes == 1024).await;
+        let pieces = pieces_on_record(&session).await;
+        HOLD_PREPARE_UNDER.lock().retain(|held| *held != dir);
+        assert_eq!(pieces, Some(vec![0b1000_0000]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_flush_leaves_no_record() {
+        use crate::storage::FAIL_SYNC_UNDER;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        std::fs::write(dir.join("f0"), RESUMED[0]).unwrap();
+        let session = quiet_session(&dir).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            ..Default::default()
+        };
+        let (_, handle) = add_flat(&session, resumed_torrent(), opts).await;
+        eventually("the selected file to verify", || handle.stats().finished).await;
+        FAIL_SYNC_UNDER.lock().push(dir.clone());
+        let records = session.shutdown_with_records(|_| true).await;
+        FAIL_SYNC_UNDER.lock().retain(|listed| *listed != dir);
+        assert!(records.is_empty(), "recorded after a failed flush");
+        assert!(handle.stats().flush_failed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_wanted_torrents_leave_a_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f0"), RESUMED[0]).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            ..Default::default()
+        };
+        let (id, handle) = add_flat(&session, resumed_torrent(), opts).await;
+        eventually("the selected file to verify", || handle.stats().finished).await;
+        let records = session.shutdown_with_records(|torrent| torrent != id).await;
+        assert!(records.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stamped_torrent_only_prepares_its_empty_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f0");
+        std::fs::write(&path, [3u8; 100]).unwrap();
+        // Opening it for writing would fail and end the preparation before f1
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let opts = crate::session::AddTorrentOptions {
+            known_files: KnownFiles::Complete(vec![crate::create::FileStamp {
+                path: vec!["f0".into()],
+                length: 100,
+                modified: std::fs::metadata(&path).unwrap().modified().unwrap(),
+            }]),
+            ..Default::default()
+        };
+        let meta = files_torrent(&[&[3u8; 100], &[]], 1024);
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        eventually("the stamped torrent", || handle.stats().finished).await;
+        assert!(tmp.path().join("f1").exists());
+        session.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_file_or_folder_does_not_pass_its_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::write(&elsewhere, [1u8; 10]).unwrap();
+        let meta = files_torrent(&[&[1u8; 10]], 16);
+        let storage = FilesystemStorage::new(&meta.info, &root);
+        let stamp = |path: &std::path::Path| {
+            vec![super::super::create::FileStamp {
+                path: vec!["f0".into()],
+                length: 10,
+                modified: std::fs::metadata(path).unwrap().modified().unwrap(),
+            }]
+        };
+
+        std::fs::write(root.join("f0"), [1u8; 10]).unwrap();
+        assert!(stamped_files_unchanged(&storage, &meta.info, stamp(&root.join("f0"))).await);
+
+        std::fs::remove_file(root.join("f0")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("f0")).unwrap();
+        assert!(!stamped_files_unchanged(&storage, &meta.info, stamp(&elsewhere)).await);
+
+        std::fs::remove_file(root.join("f0")).unwrap();
+        std::fs::write(root.join("f0"), [1u8; 10]).unwrap();
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(&root, &linked).unwrap();
+        let storage = FilesystemStorage::new(&meta.info, &linked);
+        assert!(!stamped_files_unchanged(&storage, &meta.info, stamp(&linked.join("f0"))).await);
+    }
+
+    async fn scanned(
+        budget: &'static Semaphore,
+        storage: &Arc<FilesystemStorage>,
+        meta: &TorrentMeta,
+        known: &[u32],
+    ) -> Vec<u32> {
+        let lengths = Lengths::new(meta.info.total_length(), meta.info.piece_length).unwrap();
+        let verifier = PieceVerifier::from_meta(meta).unwrap();
+        let stats = Mutex::new(TorrentStats::initial(lengths.total_length(), 0, vec![]));
+        let (tx, mut rx) = mpsc::channel(16);
+        scan_existing_pieces(
+            budget,
+            &verifier,
+            storage,
+            &lengths,
+            known,
+            watch::channel(false).1,
+            &stats,
+            tx,
+        )
+        .await;
+        let mut found = Vec::new();
+        while let Some(batch) = rx.recv().await {
+            found.extend(batch);
+        }
+        found.sort_unstable();
+        found
+    }
+
+    #[tokio::test]
+    async fn skipping_holes_finds_the_same_pieces_as_reading_them() {
+        use std::io::{Seek, SeekFrom, Write};
+        const PIECE: usize = 64 * 1024;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut payload = vec![0u8; 4 * PIECE];
+        payload[..PIECE].fill(5);
+        payload[2 * PIECE..3 * PIECE].fill(6);
+        let meta = files_torrent(&[&payload], PIECE);
+
+        // Piece 1 is real zeros left as a hole, 2 is missing as a hole, 3 is zeros written out
+        let mut file = std::fs::File::create(tmp.path().join("f0")).unwrap();
+        file.set_len(payload.len() as u64).unwrap();
+        file.write_all(&payload[..PIECE]).unwrap();
+        file.seek(SeekFrom::Start(3 * PIECE as u64)).unwrap();
+        file.write_all(&payload[3 * PIECE..]).unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+
+        assert_eq!(
+            scanned(&SCAN_BUDGET, &storage, &meta, &[]).await,
+            vec![0, 1, 3]
+        );
+        let the_rest = scanned(&SCAN_BUDGET, &storage, &meta, &[0, 2]).await;
+        assert_eq!(the_rest, vec![1, 3]);
+    }
+
+    #[tokio::test]
+    async fn a_check_tells_how_much_it_has_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = [9u8; 2500];
+        let meta = files_torrent(&[&payload], 1024);
+        std::fs::write(tmp.path().join("f0"), payload).unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+        let lengths = Lengths::new(2500, 1024).unwrap();
+        let verifier = PieceVerifier::from_meta(&meta).unwrap();
+        let stats = Mutex::new(TorrentStats::initial(2500, 2500, vec![2500]));
+        static BUSY: Semaphore = Semaphore::const_new(0);
+        // Full, so the last piece waits to be reported
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Vec::new()).unwrap();
+
+        let check = scan_existing_pieces(
+            &BUSY,
+            &verifier,
+            &storage,
+            &lengths,
+            &[0, 2],
+            watch::channel(false).1,
+            &stats,
+            tx,
+        );
+        tokio::pin!(check);
+        for (read, budget) in [(1476, 2500), (2500, 0)] {
+            tokio::select! {
+                () = &mut check => panic!("the check ended early"),
+                () = eventually("the pieces to be read", || {
+                    stats.lock().file_scan == FileScan::Reading(read)
+                }) => {}
+            }
+            BUSY.add_permits(budget);
+        }
+        assert_eq!(rx.recv().await, Some(Vec::new()));
+        check.await;
+        assert_eq!(rx.recv().await, Some(vec![1]));
+        assert_eq!(stats.lock().file_scan, FileScan::Pending);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changed_files_that_must_be_kept_are_reported_and_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (first, second) = (tmp.path().join("f0"), tmp.path().join("f1"));
+        let data = [7u8; 4096];
+        std::fs::write(&first, &data[..3000]).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let opts = crate::session::AddTorrentOptions {
+            keep_files: true,
+            ..Default::default()
+        };
+        let meta = files_torrent(&[&data, &[1u8; 10]], 1024);
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        let checked = || handle.stats().file_scan == FileScan::Done;
+        eventually("the files to be checked", checked).await;
+        let stats = handle.stats();
+        assert_eq!(stats.error.as_deref(), Some(KEPT_FILES_CHANGED));
+        assert!(stats.storage_error && !stats.finished);
+        assert_eq!(std::fs::read(&first).unwrap(), data[..3000]);
+        assert!(!second.exists());
+
+        std::fs::write(&first, data).unwrap();
+        std::fs::write(&second, [1u8; 10]).unwrap();
+        session.pause_if_halted(&handle).await.unwrap();
+        session.unpause(&handle).await.unwrap();
+        eventually("the files to be checked again", checked).await;
+        assert!(handle.stats().finished);
+        assert_eq!(handle.stats().error, None);
+        session.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selecting_more_files_that_must_be_kept_writes_none_of_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [first, changed, lost] = ["f0", "f1", "f2"].map(|name| tmp.path().join(name));
+        std::fs::write(&first, [7u8; 1024]).unwrap();
+        std::fs::write(&changed, [0u8; 500]).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            keep_files: true,
+            ..Default::default()
+        };
+        let meta = files_torrent(&[&[7u8; 1024], &[8u8; 1024], &[9u8; 1024]], 1024);
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        eventually("the selected file to verify", || handle.stats().finished).await;
+
+        assert!(handle.set_only_files(Some(vec![0, 2])).await.is_err());
+        assert!(handle.stats().finished);
+        assert!(!lost.exists());
+
+        handle.set_only_files(Some(vec![0, 1])).await.unwrap();
+        let stats = handle.stats();
+        assert_eq!(stats.error.as_deref(), Some(KEPT_FILES_CHANGED));
+        assert!(!stats.finished);
+        assert_eq!(std::fs::read(&changed).unwrap(), [0u8; 500]);
+        session.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_file_that_came_back_can_be_selected_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [first, lost] = ["f0", "f1"].map(|name| tmp.path().join(name));
+        std::fs::write(&first, [7u8; 1024]).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            keep_files: true,
+            ..Default::default()
+        };
+        let meta = files_torrent(&[&[7u8; 1024], &[9u8; 1024]], 1024);
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        eventually("the selected file to verify", || handle.stats().finished).await;
+        assert!(handle.set_only_files(None).await.is_err());
+
+        std::fs::write(&lost, [9u8; 1024]).unwrap();
+        handle.set_only_files(None).await.unwrap();
+        session.pause_if_halted(&handle).await.unwrap();
+        session.unpause(&handle).await.unwrap();
+        eventually("both files to verify", || handle.stats().finished).await;
+        assert_eq!(handle.stats().error, None);
+        assert_eq!(std::fs::read(&lost).unwrap(), [9u8; 1024]);
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_check_waits_for_the_shared_buffer_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f0"), [9u8; 2048]).unwrap();
+        let meta = files_torrent(&[&[9u8; 2048]], 1024);
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+        static BUSY: Semaphore = Semaphore::const_new(0);
+
+        let check = scanned(&BUSY, &storage, &meta, &[]);
+        tokio::pin!(check);
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut check)
+            .await
+            .is_err());
+        BUSY.add_permits(1024);
+        assert_eq!(check.await, vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_check_goes_on_when_others_never_return_the_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f0"), [9u8; 40 * 1024]).unwrap();
+        let meta = files_torrent(&[&[9u8; 40 * 1024]], 1024);
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+        static STUCK: Semaphore = Semaphore::const_new(0);
+
+        let check = scanned(&STUCK, &storage, &meta, &[]);
+        let found = tokio::time::timeout(Duration::from_secs(20), check).await;
+        assert_eq!(found.expect("the check must not hang").len(), 40);
+    }
+
+    #[tokio::test]
+    async fn a_piece_larger_than_the_whole_budget_is_still_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let length = MAX_SCAN_BYTES as u64 + 1;
+        let file = std::fs::File::create(tmp.path().join("f0")).unwrap();
+        file.set_len(length).unwrap();
+        let mut meta = files_torrent(&[b"x"], 1);
+        meta.info.files[0].length = length;
+        meta.info.piece_length = length as u32;
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+
+        let check = scanned(&SCAN_BUDGET, &storage, &meta, &[]);
+        let found = tokio::time::timeout(Duration::from_secs(60), check).await;
+        assert_eq!(found.expect("the check must not hang"), Vec::<u32>::new());
+    }
+
+    #[tokio::test]
+    async fn late_block_filling_last_missing_chunk_marks_piece_in_flight() {
+        let chunk = crate::core::CHUNK_SIZE as usize;
+        let payload = vec![5u8; 2 * chunk];
+        let meta = files_torrent(&[&payload], 2 * chunk);
+        let lengths = Lengths::new(meta.info.total_length(), meta.info.piece_length).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(
+            lengths.total_length(),
+            lengths.total_length(),
+            vec![lengths.total_length()],
+        )));
+        let verifier = PieceVerifier::from_meta(&meta).unwrap();
+        let registry_scope = Arc::new(());
+        let upload_tick = Arc::new(AtomicU64::new(0));
+        let upload_read_failures = Arc::new(AtomicU32::new(0));
+        let (peer_src_tx, _peer_src_rx) = mpsc::channel(8);
+        let generation = GenerationToken::new();
+        let upload_limiter = Throttle::unlimited();
+        let leaf_pool = LeafHashPool::new(1, upload_limiter.clone());
+        let blocklist = RwLock::new(BlockList::default());
+        let ctx = TorrentCtx {
+            torrent_id: 1,
+            info_hash: meta.info_hash,
+            private_torrent: false,
+            our_peer_id: Id20([1; 20]),
+            registry_scope: &registry_scope,
+            lengths: &lengths,
+            storage: &storage,
+            stats: &stats,
+            upload_tick: &upload_tick,
+            upload_read_failures: &upload_read_failures,
+            peer_src_tx: &peer_src_tx,
+            generation: &generation,
+            verifier: &verifier,
+            failed_copies: None,
+            info_bytes: &meta.info_bytes,
+            hash_tables: None,
+            leaf_pool: &leaf_pool,
+            pipeline_floor: 4,
+            pipeline_cap: 16,
+            max_peers: 8,
+            upload_limiter: &upload_limiter,
+            blocklist: &blocklist,
+            listen_port: 6881,
+        };
+
+        let mut piece_tracker = PieceTracker::new(lengths);
+        let mut chunk_tracker = ChunkTracker::new(lengths);
+        let p0 = lengths.validate_piece(0).unwrap();
+        let r0 = chunk_tracker.next_chunk(p0, 1).unwrap();
+        let _r1 = chunk_tracker.next_chunk(p0, 2).unwrap();
+        chunk_tracker.reject_chunk(p0, r0.info.chunk_index, 1);
+        assert!(chunk_tracker.has_missing(p0));
+        assert_eq!(piece_tracker.requestable_remaining(), 1);
+
+        let (cmd_tx1, _cmd_rx1) = mpsc::channel(8);
+        let (cmd_tx2, _cmd_rx2) = mpsc::channel(8);
+        let mut peer1 = Peer::connected(
+            "127.0.0.1:41001".parse().unwrap(),
+            cmd_tx1,
+            1,
+            4,
+            16,
+            true,
+            true,
+            None,
+        );
+        peer1
+            .canceled_requests
+            .insert((0, r0.info.offset, r0.info.size));
+        let peer2 = Peer::connected(
+            "127.0.0.1:41002".parse().unwrap(),
+            cmd_tx2,
+            1,
+            4,
+            16,
+            true,
+            true,
+            None,
+        );
+        let mut peers = HashMap::from([(1, peer1), (2, peer2)]);
+        let mut piece_assemblies = HashMap::new();
+        let mut bytes_this_tick = (0, 0);
+        let mut write_tasks = DiskQueue::new(1024 * 1024);
+        let mut pending_dials = HashMap::new();
+        let mut outbound_aborts = HashMap::new();
+        let mut known_addrs = HashSet::new();
+        let mut queues = PeerQueues::default();
+        let mut useful_peers = HashMap::new();
+        let mut dial_failures = HashMap::new();
+        let mut pex_source = HashMap::new();
+        let mut holepunch = HolepunchState::new(false, 6881, None);
+        let mut ip_budgets = IpBudgets::default();
+        let mut choke_dirty = false;
+
+        let kick = process_peer_event(
+            &ctx,
+            1,
+            PeerEvent::Message(Message::Piece {
+                index: 0,
+                begin: r0.info.offset,
+                data: Bytes::from(vec![5u8; chunk]),
+            }),
+            false,
+            SwarmRefs {
+                peers: &mut peers,
+                piece_tracker: &mut piece_tracker,
+                chunk_tracker: &mut chunk_tracker,
+                piece_assemblies: &mut piece_assemblies,
+                bytes_this_tick: &mut bytes_this_tick,
+                write_tasks: &mut write_tasks,
+                pending_dials: &mut pending_dials,
+                outbound_aborts: &mut outbound_aborts,
+                known_addrs: &mut known_addrs,
+                queues: &mut queues,
+                useful_peers: &mut useful_peers,
+                dial_failures: &mut dial_failures,
+                pex_source: &mut pex_source,
+                holepunch: &mut holepunch,
+                ip_budgets: &mut ip_budgets,
+                choke_dirty: &mut choke_dirty,
+            },
+            None,
+            &HashSet::new(),
+            Route::Direct,
+        )
+        .await;
+        assert!(kick);
+        assert!(!chunk_tracker.has_missing(p0));
+        assert_eq!(piece_tracker.requestable_remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn unwanted_piece_block_cleans_up_without_assembly_and_rest_stays_gated_on_late() {
+        let chunk = crate::core::CHUNK_SIZE as usize;
+        let payload = vec![6u8; 4 * chunk];
+        let meta = files_torrent(&[&payload], 2 * chunk);
+        let lengths = Lengths::new(meta.info.total_length(), meta.info.piece_length).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(
+            lengths.total_length(),
+            lengths.total_length(),
+            vec![lengths.total_length()],
+        )));
+        let verifier = PieceVerifier::from_meta(&meta).unwrap();
+        let registry_scope = Arc::new(());
+        let upload_tick = Arc::new(AtomicU64::new(0));
+        let upload_read_failures = Arc::new(AtomicU32::new(0));
+        let (peer_src_tx, _peer_src_rx) = mpsc::channel(8);
+        let generation = GenerationToken::new();
+        let upload_limiter = Throttle::unlimited();
+        let leaf_pool = LeafHashPool::new(1, upload_limiter.clone());
+        let blocklist = RwLock::new(BlockList::default());
+        let ctx = TorrentCtx {
+            torrent_id: 1,
+            info_hash: meta.info_hash,
+            private_torrent: false,
+            our_peer_id: Id20([2; 20]),
+            registry_scope: &registry_scope,
+            lengths: &lengths,
+            storage: &storage,
+            stats: &stats,
+            upload_tick: &upload_tick,
+            upload_read_failures: &upload_read_failures,
+            peer_src_tx: &peer_src_tx,
+            generation: &generation,
+            verifier: &verifier,
+            failed_copies: None,
+            info_bytes: &meta.info_bytes,
+            hash_tables: None,
+            leaf_pool: &leaf_pool,
+            pipeline_floor: 4,
+            pipeline_cap: 16,
+            max_peers: 8,
+            upload_limiter: &upload_limiter,
+            blocklist: &blocklist,
+            listen_port: 6881,
+        };
+
+        let mut piece_tracker = PieceTracker::new(lengths);
+        let mut chunk_tracker = ChunkTracker::new(lengths);
+        let p0 = lengths.validate_piece(0).unwrap();
+        let p1 = lengths.validate_piece(1).unwrap();
+        let r0 = chunk_tracker.next_chunk(p0, 1).unwrap();
+        let r1 = chunk_tracker.next_chunk(p1, 1).unwrap();
+        piece_tracker.set_wanted(vec![false, true]);
+
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let mut peer = Peer::connected(
+            "127.0.0.1:41010".parse().unwrap(),
+            cmd_tx,
+            1,
+            4,
+            16,
+            true,
+            true,
+            None,
+        );
+        peer.outstanding.insert(0, r0.info.offset, r0.info.size);
+        peer.canceled_requests
+            .insert((1, r1.info.offset, r1.info.size));
+        peer.rest_failed_piece(1, Duration::from_secs(60));
+        let mut peers = HashMap::from([(1, peer)]);
+        let mut piece_assemblies = HashMap::new();
+        let mut bytes_this_tick = (0, 0);
+        let mut write_tasks = DiskQueue::new(1024 * 1024);
+        let mut pending_dials = HashMap::new();
+        let mut outbound_aborts = HashMap::new();
+        let mut known_addrs = HashSet::new();
+        let mut queues = PeerQueues::default();
+        let mut useful_peers = HashMap::new();
+        let mut dial_failures = HashMap::new();
+        let mut pex_source = HashMap::new();
+        let mut holepunch = HolepunchState::new(false, 6881, None);
+        let mut ip_budgets = IpBudgets::default();
+        let mut choke_dirty = false;
+
+        let kick = process_peer_event(
+            &ctx,
+            1,
+            PeerEvent::Message(Message::Piece {
+                index: 0,
+                begin: r0.info.offset,
+                data: Bytes::from(vec![6u8; chunk]),
+            }),
+            false,
+            SwarmRefs {
+                peers: &mut peers,
+                piece_tracker: &mut piece_tracker,
+                chunk_tracker: &mut chunk_tracker,
+                piece_assemblies: &mut piece_assemblies,
+                bytes_this_tick: &mut bytes_this_tick,
+                write_tasks: &mut write_tasks,
+                pending_dials: &mut pending_dials,
+                outbound_aborts: &mut outbound_aborts,
+                known_addrs: &mut known_addrs,
+                queues: &mut queues,
+                useful_peers: &mut useful_peers,
+                dial_failures: &mut dial_failures,
+                pex_source: &mut pex_source,
+                holepunch: &mut holepunch,
+                ip_budgets: &mut ip_budgets,
+                choke_dirty: &mut choke_dirty,
+            },
+            None,
+            &HashSet::new(),
+            Route::Direct,
+        )
+        .await;
+        assert!(kick);
+        assert!(!piece_assemblies.contains_key(&0));
+        assert!(!chunk_tracker.is_tracked(0));
+        assert!(!chunk_tracker.has_live_requests(0));
+
+        let kick_late_rest = process_peer_event(
+            &ctx,
+            1,
+            PeerEvent::Message(Message::Piece {
+                index: 1,
+                begin: r1.info.offset,
+                data: Bytes::from(vec![6u8; chunk]),
+            }),
+            false,
+            SwarmRefs {
+                peers: &mut peers,
+                piece_tracker: &mut piece_tracker,
+                chunk_tracker: &mut chunk_tracker,
+                piece_assemblies: &mut piece_assemblies,
+                bytes_this_tick: &mut bytes_this_tick,
+                write_tasks: &mut write_tasks,
+                pending_dials: &mut pending_dials,
+                outbound_aborts: &mut outbound_aborts,
+                known_addrs: &mut known_addrs,
+                queues: &mut queues,
+                useful_peers: &mut useful_peers,
+                dial_failures: &mut dial_failures,
+                pex_source: &mut pex_source,
+                holepunch: &mut holepunch,
+                ip_budgets: &mut ip_budgets,
+                choke_dirty: &mut choke_dirty,
+            },
+            None,
+            &HashSet::new(),
+            Route::Direct,
+        )
+        .await;
+        assert!(kick_late_rest);
+        assert!(!piece_assemblies.contains_key(&1));
+
+        peers
+            .get_mut(&1)
+            .unwrap()
+            .outstanding
+            .insert(1, r1.info.offset, r1.info.size);
+        let kick_on_time_rest = process_peer_event(
+            &ctx,
+            1,
+            PeerEvent::Message(Message::Piece {
+                index: 1,
+                begin: r1.info.offset,
+                data: Bytes::from(vec![6u8; chunk]),
+            }),
+            false,
+            SwarmRefs {
+                peers: &mut peers,
+                piece_tracker: &mut piece_tracker,
+                chunk_tracker: &mut chunk_tracker,
+                piece_assemblies: &mut piece_assemblies,
+                bytes_this_tick: &mut bytes_this_tick,
+                write_tasks: &mut write_tasks,
+                pending_dials: &mut pending_dials,
+                outbound_aborts: &mut outbound_aborts,
+                known_addrs: &mut known_addrs,
+                queues: &mut queues,
+                useful_peers: &mut useful_peers,
+                dial_failures: &mut dial_failures,
+                pex_source: &mut pex_source,
+                holepunch: &mut holepunch,
+                ip_budgets: &mut ip_budgets,
+                choke_dirty: &mut choke_dirty,
+            },
+            None,
+            &HashSet::new(),
+            Route::Direct,
+        )
+        .await;
+        assert!(kick_on_time_rest);
+        assert!(piece_assemblies.contains_key(&1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_upload_stops_immediately_on_closed_lane_and_limits_slice_debt() {
+        let piece = 128 * 1024;
+        let payload = vec![7u8; piece];
+        let (_tmp, storage, pending, tx, rx) = upload_fixture(piece, &payload).await;
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(piece as u64, 0, vec![])));
+        let slow = Arc::new(RateLimiter::new(1024));
+        slow.acquire(2048).await;
+        let limiter = Throttle::new(slow.clone(), Arc::new(RateLimiter::unlimited()));
+        let key = (0, 0, piece as u32);
+        pending.lock().insert(key);
+        let job = UploadJob {
+            pending: pending.clone(),
+            storage: storage.clone(),
+            lane: UploadLane::Piece(tx),
+            stats: stats.clone(),
+            upload_tick: Arc::new(AtomicU64::new(0)),
+            read_failures: Arc::new(AtomicU32::new(0)),
+            peer_uploaded: Arc::new(AtomicU64::new(0)),
+            peer_uploaded_total: Arc::new(AtomicU64::new(0)),
+            limiter: limiter.clone(),
+            supports_fast: true,
+            key,
+            offset: 0,
+            extent: None,
+            wanted: true,
+            live: LiveUpload {
+                pending: pending.clone(),
+                bytes: piece as u64,
+            },
+        };
+        let served = tokio::spawn(serve_upload(job));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before_close = tokio::time::Instant::now();
+        drop(rx);
+        served.await.unwrap();
+        assert!(before_close.elapsed() < Duration::from_millis(50));
+        assert_eq!(pending.lock().paid, 0);
+
+        let before_other = tokio::time::Instant::now();
+        slow.acquire(1024).await;
+        assert!(
+            before_other.elapsed() < Duration::from_secs(20),
+            "closed peer charged {:?}",
+            before_other.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_upload_canceled_mid_multislice_credits_only_acquired_slices() {
+        let piece = 64 * 1024;
+        let payload = vec![7u8; piece];
+        let (_tmp, storage, pending, tx, _rx) = upload_fixture(piece, &payload).await;
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(piece as u64, 0, vec![])));
+        let cap = 16 * 1024;
+        let slow = Arc::new(RateLimiter::new(cap as u64));
+        slow.acquire(2 * cap).await;
+        let limiter = Throttle::new(slow, Arc::new(RateLimiter::unlimited()));
+        assert_eq!(limiter.quantum(), cap);
+        let key = (0, 0, piece as u32);
+        pending.lock().insert(key);
+        let job = UploadJob {
+            pending: pending.clone(),
+            storage: storage.clone(),
+            lane: UploadLane::Piece(tx),
+            stats: stats.clone(),
+            upload_tick: Arc::new(AtomicU64::new(0)),
+            read_failures: Arc::new(AtomicU32::new(0)),
+            peer_uploaded: Arc::new(AtomicU64::new(0)),
+            peer_uploaded_total: Arc::new(AtomicU64::new(0)),
+            limiter,
+            supports_fast: true,
+            key,
+            offset: 0,
+            extent: None,
+            wanted: true,
+            live: LiveUpload {
+                pending: pending.clone(),
+                bytes: piece as u64,
+            },
+        };
+        let started = tokio::time::Instant::now();
+        let served = tokio::spawn(serve_upload(job));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(pending.lock().remove(&key));
+        served.await.unwrap();
+        assert_eq!(pending.lock().paid, 2 * cap);
+        assert!(started.elapsed() < Duration::from_millis(2500));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reprepare_of_complete_stamped_torrent_only_creates_empty_files() {
+        use crate::storage::HOLD_PREPARE_UNDER;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f0");
+        std::fs::write(&path, [3u8; 100]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        HOLD_PREPARE_UNDER.lock().push(tmp.path().to_path_buf());
+        let session = quiet_session(tmp.path()).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0, 1]),
+            known_files: KnownFiles::Complete(vec![crate::create::FileStamp {
+                path: vec!["f0".into()],
+                length: 100,
+                modified: std::fs::metadata(&path).unwrap().modified().unwrap(),
+            }]),
+            ..Default::default()
+        };
+        let meta = files_torrent(&[&[3u8; 100], &[], &[]], 1024);
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        eventually("the stamped piece to be marked local", || {
+            handle.stats().progress_bytes == 100
+        })
+        .await;
+        handle.set_only_files(None).await.unwrap();
+        HOLD_PREPARE_UNDER.lock().retain(|dir| dir != tmp.path());
+
+        eventually("re-prepare to finish", || {
+            handle.stats().file_scan == FileScan::Done
+        })
+        .await;
+        assert!(tmp.path().join("f1").exists());
+        assert!(tmp.path().join("f2").exists());
+        assert!(handle.stats().finished);
+        assert_eq!(handle.stats().error, None);
+        session.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn untrusted_resume_with_initial_owned_files_blocks_preexisting_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f0"), [7u8; 1024]).unwrap();
+        std::fs::write(tmp.path().join("f1"), [9u8; 1024]).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let meta = files_torrent(&[&[7u8; 1024], &[8u8; 1024]], 1024);
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            allow_existing_files: false,
+            initial_owned_files: vec![0],
+            ..Default::default()
+        };
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        eventually("owned file 0 to resume", || {
+            handle.stats().file_scan == FileScan::Done && handle.stats().finished
+        })
+        .await;
+        assert_eq!(handle.stats().owned_files, vec![0]);
+
+        assert!(handle.set_only_files(None).await.is_err());
+        assert_eq!(handle.stats().owned_files, vec![0]);
+        assert_eq!(std::fs::read(tmp.path().join("f1")).unwrap(), [9u8; 1024]);
+
+        std::fs::remove_file(tmp.path().join("f1")).unwrap();
+        handle.set_only_files(None).await.unwrap();
+        assert_eq!(handle.stats().owned_files, vec![0, 1]);
+        session.shutdown().await;
     }
 }

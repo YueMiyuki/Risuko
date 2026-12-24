@@ -4,7 +4,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use tower_service::Service;
 
+use crate::client::build_tls;
 use crate::error::{Error, Result as HttpResult};
 use crate::proxy::{percent_decode_str, NoProxy, Proxy, ProxyScheme};
 use crate::resolver::{GlobalResolver, SharedResolver};
@@ -34,7 +35,9 @@ const KEEPALIVE_RETRIES: u32 = 4;
 
 #[derive(Clone)]
 pub(crate) struct Connector {
-    pub(crate) tls: Arc<ClientConfig>,
+    pub(crate) tls: Arc<OnceLock<Arc<ClientConfig>>>,
+    pub(crate) accept_invalid_certs: bool,
+    pub(crate) http1_only: bool,
     pub(crate) resolver: SharedResolver,
     pub(crate) proxy: Option<Arc<Proxy>>,
     pub(crate) no_proxy: Option<Arc<NoProxy>>,
@@ -47,7 +50,10 @@ pub(crate) struct Connector {
 
 impl Connector {
     fn tls_connector(&self) -> TlsConnector {
-        TlsConnector::from(self.tls.clone())
+        let config = self
+            .tls
+            .get_or_init(|| build_tls(self.accept_invalid_certs, self.http1_only));
+        TlsConnector::from(config.clone())
     }
 }
 
@@ -86,7 +92,9 @@ impl ProxyConnector {
             .unwrap_or_default();
         Self {
             inner: Connector {
-                tls: Arc::new(empty_tls_config()),
+                tls: Arc::new(OnceLock::from(Arc::new(empty_tls_config()))),
+                accept_invalid_certs: false,
+                http1_only: false,
                 resolver: Arc::new(GlobalResolver),
                 proxy: proxy.map(Arc::new),
                 no_proxy: Some(Arc::new(no_proxy)),
@@ -291,6 +299,7 @@ pub struct ProxyDatagram {
 
 const SOCKS5_UDP_MAX_ADDRESS_OVERHEAD: usize = 3 + 1 + 1 + 255 + 2;
 const SOCKS5_UDP_STACK_PAYLOAD_LIMIT: usize = 2048;
+const SOCKS5_UDP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 struct RecvScratchGuard<'a> {
     pool: &'a std::sync::Mutex<Vec<u8>>,
@@ -552,6 +561,15 @@ impl ProxyDatagram {
     async fn socks5(connector: Connector, proxy: Proxy, no_proxy: NoProxy) -> HttpResult<Self> {
         let (control, relay, resolve_locally) = socks5_udp_associate(&connector, &proxy).await?;
         let (socket, secondary_socket) = bind_udp_socket_pair(relay.is_ipv6()).await?;
+        for udp in std::iter::once(&socket).chain(&secondary_socket) {
+            let sock = socket2::SockRef::from(&**udp);
+            if let Err(e) = sock.set_recv_buffer_size(SOCKS5_UDP_BUFFER_BYTES) {
+                tracing::debug!("SOCKS5 UDP: set SO_RCVBUF failed: {e}");
+            }
+            if let Err(e) = sock.set_send_buffer_size(SOCKS5_UDP_BUFFER_BYTES) {
+                tracing::debug!("SOCKS5 UDP: set SO_SNDBUF failed: {e}");
+            }
+        }
         Ok(Self {
             primary_is_ipv6: relay.is_ipv6(),
             socket,
@@ -1510,6 +1528,8 @@ impl Connector {
             _ => 80,
         });
         let is_https = scheme == "https";
+        // Loading the roots can take long, so no dialled peer should wait on it
+        let tls = is_https.then(|| self.tls_connector());
 
         let bypass = self
             .no_proxy
@@ -1535,10 +1555,10 @@ impl Connector {
             }
         };
 
-        let (final_io, negotiated_h2) = if is_https {
+        let (final_io, negotiated_h2) = if let Some(tls) = tls {
             let server_name = ServerName::try_from(host.clone())
                 .map_err(|e| Error::Tls(format!("invalid server name: {e}")))?;
-            let handshake = self.tls_connector().connect(server_name, stream);
+            let handshake = tls.connect(server_name, stream);
             let tls = match self.connect_timeout {
                 Some(d) => tokio::time::timeout(d, handshake)
                     .await
@@ -2134,7 +2154,9 @@ mod tests {
             .with_root_certificates(roots)
             .with_no_client_auth();
         Connector {
-            tls: Arc::new(tls),
+            tls: Arc::new(OnceLock::from(Arc::new(tls))),
+            accept_invalid_certs: false,
+            http1_only: false,
             resolver: Arc::new(crate::resolver::GaiResolver),
             proxy: None,
             no_proxy: None,
@@ -2144,6 +2166,25 @@ mod tests {
             local_addr: None,
             direct_address_filter: None,
         }
+    }
+
+    #[tokio::test]
+    async fn tls_is_set_up_only_for_https_before_dialling_and_shared_by_clones() {
+        let mut connector = test_connector();
+        connector.tls = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let plain: Uri = format!("http://127.0.0.1:{port}/").parse().unwrap();
+        assert!(connector.clone().connect(plain).await.is_ok());
+        assert!(connector.tls.get().is_none());
+
+        drop(listener);
+        let secure: Uri = format!("https://127.0.0.1:{port}/").parse().unwrap();
+        assert!(connector.clone().connect(secure.clone()).await.is_err());
+        let first = connector.tls.get().cloned().unwrap();
+        assert!(connector.clone().connect(secure).await.is_err());
+        assert!(Arc::ptr_eq(&first, connector.tls.get().unwrap()));
     }
 
     #[test]
@@ -2913,6 +2954,23 @@ mod tests {
             (relay, control)
         });
         (proxy_addr, task)
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_sockets_get_larger_buffers() {
+        let (proxy_addr, server) = mock_udp_proxy().await;
+        let connector =
+            ProxyConnector::from_proxy(Proxy::all(format!("socks5h://{proxy_addr}")).unwrap());
+        let datagram = connector.bind_udp().await.unwrap();
+        let plain = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let plain = socket2::SockRef::from(&plain);
+        for socket in std::iter::once(&datagram.socket).chain(&datagram.secondary_socket) {
+            let sock = socket2::SockRef::from(&**socket);
+            assert!(sock.recv_buffer_size().unwrap() > plain.recv_buffer_size().unwrap());
+            assert!(sock.send_buffer_size().unwrap() > plain.send_buffer_size().unwrap());
+        }
+        drop(datagram);
+        server.await.unwrap();
     }
 
     #[tokio::test]

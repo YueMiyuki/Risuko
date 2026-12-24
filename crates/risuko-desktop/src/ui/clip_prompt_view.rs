@@ -147,7 +147,7 @@ impl Render for ClipPromptView {
             .child(
                 h_flex()
                     .flex_row_dir(cx)
-                    .justify_end()
+                    .justify_flex_end()
                     .gap(gap::PEER)
                     .child(
                         div().track_focus(&self.ignore_focus).child(

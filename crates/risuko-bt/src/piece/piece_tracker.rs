@@ -5,6 +5,7 @@ pub struct PieceTracker {
     have_local: Vec<bool>,
     wanted: Vec<bool>,
     needed: Vec<u8>,
+    open: Vec<u8>,
     left: u64,
     in_flight: Vec<bool>,
     availability: Vec<u32>,
@@ -35,6 +36,7 @@ impl PieceTracker {
             have_local: vec![false; n],
             wanted: vec![true; n],
             needed: Vec::new(),
+            open: Vec::new(),
             left: lengths.total_length(),
             in_flight: vec![false; n],
             availability: vec![0; n],
@@ -53,6 +55,7 @@ impl PieceTracker {
 
     fn rebuild_needed(&mut self) {
         self.needed = vec![0; self.lengths.piece_bitfield_bytes()];
+        self.open = self.needed.clone();
         for i in 0..self.have_local.len() {
             self.mark_needed(i);
         }
@@ -64,6 +67,11 @@ impl PieceTracker {
             self.needed[i / 8] |= mask;
         } else {
             self.needed[i / 8] &= !mask;
+        }
+        if self.counts_requestable(i) {
+            self.open[i / 8] |= mask;
+        } else {
+            self.open[i / 8] &= !mask;
         }
     }
 
@@ -83,6 +91,7 @@ impl PieceTracker {
     }
 
     fn settle(&mut self, i: usize, before: bool) {
+        self.mark_needed(i);
         match (before, self.counts_requestable(i)) {
             (false, true) => self.requestable += 1,
             (true, false) => self.requestable -= 1,
@@ -112,7 +121,6 @@ impl PieceTracker {
             }
         }
         self.have_local[i] = have;
-        self.mark_needed(i);
         if have {
             self.in_flight[i] = false;
         }
@@ -150,6 +158,11 @@ impl PieceTracker {
 
     pub fn requestable_remaining(&self) -> usize {
         self.requestable
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dead_prefix(&self) -> usize {
+        self.dead_prefix
     }
 
     pub fn bytes_left(&self) -> u64 {
@@ -266,9 +279,13 @@ impl PieceTracker {
     }
 
     pub fn any_useful(&self, peer_bitfield: &[u8]) -> bool {
-        let len = peer_bitfield.len().min(self.needed.len());
+        Self::overlaps(peer_bitfield, &self.needed)
+    }
+
+    fn overlaps(peer_bitfield: &[u8], ours: &[u8]) -> bool {
+        let len = peer_bitfield.len().min(ours.len());
         let a = &peer_bitfield[..len];
-        let b = &self.needed[..len];
+        let b = &ours[..len];
         let (a_chunks, a_rem) = a.as_chunks::<8>();
         let (b_chunks, b_rem) = b.as_chunks::<8>();
         for (ac, bc) in a_chunks.iter().zip(b_chunks) {
@@ -347,6 +364,9 @@ impl PieceTracker {
     ) -> Option<ValidPieceIndex> {
         if self.rebuild {
             self.rebuild_sorted();
+        }
+        if !Self::overlaps(peer_bitfield, &self.open) {
+            return None;
         }
         *cursor = (*cursor).max(self.dead_prefix);
         while let Some(&vpi) = self.sorted.get(*cursor) {
@@ -569,6 +589,36 @@ mod tests {
         assert_eq!(t.requestable_remaining(), 0);
         let recount = (0..4).filter(|&i| t.counts_requestable(i)).count();
         assert_eq!(recount, t.requestable_remaining());
+    }
+
+    #[test]
+    fn a_peer_with_only_taken_pieces_is_turned_down_without_a_walk() {
+        let mut t = PieceTracker::new(lengths(70));
+        let peer = [0, 0, 0, 0, 0, 0, 0, 0, 0b0100_0000];
+        t.add_peer_bitfield(&peer);
+        let last = t.lengths.validate_piece(65).unwrap();
+        let open = |t: &PieceTracker| {
+            (0..70).all(|i| PieceTracker::peer_has(&t.open, i) == t.counts_requestable(i))
+        };
+        let turned_down = |t: &mut PieceTracker| {
+            let mut cursor = 0;
+            t.next_requestable(&peer, &mut cursor).is_none() && cursor == 0
+        };
+
+        t.mark_in_flight(last);
+        assert!(open(&t) && turned_down(&mut t));
+        t.clear_in_flight(last);
+        assert!(open(&t));
+        assert_eq!(scan(&mut t, &peer), vec![65]);
+        t.set_wanted(vec![false; 70]);
+        assert!(open(&t) && turned_down(&mut t));
+        t.set_wanted(vec![true; 70]);
+        assert_eq!(scan(&mut t, &peer), vec![65]);
+        t.set_local(last, true);
+        assert!(open(&t) && turned_down(&mut t));
+        t.set_local(last, false);
+        assert!(open(&t));
+        assert_eq!(scan(&mut t, &peer), vec![65]);
     }
 
     #[test]

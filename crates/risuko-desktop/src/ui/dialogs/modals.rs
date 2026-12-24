@@ -5,6 +5,7 @@ use gpui_kit::{div, px, App, Div, IntoElement, ParentElement as _, Styled as _};
 use risuko_core::i18n::I18n;
 
 use crate::ui::action::{Dispatch, ModalAction, WorkspaceAction};
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::widgets::{ModalFrame, UiBtn};
@@ -186,7 +187,7 @@ pub fn render_confirm_delete(
             div()
                 .text_size(sp(13.))
                 .text_color(palette.text_2)
-                .child(body_text),
+                .child(paragraph(body_text)),
         )
         .child(
             Checkbox::new("del-files-cb")
@@ -222,7 +223,7 @@ pub fn render_confirm_delete(
         .warning_badge(palette)
         .footer(footer)
         .test_support()
-        .render(palette)
+        .render(palette, cx)
 }
 
 pub fn render_confirm_quit(
@@ -253,13 +254,13 @@ pub fn render_confirm_quit(
             div()
                 .text_size(sp(13.))
                 .text_color(palette.text_2)
-                .child(body_text),
+                .child(paragraph(body_text)),
         )
         .child(
             div()
                 .text_size(sp(12.))
                 .text_color(palette.text_3)
-                .child(hint),
+                .child(paragraph(hint)),
         );
     let confirm_btn = UiBtn::new("quit-confirm", t.t("app.yes"))
         .badge(shortcut)
@@ -286,7 +287,7 @@ pub fn render_confirm_quit(
     if active_count > 0 {
         frame = frame.warning_badge(palette);
     }
-    frame.render(palette)
+    frame.render(palette, cx)
 }
 
 pub fn render_confirm_update(
@@ -332,7 +333,7 @@ pub fn render_confirm_update(
     )
     .footer(footer)
     .test_support()
-    .render(palette)
+    .render(palette, cx)
 }
 
 pub fn render_script_approval(
@@ -393,7 +394,7 @@ pub fn render_script_approval(
     )
     .warning_badge(palette)
     .footer(footer)
-    .render(palette)
+    .render(palette, cx)
 }
 
 pub fn render_shutdown_banner(

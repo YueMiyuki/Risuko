@@ -28,6 +28,7 @@ pub(crate) mod ssh_known_hosts;
 pub mod stats;
 pub mod task;
 pub mod torrent;
+pub(crate) mod torrent_paths;
 pub mod upload;
 pub(crate) mod uri_selector;
 pub mod usenet;
@@ -49,8 +50,13 @@ pub(crate) mod gnutella;
 mod p2p_tests;
 
 pub use headless_policy::{is_permanent_error, task_path_from_status};
-pub use part_claim::is_part_claimed;
+pub use part_claim::{
+    is_part_claimed, is_part_claimed_within, DeletedDownload, DeletedTasks, PathClaims, UsedPaths,
+};
 pub use session::SESSION_FILENAME;
+pub use usenet_pipeline::{
+    partial_path as usenet_partial_path, resume_sidecar_path as usenet_resume_path,
+};
 
 pub const USER_AGENT: &str = concat!("Risuko/", env!("CARGO_PKG_VERSION"));
 
@@ -196,17 +202,36 @@ pub(crate) fn spawn_maintenance_loops(
 ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
     let mgr_for_progress = manager.clone();
     let progress_task = tokio::spawn(async move {
+        let mut next_tick = None;
         loop {
             let notified = mgr_for_progress.task_mutation_notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if !mgr_for_progress.has_progress_work().await {
+                next_tick = None;
                 notified.await;
                 continue;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let tick = *next_tick
+                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(1));
+            let full_update = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(tick) => true,
+                _ = mgr_for_progress.torrent_finished() => true,
+                _ = mgr_for_progress.slot_freed() => false,
+            };
+            if full_update {
+                next_tick = None;
+            }
             let mgr = mgr_for_progress.clone();
-            if let Err(e) = tokio::spawn(async move { mgr.update_progress().await }).await {
+            let step = tokio::spawn(async move {
+                if full_update {
+                    mgr.update_progress().await
+                } else {
+                    mgr.try_start_next().await
+                }
+            });
+            if let Err(e) = step.await {
                 tracing::error!("Progress update panicked: {}", e);
             }
         }
@@ -404,6 +429,9 @@ pub async fn start_engine(
                         }
                         EngineEvent::BtDownloadComplete { gid, .. } => {
                             ("engine:bt-download-complete", gid.as_str())
+                        }
+                        EngineEvent::BtFilesChecked { gid, .. } => {
+                            ("engine:bt-files-checked", gid.as_str())
                         }
                     };
                     sink.emit(name, event.params());
@@ -633,6 +661,11 @@ mod tests {
             EngineEvent::DownloadStop { gid: gid() },
             EngineEvent::DownloadError { gid: gid() },
             EngineEvent::DownloadStart { gid: gid() },
+            EngineEvent::BtFilesChecked {
+                gid: gid(),
+                missing: 0,
+                paused: false,
+            },
         ] {
             assert_eq!(upload_trigger(&event), None, "{event:?}");
         }

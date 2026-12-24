@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +19,7 @@ use risuko_engine::traits::StorageBackend;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::cloud_auth::{
     normalize_sync_server_url, AuthStateSnapshot, CloudAuthClient, LinkLoginOutcome,
@@ -26,8 +28,8 @@ use crate::cloud_auth::{
 use crate::cloud_sync::{
     keep_local_sync_secrets, merge_usenet_category_for_apply, pick_declared_keys,
     plan_category_sync, profile_dirty_key, push_retry_delay_ms, remote_needs_scrub,
-    sanitize_incoming_category, without_sync_secrets, CloudSyncHttp, SyncReport, SyncSide,
-    SyncStep, PUSH_DELAY_MS, STATS_CATEGORY, USENET_PROFILES_KEY,
+    sanitize_incoming_category, shared_stats, without_sync_secrets, CloudSyncHttp, SyncReport,
+    SyncSide, SyncStep, PUSH_DELAY_MS, STATS_CATEGORY, USENET_PROFILES_KEY,
 };
 use crate::completion_script::{run_script, ApprovalStore, ScriptPair, ScriptRunResult};
 use crate::config_keys::{
@@ -45,7 +47,8 @@ use crate::preferences::{
     P2P_RUNTIME_OPTION_KEYS,
 };
 use crate::runtime_policies::{
-    parse_u64, task_display_name, CoreEvent, CoreEventSink, MissedScheduleItem, RuntimePolicies,
+    is_checking_files, parse_u64, task_display_name, CoreEvent, CoreEventSink, MissedScheduleItem,
+    RuntimePolicies,
 };
 use crate::search_index::{normalize_search_text, search_preferences, PreferenceSearchEntry};
 use crate::share_service::{ResolvedShareSession, ShareService, ShareTransfer};
@@ -72,6 +75,7 @@ const MAX_NZB_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_METALINK_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MEDIA_INFO_TIMEOUT_SECS: u64 = 30;
 const AUTO_SYNC_TRACKER_INTERVAL_MS: u64 = 12 * 60 * 60 * 1000;
+const RUNTIME_STOP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,8 +112,12 @@ pub struct TaskCounts {
     #[serde(default)]
     pub paused: usize,
     pub scheduled: usize,
+    #[serde(default)]
+    pub missed: usize,
     pub completed: usize,
     pub stopped: usize,
+    #[serde(default)]
+    pub checking: usize,
 }
 
 impl TaskCounts {
@@ -178,14 +186,20 @@ pub struct RisukoCore {
     scrubbed_revs: Mutex<HashMap<String, u64>>,
     purged_retired: Mutex<HashSet<String>>,
     engine_changes: tokio::sync::Mutex<()>,
+    // An alarm can start the app with nobody there, and resuming waits for someone to open it
+    resume_held: AtomicBool,
 }
 
 impl Drop for RisukoCore {
     fn drop(&mut self) {
-        if let Some(rt) = self.runtime.take() {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                rt.shutdown_background();
-            }
+        let Some(rt) = self.runtime.take() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            rt.shutdown_background();
+        } else {
+            // A drive that does not answer would hold up the end of the app for good
+            rt.shutdown_timeout(RUNTIME_STOP_LIMIT);
         }
     }
 }
@@ -228,6 +242,12 @@ impl RisukoCore {
             .unwrap_or(4);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
+            // Each HTTP range parks a blocking thread, and 32-bit cannot hold this many stacks
+            .max_blocking_threads(if cfg!(target_pointer_width = "64") {
+                2048
+            } else {
+                512
+            })
             .enable_all()
             .thread_name("risuko-core")
             .build()
@@ -292,6 +312,9 @@ impl RisukoCore {
 
         let vault = Arc::new(VaultManager::new());
         vault.warm_up();
+        std::thread::spawn(|| {
+            risuko_http::tls_roots();
+        });
 
         let (share, mut share_rx) = ShareService::new(paths.cache_dir.join("share"));
 
@@ -326,6 +349,7 @@ impl RisukoCore {
             scrubbed_revs: Mutex::new(HashMap::new()),
             purged_retired: Mutex::new(HashSet::new()),
             engine_changes: tokio::sync::Mutex::new(()),
+            resume_held: AtomicBool::new(false),
         });
 
         if let Some(legacy_list) = legacy_saved_creds {
@@ -393,6 +417,10 @@ impl RisukoCore {
         self.policies.subscribe()
     }
 
+    pub fn subscribe_lossless(&self) -> mpsc::UnboundedReceiver<CoreEvent> {
+        self.policies.subscribe_lossless()
+    }
+
     pub fn i18n(&self) -> I18n {
         self.i18n.lock().map(|g| g.clone()).unwrap_or_default()
     }
@@ -450,6 +478,9 @@ impl RisukoCore {
     }
 
     async fn start_engine_locked(self: &Arc<Self>) -> Result<(), String> {
+        if engine::get_manager().await.is_some() {
+            return Ok(());
+        }
         let resolver = Arc::new(VaultCredentialResolver::with_config_dir(
             self.vault.clone(),
             self.paths.config_dir.clone(),
@@ -476,27 +507,25 @@ impl RisukoCore {
             .await
             .map_err(|e| e.to_string())?;
 
-        let (resume_all, mode, system_cfg) = {
+        let (mode, system_cfg) = {
             let cfg = self.config.lock().map_err(|e| e.to_string())?;
-            let resume = cfg
-                .get_user_config()
-                .get("resume-all-when-app-launched")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             let mode = EngineMode::from_config(cfg.get_user_config());
-            (resume, mode, cfg.get_system_config().clone())
+            (mode, cfg.get_system_config().clone())
         };
         if let Some(mgr) = engine::get_manager().await {
             let speed_opts = effective_global_speed_options(mode, &system_cfg);
             mgr.change_global_option(speed_opts).await;
-            if resume_all {
+            if !self.resume_held.load(Ordering::SeqCst) && self.resumes_at_launch() {
                 let _ = mgr.unpause_all().await;
             }
             let stat = mgr.get_global_stat().await;
             let pending = parse_u64(stat.get("numWaiting"))
                 .saturating_sub(parse_u64(stat.get("numPaused")))
                 .saturating_sub(parse_u64(stat.get("numScheduled")));
-            if parse_u64(stat.get("numActive")) > 0 || pending > 0 {
+            if parse_u64(stat.get("numActive")) > 0
+                || pending > 0
+                || self.policies.has_pending_upload_jobs().await
+            {
                 self.policies.ensure_active_sampler(&self.runtime_handle());
             }
             let missed = self.get_missed_schedules().await.unwrap_or_default();
@@ -549,6 +578,31 @@ impl RisukoCore {
             });
         }
         self.policies.emit(CoreEvent::TaskListChanged);
+        Ok(())
+    }
+
+    fn resumes_at_launch(&self) -> bool {
+        self.config.lock().is_ok_and(|cfg| {
+            cfg.get_user_config()
+                .get("resume-all-when-app-launched")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+    }
+
+    pub fn hold_resume(&self) {
+        self.resume_held.store(true, Ordering::SeqCst);
+    }
+
+    pub async fn release_resume(self: &Arc<Self>) -> Result<(), String> {
+        let _turn = self.engine_changes.lock().await;
+        let was_held = self.resume_held.swap(false, Ordering::SeqCst);
+        if engine::get_manager().await.is_none() {
+            return self.start_engine_locked().await;
+        }
+        if was_held && self.resumes_at_launch() {
+            self.unpause_all().await?;
+        }
         Ok(())
     }
 
@@ -897,10 +951,11 @@ impl RisukoCore {
             }
         }
         if user_updates.contains_key("prevent-sleep-while-downloading") {
-            self.policies.sync_sleep_inhibit_preference();
+            self.policies.sync_sleep_inhibit();
         }
         if user_updates.get("auto-retry").and_then(json_bool) == Some(false) {
             self.policies.cancel_all_retries();
+            self.policies.ensure_active_sampler(&self.runtime_handle());
         }
         if user_updates
             .get("auto-detect-low-speed-tasks")
@@ -976,7 +1031,11 @@ impl RisukoCore {
             return Ok(());
         }
         let mut hist = self.string_list_user_pref("history-directories");
+        let before = hist.clone();
         record_history_directory(&mut hist, trimmed);
+        if hist == before {
+            return Ok(());
+        }
         self.save_preference(json!({ "history-directories": hist }), false)
             .await?;
         Ok(())
@@ -1141,6 +1200,7 @@ impl RisukoCore {
             "mirrors",
             "errorCode",
             "errorMessage",
+            "missingParts",
             "createdAt",
             "completedAt",
             "startAt",
@@ -1162,16 +1222,12 @@ impl RisukoCore {
             "usenetStage",
             "usenetWarning",
             "usenetRepairFailure",
+            "verifiedLength",
         ]
         .into_iter()
         .map(String::from)
         .collect();
-        let active = mgr
-            .tell_active(&summary_keys)
-            .await
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let active = into_array(mgr.tell_active(&summary_keys).await);
         let waiting = collect_paginated_tasks(|offset, num| {
             let mgr = &mgr;
             let keys = &summary_keys;
@@ -1192,46 +1248,19 @@ impl RisukoCore {
         .await;
         let stat = mgr.get_global_stat().await;
 
-        let mut completed = Vec::new();
-        let mut other_stopped = Vec::new();
-        for task in &stopped {
-            if task.get("status").and_then(Value::as_str) == Some("complete") {
-                completed.push(task.clone());
-            } else {
-                other_stopped.push(task.clone());
-            }
+        let mut total_bytes = 0u64;
+        let mut completed_bytes = 0u64;
+        for t in &active {
+            total_bytes = total_bytes.saturating_add(parse_u64(t.get("totalLength")));
+            completed_bytes = completed_bytes.saturating_add(parse_u64(t.get("completedLength")));
         }
-
-        let mut all =
-            Vec::with_capacity(active.len() + waiting.len() + scheduled.len() + stopped.len());
-        all.extend(active.iter().cloned());
-        all.extend(waiting.iter().cloned());
-        all.extend(scheduled.iter().cloned());
-        all.extend(stopped.iter().cloned());
-
-        let paused_count = waiting
-            .iter()
-            .filter(|t| t.get("status").and_then(Value::as_str) == Some("paused"))
-            .count();
-
-        let counts = TaskCounts {
-            all: all.len(),
-            active: active.len(),
-            waiting: waiting.len(),
-            paused: paused_count,
-            scheduled: scheduled.len(),
-            completed: completed.len(),
-            stopped: other_stopped.len(),
+        let overall_progress = if active.is_empty() || total_bytes == 0 {
+            -1.0
+        } else {
+            (completed_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
         };
 
-        let mut tasks = match view {
-            TaskViewFilter::All => all,
-            TaskViewFilter::Active => active.clone(),
-            TaskViewFilter::Waiting => waiting,
-            TaskViewFilter::Scheduled => scheduled,
-            TaskViewFilter::Completed => completed,
-            TaskViewFilter::Stopped => other_stopped,
-        };
+        let (counts, mut tasks) = arrange_task_view(view, active, waiting, scheduled, stopped);
 
         let mut tags = BTreeSet::new();
         let mut tab_total_bytes = 0u64;
@@ -1281,12 +1310,9 @@ impl RisukoCore {
         match sort_by {
             TaskSortBy::Default => {}
             TaskSortBy::Name => {
-                tasks.sort_by(|a, b| {
-                    let na = task_display_name(a, "");
-                    let nb = task_display_name(b, "");
-                    normalize_search_text(&na)
-                        .cmp(&normalize_search_text(&nb))
-                        .then_with(|| na.to_lowercase().cmp(&nb.to_lowercase()))
+                tasks.sort_by_cached_key(|t| {
+                    let name = task_display_name(t, "");
+                    (normalize_search_text(&name), name.to_lowercase())
                 });
             }
             TaskSortBy::Size => {
@@ -1301,18 +1327,6 @@ impl RisukoCore {
         if sort_desc && sort_by != TaskSortBy::Default {
             tasks.reverse();
         }
-
-        let mut total_bytes = 0u64;
-        let mut completed_bytes = 0u64;
-        for t in &active {
-            total_bytes = total_bytes.saturating_add(parse_u64(t.get("totalLength")));
-            completed_bytes = completed_bytes.saturating_add(parse_u64(t.get("completedLength")));
-        }
-        let overall_progress = if active.is_empty() || total_bytes == 0 {
-            -1.0
-        } else {
-            (completed_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
-        };
 
         Ok(TaskListSnapshot {
             tasks,
@@ -1337,7 +1351,7 @@ impl RisukoCore {
         include_options: bool,
     ) -> Result<TaskDetailSnapshot, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
-        let task = mgr.tell_status(gid, &[]).await?;
+        let task = mgr.tell_status_detail(gid).await?;
         let peers = if include_peers {
             mgr.get_peers(gid)
                 .await
@@ -1385,6 +1399,14 @@ impl RisukoCore {
             upload_history,
             piece_grid,
         })
+    }
+
+    pub async fn add_batch<T>(&self, adds: impl Future<Output = T>) -> T {
+        let out = ADD_BATCH.scope((), adds).await;
+        if let Some(mgr) = engine::get_manager().await {
+            let _ = mgr.save_session().await;
+        }
+        out
     }
 
     pub async fn add_uri(
@@ -1507,7 +1529,7 @@ impl RisukoCore {
         if gids.is_empty() {
             return Err(first_err.unwrap_or_else(|| "Failed to add URI".to_string()));
         }
-        let _ = mgr.save_session().await;
+        save_after_add(&mgr).await;
         self.policies.ensure_active_sampler(&self.runtime_handle());
         Ok(gids)
     }
@@ -1562,7 +1584,7 @@ impl RisukoCore {
             }
         }
         let gid = mgr.add_http_task(cleaned_uris, opts).await?;
-        let _ = mgr.save_session().await;
+        save_after_add(&mgr).await;
         self.policies.ensure_active_sampler(&self.runtime_handle());
         Ok(gid)
     }
@@ -1630,7 +1652,7 @@ impl RisukoCore {
             }
         }
         if added_any {
-            let _ = mgr.save_session().await;
+            save_after_add(&mgr).await;
             self.policies.ensure_active_sampler(&self.runtime_handle());
         }
         Ok(results)
@@ -1679,7 +1701,7 @@ impl RisukoCore {
             }
         }
         if added_any {
-            let _ = mgr.save_session().await;
+            save_after_add(&mgr).await;
             self.policies.ensure_active_sampler(&self.runtime_handle());
         }
         Ok(results)
@@ -1728,7 +1750,7 @@ impl RisukoCore {
             }
         }
         if added_any {
-            let _ = mgr.save_session().await;
+            save_after_add(&mgr).await;
             self.policies.ensure_active_sampler(&self.runtime_handle());
         }
         Ok(results)
@@ -1849,6 +1871,23 @@ impl RisukoCore {
         Ok(gid.to_string())
     }
 
+    pub async fn check_task_files(&self, gid: &str) -> Result<(), String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        self.policies
+            .count_anew_after_check(vec![gid.to_string()])
+            .await;
+        if let Err(e) = mgr.check_files_again(gid).await {
+            self.policies.cancel_count_anew(gid);
+            return Err(e);
+        }
+        self.policies.cancel_shutdown_countdown();
+        self.policies.clear_retry_state(gid);
+        let _ = mgr.save_session().await;
+        self.policies.ensure_active_sampler(&self.runtime_handle());
+        self.policies.emit(CoreEvent::TaskListChanged);
+        Ok(())
+    }
+
     pub async fn remove_task(&self, gid: &str, delete_files: bool) -> Result<(), String> {
         let outcome = self.remove_task_detailed(gid, delete_files).await?;
         if let Some(err) = outcome.file_cleanup_error {
@@ -1862,161 +1901,46 @@ impl RisukoCore {
         gid: &str,
         delete_files: bool,
     ) -> Result<RemoveTaskOutcome, String> {
-        let outcome = self
-            .remove_task_internal(gid, delete_files, true, true)
-            .await?;
-        Ok(outcome)
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let cleanup = self.remove_task_internal(gid, delete_files).await?;
+        let _ = mgr.save_session().await;
+        let file_cleanup_error =
+            delete_task_files(mgr, &[gid.to_string()], cleanup.into_iter().collect()).await;
+        self.policies.emit(CoreEvent::TaskListChanged);
+        Ok(RemoveTaskOutcome { file_cleanup_error })
     }
 
     async fn remove_task_internal(
         &self,
         gid: &str,
         delete_files: bool,
-        save_session: bool,
-        emit_changed: bool,
-    ) -> Result<RemoveTaskOutcome, String> {
+    ) -> Result<Option<FileCleanup>, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
-        let task = mgr.tell_status(gid, &[]).await.ok();
+        let mut task = mgr.tell_status_detail(gid).await.ok();
         let status = task
             .as_ref()
             .and_then(|t| t.get("status").and_then(Value::as_str))
             .unwrap_or("");
-        if matches!(status, "complete" | "error" | "removed") {
-            let _ = mgr.remove_download_result(gid).await;
-        } else {
+        if !matches!(status, "complete" | "error" | "removed") {
             let _ = mgr.remove(gid).await;
-            let _ = mgr.remove_download_result(gid).await;
+            // Until the download has stopped, its files can still get their final names
+            let stopped = mgr.tell_status_detail(gid).await.ok();
+            if let (Some(task), Some(stopped)) = (&mut task, stopped) {
+                merge_stopped_task_detail(task, stopped);
+            }
         }
+        let _ = mgr.remove_download_result(gid).await;
         self.policies.evict_speed_history(gid);
         self.policies.clear_cloudflare_retried(gid);
         self.policies.clear_seeding_notified(gid);
-        if save_session {
-            let _ = mgr.save_session().await;
-        }
-        let mut file_cleanup_error = None;
-        if delete_files {
-            if let Some(ref t) = task {
-                let is_torrent = t.get("bittorrent").is_some_and(|v| !v.is_null());
-                let is_seeder = t.get("seeder").and_then(json_bool) == Some(true);
-                let kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
-                let no_part_protocol = matches!(
-                    kind,
-                    "torrent" | "media" | "m3u8" | "usenet" | "ed2k" | "adc" | "gnutella" | "g2"
-                );
-                let allow_clean =
-                    is_torrent || status == "complete" || is_seeder || no_part_protocol;
-                let dir = t
-                    .get("dir")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim();
-                let bt_info = t.get("bittorrent").and_then(|b| b.get("info"));
-                let bt_folder_name = bt_info
-                    .and_then(|i| {
-                        i.get("dirName")
-                            .or_else(|| i.get("name"))
-                            .and_then(Value::as_str)
-                    })
-                    .unwrap_or_default()
-                    .trim();
-                let all_file_paths: Vec<String> = t
-                    .get("files")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|f| f.get("path").and_then(Value::as_str))
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let bt_root_folder =
-                    if is_torrent && !bt_folder_name.is_empty() && all_file_paths.len() > 1 {
-                        torrent_trash_targets(dir, bt_folder_name, &all_file_paths).folder
-                    } else {
-                        None
-                    };
-                let targets = trash_targets_for_task(t);
-                let mut busy_paths = std::collections::HashSet::new();
-                for target in &targets {
-                    let clean = torrent_ops::strip_temp_download_suffix(target)
-                        .unwrap_or_else(|| target.clone());
-                    let part = format!("{clean}{TEMP_DOWNLOAD_SUFFIX}");
-                    if engine::is_part_claimed(Path::new(&part))
-                        || mgr
-                            .is_path_claimed_by_other_task(gid, Path::new(&part))
-                            .await
-                    {
-                        busy_paths.insert(PathBuf::from(&part));
-                    }
-                    if mgr
-                        .is_path_claimed_by_other_task(gid, Path::new(&clean))
-                        .await
-                    {
-                        busy_paths.insert(PathBuf::from(&clean));
-                    }
-                }
-                let root_folder_safe = if let Some(ref folder) = bt_root_folder {
-                    busy_paths.is_empty()
-                        && !mgr
-                            .is_path_claimed_by_other_task(gid, Path::new(folder))
-                            .await
-                } else {
-                    false
-                };
-                let empty_subdirs = if is_torrent || targets.len() > 1 {
-                    empty_subdirs_for_task(t)
-                } else {
-                    Vec::new()
-                };
-                let task_clone = t.clone();
-                let cleanup_res = tokio::task::spawn_blocking(move || {
-                    let mut first_err: Option<String> = None;
-                    let mut folder_trashed = false;
-                    if root_folder_safe {
-                        if let Some(ref folder) = bt_root_folder {
-                            match torrent_ops::trash_item_sync(folder) {
-                                Ok(true) => folder_trashed = true,
-                                Ok(false) => {}
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "trash torrent folder failed, falling back to files: {e}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    if !folder_trashed {
-                        for target in &targets {
-                            if let Err(e) = torrent_ops::trash_task_file(target, allow_clean, |p| {
-                                busy_paths.contains(p) || engine::is_part_claimed(p)
-                            }) {
-                                first_err.get_or_insert(e);
-                            }
-                        }
-                        if !empty_subdirs.is_empty() {
-                            torrent_ops::prune_empty_dirs(&empty_subdirs);
-                        }
-                    }
-                    let _ = torrent_ops::cleanup_torrent_sidecars_for_task(&task_clone);
-                    first_err
-                })
-                .await;
-                file_cleanup_error = match cleanup_res {
-                    Ok(err) => err,
-                    Err(err) => Some(err.to_string()),
-                };
-            }
-        }
-        if emit_changed {
-            self.policies.emit(CoreEvent::TaskListChanged);
-        }
-        Ok(RemoveTaskOutcome { file_cleanup_error })
+        self.policies.clear_retry_state(gid);
+        Ok(task.filter(|_| delete_files).map(plan_file_cleanup))
     }
 
     pub async fn batch_pause(&self, gids: &[String]) -> Result<(), String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         let mut first_err: Option<String> = None;
-        for gid in gids {
+        for gid in &running_last(gids, &mgr.tell_active(&["gid".into()]).await) {
             self.policies.mark_ui_pause(gid);
             if let Err(e) = mgr.pause(gid).await {
                 first_err.get_or_insert(e);
@@ -2060,30 +1984,22 @@ impl RisukoCore {
     ) -> Result<RemoveTaskOutcome, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         let mut first_task_err: Option<String> = None;
-        let mut first_file_err: Option<String> = None;
-        for gid in gids {
-            match self
-                .remove_task_internal(gid, delete_files, false, false)
-                .await
-            {
-                Ok(out) => {
-                    if let Some(fe) = out.file_cleanup_error {
-                        first_file_err.get_or_insert(fe);
-                    }
-                }
+        let mut cleanups = Vec::new();
+        for gid in &running_last(gids, &mgr.tell_active(&["gid".into()]).await) {
+            match self.remove_task_internal(gid, delete_files).await {
+                Ok(cleanup) => cleanups.extend(cleanup),
                 Err(e) => {
                     first_task_err.get_or_insert(e);
                 }
             }
         }
         let _ = mgr.save_session().await;
+        let file_cleanup_error = delete_task_files(mgr, gids, cleanups).await;
         self.policies.emit(CoreEvent::TaskListChanged);
         if let Some(e) = first_task_err {
             return Err(e);
         }
-        Ok(RemoveTaskOutcome {
-            file_cleanup_error: first_file_err,
-        })
+        Ok(RemoveTaskOutcome { file_cleanup_error })
     }
 
     pub async fn pause_all(&self) -> Result<(), String> {
@@ -2112,6 +2028,7 @@ impl RisukoCore {
 
     pub async fn purge_download_result(&self) -> Result<(), String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        self.policies.clear_all_retries();
         mgr.purge_download_result().await;
         let _ = self.stats.clear().await;
         let _ = mgr.save_session().await;
@@ -2152,23 +2069,26 @@ impl RisukoCore {
         Ok(())
     }
 
-    pub async fn get_missed_schedules(&self) -> Result<Vec<Value>, String> {
+    async fn scheduled_tasks(&self, keys: &[String]) -> Result<Vec<Value>, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
-        let keys: Vec<String> = Vec::new();
-        let scheduled = collect_paginated_tasks(|offset, num| {
+        Ok(collect_paginated_tasks(|offset, num| {
             let mgr = &mgr;
-            let keys = &keys;
             async move { mgr.tell_scheduled(offset as i64, num, keys).await }
         })
-        .await;
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        Ok(scheduled
-            .into_iter()
-            .filter(|t| is_missed_schedule_task(t, now_secs))
-            .collect())
+        .await)
+    }
+
+    pub async fn get_missed_schedules(&self) -> Result<Vec<Value>, String> {
+        let now_secs = risuko_util::now_secs();
+        let mut scheduled = self.scheduled_tasks(&[]).await?;
+        scheduled.retain(|t| is_missed_schedule_task(t, now_secs));
+        Ok(scheduled)
+    }
+
+    pub async fn scheduled_starts(&self) -> Result<Vec<u64>, String> {
+        let keys = ["startAt", "scheduleMissed"].map(String::from);
+        let scheduled = self.scheduled_tasks(&keys).await?;
+        Ok(pending_starts(&scheduled, risuko_util::now_secs()))
     }
 
     pub async fn update_task(&self, gid: &str, patch: Value) -> Result<Value, String> {
@@ -2468,6 +2388,7 @@ impl RisukoCore {
 
     fn reset_sync_state(&self) {
         self.sync_generation.fetch_add(1, Ordering::SeqCst);
+        self.sync_http.reset_stats_pacing();
         if let Ok(mut pending) = self.auto_sync_pending.lock() {
             pending.clear();
         }
@@ -2551,7 +2472,14 @@ impl RisukoCore {
         self.schedule_auto_sync_push(PUSH_DELAY_MS);
     }
 
-    fn schedule_auto_sync_push(self: &Arc<Self>, delay_ms: u64) {
+    fn schedule_auto_sync_push(self: &Arc<Self>, mut delay_ms: u64) {
+        let only_stats = self
+            .auto_sync_pending
+            .lock()
+            .is_ok_and(|pending| pending.iter().all(|id| id == STATS_CATEGORY));
+        if only_stats {
+            delay_ms = delay_ms.max(self.sync_http.stats_push_wait().as_millis() as u64 + 1);
+        }
         let this = Arc::clone(self);
         let handle = self.runtime().spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -2566,25 +2494,37 @@ impl RisukoCore {
                 return;
             }
             let generation = this.sync_generation.load(Ordering::SeqCst);
+            let hold_stats = !this.sync_http.stats_push_wait().is_zero();
             let categories: Vec<String> = this
                 .auto_sync_pending
                 .lock()
-                .map(|mut p| std::mem::take(&mut *p).into_iter().collect())
+                .map(|mut pending| {
+                    let mut due = std::mem::take(&mut *pending);
+                    if hold_stats {
+                        pending.extend(due.take(STATS_CATEGORY));
+                    }
+                    due.into_iter().collect()
+                })
                 .unwrap_or_default();
             if categories.is_empty() {
+                this.push_what_is_still_pending();
                 return;
             }
             let mut failed_retry = Vec::new();
+            let mut sent = false;
             let active_token = this.auth.token();
             for cat_id in categories {
                 if this.sync_generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                if let Err(err) = this.push_single_category(&cat_id, generation).await {
-                    tracing::warn!("[sync] auto push {cat_id} failed: {err}");
-                    this.reconcile_auth_expiry(active_token.as_deref());
-                    if this.auth.token().is_some() {
-                        failed_retry.push(cat_id);
+                match this.push_single_category(&cat_id, generation).await {
+                    Ok(done) => sent |= done,
+                    Err(err) => {
+                        tracing::warn!("[sync] auto push {cat_id} failed: {err}");
+                        this.reconcile_auth_expiry(active_token.as_deref());
+                        if this.auth.token().is_some() {
+                            failed_retry.push(cat_id);
+                        }
                     }
                 }
             }
@@ -2602,6 +2542,10 @@ impl RisukoCore {
                 return;
             }
             this.auto_sync_attempt.store(0, Ordering::Relaxed);
+            this.push_what_is_still_pending();
+            if !sent {
+                return;
+            }
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -2619,27 +2563,40 @@ impl RisukoCore {
         }
     }
 
+    fn push_what_is_still_pending(self: &Arc<Self>) {
+        let is_done = self
+            .auto_sync_pending
+            .lock()
+            .is_ok_and(|pending| pending.is_empty());
+        if !is_done {
+            self.schedule_auto_sync_push(PUSH_DELAY_MS);
+        }
+    }
+
     async fn push_single_category(
         self: &Arc<Self>,
         cat_id: &str,
         generation: u64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if self.sync_generation.load(Ordering::SeqCst) != generation {
             return Err("Sync was reset".to_string());
         }
         if cat_id == STATS_CATEGORY {
-            self.policies.flush_stats().await;
+            // Flushing here would record stats and queue this push again
             let (local_rev, synced_dirty) = self.read_category_sync_meta(STATS_CATEGORY)?;
             let base_rev = local_rev.unwrap_or(0);
-            let (ts, rev) = self
+            let Some((ts, rev)) = self
                 .sync_http
                 .push_stats(&self.auth, &self.stats, base_rev)
-                .await?;
+                .await?
+            else {
+                return Ok(false);
+            };
             if self.sync_generation.load(Ordering::SeqCst) != generation {
                 return Err("Sync was reset".to_string());
             }
             self.persist_category_sync_meta(STATS_CATEGORY, Some(ts), Some(rev), &synced_dirty)?;
-            return Ok(());
+            return Ok(true);
         }
         let (local_rev, dirty_vec, local_data) = {
             let cfg = self.config.lock().map_err(|e| e.to_string())?;
@@ -2658,7 +2615,7 @@ impl RisukoCore {
             (rv, dk, pick_declared_keys(cat_id, &merged_cfg))
         };
         if local_data.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let dirty_slice = dirty_vec.as_deref();
         let synced_dirty = dirty_slice.unwrap_or(&[]);
@@ -2680,7 +2637,7 @@ impl RisukoCore {
                 .await?;
         }
         self.persist_category_sync_meta(cat_id, Some(ts), Some(rev), synced_dirty)?;
-        Ok(())
+        Ok(true)
     }
 
     pub async fn sync_on_startup(self: &Arc<Self>) -> Result<(), String> {
@@ -2728,18 +2685,12 @@ impl RisukoCore {
         let mut pulled = Vec::new();
         let mut merged = Vec::new();
         let mut to_scrub: Vec<(String, u64)> = Vec::new();
+        let mut stats_error = None;
 
         for cat_id in selected {
             assert_gen()?;
             if cat_id == STATS_CATEGORY {
                 self.policies.flush_stats().await;
-                let local_before = self
-                    .stats
-                    .export()
-                    .await
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
                 let remote_raw = remote
                     .settings
                     .get(STATS_CATEGORY)
@@ -2752,10 +2703,10 @@ impl RisukoCore {
                 if force_restore {
                     if remote_has_data {
                         assert_gen()?;
-                        self.stats
-                            .merge(Value::Object(remote_raw))
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        if let Err(e) = self.stats.merge(Value::Object(remote_raw)).await {
+                            stats_error = Some(e);
+                            continue;
+                        }
                         assert_gen()?;
                         self.persist_category_sync_meta(
                             STATS_CATEGORY,
@@ -2768,24 +2719,29 @@ impl RisukoCore {
                     continue;
                 }
 
+                let mut changed = false;
                 if remote_has_data {
                     assert_gen()?;
-                    self.stats
-                        .merge(Value::Object(remote_raw.clone()))
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    match self.stats.merge(Value::Object(remote_raw.clone())).await {
+                        Ok(merged_changes) => changed = merged_changes,
+                        Err(e) => {
+                            stats_error = Some(e);
+                            continue;
+                        }
+                    }
                 }
-                let local_after = self
+                let shared = self
                     .stats
-                    .export()
-                    .await
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
-                let local_has_data = stats_has_data(&local_after);
-                let differs_from_remote =
-                    local_has_data && (!remote_has_data || local_after != remote_raw);
+                    .with_store(|store| serde_json::to_value(shared_stats(store).ok()??).ok())
+                    .await;
+                let differs_from_remote = match &shared {
+                    Some(Value::Object(shared)) => {
+                        stats_has_data(shared) && (!remote_has_data || *shared != remote_raw)
+                    }
+                    _ => true,
+                };
 
+                let mut sent = None;
                 if differs_from_remote {
                     assert_gen()?;
                     let base_rev = remote
@@ -2794,17 +2750,24 @@ impl RisukoCore {
                         .copied()
                         .or(local_rev)
                         .unwrap_or(0);
-                    let (ts, rev) = match self
+                    match self
                         .sync_http
                         .push_stats(&self.auth, &self.stats, base_rev)
                         .await
                     {
-                        Ok(res) => res,
+                        Ok(Some(res)) => sent = Some(res),
+                        Ok(None) => stats_error = Some("Payload too large".to_string()),
                         Err(e) => {
                             self.reconcile_auth_expiry(active_token.as_deref());
-                            return Err(e);
+                            if self.auth.token().is_none() {
+                                return Err(e);
+                            }
+                            stats_error = Some(e);
                         }
-                    };
+                    }
+                }
+
+                if let Some((ts, rev)) = sent {
                     assert_gen()?;
                     self.persist_category_sync_meta(
                         STATS_CATEGORY,
@@ -2818,8 +2781,7 @@ impl RisukoCore {
                         pushed.push(cat_id);
                     }
                 } else if remote_has_data
-                    && (local_after != local_before
-                        || remote.revs.get(STATS_CATEGORY).copied() != local_rev)
+                    && (changed || remote.revs.get(STATS_CATEGORY).copied() != local_rev)
                 {
                     assert_gen()?;
                     self.persist_category_sync_meta(
@@ -3036,6 +2998,9 @@ impl RisukoCore {
         }
 
         assert_gen()?;
+        if let Some(e) = stats_error {
+            return Err(e);
+        }
         let last_sync_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -3176,9 +3141,10 @@ impl RisukoCore {
     }
 
     pub async fn share_start_send(&self, paths: Vec<PathBuf>) -> Result<ShareTransfer, String> {
-        let t = self.share.start_send(&self.auth, paths).await?;
+        let announce = || self.policies.emit(CoreEvent::ShareUpdated);
+        let res = self.share.start_send(&self.auth, paths, announce).await;
         self.policies.emit(CoreEvent::ShareUpdated);
-        Ok(t)
+        res
     }
 
     pub async fn share_lookup_code(&self, input: &str) -> Result<ResolvedShareSession, String> {
@@ -3194,12 +3160,12 @@ impl RisukoCore {
         session: ResolvedShareSession,
         dest_dir: PathBuf,
     ) -> Result<ShareTransfer, String> {
-        let t = self
+        let res = self
             .share
             .start_receive(&self.auth, session, dest_dir)
-            .await?;
+            .await;
         self.policies.emit(CoreEvent::ShareUpdated);
-        Ok(t)
+        res
     }
 
     pub async fn share_cancel(&self, id: &str) -> Result<(), String> {
@@ -3288,6 +3254,358 @@ impl RisukoCore {
     }
 }
 
+tokio::task_local! {
+    static ADD_BATCH: ();
+}
+
+async fn save_after_add(mgr: &engine::manager::TaskManager) {
+    if ADD_BATCH.try_with(|()| ()).is_err() {
+        let _ = mgr.save_session().await;
+    }
+}
+
+struct CleanupTarget {
+    path: String,
+    final_name: FinalName,
+}
+
+enum FinalName {
+    Own,
+    OwnIfAsLong(u64),
+    NotOwn,
+}
+
+impl CleanupTarget {
+    fn owns_final_name(&self) -> bool {
+        match self.final_name {
+            FinalName::Own => true,
+            FinalName::OwnIfAsLong(length) => {
+                std::fs::metadata(&self.path).is_ok_and(|file| file.len() == length)
+            }
+            FinalName::NotOwn => false,
+        }
+    }
+}
+
+struct FileCleanup {
+    replaces_files: bool,
+    created_at: u64,
+    info_hash: Option<String>,
+    sidecars: Vec<PathBuf>,
+    targets: Vec<CleanupTarget>,
+    usenet_files: Vec<PathBuf>,
+    root_folder: Option<String>,
+    empty_subdirs: Vec<PathBuf>,
+}
+
+fn has_all_bytes(file: &Value) -> bool {
+    let length = parse_u64(file.get("length"));
+    length > 0 && parse_u64(file.get("completedLength")) >= length
+}
+
+fn merge_stopped_task_detail(task: &mut Value, mut stopped: Value) {
+    for key in ["files", "completedLength"] {
+        task[key] = stopped[key].take();
+    }
+    for key in ["seeder", "completedBeforeRemove", "btFilesInitialized"] {
+        if stopped.get(key).and_then(json_bool) == Some(true) {
+            task[key] = Value::Bool(true);
+        }
+    }
+}
+
+fn plan_file_cleanup(t: Value) -> FileCleanup {
+    let is_torrent = t.get("bittorrent").is_some_and(|v| !v.is_null());
+    let is_seeder = t.get("seeder").and_then(json_bool) == Some(true);
+    let status = t.get("status").and_then(Value::as_str).unwrap_or("");
+    let kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
+    let completed_before_remove = t.get("completedBeforeRemove").and_then(json_bool) == Some(true);
+    let bt_files_initialized = t
+        .get("btFilesInitialized")
+        .and_then(json_bool)
+        .unwrap_or(true);
+    let seed_in_place = t.get("seedInPlace").and_then(json_bool).unwrap_or(false);
+    let bt_uninitialized = (is_torrent || kind == "torrent") && !bt_files_initialized;
+    let finished = status == "complete" || is_seeder || completed_before_remove;
+    let has_begun = parse_u64(t.get("completedLength")) > 0;
+    // Most kinds take the final name only when they finish, so until then that file is not theirs
+    let final_name = |file: &Value| match kind {
+        _ if bt_uninitialized => FinalName::NotOwn,
+        _ if finished || is_torrent => FinalName::Own,
+        "torrent" => FinalName::Own,
+        "media" if has_begun => FinalName::Own,
+        "usenet" if has_all_bytes(file) => FinalName::Own,
+        // A list of v2.1.0 can name a file of the user that was there before
+        "metalink" if has_all_bytes(file) => FinalName::OwnIfAsLong(parse_u64(file.get("length"))),
+        _ => FinalName::NotOwn,
+    };
+    let dir = t
+        .get("dir")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let bt_info = t.get("bittorrent").and_then(|b| b.get("info"));
+    let bt_folder_name = bt_info
+        .and_then(|i| {
+            i.get("dirName")
+                .or_else(|| i.get("name"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_default()
+        .trim();
+    let all_file_paths: Vec<String> = t
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| f.get("path").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let root_folder = if is_torrent
+        && bt_files_initialized
+        && !bt_folder_name.is_empty()
+        && all_file_paths.len() > 1
+    {
+        torrent_trash_targets(dir, bt_folder_name, &all_file_paths).folder
+    } else {
+        None
+    };
+    let paths = trash_targets_for_task(&t);
+    let empty_subdirs = if !bt_uninitialized && (is_torrent || paths.len() > 1) {
+        empty_subdirs_for_task(&t)
+    } else {
+        Vec::new()
+    };
+    let mut final_names: HashMap<&str, FinalName> = t
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            let path = file.get("path").and_then(Value::as_str)?;
+            Some((path.trim(), final_name(file)))
+        })
+        .collect();
+    let usenet_files: Vec<PathBuf> = if kind == "usenet" {
+        paths.iter().map(PathBuf::from).collect()
+    } else {
+        Vec::new()
+    };
+    let usenet_parts = usenet_files.iter().map(|path| CleanupTarget {
+        path: engine::usenet_partial_path(path)
+            .to_string_lossy()
+            .into_owned(),
+        final_name: FinalName::NotOwn,
+    });
+    let targets = paths
+        .iter()
+        .map(|path| CleanupTarget {
+            path: path.clone(),
+            final_name: (final_names.remove(path.as_str())).unwrap_or(FinalName::NotOwn),
+        })
+        .chain(usenet_parts)
+        .collect();
+    FileCleanup {
+        // yt-dlp, Usenet, and seed-in-place torrents reuse files that are already there
+        replaces_files: finished
+            && !seed_in_place
+            && !bt_uninitialized
+            && !matches!(kind, "media" | "usenet"),
+        created_at: parse_u64(t.get("createdAt")),
+        info_hash: t
+            .get("infoHash")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        sidecars: torrent_ops::torrent_sidecar_candidates(&t),
+        targets,
+        usenet_files,
+        root_folder,
+        empty_subdirs,
+    }
+}
+
+async fn delete_task_files(
+    mgr: Arc<engine::manager::TaskManager>,
+    gids: &[String],
+    cleanups: Vec<FileCleanup>,
+) -> Option<String> {
+    if cleanups.is_empty() {
+        return None;
+    }
+    let deleted = engine::DeletedTasks {
+        gids: gids.to_vec(),
+        downloads: cleanups
+            .iter()
+            .map(|c| engine::DeletedDownload {
+                replaces_files: c.replaces_files,
+                created_at: c.created_at,
+                info_hash: c.info_hash.clone(),
+                paths: (c.targets.iter().map(|target| &target.path))
+                    .chain(&c.root_folder)
+                    .cloned()
+                    .collect(),
+            })
+            .collect(),
+    };
+    let rt = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let others = || rt.block_on(mgr.paths_still_used(&deleted));
+        trash_deleted_files(others, &cleanups, torrent_ops::remove_paths)
+    })
+    .await
+    .unwrap_or_else(|err| Some(err.to_string()))
+}
+
+fn trash_deleted_files(
+    others: impl Fn() -> engine::UsedPaths,
+    cleanups: &[FileCleanup],
+    mut remove: impl FnMut(&[PathBuf]) -> Result<(), String>,
+) -> Option<String> {
+    let latest = RefCell::new(None);
+    let claims = |check: fn(&engine::PathClaims, &Path) -> bool, path: &Path| {
+        let mut latest = latest.borrow_mut();
+        check(
+            latest.get_or_insert_with(|| engine::PathClaims::new(others())),
+            path,
+        )
+    };
+    let mut remove = |paths: &[PathBuf]| {
+        let removed = remove(paths);
+        // A task added in the meantime may use the paths that are next
+        latest.take();
+        removed
+    };
+    let in_use =
+        |path: &Path| engine::is_part_claimed(path) || claims(engine::PathClaims::claims, path);
+    let shared = |target: &CleanupTarget| {
+        let clean = torrent_ops::strip_temp_download_suffix(&target.path)
+            .unwrap_or_else(|| target.path.clone());
+        in_use(Path::new(&format!("{clean}{TEMP_DOWNLOAD_SUFFIX}"))) || in_use(Path::new(&clean))
+    };
+    let folders: Vec<(usize, &str)> = cleanups
+        .iter()
+        .enumerate()
+        .filter_map(|(index, cleanup)| Some((index, cleanup.root_folder.as_deref()?)))
+        .filter(|&(index, _)| !cleanups[index].targets.iter().any(shared))
+        .collect();
+
+    let mut folder_trashed = vec![false; cleanups.len()];
+    let targets: Vec<&str> = folders.iter().map(|&(_, folder)| folder).collect();
+    let results = torrent_ops::trash_exact_paths(
+        &targets,
+        |folder| {
+            engine::is_part_claimed_within(folder)
+                || claims(engine::PathClaims::claims_within, folder)
+        },
+        &mut remove,
+    );
+    for (&(index, _), result) in folders.iter().zip(results) {
+        match result {
+            Ok(trashed) => folder_trashed[index] = trashed,
+            Err(e) => {
+                tracing::warn!("trash torrent folder failed, falling back to files: {e}");
+            }
+        }
+    }
+
+    let by_file = || {
+        cleanups
+            .iter()
+            .zip(&folder_trashed)
+            .filter(|(_, trashed)| !**trashed)
+            .map(|(cleanup, _)| cleanup)
+    };
+    let targets: Vec<_> = by_file()
+        .flat_map(|c| &c.targets)
+        .map(|target| (target.path.as_str(), target.owns_final_name()))
+        .collect();
+    let first_err = torrent_ops::trash_task_files(&targets, in_use, &mut remove)
+        .into_iter()
+        .find_map(Result::err);
+    for file in cleanups.iter().flat_map(|c| &c.usenet_files) {
+        if !file.exists() && !engine::usenet_partial_path(file).exists() {
+            let _ = std::fs::remove_file(engine::usenet_resume_path(file));
+        }
+    }
+    for cleanup in by_file() {
+        torrent_ops::prune_empty_dirs(&cleanup.empty_subdirs);
+    }
+    let sidecars: Vec<_> = cleanups.iter().flat_map(|c| c.sidecars.clone()).collect();
+    torrent_ops::trash_torrent_sidecars(&sidecars, remove);
+    first_err
+}
+
+pub(crate) fn into_array(value: Value) -> Vec<Value> {
+    match value {
+        Value::Array(items) => items,
+        _ => Vec::new(),
+    }
+}
+
+fn arrange_task_view(
+    view: TaskViewFilter,
+    active: Vec<Value>,
+    waiting: Vec<Value>,
+    scheduled: Vec<Value>,
+    stopped: Vec<Value>,
+) -> (TaskCounts, Vec<Value>) {
+    let has_status =
+        |task: &Value, status: &str| task.get("status").and_then(Value::as_str) == Some(status);
+    let completed = stopped.iter().filter(|t| has_status(t, "complete")).count();
+    let now_secs = risuko_util::now_secs();
+    let counts = TaskCounts {
+        all: active.len() + waiting.len() + scheduled.len() + stopped.len(),
+        active: active.len(),
+        waiting: waiting.len(),
+        paused: waiting.iter().filter(|t| has_status(t, "paused")).count(),
+        scheduled: scheduled.len(),
+        missed: scheduled
+            .iter()
+            .filter(|t| is_missed_schedule_task(t, now_secs))
+            .count(),
+        completed,
+        stopped: stopped.len() - completed,
+        checking: active.iter().filter(|t| is_checking_files(t)).count(),
+    };
+    let tasks = match view {
+        TaskViewFilter::All => {
+            let mut all = active;
+            all.reserve(counts.all - all.len());
+            all.extend(waiting);
+            all.extend(scheduled);
+            all.extend(stopped);
+            all
+        }
+        TaskViewFilter::Active => active,
+        TaskViewFilter::Waiting => waiting,
+        TaskViewFilter::Scheduled => scheduled,
+        TaskViewFilter::Completed => stopped
+            .into_iter()
+            .filter(|t| has_status(t, "complete"))
+            .collect(),
+        TaskViewFilter::Stopped => stopped
+            .into_iter()
+            .filter(|t| !has_status(t, "complete"))
+            .collect(),
+    };
+    (counts, tasks)
+}
+
+// A slot freed by a running task would start a queued one that is next in the same batch
+fn running_last(gids: &[String], active: &Value) -> Vec<String> {
+    let running: HashSet<&str> = active
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|task| task.get("gid").and_then(Value::as_str))
+        .collect();
+    let mut ordered = gids.to_vec();
+    ordered.sort_by_key(|gid| running.contains(gid.as_str()));
+    ordered
+}
+
 async fn collect_paginated_tasks<F, Fut>(mut fetch_page: F) -> Vec<Value>
 where
     F: FnMut(usize, usize) -> Fut,
@@ -3297,11 +3615,7 @@ where
     let mut offset = 0usize;
     while offset < MAX_TASK_SCAN {
         let limit = TASK_PAGE_SIZE.min(MAX_TASK_SCAN - offset);
-        let page = fetch_page(offset, limit)
-            .await
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let page = into_array(fetch_page(offset, limit).await);
         let len = page.len();
         out.extend(page);
         if len < limit {
@@ -3515,6 +3829,17 @@ fn is_missed_schedule_task(task: &Value, now_secs: u64) -> bool {
     start > 0 && now_secs.saturating_sub(start) > 300
 }
 
+fn pending_starts(tasks: &[Value], now_secs: u64) -> Vec<u64> {
+    let mut starts: Vec<u64> = tasks
+        .iter()
+        .filter(|t| !is_missed_schedule_task(t, now_secs))
+        .map(|t| parse_u64(t.get("startAt")))
+        .filter(|&start| start > 0)
+        .collect();
+    starts.sort_unstable();
+    starts
+}
+
 fn infer_magnet_name(
     magnet_uri: &str,
     files: &[engine::torrent::TorrentFileInfo],
@@ -3673,6 +3998,395 @@ fn mark_dirty_keys(
 mod tests {
     use super::*;
     use crate::ENGINE_TESTS;
+    use risuko_engine::engine::stats::DownloadStatsStore;
+
+    #[test]
+    fn task_views_move_the_tasks_and_keep_their_order() {
+        let task = |gid: &str, status: &str| json!({ "gid": gid, "status": status });
+        let gids = |tasks: &[Value]| -> Vec<String> {
+            tasks
+                .iter()
+                .map(|t| t["gid"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let lists = || {
+            (
+                vec![task("a", "active")],
+                vec![task("w", "waiting"), task("p", "paused")],
+                vec![json!({ "gid": "s", "status": "scheduled", "startAt": "1" })],
+                vec![task("c", "complete"), task("e", "error")],
+            )
+        };
+        for (view, expected) in [
+            (TaskViewFilter::All, vec!["a", "w", "p", "s", "c", "e"]),
+            (TaskViewFilter::Active, vec!["a"]),
+            (TaskViewFilter::Waiting, vec!["w", "p"]),
+            (TaskViewFilter::Scheduled, vec!["s"]),
+            (TaskViewFilter::Completed, vec!["c"]),
+            (TaskViewFilter::Stopped, vec!["e"]),
+        ] {
+            let (active, waiting, scheduled, stopped) = lists();
+            let before: Vec<*const u8> = [&active, &waiting, &scheduled, &stopped]
+                .into_iter()
+                .flatten()
+                .map(|t| t["gid"].as_str().unwrap().as_ptr())
+                .collect();
+            let (counts, tasks) = arrange_task_view(view, active, waiting, scheduled, stopped);
+            assert_eq!(gids(&tasks), expected);
+            assert!(tasks
+                .iter()
+                .all(|t| before.contains(&t["gid"].as_str().unwrap().as_ptr())));
+            assert_eq!(
+                [
+                    counts.all,
+                    counts.active,
+                    counts.waiting,
+                    counts.paused,
+                    counts.scheduled,
+                    counts.missed,
+                    counts.completed,
+                    counts.stopped
+                ],
+                [6, 1, 2, 1, 1, 1, 1, 1]
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_keeps_a_torrent_folder_that_holds_another_tasks_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Pack");
+        std::fs::create_dir(&pack).unwrap();
+        let file = |name: &str| {
+            let path = pack.join(name);
+            std::fs::write(&path, b"data").unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (mine, more, theirs) = (file("a.bin"), file("c.bin"), file("b.bin"));
+        let task = json!({
+            "dir": dir.path().to_string_lossy(),
+            "kind": "torrent",
+            "status": "active",
+            "bittorrent": { "info": { "name": "Pack" } },
+            "files": [{ "path": mine }, { "path": more }],
+        });
+
+        let mut handed_over = Vec::new();
+        let others = || engine::UsedPaths {
+            unfinished: vec![theirs.clone()],
+            ..Default::default()
+        };
+        let error = trash_deleted_files(others, &[plan_file_cleanup(task)], |paths| {
+            handed_over.push(paths.to_vec());
+            for path in paths {
+                std::fs::remove_file(path).unwrap();
+            }
+            Ok(())
+        });
+
+        assert_eq!(error, None);
+        assert_eq!(
+            handed_over,
+            vec![vec![PathBuf::from(&mine), PathBuf::from(&more)]]
+        );
+        assert!(Path::new(&theirs).exists());
+    }
+
+    #[test]
+    fn an_unfinished_download_does_not_delete_the_file_whose_name_it_wants() {
+        let dir = tempfile::tempdir().unwrap();
+        let [file, part] = ["film.mkv", "film.mkv.part"].map(|name| dir.path().join(name));
+        for path in [&file, &part] {
+            std::fs::write(path, b"0123456789").unwrap();
+        }
+        let deleted = |kind: &str, status: &str, bytes: u64| {
+            let plan = plan_file_cleanup(json!({
+                "dir": dir.path().to_string_lossy(),
+                "kind": kind,
+                "status": status,
+                "completedLength": bytes.to_string(),
+                "files": [{
+                    "path": file.to_string_lossy(),
+                    "length": "10",
+                    "completedLength": bytes.to_string(),
+                }],
+            }));
+            let mut handed_over = Vec::new();
+            trash_deleted_files(engine::UsedPaths::default, &[plan], |paths| {
+                handed_over.extend_from_slice(paths);
+                Ok(())
+            });
+            handed_over
+        };
+        let only_part = vec![part.clone()];
+        let both = vec![file.clone(), part.clone()];
+        let single = ["http", "ftp", "ed2k", "m3u8", "adc", "gnutella", "g2"];
+        for kind in single.into_iter().chain(["metalink", "usenet", "media"]) {
+            let has_own_file = |bytes| match kind {
+                "media" => bytes > 0,
+                "metalink" | "usenet" => bytes == 10,
+                _ => false,
+            };
+            for bytes in [0, 5, 10] {
+                let expected = if has_own_file(bytes) {
+                    &both
+                } else {
+                    &only_part
+                };
+                assert_eq!(&deleted(kind, "error", bytes), expected, "{kind} {bytes}");
+            }
+            assert_eq!(deleted(kind, "complete", 10), both, "{kind}");
+        }
+
+        std::fs::write(&file, b"another file").unwrap();
+        assert_eq!(deleted("metalink", "error", 10), only_part);
+        assert_eq!(deleted("metalink", "complete", 10), both);
+    }
+
+    fn own_final_names(plan: &FileCleanup) -> Vec<PathBuf> {
+        let own = plan
+            .targets
+            .iter()
+            .filter(|target| target.owns_final_name());
+        own.map(|target| PathBuf::from(&target.path)).collect()
+    }
+
+    #[tokio::test]
+    async fn deleting_includes_a_file_that_finished_just_before_the_stop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        core.start_engine().await.unwrap();
+        let mgr = engine::get_manager().await.unwrap();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut head = [0u8; 2048];
+                    let read = stream.read(&mut head).await.unwrap_or(0);
+                    let is_done = head[..read].starts_with(b"GET /done.bin");
+                    let length = if is_done { 4 } else { 1000 };
+                    let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\ndata");
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let file =
+            |name: &str| format!("<file name=\"{name}\"><url>http://{address}/{name}</url></file>");
+        let metalink = format!(
+            "<metalink xmlns=\"urn:ietf:params:xml:ns:metalink\">{}{}</metalink>",
+            file("done.bin"),
+            file("slow.bin"),
+        );
+        let folder = json!(tmp.path().to_string_lossy());
+        let options = [("dir", folder), ("split", json!("1"))];
+        let options = options.map(|(key, value)| (key.to_string(), value));
+        let gid = mgr
+            .add_metalink_task(metalink.into_bytes(), Map::from_iter(options))
+            .await
+            .unwrap();
+        let done = tmp.path().join("done.bin");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !done.exists() {
+            assert!(tokio::time::Instant::now() < deadline, "never finished");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        let plan = core.remove_task_internal(&gid, true).await.unwrap();
+
+        assert_eq!(own_final_names(&plan.unwrap()), [done]);
+        assert!(mgr.tell_status_detail(&gid).await.is_err());
+        let _ = core.stop_engine().await;
+    }
+
+    #[tokio::test]
+    async fn deleting_an_nzb_that_was_added_again_keeps_the_files_of_the_first_one() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        core.start_engine().await.unwrap();
+        let mgr = engine::get_manager().await.unwrap();
+        let nzb = r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1" subject="&quot;done.bin&quot; yEnc (1/1)"><groups><group>a.b</group></groups><segments><segment bytes="9" number="1">done@t</segment></segments></file></nzb>"#;
+        let options = [
+            ("pause", "true".into()),
+            ("dir", tmp.path().to_string_lossy()),
+        ];
+        let options = options.map(|(key, value)| (key.to_string(), json!(value)));
+        let gid = mgr
+            .add_nzb_task(nzb.into(), Map::from_iter(options))
+            .await
+            .unwrap();
+        let done = tmp.path().join("done.bin");
+        std::fs::write(&done, b"data").unwrap();
+        let listed = [&1u32.to_be_bytes()[..], &9u64.to_be_bytes(), b"done@t\0"].concat();
+        let hash = Sha256::digest(listed);
+        let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        let record = json!({
+            "version": 2,
+            "manifestSha256": hash,
+            "completedBytes": 4,
+            "expectedSize": 4,
+        });
+        std::fs::write(engine::usenet_resume_path(&done), record.to_string()).unwrap();
+
+        let plan = core.remove_task_internal(&gid, true).await.unwrap();
+
+        assert_eq!(own_final_names(&plan.unwrap()), [] as [PathBuf; 0]);
+        let _ = core.stop_engine().await;
+    }
+
+    #[test]
+    fn deleting_a_usenet_download_leaves_no_partial_files_or_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        for name in [
+            "README.download.part",
+            "README.part.resume.json",
+            "film.mkv",
+            "film.mkv.resume.json",
+        ] {
+            std::fs::write(path(name), b"data").unwrap();
+        }
+        let delete = |used: &[String]| {
+            let plan = plan_file_cleanup(json!({
+                "dir": dir.path().to_string_lossy(),
+                "kind": "usenet",
+                "status": "error",
+                "files": [
+                    { "path": path("README"), "length": "10", "completedLength": "0" },
+                    { "path": path("film.mkv"), "length": "10", "completedLength": "10" },
+                ],
+            }));
+            let others = || engine::UsedPaths {
+                finished: used.to_vec(),
+                ..Default::default()
+            };
+            let error = trash_deleted_files(others, &[plan], |paths| {
+                for path in paths {
+                    std::fs::remove_file(path).unwrap();
+                }
+                Ok(())
+            });
+            assert_eq!(error, None);
+            let left = std::fs::read_dir(dir.path()).unwrap();
+            let mut left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+            left.sort();
+            left
+        };
+        assert_eq!(
+            delete(&[path("film.mkv")]),
+            ["film.mkv", "film.mkv.resume.json"]
+        );
+        assert!(delete(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_cleanup_plan_knows_how_old_its_task_is() {
+        let plan = plan_file_cleanup(json!({
+            "kind": "torrent", "status": "active", "seeder": "true",
+            "infoHash": "ab", "createdAt": "1700000000000",
+        }));
+        assert!(plan.replaces_files);
+        assert_eq!(plan.created_at, 1_700_000_000_000);
+        assert_eq!(plan.info_hash.as_deref(), Some("ab"));
+        for (kind, status, replaces_files) in [
+            ("http", "complete", true),
+            ("http", "error", false),
+            ("media", "complete", false),
+            ("usenet", "complete", false),
+        ] {
+            let plan = plan_file_cleanup(json!({ "kind": kind, "status": status }));
+            assert_eq!(plan.replaces_files, replaces_files, "{kind} {status}");
+        }
+    }
+
+    #[test]
+    fn deleting_many_tasks_keeps_the_files_of_one_added_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let files_of = |name: &str| -> [String; 2] {
+            let folder = dir.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            ["a.bin", "b.bin"].map(|file| {
+                std::fs::write(folder.join(file), b"data").unwrap();
+                folder.join(file).to_string_lossy().into_owned()
+            })
+        };
+        let plan = |name: &str, files: &[String]| {
+            plan_file_cleanup(json!({
+                "dir": dir.path().to_string_lossy(),
+                "kind": "torrent",
+                "status": "active",
+                "bittorrent": { "info": { "name": name } },
+                "files": files.iter().map(|path| json!({ "path": path })).collect::<Vec<_>>(),
+            }))
+        };
+        let packs: Vec<(String, [String; 2])> = (0..=200)
+            .map(|i| format!("Pack{i}"))
+            .map(|name| (name.clone(), files_of(&name)))
+            .collect();
+        let [single, _] = files_of("Single");
+        let mut cleanups: Vec<_> = packs.iter().map(|(name, f)| plan(name, f)).collect();
+        cleanups.push(plan("Single", std::slice::from_ref(&single)));
+
+        let (_, last_pack) = packs.last().unwrap();
+        let added = RefCell::new(Vec::new());
+        let error = trash_deleted_files(
+            || engine::UsedPaths {
+                unfinished: added.borrow().clone(),
+                ..Default::default()
+            },
+            &cleanups,
+            |paths| {
+                added.replace(vec![last_pack[0].clone(), single.clone()]);
+                for path in paths {
+                    if path.is_dir() {
+                        std::fs::remove_dir_all(path).unwrap();
+                    } else {
+                        std::fs::remove_file(path).unwrap();
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        assert_eq!(error, None);
+        let left = |path: &String| Path::new(path).exists();
+        assert!(packs[..200].iter().all(|(_, files)| !left(&files[0])));
+        assert!(left(&last_pack[0]) && left(&single));
+        assert!(!left(&last_pack[1]));
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_adds_shares_session_saves() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        core.start_engine().await.unwrap();
+        let session = core.paths.config_dir.join(engine::SESSION_FILENAME);
+        let saved = || std::fs::read_to_string(&session).unwrap_or_default();
+        let options = json!({ "pause": "true", "dir": tmp.path().to_string_lossy() });
+
+        let add = |name: &str| {
+            let uri = format!("http://127.0.0.1:1/{name}");
+            core.add_uri(vec![uri], None, Some(options.clone()))
+        };
+        core.add_batch(async {
+            add("first.bin").await.unwrap();
+            assert!(!saved().contains("first.bin"));
+            // A slow batch must not lose what it has added if the app is killed
+            while !saved().contains("first.bin") {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            add("second.bin").await.unwrap();
+        })
+        .await;
+
+        assert!(saved().contains("first.bin") && saved().contains("second.bin"));
+        let _ = core.stop_engine().await;
+    }
 
     #[test]
     fn boots_with_temp_paths_and_reads_config_and_i18n() {
@@ -3723,6 +4437,24 @@ mod tests {
             core.save_preference(patch, true).await.unwrap();
             assert_eq!(saved_goal(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn a_send_shows_up_at_once_and_again_when_it_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_root(tmp.path().to_path_buf());
+        let core = RisukoCore::boot_with_paths(paths, false).unwrap();
+        core.auth.set_token(Some("tok".into()));
+        let mut events = core.subscribe();
+
+        core.share_start_send(Vec::new()).await.unwrap_err();
+
+        let updates = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| matches!(event, CoreEvent::ShareUpdated))
+            .count();
+        assert_eq!(updates, 2);
+        let status = core.share_list()[0].status;
+        assert_eq!(status, crate::share_service::ShareStatus::Error);
     }
 
     #[test]
@@ -3910,6 +4642,16 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_handles_running_tasks_after_the_queued_ones() {
+        let gids = ["run1", "wait1", "run2", "wait2"].map(String::from);
+        let active = json!([{ "gid": "run1" }, { "gid": "run2" }, { "gid": "other" }]);
+        assert_eq!(
+            running_last(&gids, &active),
+            ["wait1", "wait2", "run1", "run2"]
+        );
+    }
+
+    #[test]
     fn missed_schedules_respects_flag_and_five_minute_grace_window() {
         let now = 1_700_000_500u64;
         assert!(is_missed_schedule_task(
@@ -3932,6 +4674,22 @@ mod tests {
             &json!({ "startAt": (now - 301).to_string() }),
             now
         ));
+    }
+
+    #[test]
+    fn pending_starts_leave_out_only_missed_schedules() {
+        let now = 1_700_000_500u64;
+        let tasks = [
+            json!({ "startAt": (now + 7200).to_string() }),
+            json!({ "startAt": (now - 120).to_string() }),
+            json!({ "startAt": (now - 60).to_string(), "scheduleMissed": true }),
+            json!({ "startAt": (now + 3600).to_string() }),
+            json!({}),
+        ];
+        assert_eq!(
+            pending_starts(&tasks, now),
+            [now - 120, now + 3600, now + 7200]
+        );
     }
 
     #[test]
@@ -4156,6 +4914,7 @@ mod tests {
                     download_speed_sum: 900,
                     upload_speed_sum: 0,
                     samples: 1,
+                    starts_over: false,
                 }],
             })
             .await
@@ -4178,6 +4937,251 @@ mod tests {
         );
     }
 
+    async fn sync_server(
+        stats_status: u16,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut stored = Map::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = vec![0u8; 256 * 1024];
+                let body = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    request.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, value)| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        if body.len() >= length || n == 0 {
+                            break body.to_string();
+                        }
+                    }
+                };
+                let mut body = serde_json::from_str::<Value>(&body).unwrap_or_default();
+                let category = body["category"].as_str().map(str::to_string);
+                if category.as_deref() == Some(STATS_CATEGORY) {
+                    stored.insert(STATS_CATEGORY.into(), body["data"].take());
+                }
+                let status = match category.as_deref() {
+                    Some(STATS_CATEGORY) => stats_status,
+                    _ => 200,
+                };
+                log.lock().unwrap().push(match &category {
+                    Some(category) => format!("PUT {category}"),
+                    None => "GET".to_string(),
+                });
+                let reply = if category.is_some() {
+                    json!({ "rev": 3, "updatedAt": 1_700_000_200u64 })
+                } else {
+                    json!({ "settings": stored, "timestamps": {}, "revs": {} })
+                }
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+        (addr, seen)
+    }
+
+    async fn core_syncing(
+        tmp: &tempfile::TempDir,
+        addr: std::net::SocketAddr,
+        categories: Value,
+    ) -> Arc<RisukoCore> {
+        let core =
+            RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
+                .unwrap();
+        core.save_preference(
+            json!({
+                "cloud-sync-server-url": format!("http://{addr}"),
+                "cloud-sync-categories": categories,
+                "cloud-sync-auto": true
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        core.save_preference(json!({ "cloud-sync-token": "tok-stats" }), true)
+            .await
+            .unwrap();
+        core
+    }
+
+    #[tokio::test]
+    async fn one_stats_flush_pushes_once() {
+        let (addr, seen) = sync_server(200).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_syncing(&tmp, addr, json!(["stats"])).await;
+        let task = [json!({ "gid": "a", "downloadSpeed": "5", "completedLength": "10" })];
+
+        core.policies.record_active_samples(&task).await;
+        core.policies.flush_stats().await;
+        // Samples gathered before the push runs, as the one second sampler leaves them
+        core.policies.record_active_samples(&task).await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(PUSH_DELAY_MS * 3)).await;
+
+        assert_eq!(*seen.lock().unwrap(), ["PUT stats"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_stats_push_does_not_stop_the_other_categories() {
+        let (addr, seen) = sync_server(500).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_syncing(&tmp, addr, json!(["stats", "appearance"])).await;
+        core.stats
+            .merge(json!({
+                "version": 2,
+                "baselines": {},
+                "monthly": { "2026-12": { "http": 1 } },
+                "speed": {}
+            }))
+            .await
+            .unwrap();
+
+        assert!(core.sync_now(false).await.is_err());
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["GET", "PUT stats", "PUT appearance"]
+        );
+        let cfg = core.get_config().unwrap();
+        assert_eq!(cfg["cloud-sync-category-revs"]["appearance"], json!(3));
+    }
+
+    #[tokio::test]
+    async fn stats_over_the_server_limit_upload_their_newest_part_once() {
+        let (addr, seen) = sync_server(200).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_syncing(&tmp, addr, json!(["stats"])).await;
+        let bucket = json!({
+            "month": "2026-12",
+            "protocols": {
+                "http": { "downloadSum": 1, "uploadSum": 1, "samples": 1, "receivedBytes": 1 }
+            }
+        });
+        let speed: Map<String, Value> = (0..20_000u64)
+            .map(|i| ((1_700_000_040 + i * 60).to_string(), bucket.clone()))
+            .collect();
+        core.stats
+            .merge(json!({ "version": 2, "baselines": {}, "monthly": {}, "speed": speed }))
+            .await
+            .unwrap();
+
+        core.sync_now(false).await.unwrap();
+        core.sync_now(false).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["GET", "PUT stats", "GET"]);
+        core.stats
+            .with_store(|store| assert_eq!(store.speed.len(), 20_000))
+            .await;
+
+        // A large history waits before the next automatic upload
+        core.mark_stats_changed_for_sync();
+        tokio::time::sleep(Duration::from_millis(PUSH_DELAY_MS * 3)).await;
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_stats_upload_waits_as_long_as_a_finished_one() {
+        let (addr, seen) = sync_server(500).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_syncing(&tmp, addr, json!(["stats", "appearance"])).await;
+        let baselines: Map<String, Value> = (0..2_000u64)
+            .map(|i| {
+                let baseline = json!({ "completedLength": i, "kind": "http", "seenMinute": 1 });
+                (format!("{i:016x}"), baseline)
+            })
+            .collect();
+        core.stats
+            .merge(json!({ "version": 2, "baselines": baselines, "monthly": {}, "speed": {} }))
+            .await
+            .unwrap();
+
+        core.mark_stats_changed_for_sync();
+        while seen.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(core.sync_http.stats_push_wait() > Duration::from_secs(30));
+        core.mark_stats_changed_for_sync();
+        core.queue_auto_sync_category("appearance".to_string());
+        tokio::time::sleep(Duration::from_millis(PUSH_DELAY_MS * 3)).await;
+        assert_eq!(*seen.lock().unwrap(), ["PUT stats", "PUT appearance"]);
+        let pending = core.auto_sync_pending.lock().unwrap().clone();
+        assert_eq!(pending, BTreeSet::from([STATS_CATEGORY.to_string()]));
+        assert!(core.auto_sync_handle.lock().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn stats_that_cannot_be_shortened_enough_are_not_uploaded() {
+        let (addr, seen) = sync_server(200).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_syncing(&tmp, addr, json!(["stats", "appearance"])).await;
+        let baselines: Map<String, Value> = (0..40_000u64)
+            .map(|i| {
+                let baseline = json!({ "completedLength": i, "kind": "http", "seenMinute": 1 });
+                (format!("{i:016x}"), baseline)
+            })
+            .collect();
+        core.stats
+            .merge(json!({ "version": 2, "baselines": baselines, "monthly": {}, "speed": {} }))
+            .await
+            .unwrap();
+
+        let err = core.sync_now(false).await.unwrap_err();
+
+        assert_eq!(err, "Payload too large");
+        assert_eq!(*seen.lock().unwrap(), ["GET", "PUT appearance"]);
+
+        core.mark_stats_changed_for_sync();
+        tokio::time::sleep(Duration::from_millis(PUSH_DELAY_MS * 3)).await;
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(core.get_config().unwrap()["cloud-sync-last-at"]
+            .as_u64()
+            .is_none_or(|at| at == 0));
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_directory_history_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_root(tmp.path().to_path_buf());
+        let user = paths.config_dir.join("user.json");
+        let core = RisukoCore::boot_with_paths(paths, false).unwrap();
+        core.record_history_directory("/srv/a").await.unwrap();
+
+        let mut marked = std::fs::read(&user).unwrap();
+        marked.push(b'\n');
+        std::fs::write(&user, &marked).unwrap();
+        core.record_history_directory("/srv/a").await.unwrap();
+        assert_eq!(std::fs::read(&user).unwrap(), marked);
+
+        core.record_history_directory("/srv/b").await.unwrap();
+        assert_eq!(
+            core.string_list_user_pref("history-directories")[..2],
+            ["/srv/b", "/srv/a"]
+        );
+    }
+
     async fn core_open_to_websites(tmp: &tempfile::TempDir) -> (Arc<RisukoCore>, u16) {
         let core =
             RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
@@ -4192,6 +5196,169 @@ mod tests {
         });
         core.save_preference(opened, true).await.unwrap();
         (core, free_port)
+    }
+
+    #[tokio::test]
+    async fn a_changed_task_list_reports_its_counts_while_nothing_runs() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        // The round at the start of the engine is over by then
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut events = core.subscribe();
+
+        core.policies.handle_engine_event(
+            &tokio::runtime::Handle::current(),
+            "engine:task-list-changed",
+            json!({}),
+        );
+        let counted = async {
+            while !matches!(events.recv().await, Ok(CoreEvent::GlobalStatUpdated { .. })) {}
+        };
+        let counted = tokio::time::timeout(Duration::from_secs(5), counted).await;
+        let _ = core.stop_engine().await;
+        assert!(counted.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_cloud_upload_after_the_last_download_keeps_the_computer_awake() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", silent.local_addr().unwrap());
+        let sink = json!({
+            "id": "nas",
+            "label": "NAS",
+            "createdAt": 0,
+            "config": { "kind": "webdav", "endpoint": endpoint },
+        });
+        let sink = serde_json::from_value(sink).unwrap();
+        core.add_upload_sink(sink, None).await.unwrap();
+        let movie = tmp.path().join("movie.bin");
+        std::fs::write(&movie, b"done").unwrap();
+        let mut events = core.subscribe();
+        let mut awake = async || {
+            let changed = async {
+                loop {
+                    if let CoreEvent::DownloadActivityChanged { downloading } =
+                        events.recv().await.unwrap()
+                    {
+                        break downloading;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), changed).await
+        };
+
+        core.upload_sinks
+            .enqueue_for_file("g", movie, "movie.bin".into(), None, "http", None, true)
+            .await;
+        assert_eq!(awake().await, Ok(true));
+        core.stop_engine().await.unwrap();
+        assert_eq!(awake().await, Ok(false));
+        core.start_engine().await.unwrap();
+        assert_eq!(awake().await, Ok(true));
+        let jobs = core.list_upload_jobs().await;
+        core.cancel_upload_job(jobs[0]["id"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(awake().await, Ok(false));
+        let _ = core.stop_engine().await;
+    }
+
+    #[tokio::test]
+    async fn an_alarm_starts_only_what_is_due() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        let options = json!({ "pause": "true", "dir": tmp.path().to_string_lossy() });
+        let uri = "http://127.0.0.1:1/a.bin".to_string();
+        let later = "http://127.0.0.1:1/b.bin".to_string();
+        core.add_uri(vec![uri], None, Some(options.clone()))
+            .await
+            .unwrap();
+        let scheduled = core
+            .add_uri(vec![later], None, Some(options))
+            .await
+            .unwrap();
+        let start = risuko_util::now_secs() + 3600;
+        core.set_task_schedule(&scheduled[0], start).await.unwrap();
+        core.save_preference(json!({ "resume-all-when-app-launched": true }), false)
+            .await
+            .unwrap();
+        let paused = || async {
+            let mgr = engine::get_manager().await.unwrap();
+            parse_u64(mgr.get_global_stat().await.get("numPaused"))
+        };
+
+        core.stop_engine().await.unwrap();
+        core.hold_resume();
+        core.start_engine().await.unwrap();
+        assert_eq!(core.scheduled_starts().await.unwrap(), [start]);
+        assert_eq!(paused().await, 1);
+
+        core.release_resume().await.unwrap();
+        assert_eq!(paused().await, 0);
+
+        core.stop_engine().await.unwrap();
+        core.hold_resume();
+        core.release_resume().await.unwrap();
+        assert_eq!(paused().await, 0);
+        let _ = core.stop_engine().await;
+    }
+
+    #[tokio::test]
+    async fn a_check_of_the_files_reports_what_it_found() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        let movie = tmp.path().join("movie.bin");
+        let content = vec![7u8; 300_000];
+        std::fs::write(&movie, &content).unwrap();
+        let request = json!({
+            "path": movie,
+            "outputDir": tmp.path(),
+            "version": "v1",
+            "pieceLength": 16_384,
+        });
+        let request = serde_json::from_value(request).unwrap();
+        let torrent = core.create_torrent("made".into(), request, |_| {});
+        let torrent = torrent.await.unwrap().output;
+        let options = json!({ "pause": "true", "dir": tmp.path(), "keep-seeding": "false" });
+        let added = core.add_torrent_files(vec![torrent], Some(options)).await;
+        let gid = added.unwrap().remove(0).gid.unwrap();
+        let mut events = core.subscribe();
+        let mut result = async || {
+            core.check_task_files(&gid).await.unwrap();
+            let result = async {
+                loop {
+                    match events.recv().await.unwrap() {
+                        CoreEvent::FilesChecked(found) => {
+                            break (found.name, found.missing, found.paused)
+                        }
+                        CoreEvent::DownloadComplete { .. } => break ("done".into(), 0, false),
+                        _ => {}
+                    }
+                }
+            };
+            let result = tokio::time::timeout(Duration::from_secs(20), result).await;
+            result.expect("the check said nothing")
+        };
+        let mut damaged = content.clone();
+        damaged[40_000] = 0;
+        let name = || "movie.bin".to_string();
+
+        std::fs::write(&movie, &damaged).unwrap();
+        assert_eq!(result().await, (name(), 16_384, true));
+        let found = |store: &DownloadStatsStore| store.baselines[&gid].completed_length;
+        assert_eq!(core.stats.with_store(found).await, 300_000 - 16_384);
+        std::fs::write(&movie, &content).unwrap();
+        assert_eq!(result().await, ("done".into(), 0, false));
+        assert_eq!(result().await, (name(), 0, false));
+        std::fs::write(&movie, &damaged).unwrap();
+        assert_eq!(result().await, (name(), 16_384, false));
+        let _ = core.stop_engine().await;
     }
 
     #[tokio::test]
@@ -4333,5 +5500,699 @@ mod tests {
         let fallback = infer_out_from_uri("https://example.com/download?id=42");
         assert!(fallback.starts_with("download-"));
         assert_eq!(fallback.len(), "download-".len() + 8);
+    }
+
+    #[test]
+    fn a_job_that_hangs_does_not_hold_up_the_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_root(tmp.path().to_path_buf());
+        let core = RisukoCore::boot_with_paths(paths, false).unwrap();
+        let (started, has_started) = std::sync::mpsc::channel();
+        core.runtime_handle().spawn_blocking(move || {
+            started.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        has_started.recv().unwrap();
+        let dropped = std::time::Instant::now();
+        drop(core);
+        assert!(dropped.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn uninitialized_torrent_cleanup_keeps_preexisting_files_and_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let single = dir.path().join("existing.iso");
+        std::fs::write(&single, b"keep single").unwrap();
+        let pack = dir.path().join("Pack");
+        let empty = pack.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let a = pack.join("a.bin");
+        let b = pack.join("b.bin");
+        std::fs::write(&a, b"keep a").unwrap();
+        std::fs::write(&b, b"keep b").unwrap();
+
+        let single_plan = plan_file_cleanup(json!({
+            "dir": dir.path().to_string_lossy(),
+            "kind": "torrent",
+            "status": "error",
+            "btFilesInitialized": false,
+            "bittorrent": { "info": { "name": "existing.iso" } },
+            "files": [{ "path": single.to_string_lossy() }],
+        }));
+        let multi_plan = plan_file_cleanup(json!({
+            "dir": dir.path().to_string_lossy(),
+            "kind": "torrent",
+            "status": "error",
+            "btFilesInitialized": false,
+            "bittorrent": { "info": { "name": "Pack" } },
+            "files": [
+                { "path": a.to_string_lossy() },
+                { "path": b.to_string_lossy() },
+            ],
+        }));
+
+        assert!(own_final_names(&single_plan).is_empty());
+        assert!(!single_plan.replaces_files);
+        assert!(own_final_names(&multi_plan).is_empty());
+        assert!(multi_plan.root_folder.is_none());
+        assert!(multi_plan.empty_subdirs.is_empty());
+        assert!(!multi_plan.replaces_files);
+
+        let mut removed = Vec::new();
+        let err = trash_deleted_files(
+            engine::UsedPaths::default,
+            &[single_plan, multi_plan],
+            |paths| {
+                removed.extend_from_slice(paths);
+                Ok(())
+            },
+        );
+        assert_eq!(err, None);
+        assert!(removed.is_empty());
+        assert!(single.exists());
+        assert!(a.exists() && b.exists() && empty.exists() && pack.exists());
+    }
+
+    #[tokio::test]
+    async fn seed_in_place_torrent_protects_earlier_completed_download() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let seed_plan = plan_file_cleanup(json!({
+            "kind": "torrent",
+            "status": "active",
+            "seeder": "true",
+            "seedInPlace": true,
+            "btFilesInitialized": true,
+            "infoHash": "abcd",
+            "createdAt": "2000",
+        }));
+        assert!(!seed_plan.replaces_files);
+
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        let content = vec![5u8; 32_768];
+        let payload = content.clone();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = server.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&payload).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let dl_dir = tmp.path().join("dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let http_opts = json!({
+            "dir": dl_dir.to_string_lossy(),
+            "out": "movie.bin",
+            "split": "1",
+        });
+        let http_gid = core
+            .add_uri(
+                vec![format!("http://{addr}/movie.bin")],
+                None,
+                Some(http_opts),
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        let mgr = engine::get_manager().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let st = mgr.tell_status_detail(&http_gid).await.unwrap();
+            if st["status"] == "complete" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "http never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let movie = dl_dir.join("movie.bin");
+        assert!(movie.exists());
+
+        let torrent_out = tmp.path().join("torrents");
+        std::fs::create_dir_all(&torrent_out).unwrap();
+        let request = serde_json::from_value(json!({
+            "path": movie,
+            "outputDir": torrent_out,
+            "version": "v1",
+            "pieceLength": 16_384,
+        }))
+        .unwrap();
+        let torrent = core
+            .create_torrent("seed-in-place".into(), request, |_| {})
+            .await
+            .unwrap()
+            .output;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let bt_opts = json!({
+            "dir": dl_dir.to_string_lossy(),
+            "risuko-seed-in-place": true,
+            "keep-seeding": "true",
+        });
+        let bt_gid = core
+            .add_torrent_files(vec![torrent], Some(bt_opts))
+            .await
+            .unwrap()
+            .remove(0)
+            .gid
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let st = mgr.tell_status_detail(&bt_gid).await.unwrap();
+            if st["btFilesInitialized"] == json!(true)
+                && (st["seeder"] == "true" || st["status"] == "complete")
+            {
+                assert_eq!(st["seedInPlace"], json!(true));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "bt never seeded: {st}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        core.remove_task(&bt_gid, true).await.unwrap();
+        assert!(movie.exists());
+        assert_eq!(std::fs::read(&movie).unwrap(), content);
+        let _ = core.stop_engine().await;
+    }
+
+    #[test]
+    fn deleting_torrent_named_with_part_suffix_keeps_unrelated_stem() {
+        let dir = tempfile::tempdir().unwrap();
+        let unrelated = dir.path().join("Release");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("keep.txt"), b"user").unwrap();
+        let folder = dir.path().join("Release.part");
+        std::fs::create_dir(&folder).unwrap();
+        let a = folder.join("a.bin");
+        let b = folder.join("b.bin");
+        std::fs::write(&a, b"1").unwrap();
+        std::fs::write(&b, b"2").unwrap();
+
+        let plan = plan_file_cleanup(json!({
+            "dir": dir.path().to_string_lossy(),
+            "kind": "torrent",
+            "status": "complete",
+            "bittorrent": { "info": { "name": "Release.part" } },
+            "files": [
+                { "path": a.to_string_lossy() },
+                { "path": b.to_string_lossy() },
+            ],
+        }));
+
+        let err = trash_deleted_files(engine::UsedPaths::default, &[plan], |paths| {
+            for path in paths {
+                if path.is_dir() {
+                    std::fs::remove_dir_all(path).unwrap();
+                } else {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            Ok(())
+        });
+
+        assert_eq!(err, None);
+        assert!(!folder.exists());
+        assert!(unrelated.exists());
+        assert!(unrelated.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn busy_torrent_folder_keeps_unrelated_part_sibling_and_deletes_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Pack");
+        std::fs::create_dir(&pack).unwrap();
+        let pack_part = dir.path().join("Pack.part");
+        std::fs::write(&pack_part, b"unrelated sibling").unwrap();
+        let mine1 = pack.join("mine1.bin");
+        let mine2 = pack.join("mine2.bin");
+        let theirs = pack.join("theirs.bin");
+        for path in [&mine1, &mine2, &theirs] {
+            std::fs::write(path, b"data").unwrap();
+        }
+
+        let plan = plan_file_cleanup(json!({
+            "dir": dir.path().to_string_lossy(),
+            "kind": "torrent",
+            "status": "complete",
+            "bittorrent": { "info": { "name": "Pack" } },
+            "files": [
+                { "path": mine1.to_string_lossy() },
+                { "path": mine2.to_string_lossy() },
+            ],
+        }));
+        let others = || engine::UsedPaths {
+            unfinished: vec![theirs.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let err = trash_deleted_files(others, &[plan], |paths| {
+            for path in paths {
+                if path.is_dir() {
+                    std::fs::remove_dir_all(path).unwrap();
+                } else {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            Ok(())
+        });
+
+        assert_eq!(err, None);
+        assert!(pack.exists());
+        assert!(pack_part.exists());
+        assert!(theirs.exists());
+        assert!(!mine1.exists());
+        assert!(!mine2.exists());
+    }
+
+    #[tokio::test]
+    async fn active_part_claim_inside_torrent_folder_protects_folder_from_whole_trash() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        let pack = tmp.path().join("Pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let mine1 = pack.join("mine1.bin");
+        let mine2 = pack.join("mine2.bin");
+        std::fs::write(&mine1, b"1").unwrap();
+        std::fs::write(&mine2, b"2").unwrap();
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = server.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req).await;
+                let answer = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\ndata";
+                let _ = stream.write_all(answer.as_bytes()).await;
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let opts = json!({
+            "dir": pack.to_string_lossy(),
+            "out": "other.bin",
+            "split": "1",
+        });
+        let http_gid = core
+            .add_uri(vec![format!("http://{addr}/other.bin")], None, Some(opts))
+            .await
+            .unwrap()
+            .remove(0);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !engine::is_part_claimed_within(&pack) {
+            assert!(tokio::time::Instant::now() < deadline, "part never claimed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let plan = plan_file_cleanup(json!({
+            "dir": tmp.path().to_string_lossy(),
+            "kind": "torrent",
+            "status": "complete",
+            "bittorrent": { "info": { "name": "Pack" } },
+            "files": [
+                { "path": mine1.to_string_lossy() },
+                { "path": mine2.to_string_lossy() },
+            ],
+        }));
+        let err = trash_deleted_files(engine::UsedPaths::default, &[plan], |paths| {
+            for path in paths {
+                if path.is_dir() {
+                    std::fs::remove_dir_all(path).unwrap();
+                } else {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            Ok(())
+        });
+
+        assert_eq!(err, None);
+        assert!(pack.exists());
+        assert!(pack.join("other.bin.part").exists());
+        assert!(!mine1.exists());
+        assert!(!mine2.exists());
+
+        let _ = core.remove_task(&http_gid, false).await;
+        server_task.abort();
+        let _ = core.stop_engine().await;
+    }
+
+    #[tokio::test]
+    async fn single_file_task_finishing_before_remove_deletes_final_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let synthetic = dir.path().join("raced.bin");
+        std::fs::write(&synthetic, b"0123456789").unwrap();
+        let mut active_task = json!({
+            "dir": dir.path().to_string_lossy(),
+            "kind": "http",
+            "status": "active",
+            "completedLength": "0",
+            "files": [{
+                "path": format!("{}.part", synthetic.to_string_lossy()),
+                "length": "10",
+                "completedLength": "0",
+            }],
+        });
+        let stopped_task = json!({
+            "status": "removed",
+            "completedBeforeRemove": true,
+            "completedLength": "10",
+            "files": [{
+                "path": synthetic.to_string_lossy(),
+                "length": "10",
+                "completedLength": "10",
+            }],
+        });
+        merge_stopped_task_detail(&mut active_task, stopped_task);
+        let plan = plan_file_cleanup(active_task);
+        assert_eq!(own_final_names(&plan), std::slice::from_ref(&synthetic));
+        assert!(plan.replaces_files);
+        let err = trash_deleted_files(engine::UsedPaths::default, &[plan], |paths| {
+            for path in paths {
+                std::fs::remove_file(path).unwrap();
+            }
+            Ok(())
+        });
+        assert_eq!(err, None);
+        assert!(!synthetic.exists());
+
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = server.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req).await;
+                let answer =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone";
+                let _ = stream.write_all(answer.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let opts = json!({
+            "dir": tmp.path().to_string_lossy(),
+            "out": "done.bin",
+            "split": "1",
+        });
+        let gid = core
+            .add_uri(vec![format!("http://{addr}/done.bin")], None, Some(opts))
+            .await
+            .unwrap()
+            .remove(0);
+        let mgr = engine::get_manager().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = mgr.tell_status_detail(&gid).await.unwrap();
+            if st["status"] == "complete" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never completed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let done = tmp.path().join("done.bin");
+        assert!(done.exists());
+
+        mgr.remove(&gid).await.unwrap();
+        assert_eq!(
+            mgr.tell_status_detail(&gid).await.unwrap()["completedBeforeRemove"],
+            json!(true)
+        );
+        core.remove_task(&gid, true).await.unwrap();
+        assert!(!done.exists());
+        let _ = core.stop_engine().await;
+    }
+
+    #[tokio::test]
+    async fn auto_retry_transitions_emit_global_stat_updates() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        core.save_preference(
+            json!({
+                "auto-retry": true,
+                "auto-retry-interval": 1,
+                "auto-retry-max-attempts": 5,
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let mut events = core.subscribe_lossless();
+        let wait_retrying = async |events: &mut tokio::sync::mpsc::UnboundedReceiver<CoreEvent>,
+                                   expected: u64| {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if let Some(CoreEvent::GlobalStatUpdated { num_retrying, .. }) =
+                        events.recv().await
+                    {
+                        if num_retrying == expected {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+        };
+
+        assert!(core.policies.maybe_schedule_auto_retry(
+            "gone-1",
+            "503",
+            "",
+            &core.runtime_handle(),
+        ));
+        assert!(wait_retrying(&mut events, 1).await.is_ok());
+        assert!(wait_retrying(&mut events, 0).await.is_ok());
+
+        core.save_preference(json!({ "auto-retry-interval": 60 }), true)
+            .await
+            .unwrap();
+        assert!(core.policies.maybe_schedule_auto_retry(
+            "gone-2",
+            "503",
+            "",
+            &core.runtime_handle(),
+        ));
+        assert!(wait_retrying(&mut events, 1).await.is_ok());
+
+        core.save_preference(json!({ "auto-retry": false }), true)
+            .await
+            .unwrap();
+        assert!(wait_retrying(&mut events, 0).await.is_ok());
+        let _ = core.stop_engine().await;
+    }
+
+    #[tokio::test]
+    async fn fast_paused_check_does_not_count_disk_bytes_or_leave_stale_checked_entry() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        let movie = tmp.path().join("movie.bin");
+        let content = vec![7u8; 300_000];
+        std::fs::write(&movie, &content).unwrap();
+        let request = serde_json::from_value(json!({
+            "path": movie,
+            "outputDir": tmp.path(),
+            "version": "v1",
+            "pieceLength": 16_384,
+        }))
+        .unwrap();
+        let torrent = core
+            .create_torrent("fast-check".into(), request, |_| {})
+            .await
+            .unwrap()
+            .output;
+        let options = json!({ "pause": "true", "dir": tmp.path(), "keep-seeding": "false" });
+        let gid = core
+            .add_torrent_files(vec![torrent], Some(options))
+            .await
+            .unwrap()
+            .remove(0)
+            .gid
+            .unwrap();
+
+        let mut damaged = content.clone();
+        damaged[40_000] = 0;
+        std::fs::write(&movie, &damaged).unwrap();
+
+        let mut events = core.subscribe_lossless();
+        core.check_task_files(&gid).await.unwrap();
+        let checked = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(CoreEvent::FilesChecked(found)) = events.recv().await {
+                    if found.gid == gid {
+                        break found;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("check event missing");
+        assert!(checked.paused);
+        assert_eq!(checked.missing, 16_384);
+
+        let monthly_total = async || {
+            core.stats
+                .with_store(|store| {
+                    store
+                        .monthly
+                        .values()
+                        .flat_map(std::collections::BTreeMap::values)
+                        .copied()
+                        .sum::<u64>()
+                })
+                .await
+        };
+        assert_eq!(monthly_total().await, 0);
+        let baseline = core
+            .stats
+            .with_store(|store| store.baselines[&gid].completed_length)
+            .await;
+        assert_eq!(baseline, 300_000 - 16_384);
+
+        core.policies
+            .record_active_samples(&[json!({
+                "gid": gid,
+                "kind": "torrent",
+                "totalLength": "300000",
+                "completedLength": "300000",
+            })])
+            .await;
+        core.policies.flush_stats().await;
+        assert_eq!(monthly_total().await, 16_384);
+
+        core.policies
+            .record_active_samples(&[json!({
+                "gid": "missing-gid",
+                "kind": "http",
+                "totalLength": "100",
+                "completedLength": "50",
+            })])
+            .await;
+        core.policies.flush_stats().await;
+        assert!(core.check_task_files("missing-gid").await.is_err());
+        core.policies
+            .record_active_samples(&[json!({
+                "gid": "missing-gid",
+                "kind": "http",
+                "totalLength": "100",
+                "completedLength": "80",
+            })])
+            .await;
+        core.policies.flush_stats().await;
+        assert_eq!(monthly_total().await, 16_384 + 30);
+
+        core.stats.clear().await.unwrap();
+        core.policies
+            .record_active_samples(&[json!({
+                "gid": gid,
+                "kind": "torrent",
+                "totalLength": "300000",
+                "completedLength": "100000",
+            })])
+            .await;
+        core.policies.flush_stats().await;
+        assert_eq!(monthly_total().await, 0);
+        core.policies.handle_engine_event(
+            &core.runtime_handle(),
+            "engine:bt-files-checked",
+            json!({ "gid": gid, "missing": 16_384, "paused": true }),
+        );
+        let checked_again = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(CoreEvent::FilesChecked(found)) = events.recv().await {
+                    if found.gid == gid {
+                        break found;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("rpc check event missing");
+        assert!(checked_again.paused);
+        assert_eq!(monthly_total().await, 0);
+        let _ = core.stop_engine().await;
+    }
+
+    #[tokio::test]
+    async fn start_engine_is_idempotent_when_already_running() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        let mgr_before = engine::get_manager().await.unwrap();
+        let options = json!({ "pause": "true", "dir": tmp.path().to_string_lossy() });
+        core.add_uri(vec!["http://127.0.0.1:1/a.bin".into()], None, Some(options))
+            .await
+            .unwrap();
+        core.save_preference(json!({ "resume-all-when-app-launched": true }), true)
+            .await
+            .unwrap();
+        let mut events = core.subscribe_lossless();
+
+        core.start_engine().await.unwrap();
+
+        let mgr_after = engine::get_manager().await.unwrap();
+        assert!(Arc::ptr_eq(&mgr_before, &mgr_after));
+        assert_eq!(
+            parse_u64(mgr_after.get_global_stat().await.get("numPaused")),
+            1
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(!matches!(
+                ev,
+                CoreEvent::TaskListChanged | CoreEvent::MissedSchedules { .. }
+            ));
+        }
+        let _ = core.stop_engine().await;
+    }
+
+    #[tokio::test]
+    async fn reset_sync_state_clears_stats_pacing() {
+        let (addr, seen) = sync_server(500).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_syncing(&tmp, addr, json!(["stats"])).await;
+        let baselines: Map<String, Value> = (0..2_000u64)
+            .map(|i| {
+                let baseline = json!({ "completedLength": i, "kind": "http", "seenMinute": 1 });
+                (format!("{i:016x}"), baseline)
+            })
+            .collect();
+        core.stats
+            .merge(json!({ "version": 2, "baselines": baselines, "monthly": {}, "speed": {} }))
+            .await
+            .unwrap();
+
+        core.mark_stats_changed_for_sync();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(core.sync_http.stats_push_wait() > Duration::ZERO);
+
+        core.reset_sync_state();
+        assert_eq!(core.sync_http.stats_push_wait(), Duration::ZERO);
     }
 }

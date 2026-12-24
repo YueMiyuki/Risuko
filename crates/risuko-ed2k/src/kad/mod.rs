@@ -42,6 +42,7 @@ const KAD_VERSION: u8 = 0x08;
 const MIN_SOURCE_SEARCH_KAD_VERSION: u8 = 3;
 const MAX_BOOTSTRAP_SEEDS: usize = 32;
 const MAX_BOOTSTRAP_PROBES: usize = 8;
+const BOOTSTRAP_GRACE: Duration = Duration::from_millis(500);
 const MAX_SOURCE_QUERIES: usize = 32;
 const SOURCE_CHANNEL_CAPACITY: usize = 300;
 const MAX_SOURCE_RESPONSE_PACKETS: usize = 6;
@@ -315,10 +316,12 @@ impl Shortlist {
             .collect()
     }
 
-    fn next_source_candidate(&mut self) -> Option<routing::Contact> {
+    fn next_source_candidate(&mut self, converged: bool) -> Option<routing::Contact> {
+        let target = self.target;
         self.window()
             .find(|entry| {
                 entry.state == NodeState::Responded
+                    && (converged || routing::xor_distance(&target, &entry.contact.id.0)[0] == 0)
                     && !entry.source_sent
                     && entry.contact.version >= MIN_SOURCE_SEARCH_KAD_VERSION
             })
@@ -550,6 +553,19 @@ pub struct KadService {
 }
 
 impl KadService {
+    #[cfg(test)]
+    pub(crate) async fn bind_with_seed_for_test(
+        config_dir: &std::path::Path,
+        udp_port: u16,
+        seed: SocketAddrV4,
+    ) -> Result<Arc<Self>, KadError> {
+        let mut config = KadConfig::new(config_dir, udp_port, 4662)
+            .with_bootstrap_seeds_for_test(vec![seed])
+            .with_loopback_contacts_for_test();
+        config.bind_addr = Ipv4Addr::LOCALHOST;
+        Self::bind(config).await
+    }
+
     pub async fn bind(mut config: KadConfig) -> Result<Arc<Self>, KadError> {
         if config.udp_port == 0 {
             return Err(KadError::Bind(std::io::Error::new(
@@ -1087,24 +1103,11 @@ impl KadService {
             .collect();
         cached_targets.sort_unstable();
         cached_targets.dedup();
-        let mut successful = self
+        cached_targets.extend(self.rotated_seed_targets());
+        let successful = self
             .probe_bootstrap_targets(cached_targets, cancel, deadline, status, status_tx)
             .await?;
 
-        if self.lookup_is_cancelled(cancel) {
-            return Err(KadError::Cancelled);
-        }
-
-        if successful < routing::K {
-            let seed_targets = self.rotated_seed_targets();
-            successful += self
-                .probe_bootstrap_targets(seed_targets, cancel, deadline, status, status_tx)
-                .await?;
-        }
-
-        if self.lookup_is_cancelled(cancel) {
-            return Err(KadError::Cancelled);
-        }
         if successful == 0 {
             return Err(KadError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -1122,72 +1125,71 @@ impl KadService {
         status: &mut KadLookupStatus,
         status_tx: &watch::Sender<KadLookupStatus>,
     ) -> Result<usize, KadError> {
-        let mut unique_targets = Vec::with_capacity(targets.len());
-        let mut seen = HashSet::new();
-        for target in targets {
-            if seen.insert(target) {
-                unique_targets.push(target);
-            }
-        }
-        if unique_targets.is_empty() {
-            return Ok(0);
-        }
-
         let alpha = self.runtime.config.lookup.clone().bounded().alpha;
-        let mut targets = unique_targets.into_iter();
+        let mut seen = HashSet::new();
+        let mut probes: FuturesUnordered<_> = targets
+            .into_iter()
+            .filter(|target| seen.insert(*target))
+            .map(|target| self.probe_bootstrap(target, cancel, deadline))
+            .collect();
+        let mut hellos = FuturesUnordered::new();
         let mut successful = 0usize;
-        while !self.lookup_is_cancelled(cancel) && Instant::now() < deadline {
-            let mut round = FuturesUnordered::new();
-            for target in targets.by_ref().take(alpha) {
-                let request = build_bootstrap_request();
-                round.push(async move {
-                    let result = self.request(target, request, cancel, deadline).await;
-                    (target, result)
-                });
-            }
-            if round.is_empty() {
-                break;
-            }
-
-            let mut hello_targets = Vec::new();
-            while let Some((target, response)) = round.next().await {
-                let Ok(packet) = response else {
-                    continue;
-                };
-                if packet.opcode != OP_BOOTSTRAP_RES {
-                    continue;
+        let grace = tokio::time::sleep_until(deadline.into());
+        tokio::pin!(grace);
+        let mut enough = false;
+        // nothing may await in an arm body: a paused future could be next in line for the same lock
+        while !probes.is_empty() || !hellos.is_empty() {
+            tokio::select! {
+                Some(reply) = probes.next() => {
+                    let Some((peer_addr, contacts)) = reply else {
+                        continue;
+                    };
+                    successful += 1;
+                    status.contacts = contacts;
+                    let _ = status_tx.send(status.clone());
+                    hellos.push(self.hello_contact(peer_addr, cancel, deadline));
+                    if successful >= alpha && !enough {
+                        enough = true;
+                        let end = deadline.min(Instant::now() + BOOTSTRAP_GRACE);
+                        grace.as_mut().reset(end.into());
+                    }
                 }
-                let Ok((mut peer, discovered)) = parse_bootstrap_response(&packet.payload) else {
-                    continue;
-                };
-                let peer_addr = SocketAddrV4::new(*target.ip(), target.port());
-                peer.ip = *peer_addr.ip();
-                peer.udp_port = peer_addr.port();
-                if !self.is_valid_wire_contact(&peer) {
-                    continue;
-                }
-                successful += 1;
-                self.insert_wire_contact(peer, true).await;
-                for contact in discovered {
-                    self.insert_wire_contact(contact, false).await;
-                }
-                hello_targets.push(peer_addr);
-                status.contacts = self.runtime.routing.lock().await.len();
-                let mut health = self.runtime.health.write().await;
-                health.routing_contacts = status.contacts;
-                health.last_bootstrap_at_ms = Some(now_ms());
-                let _ = status_tx.send(status.clone());
+                Some(()) = hellos.next() => {}
+                _ = &mut grace, if enough => break,
             }
-            let mut hellos = FuturesUnordered::new();
-            for target in hello_targets {
-                hellos.push(self.hello_contact(target, cancel, deadline));
-            }
-            while hellos.next().await.is_some() {}
         }
         if self.lookup_is_cancelled(cancel) {
             return Err(KadError::Cancelled);
         }
         Ok(successful)
+    }
+
+    async fn probe_bootstrap(
+        self: &Arc<Self>,
+        target: SocketAddrV4,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Option<(SocketAddrV4, usize)> {
+        let request = build_bootstrap_request();
+        let packet = self.request(target, request, cancel, deadline).await.ok()?;
+        if packet.opcode != OP_BOOTSTRAP_RES {
+            return None;
+        }
+        let (mut peer, discovered) = parse_bootstrap_response(&packet.payload).ok()?;
+        peer.ip = *target.ip();
+        peer.udp_port = target.port();
+        if !self.is_valid_wire_contact(&peer) {
+            return None;
+        }
+        self.insert_wire_contact(peer, true).await;
+        for contact in discovered {
+            self.insert_wire_contact(contact, false).await;
+        }
+        let contacts = self.runtime.routing.lock().await.len();
+        let mut health = self.runtime.health.write().await;
+        health.routing_contacts = contacts;
+        health.last_bootstrap_at_ms = Some(now_ms());
+        Some((target, contacts))
     }
 
     fn rotated_seed_targets(&self) -> Vec<SocketAddrV4> {
@@ -1321,7 +1323,8 @@ impl KadService {
                     );
                 }
                 while source_inflight < alpha && source_queries < source_limit {
-                    let Some(contact) = shortlist.next_source_candidate() else {
+                    let Some(contact) = shortlist.next_source_candidate(routing_inflight == 0)
+                    else {
                         break;
                     };
                     source_queries += 1;
@@ -2835,7 +2838,9 @@ mod tests {
         let gate = Arc::new(Barrier::new(2));
         let mut slow = ScriptedNode::new([0x45; 16]);
         slow.routing_gate = Some(gate.clone());
-        let mut fast = ScriptedNode::new([0x46; 16]);
+        let mut near = [0x46; 16];
+        near[..4].fill(0x44);
+        let mut fast = ScriptedNode::new(near);
         fast.source = Some(SocketAddrV4::new(Ipv4Addr::new(8, 8, 4, 4), 4662));
         let (slow_addr, slow_task) = spawn_scripted_node(slow, stop.clone()).await;
         let (fast_addr, fast_task) = spawn_scripted_node(fast, stop.clone()).await;
@@ -2845,7 +2850,7 @@ mod tests {
         })
         .await;
         add_loopback_contact(&service, [0x45; 16], slow_addr).await;
-        add_loopback_contact(&service, [0x46; 16], fast_addr).await;
+        add_loopback_contact(&service, near, fast_addr).await;
 
         let lookup = service.lookup_sources([0x44; 16], 1, CancellationToken::new());
         let (mut sources, _status, completion) = lookup.into_parts();
@@ -3131,6 +3136,69 @@ mod tests {
         seed_shutdown.cancel();
         bad_node.await.unwrap();
         seed_node.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn silent_contacts_do_not_delay_bootstrap() {
+        let mut silent = Vec::new();
+        let (service, _directory, _) = test_service(LookupConfig {
+            request_timeout: Duration::from_secs(3),
+            retries: 0,
+            ..LookupConfig::default()
+        })
+        .await;
+        for index in 0..6u8 {
+            let (socket, addr) = bind_loopback_udp().await;
+            add_loopback_contact(&service, [0x10 + index; 16], addr).await;
+            silent.push(socket);
+        }
+        let events = Arc::new(LoopbackEvents::default());
+        let mut nodes = Vec::new();
+        for index in 0..routing::ALPHA as u8 {
+            let (addr, stop, node) =
+                spawn_source_node([0x80 + index; 16], Vec::new(), events.clone()).await;
+            add_loopback_contact(&service, [0x80 + index; 16], addr).await;
+            nodes.push((stop, node));
+        }
+
+        let (status_tx, _status_rx) = watch::channel(KadLookupStatus::default());
+        let mut status = KadLookupStatus::default();
+        timeout(
+            Duration::from_secs(2),
+            service.bootstrap_if_needed(
+                &CancellationToken::new(),
+                Instant::now() + Duration::from_secs(20),
+                &mut status,
+                &status_tx,
+            ),
+        )
+        .await
+        .expect("enough answers end the bootstrap")
+        .unwrap();
+        assert_eq!(events.hello.load(Ordering::Relaxed), routing::ALPHA);
+
+        service.shutdown().await;
+        for (stop, node) in nodes {
+            stop.cancel();
+            node.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn far_nodes_are_asked_for_sources_only_once_routing_has_converged() {
+        let mut shortlist = Shortlist::new([0; 16], Vec::new());
+        let mut near = [0; 16];
+        near[1] = 1;
+        for (index, id) in [[0x80; 16], near].into_iter().enumerate() {
+            let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000 + index as u16);
+            assert!(shortlist.add(Contact::new(id, addr, 4662, KAD_VERSION)));
+            shortlist.set_state(NodeId(id), NodeState::Responded);
+        }
+        let next = shortlist.next_source_candidate(false).expect("near node");
+        assert_eq!(next.id, NodeId(near));
+        assert!(shortlist.next_source_candidate(false).is_none());
+        let next = shortlist.next_source_candidate(true).expect("far node");
+        assert_eq!(next.id, NodeId([0x80; 16]));
     }
 
     #[tokio::test]

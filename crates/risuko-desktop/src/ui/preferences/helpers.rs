@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::base::{Disableable as _, LayoutDirection, LogicalStyledExt as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
@@ -15,6 +15,8 @@ use risuko_core::i18n::I18n;
 use risuko_core::utils::format::bytes_to_size;
 use serde_json::{json, Value};
 
+use crate::ui::motion::rtl_icon;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, RisukoPalette};
 use crate::ui::widgets::{card_box, ModalFrame, UiBtn};
@@ -435,7 +437,7 @@ fn render_section_card(
                 .flex_shrink_0()
                 .bg(palette.surface_2)
                 .text_color(palette.text_2)
-                .child(Icon::new(spec.icon).size(px(15.))),
+                .child(rtl_icon(spec.icon, LayoutDirection::global(cx).is_rtl()).size(px(15.))),
         )
         .child(
             v_flex()
@@ -454,7 +456,7 @@ fn render_section_card(
                         div()
                             .text_size(sp(11.5))
                             .text_color(palette.text_3)
-                            .child(sub),
+                            .child(paragraph(sub)),
                     )
                 }),
         )
@@ -492,8 +494,15 @@ pub fn fields_row(cx: &App) -> Div {
         .gap(gap::GROUP)
 }
 
-pub fn pref_banner(icon: IconName, text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
+pub fn pref_banner(
+    icon: IconName,
+    text: impl Into<SharedString>,
+    fg: Hsla,
+    bg: Hsla,
+    cx: &App,
+) -> Div {
     h_flex()
+        .flex_row_dir(cx)
         .w_full()
         .items_start()
         .gap(gap::PEER)
@@ -506,7 +515,7 @@ pub fn pref_banner(icon: IconName, text: impl Into<SharedString>, fg: Hsla, bg: 
         .text_size(sp(11.5))
         .text_color(fg)
         .child(Icon::new(icon).size(px(14.)).flex_shrink_0())
-        .child(div().flex_1().min_w_0().child(text.into()))
+        .child(div().flex_1().min_w_0().child(paragraph(text)))
 }
 
 pub fn toggle_row(
@@ -531,6 +540,31 @@ pub fn checkbox_row(
     _cx: &App,
     on_toggle: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> Div {
+    div().w_full().py(inset::CHIP).child(
+        labelled_checkbox(id, title, desc, palette)
+            .cursor_pointer()
+            .checked(checked)
+            .on_click(on_toggle),
+    )
+}
+
+pub fn pending_checkbox_row(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    palette: RisukoPalette,
+) -> Div {
+    div()
+        .w_full()
+        .py(inset::CHIP)
+        .child(labelled_checkbox(id, title, None, palette).disabled(true))
+}
+
+fn labelled_checkbox(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    desc: Option<String>,
+    palette: RisukoPalette,
+) -> Checkbox {
     let label_block = v_flex()
         .flex_1()
         .min_w_0()
@@ -543,17 +577,17 @@ pub fn checkbox_row(
                 .child(title.into()),
         )
         .when_some(desc, |el, d| {
-            el.child(div().text_size(sp(12.)).text_color(palette.text_2).child(d))
+            el.child(
+                div()
+                    .text_size(sp(12.))
+                    .text_color(palette.text_2)
+                    .child(paragraph(d)),
+            )
         });
-    div().w_full().py(inset::CHIP).child(
-        Checkbox::new(id)
-            .w_full()
-            .gap(gap::GROUP)
-            .cursor_pointer()
-            .checked(checked)
-            .on_click(on_toggle)
-            .child(label_block),
-    )
+    Checkbox::new(id)
+        .w_full()
+        .gap(gap::GROUP)
+        .child(label_block)
 }
 
 pub fn control_row(
@@ -567,7 +601,7 @@ pub fn control_row(
         .flex_row_dir(cx)
         .w_full()
         .items_center()
-        .justify_start()
+        .justify_flex_start()
         .gap(gap::GROUP)
         .py(inset::CHIP)
         .child(div().flex_shrink_0().child(control))
@@ -584,7 +618,12 @@ pub fn control_row(
                         .child(title.into()),
                 )
                 .when_some(desc, |el, d| {
-                    el.child(div().text_size(sp(12.)).text_color(palette.text_2).child(d))
+                    el.child(
+                        div()
+                            .text_size(sp(12.))
+                            .text_color(palette.text_2)
+                            .child(paragraph(d)),
+                    )
                 }),
         )
 }
@@ -608,7 +647,12 @@ pub fn field_column(
         )
         .child(control)
         .when_some(hint, |el, h| {
-            el.child(div().text_size(sp(11.)).text_color(palette.text_3).child(h))
+            el.child(
+                div()
+                    .text_size(sp(11.))
+                    .text_color(palette.text_3)
+                    .child(paragraph(h)),
+            )
         })
 }
 
@@ -637,7 +681,12 @@ pub fn field_column_icon(
         )
         .child(control)
         .when_some(hint, |el, h| {
-            el.child(div().text_size(sp(11.)).text_color(palette.text_3).child(h))
+            el.child(
+                div()
+                    .text_size(sp(11.))
+                    .text_color(palette.text_3)
+                    .child(paragraph(h)),
+            )
         })
 }
 
@@ -664,7 +713,7 @@ pub fn render_confirm_modal(
             div()
                 .text_size(sp(13.))
                 .text_color(palette.text_2)
-                .child(spec.message),
+                .child(paragraph(spec.message)),
         )
         .when_some(spec.detail, |el, detail| {
             el.child(
@@ -677,7 +726,7 @@ pub fn render_confirm_modal(
                     .border_color(palette.border)
                     .text_size(sp(12.))
                     .text_color(palette.text_1)
-                    .child(detail),
+                    .child(paragraph(detail)),
             )
         });
     let confirm_btn = UiBtn::new(format!("{}-ok", spec.id), spec.confirm_label)
@@ -702,6 +751,6 @@ pub fn render_confirm_modal(
         .warning_badge(palette)
         .footer(footer)
         .test_support()
-        .render(palette)
+        .render(palette, cx)
         .into_any_element()
 }

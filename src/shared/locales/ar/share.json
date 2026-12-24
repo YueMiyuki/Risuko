@@ -39,7 +39,7 @@
 	"dismiss": "تجاهل",
 	"untitled": "بلا عنوان",
 	"n-files": "{{count}} ملف",
-	"path-direct": "P2P مباشر",
+	"path-direct": "\u200fP2P مباشر",
 	"path-relay": "عبر مرحِّل",
 	"path-direct-short": "P2P",
 	"path-relay-short": "مرحِّل",

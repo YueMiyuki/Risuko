@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::Hsla;
@@ -7,7 +8,7 @@ use risuko_core::engine::task::UsenetRepairFailure;
 use risuko_core::runtime_policies::parse_u64;
 use risuko_core::utils::format::{build_magnet_link, format_local_datetime};
 use risuko_core::utils::speed_limit::EngineMode;
-use risuko_core::{RisukoCore, TaskDetailSnapshot, TaskSortBy, TaskViewFilter};
+use risuko_core::{RisukoCore, TaskDetailSnapshot, TaskListSnapshot, TaskSortBy, TaskViewFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -54,6 +55,7 @@ pub enum RowDoubleClick {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskStatus {
     Active { seeding: bool },
+    Checking { read: u64 },
     Waiting,
     Paused,
     Scheduled { start_at: Option<u64> },
@@ -66,7 +68,7 @@ impl TaskStatus {
     pub fn dot_color(&self, palette: &RisukoPalette) -> Hsla {
         match self {
             Self::Active { seeding: true } => palette.status_seeding,
-            Self::Active { seeding: false } => palette.status_active,
+            Self::Active { seeding: false } | Self::Checking { .. } => palette.status_active,
             Self::Waiting | Self::Paused => palette.status_waiting,
             Self::Complete => palette.status_complete,
             Self::Error { .. } => palette.status_error,
@@ -78,7 +80,7 @@ impl TaskStatus {
     pub fn bar_color(&self, palette: &RisukoPalette) -> Hsla {
         match self {
             Self::Active { seeding: true } => palette.status_seeding,
-            Self::Active { seeding: false } => palette.status_active,
+            Self::Active { seeding: false } | Self::Checking { .. } => palette.status_active,
             Self::Complete => palette.status_complete,
             Self::Error { .. } => palette.status_error,
             Self::Scheduled { .. } => palette.status_scheduled,
@@ -90,6 +92,7 @@ impl TaskStatus {
         match self {
             Self::Active { seeding: true } => "SEEDING",
             Self::Active { seeding: false } => "ACTIVE",
+            Self::Checking { .. } => "CHECKING",
             Self::Waiting => "WAITING",
             Self::Paused => "PAUSED",
             Self::Scheduled { .. } => "SCHEDULED",
@@ -100,13 +103,17 @@ impl TaskStatus {
     }
 
     pub fn is_active_or_waiting(&self) -> bool {
-        matches!(self, Self::Active { .. } | Self::Waiting)
+        matches!(
+            self,
+            Self::Active { .. } | Self::Checking { .. } | Self::Waiting
+        )
     }
 
     pub fn can_edit(&self) -> bool {
         matches!(
             self,
             Self::Active { .. }
+                | Self::Checking { .. }
                 | Self::Waiting
                 | Self::Paused
                 | Self::Scheduled { .. }
@@ -125,7 +132,7 @@ impl TaskStatus {
     pub fn primary_toggle_op(&self) -> TaskToggleOp {
         match self {
             Self::Active { seeding: true } => TaskToggleOp::StopSeeding,
-            Self::Active { seeding: false } => TaskToggleOp::Pause,
+            Self::Active { seeding: false } | Self::Checking { .. } => TaskToggleOp::Pause,
             Self::Scheduled { .. } => TaskToggleOp::StartNow,
             Self::Waiting | Self::Paused => TaskToggleOp::Resume,
             Self::Complete | Self::Error { .. } | Self::Removed => TaskToggleOp::Restart,
@@ -136,16 +143,23 @@ impl TaskStatus {
         match self {
             Self::Complete => Some(RowDoubleClick::OpenFile),
             Self::Waiting | Self::Paused => Some(RowDoubleClick::Toggle(TaskToggleOp::Resume)),
-            Self::Active { .. } | Self::Scheduled { .. } | Self::Error { .. } | Self::Removed => {
-                None
-            }
+            Self::Active { .. }
+            | Self::Checking { .. }
+            | Self::Scheduled { .. }
+            | Self::Error { .. }
+            | Self::Removed => None,
         }
+    }
+
+    pub fn still_to_check(&self, file: &TaskFile) -> bool {
+        matches!(self, Self::Checking { .. }) && file.completed_length == 0
     }
 
     pub fn error_message(&self) -> Option<&str> {
         match self {
             Self::Error { message } => message.as_deref(),
             Self::Active { .. }
+            | Self::Checking { .. }
             | Self::Waiting
             | Self::Paused
             | Self::Scheduled { .. }
@@ -156,7 +170,7 @@ impl TaskStatus {
 
     pub fn reorder_group(&self) -> Option<u8> {
         match self {
-            Self::Active { .. } => Some(0),
+            Self::Active { .. } | Self::Checking { .. } => Some(0),
             Self::Waiting | Self::Paused => Some(1),
             Self::Scheduled { .. } => Some(2),
             Self::Complete | Self::Error { .. } | Self::Removed => None,
@@ -167,6 +181,7 @@ impl TaskStatus {
         match self {
             Self::Scheduled { start_at } => *start_at,
             Self::Active { .. }
+            | Self::Checking { .. }
             | Self::Waiting
             | Self::Paused
             | Self::Complete
@@ -260,14 +275,68 @@ pub struct TaskItem {
     pub num_pieces: u64,
     pub error_code: Option<String>,
     pub parked_error_message: Option<String>,
-    pub usenet_warning: Option<String>,
+    pub warning: Option<TaskWarning>,
     pub usenet_repair_failure: Option<UsenetRepairFailure>,
     pub ed2k_kad: Option<Ed2kKadInfo>,
     pub split_progress: Vec<(String, u8)>,
     pub has_multi_chunk: bool,
-    pub files: Vec<TaskFile>,
+    pub files: Arc<[TaskFile]>,
     pub mirrors: Vec<MirrorItem>,
     pub trackers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskWarning {
+    MissingParts,
+    Usenet(String),
+}
+
+impl TaskWarning {
+    fn from_value(v: &Value) -> Option<Self> {
+        if v.get("missingParts").and_then(Value::as_bool) == Some(true) {
+            return Some(Self::MissingParts);
+        }
+        non_empty_str(v, "usenetWarning").map(Self::Usenet)
+    }
+
+    pub fn details(&self, t: &risuko_core::i18n::I18n) -> String {
+        match self {
+            Self::MissingParts => t.t("task.missing-parts-tips"),
+            Self::Usenet(code) => {
+                let key = format!("task.usenet-warning-{code}");
+                let text = t.t(&key);
+                if text == key {
+                    code.clone()
+                } else {
+                    text
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completion {
+    Whole,
+    MissingParts,
+    Seeding,
+}
+
+impl Completion {
+    pub fn new(seeded: bool, missing_parts: bool) -> Self {
+        if seeded {
+            Self::Seeding
+        } else if missing_parts {
+            Self::MissingParts
+        } else {
+            Self::Whole
+        }
+    }
+}
+
+pub fn parse_snapshot(mut snap: TaskListSnapshot) -> (TaskListSnapshot, Vec<TaskItem>) {
+    let tasks = std::mem::take(&mut snap.tasks);
+    (snap, tasks.iter().map(TaskItem::from_value).collect())
 }
 
 impl TaskItem {
@@ -327,12 +396,12 @@ impl TaskItem {
             num_pieces: val_u64(v, "numPieces"),
             error_code,
             parked_error_message,
-            usenet_warning: non_empty_str(v, "usenetWarning"),
+            warning: TaskWarning::from_value(v),
             usenet_repair_failure,
             ed2k_kad: parse_ed2k_kad(v),
             split_progress,
             has_multi_chunk,
-            files,
+            files: files.into(),
             mirrors: parse_mirrors(v),
             trackers: parse_trackers(bt),
         }
@@ -346,8 +415,30 @@ impl TaskItem {
                 0.0
             }
         } else {
-            ((self.completed_length as f64 / self.total_length as f64) as f32).clamp(0.0, 1.0)
+            ((self.shown_length() as f64 / self.total_length as f64) as f32).clamp(0.0, 1.0)
         }
+    }
+
+    pub fn shown_length(&self) -> u64 {
+        if let TaskStatus::Checking { read } = self.status {
+            read.min(self.total_length)
+        } else {
+            self.completed_length
+        }
+    }
+
+    pub fn has_files_to_check(&self) -> bool {
+        // A magnet has a name before its files are known
+        self.is_bt
+            && self.num_pieces > 0
+            && matches!(
+                self.status,
+                TaskStatus::Active { .. }
+                    | TaskStatus::Checking { .. }
+                    | TaskStatus::Paused
+                    | TaskStatus::Complete
+                    | TaskStatus::Error { .. }
+            )
     }
 
     pub fn display_error_message(&self, t: &risuko_core::i18n::I18n) -> Option<String> {
@@ -728,6 +819,9 @@ fn val_u64(v: &Value, key: &str) -> u64 {
 
 fn parse_status(v: &Value) -> TaskStatus {
     match val_str(v, "status") {
+        "active" if v.get("verifiedLength").is_some() => TaskStatus::Checking {
+            read: val_u64(v, "verifiedLength"),
+        },
         "active" => {
             let seeder = v
                 .get("seeder")
@@ -1137,7 +1231,7 @@ mod tests {
 
     use super::{
         format_epoch_local, BackgroundRefreshMode, DesktopConfig, TaskItem, TaskProtocol,
-        TaskStatus, TaskToggleOp,
+        TaskStatus, TaskToggleOp, TaskWarning,
     };
 
     #[test]
@@ -1151,6 +1245,26 @@ mod tests {
         assert!(formatted
             .as_deref()
             .is_some_and(|s| s.len() == 16 && s.contains(':')));
+    }
+
+    #[test]
+    fn warnings_come_from_missing_parts_or_usenet() {
+        let warning = |extra: serde_json::Value| {
+            let mut task = json!({ "gid": "g", "status": "complete" });
+            if let (Some(task), Some(extra)) = (task.as_object_mut(), extra.as_object()) {
+                task.extend(extra.clone());
+            }
+            TaskItem::from_value(&task).warning
+        };
+        assert_eq!(warning(json!({})), None);
+        assert_eq!(
+            warning(json!({ "missingParts": true })),
+            Some(TaskWarning::MissingParts)
+        );
+        assert_eq!(
+            warning(json!({ "usenetWarning": "cleanup-incomplete" })),
+            Some(TaskWarning::Usenet("cleanup-incomplete".to_string()))
+        );
     }
 
     #[test]
@@ -1209,6 +1323,41 @@ mod tests {
             bt.copy_uri.as_deref(),
             Some("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=movie.mkv")
         );
+    }
+
+    #[test]
+    fn a_torrent_shows_how_much_of_its_files_was_checked() {
+        let task = |status: &str, more: serde_json::Value| {
+            let mut task = json!({
+                "gid": "g",
+                "kind": "torrent",
+                "status": status,
+                "seeder": true,
+                "infoHash": "0123456789abcdef0123456789abcdef01234567",
+                "numPieces": 4,
+                "totalLength": "200",
+                "completedLength": "10",
+            });
+            for (key, value) in more.as_object().into_iter().flatten() {
+                task[key] = value.clone();
+            }
+            TaskItem::from_value(&task)
+        };
+        let checked = task("active", json!({ "verifiedLength": "50" }));
+        assert_eq!(checked.status, TaskStatus::Checking { read: 50 });
+        assert_eq!(checked.status.primary_toggle_op(), TaskToggleOp::Pause);
+        assert_eq!((checked.shown_length(), checked.progress()), (50, 0.25));
+        assert!(checked.has_files_to_check());
+
+        for status in ["active", "paused", "error", "complete"] {
+            let known = task(status, json!({}));
+            assert!(known.has_files_to_check(), "{status}");
+            assert_eq!(known.shown_length(), 10);
+            assert!(!task(status, json!({ "numPieces": 0 })).has_files_to_check());
+        }
+        for status in ["waiting", "scheduled", "removed"] {
+            assert!(!task(status, json!({})).has_files_to_check(), "{status}");
+        }
     }
 
     #[test]

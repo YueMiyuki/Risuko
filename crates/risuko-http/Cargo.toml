@@ -39,4 +39,3 @@ base64 = "0.23"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread"] }
-serial_test = "4"

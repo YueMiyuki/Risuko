@@ -65,6 +65,14 @@ impl LiveStats {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileScan {
+    #[default]
+    Pending,
+    Reading(u64),
+    Done,
+}
+
 #[derive(Clone)]
 pub struct TorrentStats {
     pub total_bytes: u64,
@@ -74,6 +82,8 @@ pub struct TorrentStats {
     pub(crate) session_downloaded: u64,
     pub finished: bool,
     pub file_progress: Arc<Vec<u64>>,
+    pub owned_files: Vec<usize>,
+    pub file_scan: FileScan,
     pub error: Option<String>,
     pub storage_error: bool,
     pub flush_failed: bool,
@@ -82,6 +92,7 @@ pub struct TorrentStats {
     pub peers_seq: u64,
     pub swarm_seeders: Option<u32>,
     pub swarm_leechers: Option<u32>,
+    pub(crate) finished_signal: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl TorrentStats {
@@ -95,6 +106,8 @@ impl TorrentStats {
             session_downloaded: 0,
             finished: false,
             file_progress,
+            owned_files: Vec::new(),
+            file_scan: FileScan::default(),
             error: None,
             storage_error: false,
             flush_failed: false,
@@ -103,6 +116,7 @@ impl TorrentStats {
             peers_seq: 0,
             swarm_seeders: None,
             swarm_leechers: None,
+            finished_signal: None,
         }
     }
 

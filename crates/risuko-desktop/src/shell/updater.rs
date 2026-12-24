@@ -30,7 +30,6 @@ pub fn is_signed_updater_available() -> bool {
 fn update_client(proxy_url: Option<&str>) -> Result<Client, String> {
     let mut builder = Client::builder()
         .redirect(Policy::limited(10).allow_only(|url| url.scheme() == "https"))
-        .timeout(Duration::from_secs(30))
         .user_agent(format!("Risuko/{CURRENT_VERSION}"));
     if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         builder = builder.proxy(risuko_http::Proxy::all(proxy).map_err(|e| e.to_string())?);
@@ -120,6 +119,14 @@ impl From<String> for DownloadError {
     }
 }
 
+// no total deadline: the body of a large package may take minutes on a slow link
+async fn request_package(client: &Client, url: Url) -> Result<risuko_http::Response, String> {
+    tokio::time::timeout(Duration::from_secs(30), client.get(url).send())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) async fn download_update(
     info: UpdateInfo,
     directory: &Path,
@@ -141,11 +148,7 @@ pub(crate) async fn download_update(
     let mut verifier = key
         .verify_stream(&sig)
         .map_err(|_| DownloadError::Signature)?;
-    let mut response = update_client(proxy)?
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut response = request_package(&update_client(proxy)?, url).await?;
     if response.status() != risuko_http::StatusCode::OK {
         return Err(format!("Update server returned HTTP {}", response.status()).into());
     }
@@ -479,7 +482,57 @@ fn decode_minisign_pubkey(pubkey_text: &str) -> Result<minisign_verify::PublicKe
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_minisign_pubkey, is_newer_version, validate_trusted_comment};
+    use std::time::Duration;
+
+    use risuko_http::Url;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::{
+        decode_minisign_pubkey, is_newer_version, request_package, update_client,
+        validate_trusted_comment,
+    };
+
+    async fn local_server() -> (TcpListener, Url) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/package", listener.local_addr().unwrap());
+        (listener, Url::parse(&url).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_slow_update_body_has_no_total_deadline() {
+        let (listener, url) = local_server().await;
+        let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 1024]).await.unwrap();
+            let head = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na";
+            socket.write_all(head).await.unwrap();
+            resumed.await.unwrap();
+            socket.write_all(b"b").await.unwrap();
+        });
+        let client = update_client(None).unwrap();
+        let mut response = request_package(&client, url).await.unwrap();
+        assert_eq!(&response.chunk().await.unwrap().unwrap()[..], b"a");
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(600)).await;
+        tokio::time::resume();
+        resume.send(()).unwrap();
+
+        assert_eq!(&response.chunk().await.unwrap().unwrap()[..], b"b");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_update_request_times_out() {
+        let (_listener, url) = local_server().await;
+        let client = update_client(None).unwrap();
+        let started = tokio::time::Instant::now();
+        let request = request_package(&client, url);
+        let outcome = tokio::time::timeout(Duration::from_secs(3600), request).await;
+        assert!(outcome.unwrap().is_err());
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
 
     #[test]
     fn trusted_comment_validation_checks_file_and_version() {

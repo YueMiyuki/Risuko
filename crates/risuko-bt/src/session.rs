@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 use bytes::Bytes;
 use risuko_util::sync::{Mutex, RwLock as ParkingRwLock};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Mutex as TokioMutex, RwLock};
+use tokio::sync::{mpsc, watch, Mutex as TokioMutex, RwLock};
 
 use super::api::TorrentIdOrHash;
 use super::blocklist::{BlockList, BlocklistApplyResult};
@@ -225,6 +225,7 @@ pub struct SessionOptions {
     pub lazy_discovery: bool,
     pub encryption: super::peer::EncryptionPolicy,
     pub p2p_proxy: Option<risuko_http::ProxyConnector>,
+    pub finished_signal: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Clone, Debug)]
@@ -239,8 +240,10 @@ pub struct AddTorrentOptions {
     pub p2p_proxy_is_task_override: bool,
     pub download_limit: u64,
     pub upload_limit: u64,
-    pub verified_files: Vec<super::create::FileStamp>,
+    pub known_files: super::resume::KnownFiles,
     pub allow_existing_files: bool,
+    pub initial_owned_files: Vec<usize>,
+    pub keep_files: bool,
 }
 
 impl Default for AddTorrentOptions {
@@ -256,9 +259,23 @@ impl Default for AddTorrentOptions {
             p2p_proxy_is_task_override: false,
             download_limit: 0,
             upload_limit: 0,
-            verified_files: Vec::new(),
+            known_files: super::resume::KnownFiles::Unchecked,
             allow_existing_files: true,
+            initial_owned_files: Vec::new(),
+            keep_files: false,
         }
+    }
+}
+
+pub fn torrent_root(
+    info: &super::core::metainfo::ValidatedTorrentMetaV1Info,
+    dir: &std::path::Path,
+    create_subfolder: bool,
+) -> PathBuf {
+    if info.single_file_mode || !create_subfolder {
+        dir.to_path_buf()
+    } else {
+        dir.join(&*super::core::metainfo::fs_component(&info.name))
     }
 }
 
@@ -356,6 +373,7 @@ struct SessionInner {
     torrents: HashMap<usize, Arc<ManagedTorrent>>,
     by_hash: HashMap<Id20, usize>,
     next_id: usize,
+    removals: HashMap<Id20, watch::Receiver<()>>,
 }
 
 impl Session {
@@ -487,6 +505,7 @@ impl Session {
                 torrents: HashMap::new(),
                 by_hash: HashMap::new(),
                 next_id: 1,
+                removals: HashMap::new(),
             }),
             accept_handle: Mutex::new(None),
             accept6_handle: Mutex::new(None),
@@ -855,16 +874,13 @@ impl Session {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.output_dir.clone());
         let create_subfolder = opts.create_subfolder;
-        let root_dir = if info.single_file_mode || !create_subfolder {
-            root_dir
-        } else {
-            root_dir.join(&*super::core::metainfo::fs_component(&info.name))
-        };
+        let root_dir = torrent_root(&info, &root_dir, create_subfolder);
 
         let lengths = Lengths::new(info.total_length(), info.piece_length)
             .map_err(|e| format!("bad lengths: {e}"))?;
         let mut meta = meta;
         append_extra_tracker_tier(&mut meta, extra_tracker_tier(opts.trackers, info.private));
+        let meta = Arc::new(meta);
         let id = {
             let mut inner = self.inner.lock();
             if let Some(&existing) = inner.by_hash.get(&meta.info_hash) {
@@ -896,13 +912,17 @@ impl Session {
         } else {
             opts.p2p_proxy.clone().or(profile_proxy)
         };
+        let previous_removal = self.inner.lock().removals.get(&meta.info_hash).cloned();
         let init = TorrentInit {
-            meta: meta.clone(),
+            previous_removal,
+            meta: Arc::clone(&meta),
             lengths,
             root_dir,
             only_files: opts.only_files,
-            verified_files: opts.verified_files,
+            known_files: opts.known_files,
             allow_existing_files: opts.allow_existing_files,
+            initial_owned_files: opts.initial_owned_files,
+            keep_files: opts.keep_files,
             max_outstanding_per_peer: self.opts.max_outstanding_requests_per_peer,
             max_peers: self.opts.max_peers_per_torrent,
             hash_fail_ban_strikes: self.opts.hash_fail_ban_strikes,
@@ -933,6 +953,7 @@ impl Session {
             tracker_source_addr: self.tracker_source_addr,
             blocklist: self.blocklist.clone(),
             conn_budget: self.conn_budget.clone(),
+            finished_signal: self.opts.finished_signal.clone(),
         };
         let mut private_claim = info.private.then(|| {
             PrivateHashClaimGuard::claim(self.dht.lock().clone(), meta.announce_infohashes())
@@ -1201,6 +1222,7 @@ impl Session {
     }
 
     pub async fn delete(&self, which: TorrentIdOrHash, with_files: bool) -> Result<(), String> {
+        let (removed_tx, removed_rx) = watch::channel(());
         let handle = {
             let mut inner = self.inner.lock();
             let id = match which {
@@ -1210,10 +1232,13 @@ impl Session {
                     .get(&hash)
                     .ok_or_else(|| NOT_FOUND.to_string())?,
             };
-            inner
+            let handle = inner
                 .torrents
                 .remove(&id)
-                .ok_or_else(|| NOT_FOUND.to_string())?
+                .ok_or_else(|| NOT_FOUND.to_string())?;
+            inner.removals.retain(|_, done| done.has_changed().is_ok());
+            inner.removals.insert(handle.info_hash, removed_rx);
+            handle
         };
         let hash_release = InfoHashReleaseGuard::new(&self.inner, handle.info_hash, handle.id);
         let is_private = handle
@@ -1283,7 +1308,11 @@ impl Session {
             None
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
-        if let Err(error) = handle.cmd_tx().send(TorrentCommand::Stop(tx)).await {
+        if let Err(error) = handle
+            .cmd_tx()
+            .send(TorrentCommand::Remove(tx, removed_tx))
+            .await
+        {
             return Err(error.to_string());
         }
         let _ = rx.await;
@@ -1319,18 +1348,41 @@ impl Session {
     }
 
     pub async fn shutdown(&self) {
-        let handles: Vec<Arc<ManagedTorrent>> =
-            self.inner.lock().torrents.values().cloned().collect();
-        let stops = handles.iter().map(|handle| async move {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            if handle.cmd_tx().send(TorrentCommand::Stop(tx)).await.is_ok() {
-                let _ = rx.await;
+        self.shutdown_with_records(|_| false).await;
+    }
+
+    pub async fn shutdown_with_records(
+        &self,
+        wants_record: impl Fn(usize) -> bool,
+    ) -> Vec<(usize, super::resume::ResumeRecord)> {
+        let (handles, removals): (Vec<Arc<ManagedTorrent>>, Vec<watch::Receiver<()>>) = {
+            let inner = self.inner.lock();
+            (
+                inner.torrents.values().cloned().collect(),
+                inner.removals.values().cloned().collect(),
+            )
+        };
+        let removals = removals.into_iter().map(|mut done| async move {
+            let _ = done.changed().await;
+        });
+        let records = Mutex::new(Vec::new());
+        let stops = handles.iter().map(|handle| {
+            let (records, record) = (&records, wants_record(handle.id));
+            async move {
+                let (ack, stopped) = tokio::sync::oneshot::channel();
+                let stop = TorrentCommand::Stop { record, ack };
+                if handle.cmd_tx().send(stop).await.is_ok() {
+                    if let Ok(Some(record)) = stopped.await {
+                        records.lock().push((handle.id, record));
+                    }
+                }
             }
         });
-        if tokio::time::timeout(SHUTDOWN_TIMEOUT, futures_util::future::join_all(stops))
-            .await
-            .is_err()
-        {
+        let all = futures_util::future::join(
+            futures_util::future::join_all(stops),
+            futures_util::future::join_all(removals),
+        );
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, all).await.is_err() {
             tracing::warn!("torrent shutdown exceeded {SHUTDOWN_TIMEOUT:?}");
         }
         {
@@ -1349,6 +1401,7 @@ impl Session {
         if let Some(dht) = dht {
             dht.persist_routing_state().await;
         }
+        records.into_inner()
     }
 
     pub async fn add_peer(&self, info_hash: Id20, addr: SocketAddr) -> Result<(), String> {
@@ -1953,6 +2006,7 @@ mod tests {
             torrents: HashMap::new(),
             by_hash: HashMap::from([(hash, id)]),
             next_id: id + 1,
+            removals: HashMap::new(),
         })
     }
 

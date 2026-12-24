@@ -206,8 +206,8 @@ impl RoutingTable {
     pub fn new(local_id: NodeId) -> Self {
         Self {
             local_id,
-            buckets: (0..ID_BITS).map(|_| VecDeque::with_capacity(K)).collect(),
-            replacements: (0..ID_BITS).map(|_| VecDeque::with_capacity(K)).collect(),
+            buckets: vec![VecDeque::new(); ID_BITS],
+            replacements: vec![VecDeque::new(); ID_BITS],
             by_id: HashMap::new(),
         }
     }

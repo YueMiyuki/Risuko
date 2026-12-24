@@ -6,6 +6,7 @@ use crate::engine::usenet::{
 };
 use crate::engine::usenet_par2::{
     platform_limits, verify_or_repair_with_cancel, Par2Error, Par2InputFile, Par2RepairRequest,
+    VerifyMemo,
 };
 use crate::engine::usenet_pipeline::{
     assemble_file_with_report_with_limits_at_offset, decode_yenc_part, mark_par2_repaired,
@@ -99,9 +100,23 @@ struct NntpArticleSource {
     throttle: Throttle,
     received: Arc<AtomicU64>,
     pipeline_depth: usize,
+    retry_backoff: &'static [Duration],
+    dials: CancellationToken,
+}
+
+impl Drop for NntpArticleSource {
+    fn drop(&mut self) {
+        self.dials.cancel();
+    }
 }
 
 pub(crate) const PIPELINE_DEPTH: usize = 3;
+const RETRY_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+const SPARE_DIAL_HOLDOFF: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct ProfileSessionCache {
@@ -134,8 +149,33 @@ struct QueuedArticle {
 struct PipelineState {
     queue: VecDeque<QueuedArticle>,
     drivers: usize,
+    connected: usize,
     inflight: usize,
     next_seq: u64,
+    spare_after: Option<Instant>,
+    refused: Option<NntpError>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewDriver {
+    None,
+    Required,
+    Spare,
+}
+
+impl PipelineState {
+    fn held_off(&self) -> bool {
+        self.spare_after.is_some_and(|at| at > Instant::now())
+    }
+
+    // After a refusal one login at a time finds out whether the provider takes more again
+    fn may_dial(&mut self) -> bool {
+        let free = !self.held_off();
+        if free && self.spare_after.is_some() {
+            self.spare_after = Some(Instant::now() + SPARE_DIAL_HOLDOFF);
+        }
+        free
+    }
 }
 
 impl ProfileSession {
@@ -154,6 +194,14 @@ impl ProfileSession {
         self.returned.notify_one();
     }
 
+    fn has_idle(&self) -> bool {
+        !self
+            .idle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
+    }
+
     fn pipeline(&self) -> std::sync::MutexGuard<'_, PipelineState> {
         self.pipeline
             .lock()
@@ -165,14 +213,23 @@ impl ProfileSession {
         message_id: &str,
         fresh_only: bool,
         depth: usize,
-    ) -> (u64, bool, oneshot::Receiver<ArticleReply>) {
+        max_connections: usize,
+    ) -> (u64, NewDriver, oneshot::Receiver<ArticleReply>) {
         let (reply, receiver) = oneshot::channel();
         let mut state = self.pipeline();
         let seq = state.next_seq;
         state.next_seq += 1;
+        let held_off = state.held_off();
         let has_room = state.drivers * depth > state.queue.len() + state.inflight;
-        let needs_driver = fresh_only || !has_room;
-        if needs_driver {
+        let served = has_room || (state.connected > 0 && held_off);
+        let driver = if fresh_only || !served {
+            NewDriver::Required
+        } else if state.drivers < max_connections && (!held_off || self.has_idle()) {
+            NewDriver::Spare
+        } else {
+            NewDriver::None
+        };
+        if driver != NewDriver::None {
             state.drivers += 1;
         }
         state.queue.push_back(QueuedArticle {
@@ -181,7 +238,30 @@ impl ProfileSession {
             fresh_only,
             reply,
         });
-        (seq, needs_driver, receiver)
+        (seq, driver, receiver)
+    }
+
+    fn login_accepted(&self, hold: Option<Instant>) {
+        let mut state = self.pipeline();
+        // A refusal that came while this login was under way still counts
+        if state.spare_after == hold {
+            state.spare_after = None;
+        }
+    }
+
+    fn release_refused(&self, error: &NntpError) {
+        let stranded = {
+            let mut state = self.pipeline();
+            // A busy capacity gate is not the provider's failure
+            if !matches!(error, NntpError::CapacityUnavailable) {
+                state.spare_after = Some(Instant::now() + SPARE_DIAL_HOLDOFF);
+                if state.connected == 0 && !self.has_idle() {
+                    state.refused = error.as_refused_login();
+                }
+            }
+            Self::release_driver_locked(&mut state, 0, false)
+        };
+        Self::notify_stranded(stranded);
     }
 
     fn withdraw(&self, seq: u64) -> bool {
@@ -198,31 +278,62 @@ impl ProfileSession {
     fn release_driver(&self, inflight: usize) {
         let stranded = {
             let mut state = self.pipeline();
-            state.drivers = state.drivers.saturating_sub(1);
-            state.inflight = state.inflight.saturating_sub(inflight);
-            if state.drivers == 0 {
-                std::mem::take(&mut state.queue)
-            } else {
-                VecDeque::new()
-            }
+            Self::release_driver_locked(&mut state, inflight, false)
         };
-        for item in stranded {
-            let _ = item.reply.send(ArticleReply::Requeue);
+        Self::notify_stranded(stranded);
+    }
+
+    fn release_connected_driver(&self, inflight: usize) {
+        let stranded = {
+            let mut state = self.pipeline();
+            Self::release_driver_locked(&mut state, inflight, true)
+        };
+        Self::notify_stranded(stranded);
+    }
+
+    fn release_driver_locked(
+        state: &mut PipelineState,
+        inflight: usize,
+        was_connected: bool,
+    ) -> Option<(VecDeque<QueuedArticle>, Option<NntpError>)> {
+        state.drivers = state.drivers.saturating_sub(1);
+        if was_connected {
+            state.connected = state.connected.saturating_sub(1);
+        }
+        state.inflight = state.inflight.saturating_sub(inflight);
+        if state.drivers > 0 {
+            return None;
+        }
+        Some((std::mem::take(&mut state.queue), state.refused.take()))
+    }
+
+    fn notify_stranded(stranded: Option<(VecDeque<QueuedArticle>, Option<NntpError>)>) {
+        let Some((queue, refused)) = stranded else {
+            return;
+        };
+        for item in queue {
+            // Each article asking the provider again would only collect the same refusal
+            let refused = refused.as_ref().and_then(NntpError::as_refused_login);
+            let reply = refused.map_or(ArticleReply::Requeue, ArticleReply::Failed);
+            let _ = item.reply.send(reply);
         }
     }
 
     fn take_batch(
         &self,
-        room: usize,
-        proven: bool,
-        window_empty: bool,
+        depth: usize,
+        skip_fresh: bool,
+        held: usize,
         leased: &mut Option<LeasedNntpConnection>,
     ) -> Option<Vec<QueuedArticle>> {
         let mut state = self.pipeline();
+        state.queue.retain(|item| !item.reply.is_closed());
+        let share = (state.queue.len() + state.inflight).div_ceil(state.drivers.max(1));
+        let room = depth.min(share).saturating_sub(held);
         let mut batch = Vec::new();
         let mut index = 0;
         while batch.len() < room && index < state.queue.len() {
-            if proven && state.queue[index].fresh_only {
+            if skip_fresh && state.queue[index].fresh_only {
                 index += 1;
                 continue;
             }
@@ -231,10 +342,20 @@ impl ProfileSession {
             }
         }
         state.inflight += batch.len();
-        if batch.is_empty() && window_empty {
+        if batch.is_empty() && held == 0 {
             state.drivers = state.drivers.saturating_sub(1);
+            state.connected = state.connected.saturating_sub(1);
             if let Some(connection) = leased.take() {
-                self.put_idle(connection);
+                // A queued retry may be waiting for this connection's capacity
+                if state.queue.is_empty() {
+                    self.put_idle(connection);
+                }
+            }
+            // With no stream left, a retry this one skipped would never be served
+            if state.drivers == 0 {
+                for item in state.queue.drain(..) {
+                    let _ = item.reply.send(ArticleReply::Requeue);
+                }
             }
             return None;
         }
@@ -389,6 +510,36 @@ impl NntpArticleSource {
         message_id: &str,
         preferred_profile_id: Option<&str>,
     ) -> Result<(String, DecodedYencPart), NntpError> {
+        let mut backoff = self.retry_backoff.iter();
+        loop {
+            let result = self
+                .fetch_from_candidates(message_id, preferred_profile_id)
+                .await;
+            let Err(NntpError::Io(_) | NntpError::Timeout | NntpError::ServiceUnavailable { .. }) =
+                &result
+            else {
+                return result;
+            };
+            // A provider that never delivered is more likely down or misconfigured than briefly away
+            if self.received.load(Ordering::Relaxed) == 0 {
+                return result;
+            }
+            let Some(&delay) = backoff.next() else {
+                return result;
+            };
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(NntpError::Cancelled),
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+
+    async fn fetch_from_candidates(
+        &self,
+        message_id: &str,
+        preferred_profile_id: Option<&str>,
+    ) -> Result<(String, DecodedYencPart), NntpError> {
         let candidates = self
             .pool
             .ordered_profiles_with_preference(preferred_profile_id);
@@ -501,37 +652,71 @@ impl NntpArticleSource {
             if self.cancel.is_cancelled() {
                 return Err(NntpError::Cancelled);
             }
-            let (seq, needs_driver, mut receiver) = session.enqueue(message_id, fresh_only, depth);
-            let reply = if needs_driver {
-                let checkout = self.checkout_connection(&session, &profile, admission, fresh_only);
-                let checked_out = match admission {
-                    ConnectionAdmission::Immediate => Ok(checkout.await),
-                    ConnectionAdmission::Wait => tokio::select! {
-                        biased;
-                        reply = &mut receiver => Err(reply),
-                        connection = checkout => Ok(connection),
-                    },
-                };
-                match checked_out {
-                    Ok(Ok((leased, reused))) => {
-                        spawn_driver(session.clone(), leased, reused, self.cancel.clone(), depth);
-                        receiver.await
-                    }
-                    Ok(Err(error)) => {
-                        let withdrawn = session.withdraw(seq);
-                        session.release_driver(0);
-                        if withdrawn || matches!(error, NntpError::Cancelled) {
-                            return Err(error);
+            let (seq, driver, mut receiver) = session.enqueue(
+                message_id,
+                fresh_only,
+                depth,
+                profile.max_connections as usize,
+            );
+            let reply = match driver {
+                NewDriver::None => receiver.await,
+                NewDriver::Spare => {
+                    self.start_spare(&session, &profile, depth).await;
+                    receiver.await
+                }
+                NewDriver::Required => {
+                    let checkout =
+                        self.checkout_connection(&session, &profile, admission, fresh_only);
+                    let checked_out = match admission {
+                        ConnectionAdmission::Immediate => Ok(checkout.await),
+                        ConnectionAdmission::Wait => tokio::select! {
+                            biased;
+                            reply = &mut receiver => Err(reply),
+                            connection = checkout => Ok(connection),
+                        },
+                    };
+                    match checked_out {
+                        Ok(Ok(None)) => {
+                            session.release_driver(0);
+                            receiver.await
                         }
-                        receiver.await
-                    }
-                    Err(reply) => {
-                        session.release_driver(0);
-                        reply
+                        Ok(Ok(Some((leased, reused)))) => {
+                            // Lets the rest of the fetch window queue up before the first grab
+                            tokio::task::yield_now().await;
+                            spawn_driver(
+                                session.clone(),
+                                leased,
+                                reused,
+                                self.dials.clone(),
+                                depth,
+                            );
+                            receiver.await
+                        }
+                        // A plan may allow fewer connections than configured
+                        Ok(Err(
+                            error @ (NntpError::ServiceUnavailable { .. }
+                            | NntpError::AuthenticationFailed { .. }
+                            | NntpError::Io(_)
+                            | NntpError::Tls(_)
+                            | NntpError::Timeout),
+                        )) => {
+                            session.release_refused(&error);
+                            receiver.await
+                        }
+                        Ok(Err(error)) => {
+                            let withdrawn = session.withdraw(seq);
+                            session.release_driver(0);
+                            if withdrawn || matches!(error, NntpError::Cancelled) {
+                                return Err(error);
+                            }
+                            receiver.await
+                        }
+                        Err(reply) => {
+                            session.release_driver(0);
+                            reply
+                        }
                     }
                 }
-            } else {
-                receiver.await
             };
             match reply {
                 Ok(ArticleReply::Article(article)) => return Ok(article),
@@ -548,60 +733,148 @@ impl NntpArticleSource {
         }
     }
 
+    async fn start_spare(
+        &self,
+        session: &Arc<ProfileSession>,
+        profile: &UsenetProviderProfile,
+        depth: usize,
+    ) {
+        if let Some(leased) = session.take_idle() {
+            tokio::task::yield_now().await;
+            spawn_driver(session.clone(), leased, true, self.dials.clone(), depth);
+            return;
+        }
+        let held_off = session.pipeline().held_off();
+        if held_off {
+            session.release_driver(0);
+            return;
+        }
+        let prepared = async {
+            let credentials = self.cached_credentials(session, &profile.id).await?;
+            let lease = self
+                .acquire_connection_capacity(profile, ConnectionAdmission::Immediate)
+                .await?;
+            let mut state = session.pipeline();
+            if !state.may_dial() {
+                return Err(NntpError::CapacityUnavailable);
+            }
+            Ok((credentials, lease, state.spare_after))
+        }
+        .await;
+        let session = session.clone();
+        let profile = profile.clone();
+        let proxy = self.proxy.clone();
+        let throttle = self.throttle.clone();
+        let received = self.received.clone();
+        let dials = self.dials.clone();
+        // Detached, so an answered article never waits for this login and the login is not thrown away
+        tokio::spawn(async move {
+            let dialed = match prepared {
+                Ok((credentials, lease, hold)) => {
+                    let proxy = proxy.as_ref();
+                    connect_with_cancel(&profile, credentials, proxy, throttle, received, &dials)
+                        .await
+                        .map(|connection| (connection, lease, hold))
+                }
+                Err(error) => Err(error),
+            };
+            match dialed {
+                Ok((connection, _capacity_lease, hold)) => {
+                    session.login_accepted(hold);
+                    if dials.is_cancelled() {
+                        drop((connection, _capacity_lease));
+                        session.release_driver(0);
+                        return;
+                    }
+                    let leased = LeasedNntpConnection {
+                        connection,
+                        _capacity_lease,
+                    };
+                    spawn_driver(session, leased, false, dials, depth);
+                }
+                Err(NntpError::Cancelled) => session.release_driver(0),
+                Err(error) => session.release_refused(&error),
+            }
+        });
+    }
+
     async fn checkout_connection(
         &self,
         session: &ProfileSession,
         profile: &UsenetProviderProfile,
         admission: ConnectionAdmission,
         fresh_only: bool,
-    ) -> Result<(LeasedNntpConnection, bool), NntpError> {
+    ) -> Result<Option<(LeasedNntpConnection, bool)>, NntpError> {
         if !fresh_only {
             if let Some(connection) = session.take_idle() {
-                return Ok((connection, true));
+                return Ok(Some((connection, true)));
             }
         }
         let credentials = self.cached_credentials(session, &profile.id).await?;
-        let capacity_lease = match admission {
-            ConnectionAdmission::Immediate => {
-                let lease = self.acquire_connection_capacity(profile, admission).await?;
-                if self.in_flight.load(Ordering::Relaxed) <= 1 {
+        // The new login can have the slot of a stream this task keeps idle, waiting for another could block on it
+        let own_slot = fresh_only
+            .then(|| session.take_idle())
+            .flatten()
+            .map(|idle| idle._capacity_lease);
+        let capacity_lease = match own_slot {
+            Some(lease) => lease,
+            None => match admission {
+                ConnectionAdmission::Immediate => {
+                    let lease = self.acquire_connection_capacity(profile, admission).await?;
+                    if self.in_flight.load(Ordering::Relaxed) <= 1 {
+                        self.profile_sessions
+                            .discard_connections_except(&profile.id);
+                    }
+                    lease
+                }
+                ConnectionAdmission::Wait => {
                     self.profile_sessions
                         .discard_connections_except(&profile.id);
-                }
-                lease
-            }
-            ConnectionAdmission::Wait => {
-                self.profile_sessions
-                    .discard_connections_except(&profile.id);
-                let remaining = self.remaining_active_time()?;
-                let acquire =
-                    tokio::time::timeout(remaining, self.connection_capacity.acquire(profile));
-                tokio::pin!(acquire);
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = self.cancel.cancelled() => return Err(NntpError::Cancelled),
-                        _ = session.returned.notified(), if !fresh_only => {
-                            if let Some(connection) = session.take_idle() {
-                                return Ok((connection, true));
+                    let remaining = self.remaining_active_time()?;
+                    let acquire =
+                        tokio::time::timeout(remaining, self.connection_capacity.acquire(profile));
+                    tokio::pin!(acquire);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => return Err(NntpError::Cancelled),
+                            _ = session.returned.notified(), if !fresh_only => {
+                                if let Some(connection) = session.take_idle() {
+                                    return Ok(Some((connection, true)));
+                                }
                             }
+                            lease = &mut acquire => break match lease {
+                                Ok(result) => result?,
+                                Err(_) => return Err(active_time_limit_error()),
+                            },
                         }
-                        lease = &mut acquire => break match lease {
-                            Ok(result) => result?,
-                            Err(_) => return Err(active_time_limit_error()),
-                        },
                     }
                 }
-            }
-        };
-        let connection = self.connect_with_cancel(profile, credentials).await?;
-        Ok((
-            LeasedNntpConnection {
-                connection,
-                _capacity_lease: capacity_lease,
             },
-            false,
-        ))
+        };
+        let hold = {
+            let mut state = session.pipeline();
+            // Articles that waited for capacity must not each try a login the provider just refused
+            if !state.may_dial() && (state.drivers > 1 || state.refused.is_some()) {
+                return Ok(None);
+            }
+            state.spare_after
+        };
+        let connection = connect_with_cancel(
+            profile,
+            credentials,
+            self.proxy.as_ref(),
+            self.throttle.clone(),
+            self.received.clone(),
+            &self.cancel,
+        )
+        .await?;
+        session.login_accepted(hold);
+        let leased = LeasedNntpConnection {
+            connection,
+            _capacity_lease: capacity_lease,
+        };
+        Ok(Some((leased, false)))
     }
 
     async fn cached_credentials(
@@ -674,24 +947,61 @@ impl NntpArticleSource {
             .checked_sub(self.active_time.active_elapsed())
             .ok_or_else(active_time_limit_error)
     }
+}
 
-    async fn connect_with_cancel(
-        &self,
-        profile: &UsenetProviderProfile,
-        credentials: Option<UsenetCredentials>,
-    ) -> Result<NntpConnection, NntpError> {
-        let mut connection = tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => return Err(NntpError::Cancelled),
-            connection = NntpConnection::connect_with_proxy(
-                profile,
-                credentials,
-                self.proxy.as_ref(),
-            ) => connection?,
-        };
-        connection.set_throttle(self.throttle.clone());
-        connection.set_received_counter(self.received.clone());
-        Ok(connection)
+async fn connect_with_cancel(
+    profile: &UsenetProviderProfile,
+    credentials: Option<UsenetCredentials>,
+    proxy: Option<&risuko_http::ProxyConnector>,
+    throttle: Throttle,
+    received: Arc<AtomicU64>,
+    cancel: &CancellationToken,
+) -> Result<NntpConnection, NntpError> {
+    let mut connection = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(NntpError::Cancelled),
+        connection = NntpConnection::connect_with_proxy(profile, credentials, proxy) => connection?,
+    };
+    connection.set_throttle(throttle);
+    connection.set_received_counter(received);
+    Ok(connection)
+}
+
+struct ConnectedDriverGuard {
+    session: Arc<ProfileSession>,
+    inflight: usize,
+    armed: bool,
+}
+
+impl ConnectedDriverGuard {
+    fn new(session: Arc<ProfileSession>) -> Self {
+        {
+            let mut state = session.pipeline();
+            state.connected += 1;
+            state.refused = None;
+        }
+        Self {
+            session,
+            inflight: 0,
+            armed: true,
+        }
+    }
+
+    fn release(mut self, inflight: usize) {
+        self.armed = false;
+        self.session.release_connected_driver(inflight);
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ConnectedDriverGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.session.release_connected_driver(self.inflight);
+        }
     }
 }
 
@@ -702,31 +1012,44 @@ fn spawn_driver(
     cancel: CancellationToken,
     depth: usize,
 ) {
-    tokio::spawn(run_driver(session, leased, proven, cancel, depth));
+    let guard = ConnectedDriverGuard::new(session);
+    tokio::spawn(async move {
+        run_driver(leased, proven, cancel, depth, guard).await;
+    });
 }
 
 async fn run_driver(
-    session: Arc<ProfileSession>,
     leased: LeasedNntpConnection,
     mut proven: bool,
     cancel: CancellationToken,
     depth: usize,
+    mut guard: ConnectedDriverGuard,
 ) {
     tokio::task::yield_now().await;
     let mut leased = Some(leased);
     let mut window: VecDeque<QueuedArticle> = VecDeque::new();
+    // A reused idle connection may be dead, so it leaves retries alone until it answers
+    let mut stale = proven;
     loop {
-        let Some(batch) =
-            session.take_batch(depth - window.len(), proven, window.is_empty(), &mut leased)
+        if cancel.is_cancelled() {
+            break_connection(&mut leased, window, NntpError::Cancelled, proven, guard);
+            return;
+        }
+        let Some(batch) = guard
+            .session
+            .take_batch(depth, stale, window.len(), &mut leased)
         else {
+            guard.disarm();
             return;
         };
+        guard.inflight += batch.len();
         let mut fresh = Vec::with_capacity(batch.len());
         for item in batch {
             match canonical_message_id(&item.message_id) {
                 Ok(_) => fresh.push(item),
                 Err(error) => {
-                    session.pipeline().inflight -= 1;
+                    guard.session.pipeline().inflight -= 1;
+                    guard.inflight -= 1;
                     let _ = item.reply.send(ArticleReply::Failed(error));
                 }
             }
@@ -740,8 +1063,13 @@ async fn run_driver(
                 .map(|item| item.message_id.clone())
                 .collect::<Vec<_>>();
             window.extend(fresh);
-            if let Err(error) = connection.connection.send_article_requests(&ids).await {
-                break_connection(&session, &mut leased, window, error, proven);
+            let sent = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(NntpError::Cancelled),
+                result = connection.connection.send_article_requests(&ids) => result,
+            };
+            if let Err(error) = sent {
+                break_connection(&mut leased, window, error, proven, guard);
                 return;
             }
         }
@@ -756,14 +1084,16 @@ async fn run_driver(
         match result {
             Ok(article) => {
                 proven = true;
-                finish_front(&session, &mut window, ArticleReply::Article(article));
+                stale = false;
+                finish_front(&mut window, &mut guard, ArticleReply::Article(article));
             }
             Err(error @ NntpError::ArticleUnavailable { .. }) => {
                 proven = true;
-                finish_front(&session, &mut window, ArticleReply::Failed(error));
+                stale = false;
+                finish_front(&mut window, &mut guard, ArticleReply::Failed(error));
             }
             Err(error) => {
-                break_connection(&session, &mut leased, window, error, proven);
+                break_connection(&mut leased, window, error, proven, guard);
                 return;
             }
         }
@@ -771,25 +1101,26 @@ async fn run_driver(
 }
 
 fn finish_front(
-    session: &ProfileSession,
     window: &mut VecDeque<QueuedArticle>,
+    guard: &mut ConnectedDriverGuard,
     reply: ArticleReply,
 ) {
     if let Some(item) = window.pop_front() {
-        session.pipeline().inflight -= 1;
+        guard.session.pipeline().inflight -= 1;
+        guard.inflight -= 1;
         let _ = item.reply.send(reply);
     }
 }
 
 fn break_connection(
-    session: &ProfileSession,
     leased: &mut Option<LeasedNntpConnection>,
     window: VecDeque<QueuedArticle>,
     error: NntpError,
     proven: bool,
+    guard: ConnectedDriverGuard,
 ) {
     drop(leased.take());
-    session.release_driver(window.len());
+    guard.release(window.len());
     let cancelled = matches!(error, NntpError::Cancelled);
     let mut error = Some(error);
     for item in window {
@@ -855,19 +1186,34 @@ struct OutputReservation {
     output: PathBuf,
     _lock_path: PathBuf,
     lock_file: Option<fs::File>,
+    was_finished: bool,
 }
 
 impl Drop for OutputReservation {
     fn drop(&mut self) {
+        // Reopened for articles that could not be fetched
+        if self.was_finished && !self.output.exists() {
+            let _ = fs::rename(partial_path(&self.output), &self.output);
+        }
         drop(self.lock_file.take());
     }
 }
 
-type StageCallback = Arc<dyn Fn(&str) + Send + Sync>;
+#[derive(Debug, PartialEq)]
+pub(crate) enum UsenetEvent {
+    Stage(&'static str),
+    Output {
+        index: usize,
+        path: PathBuf,
+        is_finished: bool,
+    },
+}
 
-fn report_stage(stage: &Option<StageCallback>, value: &str) {
-    if let Some(callback) = stage {
-        callback(value);
+type EventSender = tokio::sync::mpsc::UnboundedSender<UsenetEvent>;
+
+fn notify(events: &Option<EventSender>, event: UsenetEvent) {
+    if let Some(events) = events {
+        let _ = events.send(event);
     }
 }
 
@@ -892,7 +1238,7 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
     resolver: Arc<dyn UsenetCredentialResolver>,
     connection_capacity: Arc<ProviderConnectionCapacityRegistry>,
     throttle: Throttle,
-    stage: Option<StageCallback>,
+    events: Option<EventSender>,
 ) -> Result<UsenetDownloadOutput, UsenetDownloadError> {
     let metadata: &UsenetTaskData = task
         .usenet
@@ -922,6 +1268,8 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
         throttle: throttle.clone(),
         received: received.clone(),
         pipeline_depth: PIPELINE_DEPTH,
+        retry_backoff: &RETRY_BACKOFF,
+        dials: cancel.child_token(),
     };
     let assembly_limits = YencAssemblyLimits::new(
         archive_limits.max_entry_bytes,
@@ -967,7 +1315,7 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
     let mut assembled: Vec<AssembledTaskFile> = Vec::new();
     let mut promoted_outputs = Vec::new();
     let mut par2_warning = None;
-    report_stage(&stage, "fetching");
+    notify(&events, UsenetEvent::Stage("fetching"));
     let source = make_source();
     for index in fetch_now {
         assembled.push(
@@ -980,13 +1328,14 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
                 completed.as_ref(),
                 assembly_limits,
                 &mut assembly_budget,
-                &stage,
+                &events,
             )
             .await?,
         );
     }
     drop(source);
     let active_time = ActiveTimeTracker::new();
+    let verify_memo = Arc::new(VerifyMemo::default());
 
     loop {
         let needs_repair = assembled
@@ -1029,7 +1378,7 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
                         &total,
                         assembly_limits,
                         &mut assembly_budget,
-                        &stage,
+                        &events,
                     )
                     .await?;
                     continue;
@@ -1045,13 +1394,13 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
         if data_files.is_empty() {
             break;
         }
-        report_stage(
-            &stage,
-            if needs_repair {
+        notify(
+            &events,
+            UsenetEvent::Stage(if needs_repair {
                 "repairing"
             } else {
                 "verifying"
-            },
+            }),
         );
         let request = Par2RepairRequest {
             destination: destination.clone(),
@@ -1068,8 +1417,9 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
         };
         let repair_cancel = cancel.child_token();
         let repair_cancel_for_worker = repair_cancel.clone();
+        let memo = verify_memo.clone();
         let mut repair_task = tokio::task::spawn_blocking(move || {
-            verify_or_repair_with_cancel(&request, Some(&repair_cancel_for_worker))
+            verify_or_repair_with_cancel(&request, &memo, Some(&repair_cancel_for_worker))
         });
         let remaining = Duration::from_secs(archive_limits.max_active_seconds)
             .checked_sub(active_time.active_elapsed())
@@ -1080,25 +1430,48 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
             _ = cancel.cancelled() => {
                 repair_cancel.cancel();
                 let _ = (&mut repair_task).await;
-                return Err(String::from("Download cancelled").into());
+                Err(String::from("Download cancelled"))
             }
             result = tokio::time::timeout(remaining, &mut repair_task) => {
                 match result {
-                    Ok(joined) => joined.map_err(|error| format!("PAR2 repair worker failed: {error}"))?,
+                    Ok(joined) => {
+                        joined.map_err(|error| format!("PAR2 repair worker failed: {error}"))
+                    }
                     Err(_) => {
                         repair_cancel.cancel();
                         let _ = (&mut repair_task).await;
-                        return Err(String::from(
+                        Err(String::from(
                             "archive limit: Usenet task exceeded the active-time limit",
-                        )
-                        .into());
+                        ))
                     }
                 }
             }
         };
+        let promoted = verify_memo.take_promoted();
+        let persist_result = if promoted.is_empty() {
+            Ok(())
+        } else {
+            let (persisted, result) = persist_par2_repair_state(&assembled, &promoted).await;
+            for file in &assembled {
+                if persisted.contains(&file.report.output) {
+                    notify(
+                        &events,
+                        UsenetEvent::Output {
+                            index: file.index,
+                            path: file.report.output.clone(),
+                            is_finished: true,
+                        },
+                    );
+                }
+            }
+            result
+        };
         let repair = match outcome {
-            Ok(repair) => repair,
-            Err(Par2Error::InsufficientRecovery { needed, available }) if !deferred.is_empty() => {
+            Ok(Ok(repair)) => repair,
+            Ok(Err(Par2Error::InsufficientRecovery { needed, available }))
+                if !deferred.is_empty() =>
+            {
+                persist_result?;
                 let picks =
                     pick_recovery_volumes(&deferred, &roles, needed.saturating_sub(available));
                 if picks.is_empty() {
@@ -1119,19 +1492,31 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
                     &total,
                     assembly_limits,
                     &mut assembly_budget,
-                    &stage,
+                    &events,
                 )
                 .await?;
                 continue;
             }
-            Err(Par2Error::UnusableNames(reason)) if !needs_repair => {
+            Ok(Err(Par2Error::UnusableNames(reason))) if !needs_repair => {
+                persist_result?;
                 tracing::warn!("PAR2 verification skipped: {reason}");
                 par2_warning = Some(WARNING_PAR2_UNVERIFIED);
                 break;
             }
-            Err(error) => return Err(UsenetDownloadError::from_par2_error(error, &unavailable)),
+            Ok(Err(error)) => {
+                if let Err(persist_error) = persist_result {
+                    tracing::warn!(%persist_error, "failed to persist partial PAR2 repair state");
+                }
+                return Err(UsenetDownloadError::from_par2_error(error, &unavailable));
+            }
+            Err(error) => {
+                if let Err(persist_error) = persist_result {
+                    tracing::warn!(%persist_error, "failed to persist partial PAR2 repair state");
+                }
+                return Err(error.into());
+            }
         };
-        persist_par2_repair_state(&assembled, &repair.promoted_outputs).await?;
+        persist_result?;
         promoted_outputs = repair.promoted_outputs.clone();
         let unrepaired = assembled
             .iter()
@@ -1161,7 +1546,7 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
     };
     let cleanup_warning = run_cleanup(cleanup_mode_for_task(metadata, options), &par2_inputs);
     let warning = par2_warning.or(cleanup_warning);
-    report_stage(&stage, "complete");
+    notify(&events, UsenetEvent::Stage("complete"));
     Ok(UsenetDownloadOutput {
         path: assembled
             .first()
@@ -1255,7 +1640,7 @@ async fn fetch_recovery_volumes(
     total: &AtomicU64,
     limits: YencAssemblyLimits,
     budget: &mut YencAssemblyBudget,
-    stage: &Option<StageCallback>,
+    events: &Option<EventSender>,
 ) -> Result<(), UsenetDownloadError> {
     let source = make_source();
     for &index in picks {
@@ -1276,7 +1661,7 @@ async fn fetch_recovery_volumes(
                 completed,
                 limits,
                 budget,
-                stage,
+                events,
             )
             .await?,
         );
@@ -1294,7 +1679,7 @@ async fn fetch_task_file(
     completed: &AtomicU64,
     limits: YencAssemblyLimits,
     budget: &mut YencAssemblyBudget,
-    stage: &Option<StageCallback>,
+    events: &Option<EventSender>,
 ) -> Result<AssembledTaskFile, UsenetDownloadError> {
     if cancel.is_cancelled() {
         return Err("Download cancelled".to_string().into());
@@ -1309,11 +1694,22 @@ async fn fetch_task_file(
             message_id: segment.message_id.clone(),
         })
         .collect();
-    let reservation = reserve_output_path(destination, &name, &segments).await?;
+    let mut reservation = reserve_output_path(destination, &name, &segments).await?;
     let output = reservation.output.clone();
+    let part = partial_path(&output);
+    reservation.was_finished = tokio::fs::metadata(&output).await.is_ok()
+        && !tokio::fs::try_exists(&part).await.unwrap_or(true);
+    let output_event = |is_finished| UsenetEvent::Output {
+        index,
+        path: output.clone(),
+        is_finished,
+    };
+    if !reservation.was_finished {
+        notify(events, output_event(false));
+    }
     let local_before = completed.load(Ordering::Relaxed);
-    report_stage(stage, "assembling");
-    let report = assemble_file_with_report_with_limits_at_offset(
+    notify(events, UsenetEvent::Stage("assembling"));
+    let report = match assemble_file_with_report_with_limits_at_offset(
         &output,
         &segments,
         source,
@@ -1323,7 +1719,21 @@ async fn fetch_task_file(
         limits,
         budget,
     )
-    .await?;
+    .await
+    {
+        Ok(report) => report,
+        Err(error) => {
+            if reservation.was_finished {
+                notify(events, output_event(false));
+            }
+            return Err(error.into());
+        }
+    };
+    if report.complete {
+        notify(events, output_event(true));
+    } else if reservation.was_finished {
+        notify(events, output_event(false));
+    }
     Ok(AssembledTaskFile {
         index,
         is_parity: is_par2_name(&name),
@@ -1474,6 +1884,7 @@ async fn try_reserve_output(output: &Path) -> Result<Option<OutputReservation>, 
                 output,
                 _lock_path: lock_path,
                 lock_file: Some(lock_file),
+                was_finished: false,
             })),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(format!(
@@ -1536,7 +1947,9 @@ async fn output_slot_is_available(output: &Path) -> Result<bool, String> {
 async fn persist_par2_repair_state(
     assembled: &[AssembledTaskFile],
     promoted_outputs: &[PathBuf],
-) -> Result<(), String> {
+) -> (Vec<PathBuf>, Result<(), String>) {
+    let mut persisted = Vec::new();
+    let mut result = Ok(());
     for (index, output) in promoted_outputs.iter().enumerate() {
         let Some(file) = assembled.iter().find(|file| &file.report.output == output) else {
             continue;
@@ -1550,11 +1963,13 @@ async fn persist_par2_repair_state(
                     }
                 }
             }
-            return Err(format!("persist PAR2 repair resume metadata: {error}"));
+            result = Err(format!("persist PAR2 repair resume metadata: {error}"));
+            break;
         }
+        persisted.push(output.clone());
     }
 
-    for output in promoted_outputs {
+    for output in &persisted {
         let Some(file) = assembled.iter().find(|file| &file.report.output == output) else {
             continue;
         };
@@ -1570,7 +1985,7 @@ async fn persist_par2_repair_state(
             }
         }
     }
-    Ok(())
+    (persisted, result)
 }
 
 #[cfg(test)]
@@ -1686,6 +2101,8 @@ mod tests {
         resolver: Arc<dyn UsenetCredentialResolver>,
         connection_capacity: Arc<ProviderConnectionCapacityRegistry>,
     ) -> NntpArticleSource {
+        let cancel = CancellationToken::new();
+        let dials = cancel.child_token();
         NntpArticleSource {
             pool: Arc::new(ProviderPool::new(profiles).unwrap()),
             resolver,
@@ -1695,11 +2112,13 @@ mod tests {
             preferred_profile_id: Mutex::new(None),
             active_time: ActiveTimeTracker::new(),
             max_active_seconds: 60,
-            cancel: CancellationToken::new(),
+            cancel,
             proxy: None,
             throttle: Throttle::unlimited(),
             received: Arc::new(AtomicU64::new(0)),
             pipeline_depth: PIPELINE_DEPTH,
+            retry_backoff: &[],
+            dials,
         }
     }
 
@@ -1951,14 +2370,12 @@ mod tests {
             credentials: HashMap::from([("primary".into(), credentials("alice", "secret"))]),
             calls: Mutex::new(Vec::new()),
         });
-        let cancel = CancellationToken::new();
-        let mut stalled_source = source_for_test_with_capacity(
+        let stalled_source = Arc::new(source_for_test_with_capacity(
             vec![profile("primary", port, 0)],
             resolver.clone(),
             registry.clone(),
-        );
-        stalled_source.cancel = cancel.clone();
-        let stalled_source = Arc::new(stalled_source);
+        ));
+        let cancel = stalled_source.cancel.clone();
         let source_for_fetch = stalled_source.clone();
         let stalled_fetch =
             tokio::spawn(async move { source_for_fetch.fetch("first@example").await });
@@ -2020,14 +2437,12 @@ mod tests {
             credentials: HashMap::from([("primary".into(), credentials("alice", "secret"))]),
             calls: Mutex::new(Vec::new()),
         });
-        let cancel = CancellationToken::new();
-        let mut stalled_source = source_for_test_with_capacity(
+        let stalled_source = Arc::new(source_for_test_with_capacity(
             vec![profile("primary", port, 0)],
             resolver.clone(),
             registry.clone(),
-        );
-        stalled_source.cancel = cancel.clone();
-        let stalled_source = Arc::new(stalled_source);
+        ));
+        let cancel = stalled_source.cancel.clone();
         let source_for_fetch = stalled_source.clone();
         let stalled_fetch =
             tokio::spawn(async move { source_for_fetch.fetch("first@example").await });
@@ -2653,6 +3068,523 @@ mod tests {
         server.await.unwrap();
     }
 
+    fn source_with_connections(port: u16, max_connections: u32) -> NntpArticleSource {
+        let mut primary = profile("primary", port, 0);
+        primary.max_connections = max_connections;
+        let resolver = Arc::new(RecordingResolver {
+            credentials: HashMap::new(),
+            calls: Mutex::new(Vec::new()),
+        });
+        source_for_test(vec![primary], resolver)
+    }
+
+    async fn accept_greeted(listener: &TcpListener, greeting: &[u8]) -> BufReader<TcpStream> {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        reader.get_mut().write_all(greeting).await.unwrap();
+        reader
+    }
+
+    async fn serve_articles(mut reader: BufReader<TcpStream>) {
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            line.clear();
+            write_test_article(&mut reader).await;
+        }
+    }
+
+    async fn leased_connection(
+        source: &NntpArticleSource,
+        profile: &UsenetProviderProfile,
+    ) -> LeasedNntpConnection {
+        LeasedNntpConnection {
+            _capacity_lease: source
+                .connection_capacity
+                .try_acquire(profile)
+                .unwrap()
+                .unwrap(),
+            connection: NntpConnection::connect(profile, None).await.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reused_stream_takes_a_queued_retry_once_it_has_answered() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            serve_articles(accept_greeted(&listener, b"200 ready\r\n").await).await;
+        });
+        let source = source_with_connections(port, 1);
+        let session = Arc::new(ProfileSession::default());
+        let leased = leased_connection(&source, &profile("primary", port, 0)).await;
+        let receivers = [
+            ("a@x", false),
+            ("b@x", false),
+            ("c@x", false),
+            ("retry@x", true),
+        ]
+        .map(|(id, fresh_only)| session.enqueue(id, fresh_only, PIPELINE_DEPTH, 1).2);
+        session.pipeline().drivers = 1;
+        spawn_driver(
+            session.clone(),
+            leased,
+            true,
+            CancellationToken::new(),
+            PIPELINE_DEPTH,
+        );
+
+        timeout(Duration::from_secs(3), async {
+            for receiver in receivers {
+                assert!(matches!(receiver.await, Ok(ArticleReply::Article(_))));
+            }
+        })
+        .await
+        .expect("the retried article was left in the queue");
+    }
+
+    #[test]
+    fn the_last_stream_to_leave_hands_a_queued_retry_back() {
+        let session = ProfileSession::default();
+        let mut receiver = session.enqueue("retry@x", true, PIPELINE_DEPTH, 1).2;
+        session.pipeline().drivers = 2;
+        session.release_driver(0);
+
+        assert!(session
+            .take_batch(PIPELINE_DEPTH, true, 0, &mut None)
+            .is_none());
+
+        assert!(matches!(receiver.try_recv(), Ok(ArticleReply::Requeue)));
+    }
+
+    #[tokio::test]
+    async fn an_idle_stream_gives_up_its_capacity_while_a_retry_waits() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            serve_articles(accept_greeted(&listener, b"200 ready\r\n").await).await;
+        });
+        let source = source_with_connections(port, 1);
+        let primary = profile("primary", port, 0);
+        let session = ProfileSession::default();
+        let mut leased = Some(leased_connection(&source, &primary).await);
+        let _receiver = session.enqueue("retry@x", true, PIPELINE_DEPTH, 1).2;
+        session.pipeline().drivers = 2;
+
+        assert!(session
+            .take_batch(PIPELINE_DEPTH, true, 0, &mut leased)
+            .is_none());
+
+        assert!(session.take_idle().is_none());
+        assert!(source
+            .connection_capacity
+            .try_acquire(&primary)
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_retry_that_needs_a_new_login_takes_over_the_slot_of_an_idle_stream() {
+        for admission in [ConnectionAdmission::Wait, ConnectionAdmission::Immediate] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                loop {
+                    held.push(accept_greeted(&listener, b"200 ready\r\n").await);
+                }
+            });
+            let source = source_with_connections(port, 1);
+            let primary = profile("primary", port, 0);
+            let session = ProfileSession::default();
+            session.put_idle(leased_connection(&source, &primary).await);
+
+            let checkout = source.checkout_connection(&session, &primary, admission, true);
+            let fresh = timeout(Duration::from_secs(3), checkout)
+                .await
+                .expect("the retry waited for a slot that its own task holds")
+                .unwrap();
+
+            assert!(matches!(fresh, Some((_, false))));
+            assert!(session.take_idle().is_none());
+            assert!(source
+                .connection_capacity
+                .try_acquire(&primary)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn articles_spread_over_free_connections_before_pipelining() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut readers = Vec::new();
+            for _ in 0..3 {
+                readers.push(accept_greeted(&listener, b"200 ready\r\n").await);
+            }
+            for reader in &mut readers {
+                assert!(read_command(reader).await.starts_with("ARTICLE <"));
+            }
+            for reader in &mut readers {
+                write_test_article(reader).await;
+            }
+        });
+        let source = source_with_connections(port, 3);
+
+        let (a, b, c) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                source.fetch("a@x"),
+                source.fetch("b@x"),
+                source.fetch("c@x")
+            )
+        })
+        .await
+        .expect("articles were packed onto one connection");
+
+        assert!(a.is_ok() && b.is_ok() && c.is_ok());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_spare_connection_leaves_its_article_to_the_others() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_by_server = accepted.clone();
+        tokio::spawn(async move {
+            let first = accept_greeted(&listener, b"200 ready\r\n").await;
+            accepted_by_server.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(serve_articles(first));
+            loop {
+                accept_greeted(&listener, b"502 too many connections\r\n").await;
+                accepted_by_server.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let source = source_with_connections(port, 3);
+
+        timeout(Duration::from_secs(3), async {
+            let (a, b, c) = tokio::join!(
+                source.fetch("a@x"),
+                source.fetch("b@x"),
+                source.fetch("c@x")
+            );
+            assert!(a.is_ok() && b.is_ok() && c.is_ok(), "{a:?} {b:?} {c:?}");
+            let session = source.profile_sessions.session_for("primary");
+            while session.pipeline().drivers > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (d, e) = tokio::join!(source.fetch("d@x"), source.fetch("e@x"));
+            assert!(d.is_ok() && e.is_ok());
+        })
+        .await
+        .expect("fetches stalled");
+
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_refuses_every_connection_fails_over_in_one_round() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backup_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let backup_port = backup_listener.local_addr().unwrap().port();
+        let refused = Arc::new(AtomicUsize::new(0));
+        let refused_by_server = refused.clone();
+        tokio::spawn(async move {
+            loop {
+                accept_greeted(&listener, b"502 too many connections\r\n").await;
+                refused_by_server.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        tokio::spawn(async move {
+            loop {
+                let reader = accept_greeted(&backup_listener, b"200 ready\r\n").await;
+                tokio::spawn(serve_articles(reader));
+            }
+        });
+        let mut primary = profile("primary", port, 0);
+        primary.max_connections = 3;
+        let resolver = Arc::new(RecordingResolver {
+            credentials: HashMap::new(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let source = source_for_test(vec![primary, profile("backup", backup_port, 1)], resolver);
+
+        let (a, b, c) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                source.fetch("a@x"),
+                source.fetch("b@x"),
+                source.fetch("c@x")
+            )
+        })
+        .await
+        .expect("failover stalled");
+
+        assert!(a.is_ok() && b.is_ok() && c.is_ok(), "{a:?} {b:?} {c:?}");
+        assert_eq!(refused.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_hung_spare_connection_does_not_hold_back_an_answered_article() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let first = accept_greeted(&listener, b"200 ready\r\n").await;
+            tokio::spawn(serve_articles(first));
+            let _hung = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let source = source_with_connections(port, 2);
+        let capacity = source.connection_capacity.clone();
+        let primary = source.pool.profiles()[0].clone();
+
+        let (a, b) = timeout(Duration::from_secs(3), async {
+            tokio::join!(source.fetch("a@x"), source.fetch("b@x"))
+        })
+        .await
+        .expect("an answered article waited for the spare connection");
+
+        assert!(a.is_ok() && b.is_ok());
+        drop(source);
+        timeout(Duration::from_secs(3), async {
+            let first = capacity.acquire(&primary).await.unwrap();
+            let second = capacity.acquire(&primary).await.unwrap();
+            drop((first, second));
+        })
+        .await
+        .expect("the hung dial outlived its source");
+    }
+
+    #[tokio::test]
+    async fn a_slow_spare_connection_is_kept_for_later() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let first = accept_greeted(&listener, b"200 ready\r\n").await;
+            tokio::spawn(serve_articles(first));
+            let (second, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut second = BufReader::new(second);
+            second.get_mut().write_all(b"200 ready\r\n").await.unwrap();
+            serve_articles(second).await;
+        });
+        let source = source_with_connections(port, 2);
+        let session = source.profile_sessions.session_for("primary");
+
+        timeout(Duration::from_secs(3), async {
+            let (a, b) = tokio::join!(source.fetch("a@x"), source.fetch("b@x"));
+            assert!(a.is_ok() && b.is_ok());
+            while session.idle.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the spare connection was thrown away");
+    }
+
+    #[tokio::test]
+    async fn a_stale_spare_refusal_does_not_fail_a_requeued_article() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            accept_greeted(&listener, b"502 too many connections\r\n").await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut first = BufReader::new(first);
+            first.get_mut().write_all(b"200 ready\r\n").await.unwrap();
+            read_command(&mut first).await;
+            read_command(&mut first).await;
+            drop(first);
+            serve_articles(accept_greeted(&listener, b"200 ready\r\n").await).await;
+        });
+        let source = source_with_connections(port, 2);
+
+        let (a, b) = timeout(Duration::from_secs(3), async {
+            tokio::join!(source.fetch("a@x"), source.fetch("b@x"))
+        })
+        .await
+        .expect("fetches stalled");
+
+        assert!(a.is_err());
+        assert!(b.is_ok(), "{b:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_fresh_connection_is_retried_after_a_backoff() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut dropped = accept_greeted(&listener, b"200 ready\r\n").await;
+            read_command(&mut dropped).await;
+            drop(dropped);
+            serve_articles(accept_greeted(&listener, b"200 ready\r\n").await).await;
+        });
+        let mut source = source_with_connections(port, 1);
+        source.retry_backoff = &[Duration::ZERO];
+        source.received.store(1, Ordering::Relaxed);
+
+        let part = timeout(Duration::from_secs(3), source.fetch("a@x"))
+            .await
+            .expect("the retry stalled");
+
+        assert_eq!(part.unwrap().data, b"A");
+    }
+
+    async fn limited_plan(allowed: usize) -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let refused = Arc::new(AtomicUsize::new(0));
+        let refused_by_server = refused.clone();
+        tokio::spawn(async move {
+            for _ in 0..allowed {
+                let reader = accept_greeted(&listener, b"200 ready\r\n").await;
+                tokio::spawn(serve_articles(reader));
+            }
+            loop {
+                accept_greeted(&listener, b"502 too many connections\r\n").await;
+                refused_by_server.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (port, refused)
+    }
+
+    #[tokio::test]
+    async fn a_plan_limit_below_the_setting_does_not_fail_a_large_file() {
+        for allowed in [1, 2] {
+            let (port, refused) = limited_plan(allowed).await;
+            let source = source_with_connections(port, 5);
+            let names: Vec<String> = (0..60).map(|i| format!("{i}@x")).collect();
+
+            let parts = timeout(
+                Duration::from_secs(5),
+                futures_util::future::join_all(names.iter().map(|name| source.fetch(name))),
+            )
+            .await
+            .expect("fetches stalled");
+
+            let failed = parts.iter().filter(|part| part.is_err()).count();
+            assert_eq!(failed, 0, "with {allowed} allowed");
+            let refused = refused.load(Ordering::SeqCst);
+            assert!(refused <= 10, "{refused} refused logins");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_drops_everyone_and_refuses_is_asked_once_per_wait() {
+        const WAITS: [Duration; 3] = [Duration::from_millis(50); 3];
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let refused = Arc::new(AtomicUsize::new(0));
+        let refused_by_server = refused.clone();
+        tokio::spawn(async move {
+            let mut streams = Vec::new();
+            for _ in 0..4 {
+                streams.push(accept_greeted(&listener, b"200 ready\r\n").await);
+            }
+            for stream in &mut streams {
+                read_command(stream).await;
+                write_test_article(stream).await;
+            }
+            drop(streams);
+            loop {
+                accept_greeted(&listener, b"502 too many connections\r\n").await;
+                refused_by_server.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut source = source_with_connections(port, 4);
+        source.retry_backoff = &WAITS;
+        let names: Vec<String> = (0..40).map(|i| format!("{i}@x")).collect();
+
+        let parts = timeout(
+            Duration::from_secs(5),
+            futures_util::future::join_all(names.iter().map(|name| source.fetch(name))),
+        )
+        .await
+        .expect("fetches stalled");
+
+        assert_eq!(parts.iter().filter(|part| part.is_ok()).count(), 4);
+        let refused = refused.load(Ordering::SeqCst);
+        assert!((1..=16).contains(&refused), "{refused} refused logins");
+    }
+
+    #[test]
+    fn one_login_at_a_time_finds_out_whether_a_full_plan_has_room() {
+        let session = ProfileSession::default();
+        assert!(session.pipeline().may_dial() && session.pipeline().may_dial());
+
+        session.pipeline().spare_after = Some(Instant::now());
+        assert!(session.pipeline().may_dial());
+        let hold = session.pipeline().spare_after;
+        assert!(!session.pipeline().may_dial());
+        session.login_accepted(hold);
+        assert!(session.pipeline().may_dial() && session.pipeline().may_dial());
+
+        session.pipeline().drivers = 2;
+        session.release_refused(&NntpError::Timeout);
+        session.login_accepted(None);
+        assert!(!session.pipeline().may_dial());
+    }
+
+    #[test]
+    fn after_a_refusal_articles_wait_only_for_a_live_connection() {
+        let session = ProfileSession::default();
+        let mut state = session.pipeline();
+        state.drivers = 1;
+        state.inflight = 1;
+        state.spare_after = Some(Instant::now() + SPARE_DIAL_HOLDOFF);
+        drop(state);
+        let (_, alone, _) = session.enqueue("a@x", false, 1, 8);
+        session.pipeline().connected = 1;
+        let (_, beside, _) = session.enqueue("b@x", false, 1, 8);
+        assert!(alone == NewDriver::Required && beside == NewDriver::None);
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_never_delivered_fails_without_a_backoff() {
+        const LONG: [Duration; 1] = [Duration::from_secs(60)];
+        let (port, _) = limited_plan(0).await;
+        let mut source = source_with_connections(port, 1);
+        source.retry_backoff = &LONG;
+
+        let result = timeout(Duration::from_secs(3), source.fetch("a@x"))
+            .await
+            .expect("the error came late");
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelling_ends_a_retry_backoff() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (refused_tx, refused_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            accept_greeted(&listener, b"502 too many connections\r\n").await;
+            let _ = refused_tx.send(());
+        });
+        const LONG: [Duration; 1] = [Duration::from_secs(60)];
+        let mut source = source_with_connections(port, 1);
+        source.retry_backoff = &LONG;
+        source.received.store(1, Ordering::Relaxed);
+        let cancel = source.cancel.clone();
+
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(source.fetch("a@x"), async {
+                refused_rx.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                cancel.cancel();
+            })
+        })
+        .await
+        .expect("cancel did not end the backoff");
+
+        assert!(matches!(
+            result,
+            Err(ArticleFetchError::Failed(message)) if message.contains("Download cancelled")
+        ));
+    }
+
     #[tokio::test]
     async fn cancelling_while_waiting_for_capacity_releases_the_waiter() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -2687,14 +3619,12 @@ mod tests {
             resolver.clone(),
             registry.clone(),
         );
-        let wait_cancel = CancellationToken::new();
-        let mut source_b = source_for_test_with_capacity(
+        let source_b = Arc::new(source_for_test_with_capacity(
             vec![primary.clone()],
             resolver.clone(),
             registry.clone(),
-        );
-        source_b.cancel = wait_cancel.clone();
-        let source_b = Arc::new(source_b);
+        ));
+        let wait_cancel = source_b.cancel.clone();
 
         assert_eq!(source_a.fetch("one@example").await.unwrap().data, b"A");
         let source_b_for_fetch = source_b.clone();
@@ -3125,6 +4055,7 @@ mod tests {
                     output: par2_output,
                     _lock_path: dir.path().join("lock"),
                     lock_file: Some(lock),
+                    was_finished: false,
                 },
             },
             AssembledTaskFile {
@@ -3145,6 +4076,7 @@ mod tests {
                     output: rar_output,
                     _lock_path: dir.path().join("lock-2"),
                     lock_file: Some(fs::File::create(dir.path().join("lock-2")).unwrap()),
+                    was_finished: false,
                 },
             },
         ];
@@ -3179,6 +4111,7 @@ mod tests {
                 output,
                 _lock_path: dir.path().join("lock"),
                 lock_file: Some(lock),
+                was_finished: false,
             },
         }];
 
@@ -3208,6 +4141,7 @@ mod tests {
                 output,
                 _lock_path: dir.path().join("lock"),
                 lock_file: Some(lock),
+                was_finished: false,
             },
         }];
 
@@ -3237,6 +4171,7 @@ mod tests {
                 output: output.clone(),
                 _lock_path: dir.path().join("lock"),
                 lock_file: Some(lock),
+                was_finished: false,
             },
         }];
 
@@ -3251,6 +4186,7 @@ mod tests {
             output: dir.path().join("output"),
             _lock_path: lock_path.clone(),
             lock_file: Some(fs::File::create(&lock_path).unwrap()),
+            was_finished: false,
         };
         assert!(lock_path.exists());
         drop(reservation);
@@ -3348,6 +4284,14 @@ mod tests {
     async fn spawn_article_server(
         articles: HashMap<String, Vec<u8>>,
     ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        spawn_watched_article_server(articles, |_| {}).await
+    }
+
+    async fn spawn_watched_article_server(
+        articles: HashMap<String, Vec<u8>>,
+        on_request: impl Fn(&str) + Send + Sync + 'static,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let on_request = Arc::new(on_request);
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let requested = Arc::new(Mutex::new(Vec::new()));
@@ -3360,6 +4304,7 @@ mod tests {
                 };
                 let articles = articles.clone();
                 let seen = seen.clone();
+                let on_request = on_request.clone();
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
                     reader
@@ -3377,6 +4322,7 @@ mod tests {
                             .strip_prefix("ARTICLE <")
                             .and_then(|rest| rest.strip_suffix('>'))
                         {
+                            on_request(id);
                             seen.lock().unwrap().push(id.to_string());
                             match articles.get(id) {
                                 Some(body) => {
@@ -3416,6 +4362,9 @@ mod tests {
         articles: HashMap<String, Vec<u8>>,
         index_bytes: u64,
         volume_bytes: u64,
+        // A file of another program that appears when an article is asked for
+        intruder: Option<(&'static str, PathBuf)>,
+        told: Vec<(PathBuf, bool)>,
     }
 
     fn par2_scenario(dir: &Path, lose_second_half: bool, port_hint: u16) -> Par2Scenario {
@@ -3484,6 +4433,8 @@ mod tests {
             articles,
             index_bytes: index.len() as u64,
             volume_bytes: volume.len() as u64,
+            intruder: None,
+            told: Vec::new(),
         }
     }
 
@@ -3540,6 +4491,8 @@ mod tests {
             articles,
             index_bytes: index.len() as u64,
             volume_bytes: 0,
+            intruder: None,
+            told: Vec::new(),
         }
     }
 
@@ -3585,13 +4538,21 @@ mod tests {
         tempfile::TempDir,
         Par2Scenario,
     ) {
-        let (port, requested) = spawn_article_server(scenario.articles.clone()).await;
+        let intruder = scenario.intruder.clone();
+        let on_request = move |id: &str| {
+            if let Some((_, path)) = intruder.as_ref().filter(|(article, _)| *article == id) {
+                fs::write(path, b"a file of the user").unwrap();
+            }
+        };
+        let (port, requested) =
+            spawn_watched_article_server(scenario.articles.clone(), on_request).await;
         scenario.options.insert(
             "usenet-profiles".into(),
             serde_json::to_value(vec![profile("primary", port, 0)]).unwrap(),
         );
         let completed = Arc::new(AtomicU64::new(0));
         let total = Arc::new(AtomicU64::new(0));
+        let (event_tx, events) = tokio::sync::mpsc::unbounded_channel();
         let result = timeout(
             Duration::from_secs(20),
             run_usenet_download_with_resolver_and_capacity(
@@ -3604,11 +4565,12 @@ mod tests {
                 Arc::new(EmptyUsenetCredentialResolver),
                 Arc::new(ProviderConnectionCapacityRegistry::default()),
                 Throttle::unlimited(),
-                None,
+                Some(event_tx),
             ),
         )
         .await
         .expect("usenet run timed out");
+        scenario.told = told_outputs(events);
         let requested = requested.lock().unwrap().clone();
         (
             result,
@@ -3619,10 +4581,24 @@ mod tests {
         )
     }
 
+    fn told_outputs(
+        mut events: tokio::sync::mpsc::UnboundedReceiver<UsenetEvent>,
+    ) -> Vec<(PathBuf, bool)> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                UsenetEvent::Output {
+                    path, is_finished, ..
+                } => Some((path, is_finished)),
+                UsenetEvent::Stage(_) => None,
+            })
+            .collect()
+    }
+
     struct TransferCounts {
         completed: u64,
         received: u64,
         requested: Vec<String>,
+        outputs: Vec<(PathBuf, bool)>,
     }
 
     async fn run_for_transfer_counts(
@@ -3664,6 +4640,7 @@ mod tests {
         );
         let completed = Arc::new(AtomicU64::new(0));
         let received = Arc::new(AtomicU64::new(0));
+        let (event_tx, events) = tokio::sync::mpsc::unbounded_channel();
         let result = timeout(
             Duration::from_secs(20),
             run_usenet_download_with_resolver_and_capacity(
@@ -3676,7 +4653,7 @@ mod tests {
                 Arc::new(EmptyUsenetCredentialResolver),
                 Arc::new(ProviderConnectionCapacityRegistry::default()),
                 Throttle::unlimited(),
-                None,
+                Some(event_tx),
             ),
         )
         .await
@@ -3688,8 +4665,34 @@ mod tests {
                 completed: completed.load(Ordering::Relaxed),
                 received: received.load(Ordering::Relaxed),
                 requested,
+                outputs: told_outputs(events),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn a_download_tells_which_file_it_writes_and_when_it_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("data.bin"), b"a file of the user").unwrap();
+        let ours = dir.path().join("data (1).bin");
+        let half =
+            |name: &str, data, part| (name.to_string(), yenc_article("data.bin", data, part));
+        let first = half("half-1@t", b"ABCD", Some((1, 4, 8)));
+        let second = half("half-2@t", b"EFGH", Some((5, 8, 8)));
+
+        let (result, counts) = run_for_transfer_counts(dir.path(), HashMap::from([first])).await;
+        assert!(result.is_err(), "the second half is missing");
+        assert_eq!(counts.outputs, [(ours.clone(), false)]);
+
+        let (result, counts) = run_for_transfer_counts(dir.path(), HashMap::from([second])).await;
+        result.unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            counts.outputs,
+            [(ours.clone(), false), (ours.clone(), true)]
+        );
+
+        let (_, counts) = run_for_transfer_counts(dir.path(), HashMap::new()).await;
+        assert_eq!(counts.outputs, [(ours, true)]);
     }
 
     #[tokio::test]
@@ -3724,6 +4727,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_changed_file_keeps_its_name_when_its_articles_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.bin");
+        let articles = HashMap::from([
+            (
+                "half-1@t".to_string(),
+                yenc_article("data.bin", b"ABCD", Some((1, 4, 8))),
+            ),
+            (
+                "half-2@t".to_string(),
+                yenc_article("data.bin", b"EFGH", Some((5, 8, 8))),
+            ),
+        ]);
+        let path = dir.path();
+        let run = |articles| async move { run_for_transfer_counts(path, articles).await.0 };
+        assert!(run(articles.clone()).await.is_ok());
+
+        for changed in [&b"ABCDxxxx"[..], b"ABCDEFGH and a note"] {
+            fs::write(&file, changed).unwrap();
+            assert!(run(HashMap::new()).await.is_err());
+            assert_eq!(fs::read(&file).unwrap(), changed);
+            assert!(!partial_path(&file).exists());
+        }
+        fs::write(&file, b"ABCDxxxx").unwrap();
+        assert!(run(articles).await.is_ok());
+        assert_eq!(fs::read(&file).unwrap(), b"ABCDEFGH");
+    }
+
+    #[tokio::test]
     async fn undamaged_downloads_never_request_recovery_volumes() {
         let (result, requested, total, dir, scenario) = run_scenario(false).await;
         let UsenetDownloadOutput {
@@ -3751,7 +4783,61 @@ mod tests {
             "{requested:?}"
         );
         assert_eq!(total, 8 + scenario.index_bytes + scenario.volume_bytes);
+        let repaired = dir.path().join("data.bin");
+        assert_eq!(scenario.told[0], (repaired.clone(), false));
+        assert_eq!(scenario.told.last(), Some(&(repaired, true)));
         assert_eq!(fs::read(dir.path().join("data.bin")).unwrap(), b"ABCDEFGH");
+    }
+
+    #[tokio::test]
+    async fn a_repaired_file_is_told_even_when_the_next_set_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scenario = par2_scenario(dir.path(), true, 0);
+        let parity = tempfile::tempdir().unwrap();
+        let data = b"ABCDEFGH";
+        let set = crate::engine::usenet_par2::tests::write_set_fixture(
+            parity.path(),
+            [2; 16],
+            [3; 16],
+            "next.bin",
+            "next",
+            data,
+            true,
+        );
+        let [index, volume] = [&set[0], &set[1]].map(|path| fs::read(path).unwrap());
+        let segment = |number, bytes: usize, id: &str| UsenetTaskSegment {
+            number,
+            bytes: bytes as u64,
+            message_id: id.into(),
+        };
+        for (name, id, bytes, part) in [
+            ("next.bin", "next-1@t", &data[..4], Some((1, 4, 8))),
+            ("next.par2", "next-index@t", &index, None),
+            ("next.vol00+1.par2", "next-volume@t", &volume, None),
+        ] {
+            let mut segments = vec![segment(1, bytes.len(), id)];
+            segments.extend(part.map(|_| segment(2, 4, "next-lost@t")));
+            let files = &mut scenario.task.usenet.as_mut().unwrap().files;
+            files.push(UsenetTaskFile {
+                name: name.into(),
+                subject: name.into(),
+                groups: Vec::new(),
+                segments,
+            });
+            let article = yenc_article(name, bytes, part);
+            scenario.articles.insert(id.into(), article);
+        }
+        let [repaired, taken] = ["data.bin", "next.bin"].map(|name| dir.path().join(name));
+        scenario.intruder = Some(("next-volume@t", taken.clone()));
+
+        let (result, _, _, _dir, scenario) = run_built_scenario(dir, scenario).await;
+
+        let error = result.err().unwrap().to_string();
+        assert!(error.contains("appeared while"), "{error}");
+        assert_eq!(fs::read(&repaired).unwrap(), data);
+        assert!(scenario.told.contains(&(repaired, true)));
+        assert!(!scenario.told.contains(&(taken.clone(), true)));
+        assert_eq!(fs::read(&taken).unwrap(), b"a file of the user");
     }
 
     #[tokio::test]
@@ -4049,5 +5135,420 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn partial_multi_set_par2_failure_persists_repaired_set_for_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scenario = par2_scenario(dir.path(), true, 0);
+        let parity = tempfile::tempdir().unwrap();
+        let data = b"ABCDEFGH";
+        let set = crate::engine::usenet_par2::tests::write_set_fixture(
+            parity.path(),
+            [2; 16],
+            [3; 16],
+            "next.bin",
+            "next",
+            data,
+            true,
+        );
+        let [index, volume] = [&set[0], &set[1]].map(|path| fs::read(path).unwrap());
+        let segment = |number, bytes: usize, id: &str| UsenetTaskSegment {
+            number,
+            bytes: bytes as u64,
+            message_id: id.into(),
+        };
+        for (name, id, bytes, part) in [
+            ("next.bin", "next-1@t", &data[..4], Some((1, 4, 8))),
+            ("next.par2", "next-index@t", &index, None),
+            ("next.vol00+1.par2", "next-volume@t", &volume, None),
+        ] {
+            let mut segments = vec![segment(1, bytes.len(), id)];
+            segments.extend(part.map(|_| segment(2, 4, "next-lost@t")));
+            let files = &mut scenario.task.usenet.as_mut().unwrap().files;
+            files.push(UsenetTaskFile {
+                name: name.into(),
+                subject: name.into(),
+                groups: Vec::new(),
+                segments,
+            });
+            scenario
+                .articles
+                .insert(id.into(), yenc_article(name, bytes, part));
+        }
+        let [repaired, taken] = ["data.bin", "next.bin"].map(|name| dir.path().join(name));
+        scenario.intruder = Some(("next-volume@t", taken.clone()));
+
+        let (result, _, _, dir, mut scenario) = run_built_scenario(dir, scenario).await;
+        let error = result.err().unwrap().to_string();
+        assert!(error.contains("appeared while"), "{error}");
+        assert_eq!(fs::read(&repaired).unwrap(), data);
+        assert!(!partial_path(&repaired).exists());
+        assert!(scenario.told.contains(&(repaired.clone(), true)));
+        assert!(!scenario.told.contains(&(taken.clone(), true)));
+
+        let data_segments = vec![
+            NzbSegment {
+                number: 1,
+                bytes: 4,
+                message_id: "data-1@t".into(),
+            },
+            NzbSegment {
+                number: 2,
+                bytes: 4,
+                message_id: "data-2@t".into(),
+            },
+        ];
+        let sidecar = ResumeSidecar::load(
+            &resume_sidecar_path(&repaired),
+            &manifest_sha256(&data_segments),
+        )
+        .await
+        .unwrap();
+        assert!(sidecar.repaired);
+        assert_eq!(sidecar.expected_size, Some(data.len() as u64));
+
+        fs::remove_file(&taken).unwrap();
+        scenario.intruder = None;
+        scenario.articles.remove("data-1@t");
+        scenario.articles.remove("data-2@t");
+
+        let (resumed, requested, _, _dir, _) = run_built_scenario(dir, scenario).await;
+        resumed.unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(fs::read(&repaired).unwrap(), data);
+        assert_eq!(fs::read(&taken).unwrap(), data);
+        assert!(!requested
+            .iter()
+            .any(|id| id == "data-1@t" || id == "data-2@t"));
+    }
+
+    #[tokio::test]
+    async fn par2_repair_does_not_emit_finished_when_persisting_repair_metadata_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scenario = par2_scenario(dir.path(), true, 0);
+        let repaired = dir.path().join("data.bin");
+        let sidecar_path = resume_sidecar_path(&repaired);
+        let blocked = sidecar_path.clone();
+        let (port, _) = spawn_watched_article_server(scenario.articles.clone(), move |id| {
+            if id == "volume-1@t" {
+                let _ = fs::remove_file(&blocked);
+                fs::create_dir_all(&blocked).unwrap();
+            }
+        })
+        .await;
+        scenario.options.insert(
+            "usenet-profiles".into(),
+            serde_json::to_value(vec![profile("primary", port, 0)]).unwrap(),
+        );
+        let (event_tx, events) = tokio::sync::mpsc::unbounded_channel();
+        let result = timeout(
+            Duration::from_secs(20),
+            run_usenet_download_with_resolver_and_capacity(
+                &scenario.task,
+                &scenario.options,
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(0)),
+                CancellationToken::new(),
+                Arc::new(EmptyUsenetCredentialResolver),
+                Arc::new(ProviderConnectionCapacityRegistry::default()),
+                Throttle::unlimited(),
+                Some(event_tx),
+            ),
+        )
+        .await
+        .expect("usenet run timed out");
+
+        let error = result.err().unwrap().to_string();
+        assert!(
+            error.contains("persist PAR2 repair resume metadata"),
+            "{error}"
+        );
+        assert!(!repaired.exists());
+        assert!(!told_outputs(events).contains(&(repaired, true)));
+    }
+
+    #[tokio::test]
+    async fn dropping_source_without_cancelling_stops_drivers_and_releases_capacity() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (article_requested_tx, article_requested_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stalled, _) = listener.accept().await.unwrap();
+            let mut stalled_reader = BufReader::new(stalled);
+            greet_and_authenticate(&mut stalled_reader, "alice", "secret").await;
+            assert_eq!(
+                read_command(&mut stalled_reader).await,
+                "ARTICLE <first@example>"
+            );
+            article_requested_tx.send(()).unwrap();
+
+            let (healthy, _) = listener.accept().await.unwrap();
+            let mut healthy_reader = BufReader::new(healthy);
+            greet_and_authenticate(&mut healthy_reader, "alice", "secret").await;
+            assert_eq!(
+                read_command(&mut healthy_reader).await,
+                "ARTICLE <second@example>"
+            );
+            write_test_article(&mut healthy_reader).await;
+        });
+        let registry = Arc::new(ProviderConnectionCapacityRegistry::default());
+        let resolver = Arc::new(RecordingResolver {
+            credentials: HashMap::from([("primary".into(), credentials("alice", "secret"))]),
+            calls: Mutex::new(Vec::new()),
+        });
+        let stalled_source = source_for_test_with_capacity(
+            vec![profile("primary", port, 0)],
+            resolver.clone(),
+            registry.clone(),
+        );
+        let outer_cancel = stalled_source.cancel.clone();
+        let session = stalled_source.profile_sessions.session_for("primary");
+        {
+            let fetch = stalled_source.fetch("first@example");
+            tokio::pin!(fetch);
+            timeout(Duration::from_secs(3), async {
+                tokio::select! {
+                    _ = &mut fetch => panic!("stalled fetch finished unexpectedly"),
+                    result = article_requested_rx => result.unwrap(),
+                }
+            })
+            .await
+            .expect("stalled article request was not sent");
+        }
+        drop(stalled_source);
+        assert!(!outer_cancel.is_cancelled());
+
+        let healthy_source =
+            source_for_test_with_capacity(vec![profile("primary", port, 0)], resolver, registry);
+        assert_eq!(
+            timeout(
+                Duration::from_secs(3),
+                healthy_source.fetch("second@example")
+            )
+            .await
+            .expect("dropped source retained provider capacity")
+            .unwrap()
+            .data,
+            b"A"
+        );
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let done = {
+                    let state = session.pipeline();
+                    state.drivers == 0 && state.connected == 0
+                };
+                if done {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached driver did not exit after source drop");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn take_batch_drops_abandoned_queued_articles() {
+        let session = ProfileSession::default();
+        let _ = session.enqueue("abandoned@x", false, PIPELINE_DEPTH, 1);
+        let (_, _, _live_rx) = session.enqueue("live@x", false, PIPELINE_DEPTH, 1);
+        {
+            let mut state = session.pipeline();
+            state.drivers = 1;
+            state.connected = 1;
+        }
+
+        let batch = session
+            .take_batch(PIPELINE_DEPTH, false, 0, &mut None)
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].message_id, "live@x");
+
+        let _ = session.enqueue("abandoned-again@x", false, PIPELINE_DEPTH, 1);
+        assert!(session
+            .take_batch(PIPELINE_DEPTH, false, 0, &mut None)
+            .is_none());
+        assert!(session.pipeline().queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn enqueue_during_holdoff_with_empty_idle_does_not_inflate_drivers() {
+        let session = ProfileSession::default();
+        session.pipeline().spare_after = Some(Instant::now() + SPARE_DIAL_HOLDOFF);
+
+        let (_, first, _first_rx) = session.enqueue("a@x", false, PIPELINE_DEPTH, 4);
+        let (_, second, _second_rx) = session.enqueue("b@x", false, PIPELINE_DEPTH, 4);
+
+        assert!(first == NewDriver::Required);
+        assert!(second == NewDriver::None);
+        assert_eq!(session.pipeline().drivers, 1);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_by_server = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let reader = accept_greeted(&listener, b"200 ready\r\n").await;
+                accepted_by_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(serve_articles(reader));
+            }
+        });
+        let source = source_with_connections(port, 4);
+        let live_session = source.profile_sessions.session_for("primary");
+        live_session.pipeline().spare_after = Some(Instant::now() + SPARE_DIAL_HOLDOFF);
+
+        let (a, b) = timeout(Duration::from_secs(3), async {
+            tokio::join!(source.fetch("a@x"), source.fetch("b@x"))
+        })
+        .await
+        .expect("fetches spun during holdoff");
+
+        assert!(a.is_ok() && b.is_ok());
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        let idle_session = ProfileSession::default();
+        idle_session.put_idle(leased_connection(&source, &source.pool.profiles()[0]).await);
+        idle_session.pipeline().spare_after = Some(Instant::now() + SPARE_DIAL_HOLDOFF);
+        let (_, first, _rx1) = idle_session.enqueue("c@x", false, PIPELINE_DEPTH, 4);
+        let (_, second, _rx2) = idle_session.enqueue("d@x", false, PIPELINE_DEPTH, 4);
+        assert!(first == NewDriver::Required);
+        assert!(second == NewDriver::Spare);
+        assert_eq!(idle_session.pipeline().drivers, 2);
+    }
+
+    #[test]
+    fn driver_exit_and_break_preserve_connected_le_drivers_invariant() {
+        let session = Arc::new(ProfileSession::default());
+        session.pipeline().drivers = 1;
+        let guard = ConnectedDriverGuard::new(session.clone());
+        {
+            let state = session.pipeline();
+            assert_eq!(state.drivers, 1);
+            assert_eq!(state.connected, 1);
+        }
+        assert!(session
+            .take_batch(PIPELINE_DEPTH, false, 0, &mut None)
+            .is_none());
+        guard.disarm();
+        {
+            let state = session.pipeline();
+            assert_eq!(state.drivers, 0);
+            assert_eq!(state.connected, 0);
+        }
+
+        let (_, _, mut rx) = session.enqueue("a@x", false, PIPELINE_DEPTH, 1);
+        let mut guard = ConnectedDriverGuard::new(session.clone());
+        let batch = session
+            .take_batch(PIPELINE_DEPTH, false, 0, &mut None)
+            .unwrap();
+        guard.inflight += batch.len();
+        break_connection(
+            &mut None,
+            VecDeque::from(batch),
+            NntpError::Timeout,
+            false,
+            guard,
+        );
+        {
+            let state = session.pipeline();
+            assert_eq!(state.drivers, 0);
+            assert_eq!(state.connected, 0);
+            assert_eq!(state.inflight, 0);
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ArticleReply::Failed(NntpError::Timeout))
+        ));
+
+        {
+            let mut state = session.pipeline();
+            state.drivers = 1;
+            state.inflight = 1;
+        }
+        {
+            let mut guard = ConnectedDriverGuard::new(session.clone());
+            guard.inflight = 1;
+            let state = session.pipeline();
+            assert_eq!(state.connected, 1);
+            assert!(state.connected <= state.drivers);
+        }
+        let state = session.pipeline();
+        assert_eq!(state.drivers, 0);
+        assert_eq!(state.connected, 0);
+        assert_eq!(state.inflight, 0);
+    }
+
+    #[tokio::test]
+    async fn release_refused_preserves_idle_connection_and_requeues_stranded() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            serve_articles(accept_greeted(&listener, b"200 ready\r\n").await).await;
+        });
+        let source = source_with_connections(port, 2);
+        let primary = profile("primary", port, 0);
+        let session = ProfileSession::default();
+        session.put_idle(leased_connection(&source, &primary).await);
+
+        let (_, _, mut rx) = session.enqueue("waiting@x", false, PIPELINE_DEPTH, 2);
+        session.release_refused(&NntpError::ServiceUnavailable {
+            code: 502,
+            message: "too many connections".into(),
+        });
+
+        assert!(matches!(rx.try_recv(), Ok(ArticleReply::Requeue)));
+        assert!(session.has_idle());
+        {
+            let state = session.pipeline();
+            assert_eq!(state.drivers, 0);
+            assert_eq!(state.connected, 0);
+            assert!(state.refused.is_none());
+            assert!(state.spare_after.is_some());
+        }
+
+        session.clear_idle();
+        let (_, _, mut rx) = session.enqueue("stranded@x", false, PIPELINE_DEPTH, 2);
+        session.release_refused(&NntpError::ServiceUnavailable {
+            code: 502,
+            message: "too many connections".into(),
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ArticleReply::Failed(NntpError::ServiceUnavailable {
+                code: 502,
+                ..
+            }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn reopened_finished_file_with_missing_segment_does_not_report_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.bin");
+        let articles = HashMap::from([
+            (
+                "half-1@t".to_string(),
+                yenc_article("data.bin", b"ABCD", Some((1, 4, 8))),
+            ),
+            (
+                "half-2@t".to_string(),
+                yenc_article("data.bin", b"EFGH", Some((5, 8, 8))),
+            ),
+        ]);
+        let (initial, _) = run_for_transfer_counts(dir.path(), articles).await;
+        initial.unwrap_or_else(|error| panic!("{error}"));
+
+        fs::write(&file, b"ABCDxxxx").unwrap();
+        let (incomplete, counts) = run_for_transfer_counts(dir.path(), HashMap::new()).await;
+        assert!(incomplete.is_err());
+        assert_eq!(counts.outputs, [(file.clone(), false)]);
+
+        fs::write(&file, b"ABCDEFGH and a note").unwrap();
+        let (errored, counts) = run_for_transfer_counts(dir.path(), HashMap::new()).await;
+        assert!(errored.is_err());
+        assert_eq!(counts.outputs, [(file, false)]);
     }
 }

@@ -5,16 +5,17 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::motion::MotionReveal;
+use gpui_kit::base::ScrollBounce;
 use gpui_kit::base::{ElementExt as _, LogicalStyledExt as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, hsla, point, px, AnyElement, App, AppContext as _, BoxShadow, Div, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, Orientation, ParentElement as _, Pixels,
-    Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled, TestSupportExt as _,
-    Window,
+    div, hsla, point, px, uniform_list, AnyElement, App, AppContext as _, BoxShadow, Div,
+    FocusHandle, Hsla, InteractiveElement as _, IntoElement, MouseButton, Orientation,
+    ParentElement as _, Pixels, Role, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled, TestSupportExt as _, UniformListScrollHandle, Window,
 };
 use risuko_core::i18n::{ltr_value, I18n};
 use risuko_core::utils::format::{
@@ -23,17 +24,19 @@ use risuko_core::utils::format::{
 
 use super::action::{Dispatch, TaskMove, WorkspaceAction};
 use super::model::{
-    format_epoch_local, MirrorItem, RowDoubleClick, TaskItem, TaskStatus, TaskToggleOp,
+    format_epoch_local, MirrorItem, RowDoubleClick, TaskFile, TaskItem, TaskStatus, TaskToggleOp,
+    TaskWarning,
 };
 use super::motion::{directional_icon, inline_presence, pulsing_dot, smooth_f32};
 use super::shared_element::RowGeometry;
 use super::spacing::{gap, inset};
 use super::theme::{sp, tabular_nums, RisukoPalette};
 use super::widgets::{pill_badge, progress_bar, smooth_progress_bar, IconBtn};
-use super::{icon_button, TaskDensity};
+use super::{icon_button, TaskDensity, VIRTUAL_ROWS_ABOVE};
 
 const HANDLE_SIZE: Pixels = px(16.);
 const HEADER_HEIGHT: Pixels = px(20.);
+const BT_FILES_HEIGHT: Pixels = px(168.);
 
 #[derive(Clone)]
 pub(super) struct DraggedTasks {
@@ -360,6 +363,7 @@ fn render_meta_right(
     if task.uploads {
         right = right.child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(gap::BOUND)
                 .text_color(palette.status_seeding)
@@ -373,6 +377,7 @@ fn render_meta_right(
     if !is_seeder {
         right = right.child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(gap::BOUND)
                 .text_color(palette.status_active)
@@ -396,6 +401,7 @@ fn render_meta_right(
     if wide && task.is_bt {
         right = right.child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(gap::BOUND)
                 .child(Icon::new(IconName::Magnet).size(px(10.)))
@@ -405,6 +411,7 @@ fn render_meta_right(
     if wide {
         right = right.child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(gap::BOUND)
                 .child(Icon::new(IconName::Network).size(px(10.)))
@@ -422,12 +429,15 @@ fn render_meta_line(
     cx: &App,
 ) -> Div {
     let is_active = matches!(task.status, TaskStatus::Active { .. });
+    let checking = matches!(task.status, TaskStatus::Checking { .. });
     let loc = t.locale();
     let pct_text = ltr_value(
         loc,
-        &format_progress_percent(task.total_length, task.completed_length),
+        &format_progress_percent(task.total_length, task.shown_length()),
     );
-    let size_text = if task.total_length > 0 {
+    let size_text = if checking {
+        t.t("task.checking-files")
+    } else if task.total_length > 0 {
         ltr_value(
             loc,
             &format!(
@@ -454,13 +464,27 @@ fn render_meta_line(
                 .child(pct_text),
         );
     if !size_text.is_empty() {
-        left = left.child(div().min_w_0().truncate().child(size_text));
+        left = left.child(
+            div()
+                .min_w_0()
+                .truncate()
+                .when(checking, |el| el.text_color(palette.text_2))
+                .child(size_text),
+        );
     }
     if let Some(when) = format_epoch_local(task.status.scheduled_start()) {
         left = left.child(div().text_color(palette.status_scheduled).child(when));
     }
     if let Some(err) = task.display_error_message(t) {
         left = left.child(div().text_color(palette.danger).truncate().child(err));
+    }
+    if task.warning == Some(TaskWarning::MissingParts) {
+        left = left.child(
+            div()
+                .text_color(palette.warning)
+                .truncate()
+                .child(t.t("task.missing-parts")),
+        );
     }
 
     h_flex()
@@ -477,9 +501,19 @@ fn render_meta_line(
         })
 }
 
+fn file_amounts(f: &TaskFile, status: &TaskStatus) -> (Option<String>, String) {
+    let total = bytes_to_size(f.length);
+    if status.still_to_check(f) {
+        return (None, total);
+    }
+    let percent = format_progress_percent(f.length, f.completed_length);
+    let done = bytes_to_size(f.completed_length);
+    (Some(percent), format!("{done} / {total}"))
+}
+
 fn render_bt_file_row(
     gid: &str,
-    f: &super::model::TaskFile,
+    f: &TaskFile,
     status: &TaskStatus,
     loc: &str,
     palette: RisukoPalette,
@@ -496,6 +530,7 @@ fn render_bt_file_row(
     } else {
         status.bar_color(&palette)
     };
+    let (percent, amount) = file_amounts(f, status);
     let path_tip = SharedString::from(if f.path.is_empty() {
         f.name.clone()
     } else {
@@ -513,6 +548,7 @@ fn render_bt_file_row(
                 .child(
                     div()
                         .id(SharedString::from(format!("bt-file-lbl-{gid}-{}", f.index)))
+                        .test_support()
                         .flex_1()
                         .min_w_0()
                         .truncate()
@@ -520,32 +556,24 @@ fn render_bt_file_row(
                         .when(done, |el| el.opacity(0.7))
                         .tooltip(move |w, cx| Tooltip::new(path_tip.clone()).build(w, cx))
                         .tooltip_show_delay(Duration::from_millis(300))
-                        .child(f.name.clone()),
+                        .child(f.name.replace(['\r', '\n'], " ")),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(palette.text_3)
-                        .when(done, |el| el.opacity(0.7))
-                        .child(ltr_value(
-                            loc,
-                            &format_progress_percent(f.length, f.completed_length),
-                        )),
-                ),
+                .when_some(percent, |el, percent| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(palette.text_3)
+                            .when(done, |el| el.opacity(0.7))
+                            .child(ltr_value(loc, &percent)),
+                    )
+                }),
         )
-        .child(progress_bar(frac, bar_col, 3., palette))
+        .child(progress_bar(frac, bar_col, 3., palette, cx))
         .child(
             div()
                 .text_size(sp(10.5))
                 .text_color(palette.text_3)
-                .child(ltr_value(
-                    loc,
-                    &format!(
-                        "{} / {}",
-                        bytes_to_size(f.completed_length),
-                        bytes_to_size(f.length)
-                    ),
-                )),
+                .child(ltr_value(loc, &amount)),
         )
 }
 
@@ -603,12 +631,17 @@ fn render_bt_files(
     );
     if sample.should_render() {
         let loc = t.locale();
+        let opacity = sample.progress.clamp(0.0, 1.0);
+        if selected_files.len() > VIRTUAL_ROWS_ABOVE {
+            let list = render_virtual_bt_files(task, loc, palette, window, cx);
+            return Some(wrap.child(list.opacity(opacity)));
+        }
         let mut list = v_flex()
             .id(SharedString::from(format!("bt-files-list-{}", task.gid)))
             .ps(inset::CARD, cx)
-            .max_h(px(168.))
+            .max_h(BT_FILES_HEIGHT)
             .gap(gap::PEER)
-            .opacity(sample.progress.clamp(0.0, 1.0));
+            .opacity(opacity);
         for f in selected_files {
             list = list.child(render_bt_file_row(
                 &task.gid,
@@ -622,6 +655,66 @@ fn render_bt_files(
         wrap = wrap.child(list.overflow_y_scrollbar());
     }
     Some(wrap)
+}
+
+fn render_virtual_bt_files(
+    task: &TaskItem,
+    loc: &str,
+    palette: RisukoPalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let scroll = window
+        .use_keyed_state(
+            SharedString::from(format!("bt-files-scroll-{}", task.gid)),
+            cx,
+            |_, _| UniformListScrollHandle::new(),
+        )
+        .read(cx)
+        .clone();
+    let selected: Vec<usize> = (0..task.files.len())
+        .filter(|&i| task.files.get(i).is_some_and(|f| f.selected))
+        .collect();
+    let (gid, files, status) = (task.gid.clone(), task.files.clone(), task.status.clone());
+    let loc = loc.to_owned();
+    let list = uniform_list(
+        SharedString::from(format!("bt-files-list-{}", task.gid)),
+        selected.len(),
+        move |range, _, cx| {
+            selected
+                .get(range)
+                .into_iter()
+                .flatten()
+                .filter_map(|&i| files.get(i))
+                .map(|f| {
+                    // Every row must be as tall as the first, so no line may wrap
+                    div()
+                        .w_full()
+                        .pb(gap::PEER)
+                        .whitespace_nowrap()
+                        .child(render_bt_file_row(&gid, f, &status, &loc, palette, cx))
+                })
+                .collect()
+        },
+    );
+    // The list ends one gap lower than the box, which hides the gap after the last file
+    div()
+        .h(BT_FILES_HEIGHT)
+        .relative()
+        .overflow_hidden()
+        .child(ScrollBounce::new(
+            // Also keeps the wheel from scrolling the task list underneath
+            SharedString::from(format!("bt-files-bounce-{}", task.gid)),
+            &scroll,
+            list.track_scroll(&scroll)
+                .absolute()
+                .top_0()
+                .bottom(-gap::PEER)
+                .left_0()
+                .right_0()
+                .ps(inset::CARD, cx),
+        ))
+        .vertical_scrollbar(&scroll)
 }
 
 fn render_drag_handle(
@@ -722,16 +815,7 @@ fn task_display_name(task: &TaskItem, t: &I18n) -> SharedString {
 }
 
 fn render_row_dot(task: &TaskItem, pulse: bool, palette: RisukoPalette, cx: &App) -> AnyElement {
-    pulsing_dot(
-        div()
-            .size(px(8.))
-            .rounded_full()
-            .flex_shrink_0()
-            .bg(task.status.dot_color(&palette)),
-        SharedString::from(format!("dot-{}", task.gid)),
-        pulse,
-        cx,
-    )
+    pulsing_dot(task.status.dot_color(&palette), pulse, cx)
 }
 
 fn row_title(name: SharedString, palette: RisukoPalette) -> Div {
@@ -866,6 +950,7 @@ fn mirror_row_view(
         meta = meta
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .items_center()
                     .gap(gap::BOUND)
                     .child(Icon::new(IconName::ArrowDown).size(px(10.)))
@@ -876,6 +961,7 @@ fn mirror_row_view(
             )
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .id(SharedString::from(format!(
                         "mirror-conn-{}-{idx}",
                         task.gid
@@ -912,7 +998,7 @@ fn mirror_row_view(
                     format_progress_percent(task.total_length, m.completed_length),
                 )),
         )
-        .child(progress_bar(frac, bar_col, 3., palette))
+        .child(progress_bar(frac, bar_col, 3., palette, cx))
         .child(meta)
 }
 
@@ -1314,11 +1400,21 @@ pub fn render_task_row(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::rc::Rc;
 
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        div, point, px, Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+        Render, ScrollDelta, SharedString, StatefulInteractiveElement as _, Styled as _,
+        TestAppContext, Window,
+    };
+    use risuko_core::i18n::I18n;
     use serde_json::json;
 
-    use super::ReorderPage;
+    use super::{file_amounts, render_bt_files, ReorderPage, VIRTUAL_ROWS_ABOVE};
+    use crate::ui::action::Dispatch;
     use crate::ui::model::TaskItem;
+    use crate::ui::theme::RisukoPalette;
 
     fn task(gid: &str, status: &str) -> TaskItem {
         TaskItem::from_value(&json!({
@@ -1326,6 +1422,98 @@ mod tests {
             "status": status,
             "files": [{ "path": format!("/dl/{gid}.bin"), "length": "10", "completedLength": "5" }]
         }))
+    }
+
+    struct Files(TaskItem);
+
+    impl Render for Files {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = RisukoPalette::current(cx);
+            let dispatch: Dispatch = Rc::new(|_, _, _| {});
+            let t = I18n::new("en-US");
+            let files = render_bt_files(&self.0, false, &t, palette, &dispatch, window, cx);
+            // The task list scrolls around the file list and must stay still
+            div()
+                .id("outer")
+                .w(px(600.))
+                .h(px(400.))
+                .overflow_y_scroll()
+                .children(files)
+                .child(div().h(px(1000.)))
+        }
+    }
+
+    fn file_row_tops(cx: &mut TestAppContext, count: usize) -> (Pixels, Pixels, Pixels) {
+        let files: Vec<_> = (1..=count)
+            .map(|i| json!({ "index": i, "path": format!("/dl/{i}.bin"), "length": "10" }))
+            .collect();
+        let task = TaskItem::from_value(&json!({
+            "gid": "g",
+            "status": "active",
+            "bittorrent": {},
+            "files": files
+        }));
+        let (_, cx) = cx.add_window_view(|_, _| Files(task));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let top = |window: &Window, i: usize| {
+                let label = window.try_find(SharedString::from(format!("bt-file-lbl-g-{i}")));
+                label.map(|label| label.bounds().top())
+            };
+            let first = top(window, 1).expect("first file");
+            let second = top(window, 2).expect("second file");
+            assert_eq!(
+                top(window, count).is_some(),
+                count <= VIRTUAL_ROWS_ABOVE,
+                "only a long list leaves rows out"
+            );
+            window.scroll(
+                "bt-file-lbl-g-1",
+                ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
+                cx,
+            );
+            window.render_frame(cx);
+            (first, second, top(window, count).expect("last file"))
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_long_file_list_looks_like_a_short_one_and_builds_only_what_shows(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        assert_eq!(
+            file_row_tops(cx, VIRTUAL_ROWS_ABOVE),
+            file_row_tops(cx, VIRTUAL_ROWS_ABOVE + 1)
+        );
+    }
+
+    #[test]
+    fn a_file_shows_only_its_size_until_the_check_gets_to_it() {
+        let amounts = |more: serde_json::Value| {
+            let mut task = json!({
+                "gid": "g",
+                "status": "active",
+                "bittorrent": {},
+                "files": [
+                    { "path": "/dl/a.bin", "length": "200", "completedLength": "50" },
+                    { "path": "/dl/b.bin", "length": "200", "completedLength": "0" }
+                ]
+            });
+            for (key, value) in more.as_object().into_iter().flatten() {
+                task[key] = value.clone();
+            }
+            let task = TaskItem::from_value(&task);
+            [0, 1].map(|i| file_amounts(&task.files[i], &task.status))
+        };
+        let begun = (Some("25%".to_string()), "50 B / 200 B".to_string());
+        let untouched = (Some("0%".to_string()), "0 B / 200 B".to_string());
+        assert_eq!(amounts(json!({})), [begun.clone(), untouched]);
+        assert_eq!(
+            amounts(json!({ "verifiedLength": "60" })),
+            [begun, (None, "200 B".to_string())]
+        );
     }
 
     #[test]

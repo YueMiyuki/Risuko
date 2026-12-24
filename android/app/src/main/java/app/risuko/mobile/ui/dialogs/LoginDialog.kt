@@ -254,7 +254,7 @@ fun LoginDialog(
 
                     statusMsg?.let {
                         Text(
-                            text = it,
+                            text = state.isolate(it),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
                         )

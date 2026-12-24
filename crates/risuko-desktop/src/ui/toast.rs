@@ -11,15 +11,16 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, ClipboardItem, Context, Global, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
+    div, px, AnyElement, App, AsyncWindowContext, ClipboardItem, Context, Global,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
 use crate::ui::motion::spinning_icon;
+use crate::ui::paragraph::paragraph;
 use crate::ui::run_on_core;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, RisukoPalette};
@@ -78,7 +79,8 @@ fn render_toast_row(
                 .id(SharedString::from(format!("toast-text-{suffix}")))
                 .flex_1()
                 .min_w_0()
-                .child(text)
+                .text_start(cx)
+                .child(paragraph(text))
                 .test_support(),
         )
         .test_support()
@@ -198,6 +200,21 @@ pub fn push(kind: ToastKind, msg: impl Into<SharedString>, window: &mut Window, 
     push_with_duration(kind, msg, DEFAULT_TOAST_DURATION, window, cx);
 }
 
+pub fn push_about_task(kind: ToastKind, msg: String, window: &mut Window, cx: &mut App) {
+    if has_room(kind, window, cx) {
+        push(kind, msg, window, cx);
+    }
+}
+
+// gpui-kit draws every toast as it ends, also those it never had room for, so a burst of task events must not queue up
+pub fn has_room(kind: ToastKind, window: &mut Window, cx: &mut App) -> bool {
+    let most = match kind {
+        ToastKind::Info | ToastKind::Success => 5,
+        ToastKind::Warning | ToastKind::Error => 10,
+    };
+    window.notifications(cx).len() < most
+}
+
 type ToastActionCb = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub fn error_with_action_for(
@@ -244,7 +261,14 @@ pub fn error_with_action_for(
                                     .flex_shrink_0()
                                     .text_color(fg),
                             )
-                            .child(div().flex_1().min_w_0().text_color(fg).child(text.clone())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_start(cx)
+                                    .text_color(fg)
+                                    .child(paragraph(text.clone())),
+                            ),
                     )
                     .child(
                         h_flex().flex_row_dir(cx).ps(px(16.) + gap::PEER, cx).child(
@@ -273,6 +297,22 @@ pub fn error_with_action_for(
     );
     push_notification(note, window, cx);
     spawn_hover_paused_dismiss(key, duration, hovered, window, cx);
+}
+
+pub async fn tell_if_slow<T>(
+    work: impl Future<Output = T>,
+    message: String,
+    cx: &mut AsyncWindowContext,
+) -> T {
+    let slow = cx.background_executor().timer(Duration::from_millis(400));
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        done = &mut work => return done,
+        () = slow => {}
+    }
+    let _ = cx.update(|window, cx| update_progress(message, None, window, cx));
+    work.await
 }
 
 pub fn update_progress(
@@ -318,7 +358,13 @@ pub fn update_progress(
                             "update-download-spin",
                             cx,
                         ))
-                        .child(div().flex_1().min_w_0().child(label.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_start(cx)
+                                .child(paragraph(label.clone())),
+                        )
                         .into_any_element()
                 }),
             ToastKind::Info,
@@ -374,30 +420,56 @@ pub fn copy_text(
     success(ok_msg, window, cx);
 }
 
-pub fn open_url(url: &str, t: &I18n, window: &mut Window, cx: &mut App) -> bool {
-    match os_services::open_url(url) {
-        Ok(()) => true,
-        Err(_) => {
-            error(t.t("app.open-url-failed"), window, cx);
-            false
-        }
-    }
+// opening can block for a launcher or a Windows prompt, so it stays off the UI thread
+pub fn open_off_thread(
+    open: impl FnOnce() -> Result<(), String> + Send + 'static,
+    on_opened: impl FnOnce(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let opened = cx.background_executor().spawn(async move { open() });
+    window
+        .spawn(cx, async move |cx| {
+            let result = opened.await;
+            let _ = cx.update(|window, cx| match result {
+                Ok(()) => on_opened(window, cx),
+                Err(message) => error(message, window, cx),
+            });
+        })
+        .detach();
+}
+
+pub fn open_url(url: &str, t: &I18n, window: &mut Window, cx: &mut App) {
+    let url = url.to_string();
+    let failed = t.t("app.open-url-failed");
+    open_off_thread(
+        move || os_services::open_url(&url).map_err(|_| failed),
+        |_, _| {},
+        window,
+        cx,
+    );
 }
 
 pub fn open_path(path: &str, task_name: &str, t: &I18n, window: &mut Window, cx: &mut App) {
     let p = Path::new(path);
-    if !p.is_absolute() || !p.exists() {
-        error(t.t("task.file-not-exist"), window, cx);
+    let missing = t.t("task.file-not-exist");
+    if !p.is_absolute() {
+        error(missing, window, cx);
         return;
     }
-    match os_services::open_path(p) {
-        Ok(()) => info(
-            t.t_args("task.opening-task-message", &[("taskName", task_name)]),
-            window,
-            cx,
-        ),
-        Err(e) => error(e, window, cx),
-    }
+    let p = p.to_path_buf();
+    let opening = t.t_args("task.opening-task-message", &[("taskName", task_name)]);
+    open_off_thread(
+        move || {
+            if !p.exists() {
+                return Err(missing);
+            }
+            os_services::open_path(&p)
+        },
+        move |window, cx| info(opening, window, cx),
+        window,
+        cx,
+    );
 }
 
 pub fn reveal_folder(path: &str, t: &I18n, window: &mut Window, cx: &mut App) {
@@ -411,24 +483,38 @@ pub fn reveal_folder_with_fallback(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let primary = path.trim();
-    let fallback = fallback_dir.map(str::trim).filter(|s| !s.is_empty());
+    let primary = path.trim().to_string();
+    let fallback = fallback_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let missing = t.t("task.file-not-exist");
+    open_off_thread(
+        move || {
+            reveal_either(&primary, fallback.as_deref())
+                .then_some(())
+                .ok_or(missing)
+        },
+        |_, _| {},
+        window,
+        cx,
+    );
+}
+
+fn reveal_either(primary: &str, fallback: Option<&str>) -> bool {
     if !primary.is_empty() {
         let p = Path::new(primary);
         if p.is_absolute()
             && (p.exists() || p.parent().is_some_and(Path::exists))
             && os_services::reveal_in_folder(p).is_ok()
         {
-            return;
+            return true;
         }
     }
-    if let Some(dir) = fallback.filter(|d| *d != primary) {
+    fallback.filter(|d| *d != primary).is_some_and(|dir| {
         let fp = Path::new(dir);
-        if fp.is_absolute() && fp.exists() && os_services::reveal_in_folder(fp).is_ok() {
-            return;
-        }
-    }
-    error(t.t("task.file-not-exist"), window, cx);
+        fp.is_absolute() && fp.exists() && os_services::reveal_in_folder(fp).is_ok()
+    })
 }
 
 pub enum CoreOutcome<T> {
@@ -505,4 +591,155 @@ pub fn spawn_core_result<V, T, F, Fut, H>(
         let _ = this.update_in(cx, |view, window, cx| on_done(view, res, window, cx));
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+    use risuko_core::i18n::I18n;
+
+    use super::{open_off_thread, open_path, open_url, reveal_folder, tell_if_slow, LastToast};
+
+    #[gpui_kit::test]
+    fn only_slow_work_says_what_it_is_doing(cx: &mut TestAppContext) {
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| gpui_kit::Empty)
+            })
+            .expect("open window")
+        });
+        for (takes, said) in [(100, false), (1000, true)] {
+            let (finish, work) = tokio::sync::oneshot::channel();
+            let (done, mut result) = tokio::sync::oneshot::channel();
+            cx.update_window(window, |_, window, cx| {
+                window
+                    .spawn(cx, async move |cx| {
+                        let _ = done.send(tell_if_slow(work, "saving".to_string(), cx).await);
+                    })
+                    .detach();
+            })
+            .expect("start");
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(takes));
+            cx.run_until_parked();
+            let toast = cx.read(|cx| cx.try_global::<LastToast>().map(|t| t.message.clone()));
+            assert_eq!(toast.as_deref() == Some("saving"), said, "{takes} ms");
+            assert!(result.try_recv().is_err());
+            finish.send(7).expect("still waiting");
+            cx.run_until_parked();
+            assert_eq!(result.try_recv(), Ok(Ok(7)));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn slow_work_is_waited_for_also_when_its_window_was_closed(cx: &mut TestAppContext) {
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| gpui_kit::Empty)
+            })
+            .expect("open window")
+        });
+        let (finish, work) = tokio::sync::oneshot::channel();
+        let (done, mut result) = tokio::sync::oneshot::channel();
+        cx.update_window(window, |_, window, cx| {
+            window
+                .spawn(cx, async move |cx| {
+                    let _ = done.send(tell_if_slow(work, "saving".to_string(), cx).await);
+                })
+                .detach();
+        })
+        .expect("start");
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .expect("close");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(result.try_recv().is_err());
+        finish.send(7).expect("still waiting");
+        cx.run_until_parked();
+        assert_eq!(result.try_recv(), Ok(Ok(7)));
+    }
+
+    #[gpui_kit::test]
+    fn opening_runs_off_the_ui_thread_and_still_toasts_failures(cx: &mut TestAppContext) {
+        let t = I18n::new("en-US");
+        let ran = Arc::new(AtomicBool::new(false));
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| gpui_kit::Empty)
+            })
+            .expect("open window")
+        });
+        let message = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.read(|cx| cx.global::<LastToast>().message.to_string())
+        };
+
+        let flag = ran.clone();
+        cx.update_window(window, |_, window, cx| {
+            let open = move || {
+                flag.store(true, Ordering::SeqCst);
+                Err("launcher failed".to_string())
+            };
+            open_off_thread(open, |_, _| {}, window, cx);
+            assert!(!ran.load(Ordering::SeqCst), "opened on the UI thread");
+        })
+        .expect("open");
+        assert_eq!(message(cx), "launcher failed");
+        assert!(ran.load(Ordering::SeqCst));
+
+        cx.update_window(window, |_, window, cx| {
+            open_url("file:///etc/passwd", &t, window, cx)
+        })
+        .expect("open url");
+        assert_eq!(message(cx), t.t("app.open-url-failed"));
+
+        cx.update_window(window, |_, window, cx| {
+            reveal_folder("/risuko-missing/file", &t, window, cx)
+        })
+        .expect("reveal");
+        assert_eq!(message(cx), t.t("task.file-not-exist"));
+
+        cx.update_window(window, |_, window, cx| {
+            open_url("file:///etc/passwd", &t, window, cx)
+        })
+        .expect("reset toast");
+        assert_eq!(message(cx), t.t("app.open-url-failed"));
+
+        let missing_abs = std::env::temp_dir().join("risuko-missing").join("file");
+        assert!(missing_abs.is_absolute());
+        let missing_abs = missing_abs.to_string_lossy().into_owned();
+        cx.update_window(window, |_, window, cx| {
+            open_path(&missing_abs, "file", &t, window, cx);
+            assert_eq!(
+                cx.global::<LastToast>().message.as_ref(),
+                t.t("app.open-url-failed"),
+                "existence check ran on the UI thread"
+            );
+        })
+        .expect("open missing absolute path");
+        assert_eq!(message(cx), t.t("task.file-not-exist"));
+
+        cx.update_window(window, |_, window, cx| {
+            open_url("file:///etc/passwd", &t, window, cx)
+        })
+        .expect("reset toast");
+        assert_eq!(message(cx), t.t("app.open-url-failed"));
+
+        cx.update_window(window, |_, window, cx| {
+            open_path("relative/file", "file", &t, window, cx);
+            assert_eq!(
+                cx.global::<LastToast>().message.as_ref(),
+                t.t("task.file-not-exist")
+            );
+        })
+        .expect("open relative path");
+    }
 }

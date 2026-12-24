@@ -81,6 +81,12 @@ impl StorageBackend for AppStorage {
             .map_err(|e| format!("Failed to serialize: {e}"))?;
         write_file_atomically(&path, &data)
     }
+
+    fn save_json(&self, key: &str, json: &[u8]) -> Result<(), String> {
+        let path = self.path_for(key)?;
+        let data = [br#"{"data":"#.as_slice(), json, b"}"].concat();
+        write_file_atomically(&path, &data)
+    }
 }
 
 #[cfg(test)]
@@ -99,6 +105,21 @@ mod tests {
                 .unwrap();
         assert_eq!(raw, json!({"data": val}));
         assert_eq!(storage.load("upload-sinks").unwrap(), Some(val));
+    }
+
+    #[test]
+    fn serialized_saves_write_the_same_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::new(dir.path().to_path_buf());
+        let value = json!({"data": {"a": 1, "b": [2]}});
+        storage.save("value", &value).unwrap();
+        storage
+            .save_json("bytes", &serde_json::to_vec(&value).unwrap())
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("bytes")).unwrap(),
+            std::fs::read(dir.path().join("value")).unwrap()
+        );
     }
 
     #[test]

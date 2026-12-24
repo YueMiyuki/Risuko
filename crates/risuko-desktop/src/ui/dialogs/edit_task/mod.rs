@@ -25,6 +25,7 @@ use serde_json::{json, Map, Value};
 use crate::ui::dialogs::history_dir::render_history_dir_popover;
 use crate::ui::model::{TaskDetailModel, TaskStatus};
 use crate::ui::motion::{mo_enter, EnterPreset};
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
@@ -32,8 +33,8 @@ use crate::ui::widgets::{
     field_box, segmented_tabs, status_banner, BtnSize, IconBtn, ModalFrame, SegTabItem, UiBtn,
 };
 use crate::ui::{
-    control_input, control_textarea, header_value, input_is_composing, prompt_directory,
-    BoxUiAction,
+    control_input, control_textarea, header_value, input_is_composing, mono_textarea,
+    prompt_directory, BoxUiAction,
 };
 
 use self::seeding::{render_seeding_tab, SeedingForm, UploadKind};
@@ -657,7 +658,7 @@ impl EditTaskView {
             .gap(gap::GROUP)
             .child(field_box(
                 t.t("task.task-out"),
-                control_input(&self.out.input, palette).aria_label(t.t("task.task-out")),
+                control_input(&self.out.input, palette, cx).aria_label(t.t("task.task-out")),
                 palette,
             ))
             .child(field_box(
@@ -669,7 +670,7 @@ impl EditTaskView {
                     .child(history_btn)
                     .child(
                         div().flex_1().min_w_0().child(
-                            control_input(&self.dir.input, palette)
+                            control_input(&self.dir.input, palette, cx)
                                 .readonly(true)
                                 .aria_label(t.t("task.task-dir")),
                         ),
@@ -710,17 +711,17 @@ impl EditTaskView {
                     .items_start()
                     .gap(gap::GROUP)
                     .child(
-                        div().flex_1().child(field_box(
+                        div().flex_1().min_w_0().child(field_box(
                             t.t("task.task-split"),
-                            control_input(&self.split.input, palette)
+                            control_input(&self.split.input, palette, cx)
                                 .aria_label(t.t("task.task-split")),
                             palette,
                         )),
                     )
                     .child(
-                        div().flex_1().child(field_box(
+                        div().flex_1().min_w_0().child(field_box(
                             t.t("task.edit-speed-limit"),
-                            control_input(&self.dl_limit.input, palette)
+                            control_input(&self.dl_limit.input, palette, cx)
                                 .aria_label(t.t("task.edit-speed-limit")),
                             palette,
                         )),
@@ -777,9 +778,8 @@ impl EditTaskView {
             .gap(gap::GROUP)
             .child(field_box(
                 t.t("task.edit-primary-uri"),
-                control_textarea(&self.primary_uri.input, palette)
-                    .aria_label(t.t("task.edit-primary-uri"))
-                    .font_family(mono_font_family()),
+                mono_textarea(&self.primary_uri.input, palette, cx)
+                    .aria_label(t.t("task.edit-primary-uri")),
                 palette,
             ))
             .child(
@@ -796,7 +796,7 @@ impl EditTaskView {
                         div()
                             .text_size(sp(11.))
                             .text_color(palette.text_3)
-                            .child(t.t("task.mirror-hint")),
+                            .child(paragraph(t.t("task.mirror-hint"))),
                     )
                     .when(!self.mirrors.is_empty(), |col| col.child(mirror_list))
                     .child(
@@ -815,7 +815,7 @@ impl EditTaskView {
                                         }
                                     }))
                                     .child(
-                                        control_input(&self.mirror_draft, palette)
+                                        control_input(&self.mirror_draft, palette, cx)
                                             .font_family(mono_font_family()),
                                     ),
                             )
@@ -831,7 +831,7 @@ impl EditTaskView {
             )
     }
 
-    fn render_trackers_tab(&self, t: &I18n, palette: RisukoPalette) -> Div {
+    fn render_trackers_tab(&self, t: &I18n, palette: RisukoPalette, cx: &App) -> Div {
         let mut existing = v_flex()
             .id("edit-existing-trackers")
             .max_h(px(144.))
@@ -873,17 +873,17 @@ impl EditTaskView {
             })
             .child(field_box(
                 t.t("task.edit-trackers-hint"),
-                control_textarea(&self.trackers_to_add, palette).font_family(mono_font_family()),
+                mono_textarea(&self.trackers_to_add, palette, cx),
                 palette,
             ))
     }
 
-    fn render_network_tab(&self, t: &I18n, palette: RisukoPalette) -> Div {
+    fn render_network_tab(&self, t: &I18n, palette: RisukoPalette, cx: &App) -> Div {
         v_flex()
             .gap(gap::GROUP)
             .child(field_box(
                 t.t("task.task-proxy"),
-                control_input(&self.network.proxy.input, palette)
+                control_input(&self.network.proxy.input, palette, cx)
                     .aria_label(t.t("task.task-proxy")),
                 palette,
             ))
@@ -979,8 +979,8 @@ impl EditTaskView {
         let tab_content = match self.tab {
             EditTab::General => self.render_general_tab(t, palette, cx),
             EditTab::Sources => self.render_sources_tab(t, palette, cx),
-            EditTab::Trackers => self.render_trackers_tab(t, palette),
-            EditTab::Network => self.render_network_tab(t, palette),
+            EditTab::Trackers => self.render_trackers_tab(t, palette, cx),
+            EditTab::Network => self.render_network_tab(t, palette, cx),
             EditTab::Seeding => render_seeding_tab(self, t, palette, cx),
         };
         v_flex()
@@ -1065,6 +1065,7 @@ impl Render for EditTaskView {
         .icon_badge(IconName::Pencil, palette.primary, palette.primary_soft)
         .closable(
             "edit-close",
+            t.t("window.close"),
             cx.listener(|this, _, w, cx| {
                 if !this.is_busy() {
                     (this.on_cancel)(w, cx);
@@ -1072,7 +1073,7 @@ impl Render for EditTaskView {
             }),
         )
         .footer(self.render_footer(&t, palette, cx))
-        .render(palette)
+        .render(palette, cx)
     }
 }
 
@@ -1112,7 +1113,7 @@ fn amber_banner(text: String, palette: RisukoPalette) -> Div {
         .border_color(palette.warning.opacity(0.35))
         .text_size(sp(12.))
         .text_color(palette.badge_fg(crate::ui::toast::ToastKind::Warning))
-        .child(text)
+        .child(paragraph(text))
 }
 
 fn parse_split_opt(raw: &str) -> Option<u32> {

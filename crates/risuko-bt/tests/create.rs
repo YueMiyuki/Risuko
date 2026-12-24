@@ -171,7 +171,7 @@ async fn creation_stamps_skip_the_recheck_until_a_file_changes() {
                         AddTorrent::TorrentFileBytes(created.bytes.clone().into()),
                         Some(AddTorrentOptions {
                             output_folder: Some(dir.path().to_string_lossy().into_owned()),
-                            verified_files: created.stamps.clone(),
+                            known_files: risuko_bt::KnownFiles::Complete(created.stamps.clone()),
                             ..Default::default()
                         }),
                     )

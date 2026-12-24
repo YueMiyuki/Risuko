@@ -1,22 +1,26 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::motion::{PresenceSample, TransitionId};
+use gpui_kit::base::motion::PresenceSample;
 use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, hsla, point, px, AnyElement, App, Bounds, ClickEvent, Div, ElementId, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels, Rems,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    div, hsla, point, px, relative, Animation, AnimationExt as _, AnyElement, App, Bounds,
+    ClickEvent, Div, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathBuilder, Pixels, Rems, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window,
 };
 
-use super::motion::{rtl_icon, segmented_pill_overlay, smooth_f32, spinning_icon};
+use super::motion::{risuko_ease_out, rtl_icon, segmented_pill_overlay, spinning_icon};
+use super::paragraph::paragraph;
 use super::spacing::{gap, inset, page_inset};
 use super::theme::{sp, RisukoPalette};
+
+pub const FILE_TYPE_WIDTH: Pixels = px(52.);
 
 pub type ClickCb = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -181,6 +185,8 @@ impl UiBtn {
         let spin_id = ElementId::NamedChild(Arc::new(self.id.clone()), "spin".into());
         let el = h_flex()
             .id(self.id)
+            .role(Role::Button)
+            .aria_label(self.label.clone())
             .flex_row_dir(cx)
             .h(h)
             .px(px_pad)
@@ -250,6 +256,13 @@ enum IconBtnTone {
     Danger,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IconBtnState {
+    Ready,
+    Disabled,
+    Busy,
+}
+
 pub struct IconBtn {
     id: ElementId,
     icon: IconName,
@@ -257,7 +270,7 @@ pub struct IconBtn {
     icon_px: f32,
     chrome: IconBtnChrome,
     tone: IconBtnTone,
-    disabled: bool,
+    state: IconBtnState,
     tooltip: Option<SharedString>,
     test_support: bool,
     on_click: Option<ClickCb>,
@@ -272,7 +285,7 @@ impl IconBtn {
             icon_px: 13.0,
             chrome: IconBtnChrome::Ghost,
             tone: IconBtnTone::Normal,
-            disabled: false,
+            state: IconBtnState::Ready,
             tooltip: None,
             test_support: false,
             on_click: None,
@@ -298,7 +311,16 @@ impl IconBtn {
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
+        if disabled {
+            self.state = IconBtnState::Disabled;
+        }
+        self
+    }
+
+    pub fn busy(mut self, busy: bool) -> Self {
+        if busy {
+            self.state = IconBtnState::Busy;
+        }
         self
     }
 
@@ -322,7 +344,10 @@ impl IconBtn {
     }
 
     pub fn render_dir(self, palette: RisukoPalette, rtl: bool) -> AnyElement {
-        let ic = rtl_icon(self.icon, rtl).size(px(self.icon_px));
+        let state = self.state;
+        let ic = rtl_icon(self.icon, rtl)
+            .size(px(self.icon_px))
+            .when(state == IconBtnState::Busy, |ic| ic.opacity(0.3));
         let hover_fg = match self.tone {
             IconBtnTone::Danger => palette.danger,
             IconBtnTone::Normal => palette.text_1,
@@ -330,6 +355,7 @@ impl IconBtn {
         let aria_tip = self.tooltip.clone();
         let el = h_flex()
             .id(self.id)
+            .role(Role::Button)
             .w(px(self.box_px))
             .h(px(self.box_px))
             .rounded(px(6.))
@@ -347,12 +373,14 @@ impl IconBtn {
                 el.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .tooltip_show_delay(Duration::from_millis(300))
             })
-            .when(self.disabled, |el| el.opacity(0.3))
-            .when(!self.disabled, |el| {
+            .when(state == IconBtnState::Disabled, |el| el.opacity(0.3))
+            .when(state != IconBtnState::Disabled, |el| {
                 el.focusable()
                     .tab_stop(true)
                     .focus_visible(move |s| s.border_2().border_color(palette.primary))
-                    .cursor_pointer()
+            })
+            .when(state == IconBtnState::Ready, |el| {
+                el.cursor_pointer()
                     .hover(move |s| s.bg(palette.surface_2).text_color(hover_fg))
                     .active(move |s| s.bg(palette.border).text_color(hover_fg))
                     .when_some(self.on_click, |el, cb| el.on_click(cb))
@@ -425,6 +453,7 @@ pub fn segmented_tabs(
         let active = idx == active_idx;
         let tab = h_flex()
             .id(item.id)
+            .when(rtl, |el| el.flex_row_reverse())
             .relative()
             .flex_1()
             .min_w_0()
@@ -531,25 +560,42 @@ pub fn pill_badge(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
         .child(text.into())
 }
 
-pub fn progress_bar(frac: f32, color: Hsla, height: f32, palette: RisukoPalette) -> Div {
-    let pct = frac.clamp(0.0, 1.0);
+fn bar_track(height: f32, palette: RisukoPalette, cx: &App) -> Div {
     div()
+        .flex()
+        .flex_row_dir(cx)
         .w_full()
         .h(px(height))
         .rounded(px(height / 2.0))
         .bg(palette.surface_2)
         .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .w(gpui_kit::relative(pct))
-                .rounded(px(height / 2.0))
-                .bg(color),
-        )
+}
+
+fn bar_fill(frac: f32, color: Hsla, height: f32) -> Div {
+    div()
+        .h_full()
+        .w(relative(frac.clamp(0.0, 1.0)))
+        .rounded(px(height / 2.0))
+        .bg(color)
+}
+
+pub fn progress_bar(frac: f32, color: Hsla, height: f32, palette: RisukoPalette, cx: &App) -> Div {
+    bar_track(height, palette, cx).child(bar_fill(frac, color, height))
+}
+
+const BAR_MOVE: Duration = Duration::from_millis(200);
+// 30 frames a second, a plain transition would draw the whole window on every display frame
+const BAR_STEPS: usize = 6;
+
+#[derive(Clone, Copy)]
+struct BarMove {
+    from: f32,
+    to: f32,
+    started: Instant,
 }
 
 pub fn smooth_progress_bar(
-    id: impl Into<TransitionId>,
+    id: SharedString,
     frac: f32,
     color: Hsla,
     height: f32,
@@ -557,8 +603,37 @@ pub fn smooth_progress_bar(
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
-    let animated = smooth_f32(id, frac.clamp(0.0, 1.0), 200, window, cx);
-    progress_bar(animated, color, height, palette)
+    // The bar is never wider than the window, so a smaller change than this cannot be seen
+    let pixels = (f32::from(window.viewport_size().width) * window.scale_factor()).max(1.0);
+    let to = ((frac.clamp(0.0, 1.0) * pixels).round() / pixels).min(1.0);
+    let now = cx.background_executor().now();
+    let state = window.use_keyed_state(id.clone(), cx, |_, _| BarMove {
+        from: to,
+        to,
+        started: now,
+    });
+    if state.read(cx).to != to {
+        state.update(cx, |bar, _| {
+            *bar = BarMove {
+                from: bar.to,
+                to,
+                started: now,
+            };
+        });
+    }
+    let BarMove { from, started, .. } = *state.read(cx);
+    let moving = from != to && now.saturating_duration_since(started) < BAR_MOVE;
+    if !moving || cx.reduce_motion() {
+        return progress_bar(to, color, height, palette, cx);
+    }
+    let fill = bar_fill(from, color, height).with_animation(
+        SharedString::from(format!("{id}-{}", to.to_bits())),
+        Animation::new(BAR_MOVE)
+            .with_steps(BAR_STEPS)
+            .with_easing(risuko_ease_out()),
+        move |fill, delta| fill.w(relative(from + (to - from) * delta)),
+    );
+    bar_track(height, palette, cx).child(fill)
 }
 
 pub fn field_label(label: impl Into<SharedString>, palette: RisukoPalette) -> Div {
@@ -566,7 +641,22 @@ pub fn field_label(label: impl Into<SharedString>, palette: RisukoPalette) -> Di
         .text_size(sp(12.))
         .font_medium()
         .text_color(palette.text_2)
-        .child(label.into())
+        .child(paragraph(label))
+}
+
+pub fn narrow_control(width: Pixels, control: impl IntoElement, cx: &App) -> AnyElement {
+    h_flex()
+        .flex_row_dir(cx)
+        .child(div().w(width).child(control))
+        .into_any_element()
+}
+
+pub fn items_flex_end<E: gpui_kit::Styled>(column: E, cx: &App) -> E {
+    if LayoutDirection::global(cx).is_rtl() {
+        column.items_start()
+    } else {
+        column.items_end()
+    }
 }
 
 pub fn field_box(
@@ -599,7 +689,7 @@ pub fn status_banner(text: impl Into<SharedString>, is_error: bool, palette: Ris
         })
         .text_size(sp(12.))
         .text_color(fg)
-        .child(text.into())
+        .child(paragraph(text))
 }
 
 pub fn page_header(
@@ -681,7 +771,7 @@ pub fn loading_overlay(
                                 .text_center()
                                 .text_size(sp(12.))
                                 .text_color(fg)
-                                .child(label),
+                                .child(paragraph(label)),
                         )
                     }),
             )
@@ -694,7 +784,7 @@ pub struct ModalFrame {
     width: Pixels,
     title: SharedString,
     icon_badge: Option<(IconName, Hsla, Hsla)>,
-    on_close: Option<(ElementId, ClickCb)>,
+    on_close: Option<(ElementId, SharedString, ClickCb)>,
     body: AnyElement,
     footer: Option<AnyElement>,
     test_support: bool,
@@ -735,9 +825,10 @@ impl ModalFrame {
     pub fn closable(
         mut self,
         close_id: impl Into<ElementId>,
+        tooltip: impl Into<SharedString>,
         on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.on_close = Some((close_id.into(), Box::new(on_close)));
+        self.on_close = Some((close_id.into(), tooltip.into(), Box::new(on_close)));
         self
     }
 
@@ -751,7 +842,7 @@ impl ModalFrame {
         self
     }
 
-    pub fn render(self, palette: RisukoPalette) -> AnyElement {
+    pub fn render(self, palette: RisukoPalette, cx: &App) -> AnyElement {
         let el = v_flex()
             .id(self.id)
             .w(self.width)
@@ -765,11 +856,13 @@ impl ModalFrame {
             .gap(gap::SECTION)
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .items_center()
                     .justify_between()
                     .gap(gap::PEER)
                     .child(
                         h_flex()
+                            .flex_row_dir(cx)
                             .items_center()
                             .gap(gap::PEER)
                             .min_w_0()
@@ -796,11 +889,11 @@ impl ModalFrame {
                     )
                     .child(h_flex().items_center().gap(gap::BOUND).when_some(
                         self.on_close,
-                        |el, (cid, cb)| {
+                        |el, (cid, tooltip, cb)| {
                             el.child(
                                 IconBtn::new(cid, IconName::X)
                                     .size_px(24., 13.)
-                                    .tooltip("Close")
+                                    .tooltip(tooltip)
                                     .on_click(cb)
                                     .render(palette),
                             )
@@ -811,10 +904,11 @@ impl ModalFrame {
             .when_some(self.footer, |el, f| {
                 el.child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .pt(gap::PEER)
                         .border_t_1()
                         .border_color(palette.border)
-                        .justify_end()
+                        .justify_flex_end()
                         .items_center()
                         .gap(gap::PEER)
                         .child(f),
@@ -981,5 +1075,48 @@ impl ChartFrame {
                 window.paint_path(path, color);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Context, Render, TestAppContext};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Buttons {
+        pressed: Vec<&'static str>,
+    }
+
+    impl Render for Buttons {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            h_flex().children(["first", "work", "last"].map(|name| {
+                IconBtn::new(name, IconName::FileCheck)
+                    .busy(name == "work" && self.pressed.contains(&name))
+                    .test_support()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pressed.push(name);
+                        cx.notify();
+                    }))
+                    .render(RisukoPalette::current(cx))
+            }))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_busy_button_ignores_presses_and_keeps_its_place_in_the_tab_order(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|_, _| Buttons::default());
+        cx.update(|window, cx| {
+            window.click("work", cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+            window.focus_next(cx);
+            window.press("enter", cx);
+        });
+        view.read_with(cx, |view, _| assert_eq!(view.pressed, ["work", "last"]));
     }
 }

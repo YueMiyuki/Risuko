@@ -20,7 +20,7 @@ use crate::shell::{
 };
 use crate::ui::clip_prompt_view::ClipPromptView;
 use crate::ui::flyout_view::FlyoutView;
-use crate::ui::model::{DesktopConfig, NotifyMode, ProgressBarMode, SpeedometerMode};
+use crate::ui::model::{Completion, DesktopConfig, NotifyMode, ProgressBarMode, SpeedometerMode};
 use crate::ui::toast;
 use crate::ui::workspace_view::WorkspaceView;
 use crate::ui::{run_on_core, spawn_on_core};
@@ -381,7 +381,7 @@ fn handle_download_complete_shell(
     core: &Arc<RisukoCore>,
     name: &str,
     folder_path: Option<&String>,
-    seeded: bool,
+    completion: Completion,
     cx: &mut App,
 ) {
     if let Some(path) = folder_path {
@@ -391,13 +391,16 @@ fn handle_download_complete_shell(
         return;
     }
     let t = core.i18n();
-    let (title, body) = if seeded {
-        (
+    let (title, body) = match completion {
+        Completion::Whole => (t.t("task.download-complete-notify"), name.to_string()),
+        Completion::MissingParts => (
+            t.t("task.download-complete-notify"),
+            format!("{name}\n{}", t.t("task.missing-parts")),
+        ),
+        Completion::Seeding => (
             t.t("task.bt-download-complete-notify"),
             format!("{name}\n{}", t.t("task.bt-download-complete-tips")),
-        )
-    } else {
-        (t.t("task.download-complete-notify"), name.to_string())
+        ),
     };
     os_services::show_os_notification(core, title, body, folder_path.cloned(), cx);
 }
@@ -457,9 +460,11 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
             ref name,
             ref folder_path,
             seeded,
+            missing_parts,
             ..
         } => {
-            handle_download_complete_shell(core, name, folder_path.as_ref(), seeded, cx);
+            let completion = Completion::new(seeded, missing_parts);
+            handle_download_complete_shell(core, name, folder_path.as_ref(), completion, cx);
             with_main_workspace(core, false, cx, |ws, window, cx| {
                 ws.handle_ui_core_event(ev, window, cx);
             });
@@ -487,6 +492,7 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
         }
         CoreEvent::DownloadStarted { .. }
         | CoreEvent::DownloadStopped { .. }
+        | CoreEvent::FilesChecked(_)
         | CoreEvent::DownloadPaused { .. }
         | CoreEvent::MissedSchedules { .. }
         | CoreEvent::ShutdownCountdown { .. }
@@ -743,10 +749,10 @@ fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId
             })
             .unwrap_or((0.0, 28.0, 1440.0, 872.0));
         let (x, y) = popup_origin(None, work, (win_w, win_h), false);
-        return (
+        (
             display_id,
             Bounds::new(point(px(x as f32), px(y as f32)), win_size),
-        );
+        )
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -937,7 +943,7 @@ fn open_popup_window<V: Render>(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = namespace;
-    gpui_kit::open_window(popup_window_opts(win_size, cx), cx, build)
+    gpui_kit::open_window(popup_window_opts(win_size, cx), cx, &mut build)
 }
 
 pub fn toggle_flyout(core: Arc<RisukoCore>, cx: &mut App) {

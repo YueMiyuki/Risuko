@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use risuko_core::i18n::I18n;
 use risuko_core::stats_timeline::{received_breakdown, ReceivedBreakdown, StatsPeriodBucket};
-use risuko_core::utils::downsample::{bucket_by_time, TimeBucket};
+use risuko_core::utils::downsample::bucket_by_time;
 use risuko_core::utils::format::{
     bytes_to_size, epoch_to_year_month, format_short_date_range, format_short_date_time,
 };
@@ -35,6 +35,7 @@ use super::toast;
 use super::widgets::{
     card_box, chip_btn, field_box, page_header, segmented_tabs, status_banner, IconBtn, SegTabItem,
 };
+use crate::ui::paragraph::paragraph;
 
 const TOP_PROTOCOL_COUNT: usize = 5;
 const MAX_SPEED_POINTS: usize = 1000;
@@ -142,8 +143,87 @@ struct StatsSummary {
     top_protocol: Option<(String, u64, u32)>,
 }
 
+#[derive(Default)]
+struct PeakSeries {
+    download: Vec<u64>,
+    upload: Vec<u64>,
+    download_total: u64,
+    upload_total: u64,
+}
+
+impl PeakSeries {
+    fn zeroed(buckets: usize) -> Self {
+        Self {
+            download: vec![0; buckets],
+            upload: vec![0; buckets],
+            ..Self::default()
+        }
+    }
+
+    fn add(&mut self, bucket: usize, download: u64, upload: u64) {
+        self.download[bucket] = self.download[bucket].max(download);
+        self.upload[bucket] = self.upload[bucket].max(upload);
+        self.download_total = self.download_total.saturating_add(download);
+        self.upload_total = self.upload_total.saturating_add(upload);
+    }
+
+    fn values(&self, metric: SpeedMetric) -> &[u64] {
+        match metric {
+            SpeedMetric::Download => &self.download,
+            SpeedMetric::Upload => &self.upload,
+        }
+    }
+
+    fn total(&self, metric: SpeedMetric) -> u64 {
+        match metric {
+            SpeedMetric::Download => self.download_total,
+            SpeedMetric::Upload => self.upload_total,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SpeedSeries {
+    times: Vec<f64>,
+    overall: PeakSeries,
+    protocols: BTreeMap<String, PeakSeries>,
+}
+
+impl SpeedSeries {
+    fn new(speed: &[SpeedPoint]) -> Self {
+        let points: Vec<&SpeedPoint> = speed.iter().collect();
+        let buckets = bucket_by_time(&points, MAX_SPEED_POINTS, SPEED_STEP_SECONDS as f64, |p| {
+            p.minute as f64
+        });
+        let mut overall = PeakSeries::zeroed(buckets.len());
+        let mut protocols = BTreeMap::<&str, PeakSeries>::new();
+        for (bi, bucket) in buckets.iter().enumerate() {
+            for point in &bucket.items {
+                let (mut dl, mut ul) = (0u64, 0u64);
+                for p in &point.protocols {
+                    dl = dl.saturating_add(p.download_speed);
+                    ul = ul.saturating_add(p.upload_speed);
+                    protocols
+                        .entry(&p.protocol)
+                        .or_insert_with(|| PeakSeries::zeroed(buckets.len()))
+                        .add(bi, p.download_speed, p.upload_speed);
+                }
+                overall.add(bi, dl, ul);
+            }
+        }
+        Self {
+            times: buckets.iter().map(|b| b.time).collect(),
+            overall,
+            protocols: protocols
+                .into_iter()
+                .map(|(name, series)| (name.to_string(), series))
+                .collect(),
+        }
+    }
+}
+
 struct LoadedStats {
-    speed: Vec<SpeedPoint>,
+    speed: SpeedSeries,
     received: ReceivedBreakdown,
     summary: StatsSummary,
 }
@@ -153,7 +233,7 @@ impl LoadedStats {
         let received = received_breakdown(&view, start, end);
         let summary = summarize_stats(&view.speed, &received.protocol_totals);
         Self {
-            speed: view.speed,
+            speed: SpeedSeries::new(&view.speed),
             received,
             summary,
         }
@@ -246,7 +326,7 @@ pub struct StatsView {
 }
 
 impl StatsView {
-    pub fn new(core: Arc<RisukoCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(core: Arc<RisukoCore>, cx: &mut Context<Self>) -> Self {
         let end_at = now_secs();
         let start_at = end_at - PRESETS[2].1;
         let t = core.i18n();
@@ -290,7 +370,7 @@ impl StatsView {
                 }
             })
         });
-        let mut s = Self {
+        Self {
             core,
             start_at,
             end_at,
@@ -307,12 +387,10 @@ impl StatsView {
             reload_seq: 0,
             chart_bounds: Rc::new(Cell::new(Bounds::default())),
             hover: None,
-        };
-        s.reload(window, cx);
-        s
+        }
     }
 
-    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_seq = self.reload_seq.wrapping_add(1);
         let seq = self.reload_seq;
         let start = self.start_at.min(self.end_at);
@@ -357,6 +435,13 @@ impl StatsView {
                 cx.notify();
             },
         );
+    }
+
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_preset {
+            Some(idx) => self.apply_preset(idx, PRESETS[idx].1, window, cx),
+            None => self.reload(window, cx),
+        }
     }
 
     fn apply_preset(
@@ -412,7 +497,7 @@ impl StatsView {
         } else {
             IconBtn::new("stats-refresh-btn", IconName::RefreshCw)
                 .tooltip(t.t("task.media-format-refresh"))
-                .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx)))
+                .on_click(cx.listener(|this, _, w, cx| this.refresh(w, cx)))
                 .render(palette)
         };
         h_flex()
@@ -613,14 +698,10 @@ impl StatsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let buckets = bucket_by_time(
-            self.stats.as_ref().map_or(&[], |s| s.speed.as_slice()),
-            MAX_SPEED_POINTS,
-            SPEED_STEP_SECONDS as f64,
-            |p| p.minute as f64,
-        );
+        let no_speed = SpeedSeries::default();
+        let speed = self.stats.as_ref().map_or(&no_speed, |s| &s.speed);
         let (lines, speed_max) = build_speed_lines(
-            &buckets,
+            speed,
             self.split_mode,
             self.series_mode,
             visible_count,
@@ -654,12 +735,11 @@ impl StatsView {
             return card.child(render_loading_box(t.t("stats.loading"), palette, cx));
         }
         if lines.is_empty() {
-            return card.child(render_empty_box(t.t("stats.speed-empty"), palette));
+            return card.child(render_empty_box(t.t("stats.speed-empty"), palette, cx));
         }
 
         let legend = render_speed_legend(&lines, palette, cx);
-        let bucket_times: Vec<f64> = buckets.iter().map(|b| b.time).collect();
-        card.child(self.render_speed_stage(bucket_times, lines, speed_max, palette, cx))
+        card.child(self.render_speed_stage(speed.times.clone(), lines, speed_max, palette, cx))
             .child(legend)
     }
 
@@ -1058,11 +1138,11 @@ fn render_received_card(
         return if loading {
             card.child(render_loading_box(t.t("stats.loading"), palette, cx))
         } else {
-            card.child(render_empty_box(t.t("stats.empty"), palette))
+            card.child(render_empty_box(t.t("stats.empty"), palette, cx))
         };
     };
     if stats.summary.total_received == 0 {
-        return card.child(render_empty_box(t.t("stats.empty"), palette));
+        return card.child(render_empty_box(t.t("stats.empty"), palette, cx));
     }
 
     let bars = received_bars(&stats.received.buckets, visible_protos, t, palette);
@@ -1189,7 +1269,7 @@ fn render_protocol_card(
     }
     if total_received == 0 {
         return card
-            .child(render_empty_box(t.t("stats.empty"), palette))
+            .child(render_empty_box(t.t("stats.empty"), palette, cx))
             .test_support()
             .into_any_element();
     }
@@ -1279,15 +1359,16 @@ fn render_protocol_row(
             div()
                 .w(sp(72.))
                 .flex_shrink_0()
-                .text_right()
+                .text_end(cx)
                 .font_features(tabular_nums())
                 .text_color(palette.text_2)
                 .child(bytes_to_size(bytes)),
         )
 }
 
-fn render_note_box(palette: RisukoPalette) -> Div {
+fn render_note_box(palette: RisukoPalette, cx: &App) -> Div {
     h_flex()
+        .flex_row_dir(cx)
         .w_full()
         .flex_grow(1.)
         .min_h(px(72.))
@@ -1304,7 +1385,7 @@ fn render_note_box(palette: RisukoPalette) -> Div {
 }
 
 fn render_loading_box(msg: String, palette: RisukoPalette, cx: &App) -> Div {
-    render_note_box(palette)
+    render_note_box(palette, cx)
         .child(spinning_icon(
             IconName::LoaderCircle,
             px(15.),
@@ -1312,11 +1393,11 @@ fn render_loading_box(msg: String, palette: RisukoPalette, cx: &App) -> Div {
             "stats-loading-spin",
             cx,
         ))
-        .child(msg)
+        .child(paragraph(msg))
 }
 
-fn render_empty_box(msg: String, palette: RisukoPalette) -> Div {
-    render_note_box(palette).child(msg)
+fn render_empty_box(msg: String, palette: RisukoPalette, cx: &App) -> Div {
+    render_note_box(palette, cx).child(paragraph(msg))
 }
 
 fn render_speed_tooltip(
@@ -1831,40 +1912,39 @@ fn nearest_bucket_index(times: &[f64], target: f64) -> usize {
     }
 }
 
-fn most_active_protocols(
-    buckets: &[TimeBucket<SpeedPoint>],
+fn most_active_protocols<'a>(
+    series: &'a SpeedSeries,
     metrics: &[SpeedMetric],
     count: usize,
-) -> Vec<String> {
-    let mut activity: BTreeMap<&str, u64> = BTreeMap::new();
-    let points = buckets.iter().flat_map(|bucket| &bucket.items);
-    for p in points.flat_map(|point| &point.protocols) {
-        let total = activity.entry(p.protocol.as_str()).or_default();
-        for metric in metrics {
-            *total = total.saturating_add(match metric {
-                SpeedMetric::Download => p.download_speed,
-                SpeedMetric::Upload => p.upload_speed,
+) -> Vec<(&'a str, &'a PeakSeries)> {
+    let mut ranked: Vec<(&str, &PeakSeries, u64)> = series
+        .protocols
+        .iter()
+        .map(|(protocol, peaks)| {
+            let total = metrics.iter().fold(0u64, |total, &metric| {
+                total.saturating_add(peaks.total(metric))
             });
-        }
-    }
-    let mut ranked: Vec<(&str, u64)> = activity.into_iter().filter(|(_, sum)| *sum > 0).collect();
-    ranked.sort_by_key(|(_, sum)| std::cmp::Reverse(*sum));
+            (protocol.as_str(), peaks, total)
+        })
+        .filter(|(_, _, total)| *total > 0)
+        .collect();
+    ranked.sort_by_key(|(_, _, total)| std::cmp::Reverse(*total));
     ranked
         .into_iter()
         .take(count)
-        .map(|(protocol, _)| protocol.to_string())
+        .map(|(protocol, peaks, _)| (protocol, peaks))
         .collect()
 }
 
 fn build_speed_lines(
-    buckets: &[TimeBucket<SpeedPoint>],
+    series: &SpeedSeries,
     split_mode: SplitMode,
     series_mode: SeriesMode,
     visible_count: usize,
     t: &I18n,
     palette: RisukoPalette,
 ) -> (Vec<SpeedLine>, u64) {
-    if buckets.is_empty() {
+    if series.times.is_empty() {
         return (Vec::new(), 1);
     }
     let metrics: Vec<SpeedMetric> = match series_mode {
@@ -1872,45 +1952,16 @@ fn build_speed_lines(
         SeriesMode::Upload => vec![SpeedMetric::Upload],
         SeriesMode::Both => vec![SpeedMetric::Download, SpeedMetric::Upload],
     };
-    let protocols: Vec<String> = match split_mode {
-        SplitMode::Overall => vec!["overall".to_string()],
-        SplitMode::Protocol => most_active_protocols(buckets, &metrics, visible_count),
+    let protocols = match split_mode {
+        SplitMode::Overall => vec![("overall", &series.overall)],
+        SplitMode::Protocol => most_active_protocols(series, &metrics, visible_count),
     };
-    let slots: BTreeMap<&str, usize> = protocols
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.as_str(), i))
-        .collect();
-    let overall_slot = slots.get("overall").copied();
-    let mut peak_dl = vec![vec![0u64; buckets.len()]; protocols.len()];
-    let mut peak_ul = vec![vec![0u64; buckets.len()]; protocols.len()];
-
-    for (bi, bucket) in buckets.iter().enumerate() {
-        for point in &bucket.items {
-            let mut dl = vec![0u64; protocols.len()];
-            let mut ul = vec![0u64; protocols.len()];
-            for p in &point.protocols {
-                if let Some(slot) = overall_slot.or_else(|| slots.get(p.protocol.as_str()).copied())
-                {
-                    dl[slot] = dl[slot].saturating_add(p.download_speed);
-                    ul[slot] = ul[slot].saturating_add(p.upload_speed);
-                }
-            }
-            for slot in 0..protocols.len() {
-                peak_dl[slot][bi] = peak_dl[slot][bi].max(dl[slot]);
-                peak_ul[slot][bi] = peak_ul[slot][bi].max(ul[slot]);
-            }
-        }
-    }
 
     let mut lines = Vec::new();
     let mut max_val = 1u64;
-    for (slot, proto) in protocols.iter().enumerate() {
+    for (proto, peaks) in protocols {
         for &metric in &metrics {
-            let values = match metric {
-                SpeedMetric::Download => peak_dl[slot].clone(),
-                SpeedMetric::Upload => peak_ul[slot].clone(),
-            };
+            let values = peaks.values(metric).to_vec();
             let peak = values.iter().copied().max().unwrap_or(0);
             if peak == 0 {
                 continue;
@@ -1990,6 +2041,68 @@ mod tests {
         assert_eq!(protocol_label("other", &t), t.t("stats.protocol-other"));
     }
 
+    #[gpui_kit::test]
+    fn stats_are_queried_up_to_now_once_the_page_is_opened(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = RisukoCore::boot_with_paths(
+            risuko_core::paths::AppPaths::with_root(dir.path().to_path_buf()),
+            false,
+        )
+        .expect("boot core");
+        let (view, cx) = cx.add_window_view(|_, cx| StatsView::new(core, cx));
+        view.read_with(cx, |v, _| {
+            assert!(!v.loading);
+            assert_eq!(v.reload_seq, 0);
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.end_at -= 3600;
+                v.refresh(window, cx);
+                assert!(v.loading);
+                assert!(v.end_at > now_secs() - 60);
+            });
+        });
+    }
+
+    #[test]
+    fn loaded_speed_series_keeps_bucketed_peaks_and_protocol_totals() {
+        let sample = |protocol: &str, download_speed, upload_speed| ProtocolSpeedPoint {
+            protocol: protocol.to_string(),
+            download_speed,
+            upload_speed,
+            received_bytes: 0,
+            samples: 1,
+        };
+        let point = |minute: i64, protocols| SpeedPoint { minute, protocols };
+        let speed: Vec<SpeedPoint> = (0..5000)
+            .map(|i| {
+                point(
+                    i * 60,
+                    vec![sample("ftp", 2, 1), sample("http", i as u64, 3)],
+                )
+            })
+            .collect();
+        let series = SpeedSeries::new(&speed);
+        assert_eq!(series.times.len(), MAX_SPEED_POINTS);
+        assert_eq!(series.overall.download[0], 4 + 2);
+        assert_eq!(series.overall.upload[0], 4);
+        assert_eq!(series.protocols["ftp"].download[999], 2);
+        assert_eq!(series.protocols["http"].download[999], 4999);
+        assert_eq!(series.protocols["http"].download_total, 4999 * 5000 / 2);
+        assert_eq!(series.protocols["ftp"].upload_total, 5000);
+
+        let apart = [
+            point(0, vec![sample("http", 7, 0)]),
+            point(6000, vec![sample("ftp", 9, 0)]),
+        ];
+        let series = SpeedSeries::new(&apart);
+        assert_eq!(series.times, [0.0, 60.0, 5940.0, 6000.0]);
+        assert_eq!(series.overall.download, [7, 0, 0, 9]);
+        assert_eq!(series.protocols["ftp"].download, [0, 0, 0, 9]);
+    }
+
     #[test]
     fn protocol_speed_lines_follow_the_selected_direction() {
         let sample = |protocol: &str, download_speed, upload_speed| ProtocolSpeedPoint {
@@ -1999,25 +2112,22 @@ mod tests {
             received_bytes: download_speed,
             samples: 1,
         };
-        let buckets = [TimeBucket {
-            time: 0.0,
-            items: vec![SpeedPoint {
-                minute: 0,
-                protocols: vec![
-                    sample("http", 60, 0),
-                    sample("ftp", 50, 0),
-                    sample("usenet", 40, 0),
-                    sample("media", 30, 0),
-                    sample("ed2k", 20, 0),
-                    sample("torrent", 0, 10),
-                ],
-            }],
-        }];
+        let series = SpeedSeries::new(&[SpeedPoint {
+            minute: 0,
+            protocols: vec![
+                sample("http", 60, 0),
+                sample("ftp", 50, 0),
+                sample("usenet", 40, 0),
+                sample("media", 30, 0),
+                sample("ed2k", 20, 0),
+                sample("torrent", 0, 10),
+            ],
+        }]);
         let t = I18n::new("en-US");
         let labels = |mode| -> Vec<String> {
             let palette = RisukoPalette::dark();
             let (lines, _) = build_speed_lines(
-                &buckets,
+                &series,
                 SplitMode::Protocol,
                 mode,
                 TOP_PROTOCOL_COUNT,

@@ -258,17 +258,17 @@ fun StatsScreen(
                 ) {
                     KpiCard(
                         title = state.t("stats.received", "Received"),
-                        value = RisukoViewModel.formatBytes(totalDownloaded),
+                        value = state.size(totalDownloaded),
                         modifier = Modifier.weight(1f),
                     )
                     KpiCard(
                         title = state.t("app.mobile.peak-speed", "Peak speed"),
-                        value = "${RisukoViewModel.formatBytes(peakDl)}/s",
+                        value = state.speed(peakDl),
                         modifier = Modifier.weight(1f),
                     )
                     KpiCard(
                         title = state.t("app.mobile.avg-speed", "Average"),
-                        value = "${RisukoViewModel.formatBytes(avgDl)}/s",
+                        value = state.speed(avgDl),
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -290,7 +290,7 @@ fun StatsScreen(
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                RisukoViewModel.formatBytes(maxBucketBytes),
+                                state.size(maxBucketBytes),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -383,7 +383,7 @@ fun StatsScreen(
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                "${RisukoViewModel.formatBytes(speedSeries.maxOfOrNull { maxOf(it.download, it.upload) } ?: 0L)}/s",
+                                state.speed(speedSeries.maxOfOrNull { maxOf(it.download, it.upload) } ?: 0L),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -464,7 +464,7 @@ fun StatsScreen(
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
-                                        RisukoViewModel.formatBytes(p.optLong("receivedBytes", 0L)),
+                                        state.size(p.optLong("receivedBytes", 0L)),
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )

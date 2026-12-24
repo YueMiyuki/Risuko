@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", test))]
+use std::collections::BTreeMap;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -544,14 +546,94 @@ fn validate_external_url(url: &str) -> Result<risuko_http::Url, String> {
 
 pub fn open_url(url: &str) -> Result<(), String> {
     let parsed = validate_external_url(url)?;
-    open::that_detached(parsed.as_str()).map_err(|e| e.to_string())
+    launch(parsed.as_str().as_ref())
+}
+
+pub fn open_url_detached(url: &'static str) {
+    let _ = std::thread::Builder::new()
+        .name("risuko-open".into())
+        .spawn(move || {
+            let _ = open_url(url);
+        });
 }
 
 pub fn open_path(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("Path must be absolute".to_string());
     }
-    open::that_detached(path).map_err(|e| e.to_string())
+    #[cfg(target_os = "windows")]
+    let path = &shell_path(path);
+    launch(path.as_os_str())
+}
+
+// ShellExecute can run `name.exe` for a folder `name` given without a trailing separator
+#[cfg(target_os = "windows")]
+fn shell_path(path: &Path) -> PathBuf {
+    let path: PathBuf = path.components().collect();
+    if path.is_dir() {
+        path.join("")
+    } else {
+        path
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn launch(target: &std::ffi::OsStr) -> Result<(), String> {
+    open::that_detached(target).map_err(|e| e.to_string())
+}
+
+// open::that_detached starts PowerShell, and its ShellExecute feature treats folders differently
+#[cfg(target_os = "windows")]
+fn launch(target: &std::ffi::OsStr) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_CANCELLED;
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let _com = ComApartment::enter();
+    let wide: Vec<u16> = target.encode_wide().chain(std::iter::once(0)).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpFile: wide.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..SHELLEXECUTEINFOW::default()
+    };
+    // SAFETY: info is initialised and lpFile is NUL-terminated UTF-16 that outlives the call
+    if unsafe { ShellExecuteExW(&mut info) } != 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    // the user dismissed the elevation or security prompt
+    if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+        return Ok(());
+    }
+    Err(err.to_string())
+}
+
+#[cfg(target_os = "windows")]
+struct ComApartment(bool);
+
+#[cfg(target_os = "windows")]
+impl ComApartment {
+    fn enter() -> Self {
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        let flags = (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32;
+        // SAFETY: the reserved pointer is null; a successful call is balanced in drop
+        Self(unsafe { CoInitializeEx(std::ptr::null(), flags) } >= 0)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: balances the successful CoInitializeEx on this thread
+            unsafe { windows_sys::Win32::System::Com::CoUninitialize() }
+        }
+    }
 }
 
 pub fn reveal_in_folder(path: &Path) -> Result<(), String> {
@@ -593,6 +675,7 @@ pub fn reveal_in_folder(path: &Path) -> Result<(), String> {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        let _com = ComApartment::enter();
         // SAFETY: wide is NUL-terminated UTF-16 and pidl is freed via ILFree when non-null
         let hr = unsafe {
             let pidl = ILCreateFromPathW(wide.as_ptr());
@@ -632,13 +715,17 @@ fn notification_folders() -> &'static Mutex<HashMap<String, String>> {
 pub fn install_notification_handler(cx: &mut App) {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        cx.on_system_notification_response(|response, _cx| {
+        cx.on_system_notification_response(|response, cx| {
             let folder = notification_folders()
                 .lock()
                 .ok()
                 .and_then(|mut map| map.remove(response.tag.as_ref()));
             if let Some(folder) = folder {
-                let _ = reveal_in_folder(Path::new(&folder));
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = reveal_in_folder(Path::new(&folder));
+                    })
+                    .detach();
             }
         });
     }
@@ -677,29 +764,164 @@ async fn send_linux_notification(
             .await
             .map_err(|e| e.to_string());
     }
-    let escaped_body = escape_pango_markup(body);
-    let mut n = notify_rust::Notification::new();
-    n.appname("Risuko")
-        .icon("app.risuko.Risuko")
-        .summary(title)
-        .body(&escaped_body);
-    if folder_path.is_some() {
-        n.action("default", "Open");
+    linux_notifications::send(title, &escape_pango_markup(body), folder_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct ClickTargets {
+    daemon: String,
+    folders: BTreeMap<u32, String>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ClickTargets {
+    fn insert(&mut self, daemon: &str, id: u32, folder: String) {
+        // a restarted daemon numbers its notifications from the start again
+        if self.daemon != daemon {
+            self.folders.clear();
+            self.daemon = daemon.to_string();
+        }
+        self.folders.insert(id, folder);
+        if self.folders.len() > 1024 {
+            self.folders.pop_first();
+        }
     }
-    let handle = n.show_async().await.map_err(|e| e.to_string())?;
-    if let Some(folder) = folder_path {
-        std::thread::Builder::new()
-            .name("risuko-notify-click".into())
-            .spawn(move || {
-                handle.wait_for_action(|action| {
-                    if action == "default" {
-                        let _ = reveal_in_folder(Path::new(&folder));
-                    }
+
+    fn take(&mut self, daemon: &str, id: u32, action: Option<&str>) -> Option<String> {
+        if daemon != self.daemon || action.is_some_and(|a| a != "default") {
+            return None;
+        }
+        let folder = self.folders.remove(&id);
+        action.and(folder)
+    }
+}
+
+// one connection for every notification; GNOME sends the click signals to the sender only
+#[cfg(target_os = "linux")]
+mod linux_notifications {
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use ashpd::zbus::{self, message::Type, zvariant::Value};
+    use futures_lite::StreamExt as _;
+
+    use super::ClickTargets;
+
+    const SERVICE: &str = "org.freedesktop.Notifications";
+    const PATH: &str = "/org/freedesktop/Notifications";
+
+    #[derive(Clone)]
+    struct Notifier {
+        connection: zbus::Connection,
+        targets: Arc<Mutex<ClickTargets>>,
+        listener: Option<tokio::task::AbortHandle>,
+    }
+
+    async fn notifier() -> zbus::Result<Notifier> {
+        static NOTIFIER: tokio::sync::Mutex<Option<Notifier>> = tokio::sync::Mutex::const_new(None);
+        let mut slot = NOTIFIER.lock().await;
+        let alive = slot.take().filter(|n| {
+            !n.connection.is_closed() && n.listener.as_ref().is_none_or(|l| !l.is_finished())
+        });
+        let notifier = match alive {
+            Some(notifier) => notifier,
+            None => connect().await?,
+        };
+        Ok(slot.insert(notifier).clone())
+    }
+
+    async fn connect() -> zbus::Result<Notifier> {
+        let connection = zbus::Connection::session().await?;
+        let targets = Arc::<Mutex<ClickTargets>>::default();
+        let rule = zbus::MatchRule::builder()
+            .msg_type(Type::Signal)
+            .path(PATH)?
+            .interface(SERVICE)?
+            .build();
+        // subscribes before the first Notify; without it notifications are still shown
+        let listener = match zbus::MessageStream::for_match_rule(rule, &connection, None).await {
+            Ok(signals) => Some(tokio::spawn(listen(signals, targets.clone())).abort_handle()),
+            Err(err) => {
+                tracing::warn!("Notification clicks unavailable: {err}");
+                None
+            }
+        };
+        Ok(Notifier {
+            connection,
+            targets,
+            listener,
+        })
+    }
+
+    async fn listen(mut signals: zbus::MessageStream, targets: Arc<Mutex<ClickTargets>>) {
+        while let Some(Ok(message)) = signals.next().await {
+            let header = message.header();
+            let (Some(daemon), Some(member)) = (header.sender(), header.member()) else {
+                continue;
+            };
+            let body = message.body();
+            let (id, action) = match member.as_str() {
+                "ActionInvoked" => match body.deserialize::<(u32, String)>() {
+                    Ok((id, action)) => (id, Some(action)),
+                    Err(_) => continue,
+                },
+                "NotificationClosed" => match body.deserialize::<(u32, u32)>() {
+                    Ok((id, _)) => (id, None),
+                    Err(_) => continue,
+                },
+                _ => continue,
+            };
+            let folder = targets
+                .lock()
+                .ok()
+                .and_then(|mut t| t.take(daemon.as_str(), id, action.as_deref()));
+            if let Some(folder) = folder {
+                tokio::task::spawn_blocking(move || {
+                    let _ = super::reveal_in_folder(Path::new(&folder));
                 });
-            })
-            .ok();
+            }
+        }
     }
-    Ok(())
+
+    pub(super) async fn send(title: &str, body: &str, folder: Option<String>) -> zbus::Result<()> {
+        let notifier = notifier().await?;
+        let actions: &[&str] = if folder.is_some() {
+            &["default", "Open"]
+        } else {
+            &[]
+        };
+        let reply = notifier
+            .connection
+            .call_method(
+                Some(SERVICE),
+                PATH,
+                Some(SERVICE),
+                "Notify",
+                &(
+                    "Risuko",
+                    0_u32,
+                    "app.risuko.Risuko",
+                    title,
+                    body,
+                    actions,
+                    HashMap::<&str, Value<'_>>::new(),
+                    -1_i32,
+                ),
+            )
+            .await?;
+        let header = reply.header();
+        if let (Some(folder), Some(daemon)) = (folder, header.sender()) {
+            let id = reply.body().deserialize::<u32>()?;
+            if let Ok(mut targets) = notifier.targets.lock() {
+                targets.insert(daemon.as_str(), id, folder);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -851,7 +1073,39 @@ pub fn updates_via_package_manager() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_external_url;
+    use super::{validate_external_url, ClickTargets};
+
+    #[test]
+    fn notification_clicks_open_only_their_own_folder() {
+        let mut targets = ClickTargets::default();
+        targets.insert(":1.5", 1, "/a".into());
+        targets.insert(":1.5", 2, "/b".into());
+        assert_eq!(targets.take(":1.9", 1, Some("default")), None);
+        assert_eq!(targets.take(":1.5", 1, Some("other")), None);
+        assert_eq!(
+            targets.take(":1.5", 1, Some("default")).as_deref(),
+            Some("/a")
+        );
+        assert_eq!(targets.take(":1.5", 2, None), None);
+        assert!(targets.folders.is_empty());
+
+        for id in 0..2000 {
+            targets.insert(":1.5", id, "/c".into());
+        }
+        assert_eq!(targets.folders.len(), 1024);
+        targets.insert(":1.7", 1, "/d".into());
+        assert_eq!(targets.folders.len(), 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn folders_are_launched_with_a_trailing_separator() {
+        let dir = std::env::temp_dir();
+        let forward = dir.to_string_lossy().replace('\\', "/");
+        let launched = super::shell_path(std::path::Path::new(forward.trim_end_matches('/')));
+        let launched = launched.to_string_lossy();
+        assert!(launched.ends_with('\\') && !launched.contains('/'));
+    }
 
     #[test]
     fn validate_external_url_allows_only_http_and_https() {

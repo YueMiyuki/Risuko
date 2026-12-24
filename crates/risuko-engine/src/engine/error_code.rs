@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use risuko_bt::storage::KEPT_FILES_CHANGED;
+
+use super::torrent_paths::PATH_CONFLICT;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorCode(pub u16);
 
@@ -33,6 +37,8 @@ impl ErrorCode {
     pub const TORRENT_NO_SEEDS: Self = Self(501);
     pub const TORRENT_INVALID_FILE: Self = Self(502);
     pub const TORRENT_PIECE_LAYERS_UNAVAILABLE: Self = Self(503);
+    pub const TORRENT_PATH_CONFLICT: Self = Self(504);
+    pub const TORRENT_FILES_CHANGED: Self = Self(505);
     pub const ED2K_SERVER_UNREACHABLE: Self = Self(510);
     pub const ED2K_FILE_NOT_FOUND: Self = Self(511);
     pub const M3U8_PARSE_FAILED: Self = Self(520);
@@ -51,6 +57,7 @@ impl ErrorCode {
     pub const USENET_ARCHIVE_UNSAFE: Self = Self(552);
     pub const USENET_ARCHIVE_LIMIT: Self = Self(553);
     pub const USENET_REPAIR_FAILED: Self = Self(554);
+    pub const P2P_HUB_STAY_AWAY: Self = Self(560);
 
     pub const ENGINE_NOT_RUNNING: Self = Self(900);
 }
@@ -60,6 +67,8 @@ impl fmt::Display for ErrorCode {
         write!(f, "{}", self.0)
     }
 }
+
+pub(crate) const HUB_STAY_AWAY: &str = "the hub asks to stay away";
 
 const COUNTER_WORDS: [&str; 11] = [
     "piece", "pieces", "segment", "segments", "block", "blocks", "chunk", "chunks", "part",
@@ -115,7 +124,20 @@ fn has_word(haystack: &str, word: &str) -> bool {
 }
 
 pub fn classify_error(msg: &str, protocol: &str) -> ErrorCode {
+    // The message names a file, and its name may hold any of the words below
+    if msg.contains(PATH_CONFLICT) {
+        return ErrorCode::TORRENT_PATH_CONFLICT;
+    }
+    if msg.contains(KEPT_FILES_CHANGED) {
+        return ErrorCode::TORRENT_FILES_CHANGED;
+    }
+
     let lower = keyword_text(msg);
+
+    // The hub's own words come first in the message and may hold any of those below
+    if protocol == "adc" && lower.contains(HUB_STAY_AWAY) {
+        return ErrorCode::P2P_HUB_STAY_AWAY;
+    }
 
     if has_word(&lower, "dns")
         || lower.contains("name resolution")
@@ -299,6 +321,15 @@ pub fn classify_error(msg: &str, protocol: &str) -> ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_conflict_keeps_its_code_whatever_the_file_is_called() {
+        let message = format!("{PATH_CONFLICT}: /downloads/dns proxy 404 timeout.bin");
+        assert_eq!(
+            classify_error(&message, "torrent"),
+            ErrorCode::TORRENT_PATH_CONFLICT
+        );
+    }
 
     #[test]
     fn classify_ignores_keywords_inside_urls_and_words() {

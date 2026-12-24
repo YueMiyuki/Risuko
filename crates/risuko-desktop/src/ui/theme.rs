@@ -1,11 +1,12 @@
 use std::sync::{Arc, LazyLock};
 
-use gpui_kit::base::LayoutDirection;
+use gpui_kit::base::{LayoutDirection, Root, RootPlugin};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::Edges;
 use gpui_kit::{
-    point, px, rems, rgb, rgba, Anchor, App, BoxShadow, FontFeatures, Global, Hsla, Rems, Rgba,
-    Window, WindowAppearance,
+    point, px, rems, rgb, rgba, Anchor, App, BoxShadow, Context, Div, Empty, FontFallbacks,
+    FontFeatures, Global, Hsla, IntoElement, Rems, Render, Rgba, Stateful, Styled as _, Window,
+    WindowAppearance,
 };
 use risuko_core::i18n;
 use risuko_core::theme::{
@@ -20,6 +21,30 @@ static TABULAR_NUMS: LazyLock<FontFeatures> =
 
 pub fn tabular_nums() -> FontFeatures {
     TABULAR_NUMS.clone()
+}
+
+struct ArabicLetters;
+
+impl Render for ArabicLetters {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+impl RootPlugin for ArabicLetters {
+    fn style(&self, surface: &mut Stateful<Div>, _: &mut Window, cx: &mut App) {
+        if LayoutDirection::global(cx).is_rtl() {
+            let fonts = FontFallbacks::from_fonts(vec!["Tahoma".into()]);
+            surface.style().text.font_fallbacks = Some(fonts);
+        }
+    }
+}
+
+// GPUI draws the dots of the Arabic letters in the macOS system font at the wrong height
+pub fn replace_arabic_letters(cx: &mut App) {
+    if cfg!(target_os = "macos") {
+        Root::register_plugin(cx, |_, _| ArabicLetters);
+    }
 }
 
 pub fn font_scale(cx: &App) -> f32 {
@@ -652,7 +677,37 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+
     use super::*;
+
+    struct FontProbe(Option<FontFallbacks>);
+
+    impl Render for FontProbe {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0 = window.text_style().font_fallbacks;
+            Empty
+        }
+    }
+
+    #[gpui_kit::test]
+    fn only_a_right_to_left_mac_window_replaces_arabic_letters(cx: &mut TestAppContext) {
+        for dir in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+            let (_, probe) = cx.update(|cx| {
+                gpui_kit::init(cx);
+                replace_arabic_letters(cx);
+                LayoutDirection::set_global(dir, cx);
+                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                    cx.new(|_| FontProbe(None))
+                })
+                .expect("open window")
+            });
+            cx.run_until_parked();
+            let fonts = cx.read(|cx| probe.read(cx).0.clone());
+            let replaced = fonts.is_some_and(|fonts| fonts.fallback_list() == ["Tahoma"]);
+            assert_eq!(replaced, dir.is_rtl() && cfg!(target_os = "macos"));
+        }
+    }
 
     #[test]
     fn default_schemes_keep_the_original_chart_and_selection_colors() {

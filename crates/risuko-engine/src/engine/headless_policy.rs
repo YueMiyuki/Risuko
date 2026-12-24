@@ -31,8 +31,8 @@ const MAX_SCRIPT_TIMEOUT_MS: u64 = 300_000;
 const MAX_OUTPUT_BYTES: usize = 8 * 1024;
 const TEMP_DOWNLOAD_SUFFIX: &str = ".part";
 const PERMANENT_ERROR_CODES: &[&str] = &[
-    "300", "301", "302", "400", "401", "502", "530", "531", "533", "534", "540", "541", "542",
-    "550", "551", "552", "553", "554", "315",
+    "300", "301", "302", "400", "401", "502", "504", "505", "530", "531", "533", "534", "540",
+    "541", "542", "550", "551", "552", "553", "554", "560", "315",
 ];
 const STATUS_KEYS: &[&str] = &[
     "status",
@@ -517,6 +517,16 @@ impl Policy {
                     self.script_ran.insert(gid.to_string());
                 }
             }
+            EngineEvent::BtFilesChecked {
+                missing, paused, ..
+            } => {
+                if *missing > 0 {
+                    self.script_ran.remove(gid);
+                    if !*paused {
+                        self.attempts.remove(gid);
+                    }
+                }
+            }
             EngineEvent::DownloadPause { .. } | EngineEvent::DownloadError { .. } => {}
         }
         if script_status.is_none() && !(is_error && self.retry.enabled) {
@@ -731,8 +741,8 @@ mod tests {
     #[test]
     fn permanent_errors_are_never_retried() {
         for code in [
-            "300", "301", "302", "400", "401", "502", "530", "531", "533", "534", "540", "541",
-            "542", "550", "551", "552", "553", "554", "315", " 401 ",
+            "300", "301", "302", "400", "401", "502", "504", "505", "530", "531", "533", "534",
+            "540", "541", "542", "550", "551", "552", "553", "554", "560", "315", " 401 ",
         ] {
             assert!(is_permanent_error(Some(code)), "{code}");
         }
@@ -1199,6 +1209,88 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&runs).ok().as_deref(),
             Some("complete /srv/downloads/done.iso\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bt_files_checked_with_missing_bytes_resets_script_and_retry_state() {
+        let harness = Harness::new(finished_task("s")).await;
+        let runs = harness.record_script_runs(0);
+        let manager = harness.manager.clone();
+        let mut policy = Policy {
+            manager,
+            retry: RetrySettings {
+                enabled: true,
+                interval_secs: 1,
+                exponential: false,
+                max_attempts: 2,
+            },
+            script: ScriptSettings {
+                enabled: true,
+                command: "/bin/sh".into(),
+                args_template: format!("{} {{path}}", harness.root.join("record.sh").display()),
+                timeout_ms: DEFAULT_SCRIPT_TIMEOUT_MS,
+            },
+            status_keys: STATUS_KEYS.iter().map(|k| (*k).to_string()).collect(),
+            attempts: HashMap::new(),
+            self_started: HashSet::new(),
+            script_ran: HashSet::new(),
+            retries: HashMap::new(),
+            scripts: JoinSet::new(),
+        };
+
+        policy
+            .handle(EngineEvent::BtDownloadComplete {
+                gid: "s".into(),
+                seeding: true,
+            })
+            .await;
+        assert!(policy.script_ran.contains("s"));
+
+        policy.attempts.insert("s".into(), 2);
+        policy
+            .handle(EngineEvent::BtFilesChecked {
+                gid: "s".into(),
+                missing: 0,
+                paused: false,
+            })
+            .await;
+        assert!(policy.script_ran.contains("s"));
+        assert_eq!(policy.attempts.get("s"), Some(&2));
+
+        policy
+            .handle(EngineEvent::BtFilesChecked {
+                gid: "s".into(),
+                missing: 4096,
+                paused: true,
+            })
+            .await;
+        assert!(!policy.script_ran.contains("s"));
+        assert_eq!(policy.attempts.get("s"), Some(&2));
+
+        policy.script_ran.insert("s".into());
+        policy
+            .handle(EngineEvent::BtFilesChecked {
+                gid: "s".into(),
+                missing: 4096,
+                paused: false,
+            })
+            .await;
+        assert!(!policy.script_ran.contains("s"));
+        assert!(!policy.attempts.contains_key("s"));
+
+        policy
+            .handle(EngineEvent::BtDownloadComplete {
+                gid: "s".into(),
+                seeding: true,
+            })
+            .await;
+        while policy.scripts.join_next().await.is_some() {}
+
+        assert_eq!(
+            std::fs::read_to_string(&runs).ok().as_deref(),
+            Some("complete /srv/downloads/done.iso\ncomplete /srv/downloads/done.iso\n")
         );
     }
 }

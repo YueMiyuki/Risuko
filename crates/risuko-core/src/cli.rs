@@ -4,8 +4,10 @@ use clap::{Parser, Subcommand};
 use risuko_cli::args::{DownloadArgs, PauseArgs, RemoveArgs, ResumeArgs, ServeArgs, StatusArgs};
 use risuko_cli::shared::{self, EngineHost};
 
+const HEADLESS_LOG_FILTER: &str = "info";
+
 fn init_headless_tracing() {
-    init_tracing("info,diag=debug,risuko_bt=debug,risuko_engine=info");
+    init_tracing(HEADLESS_LOG_FILTER);
 }
 
 fn init_verbose_tracing() {
@@ -143,5 +145,20 @@ mod tests {
         assert_eq!(empty_env.to_string(), expected.to_string());
         let fallback = resolve_log_filter(Some("foo=notalevel"), "bar=notalevel");
         assert_eq!(fallback.to_string(), "info");
+    }
+
+    #[test]
+    fn headless_runs_do_not_log_debug_lines_by_default() {
+        let filter = resolve_log_filter(None, HEADLESS_LOG_FILTER);
+        for target in ["risuko_bt", "diag", "risuko_engine"] {
+            assert!(
+                !filter.would_enable(target, &tracing::Level::DEBUG),
+                "{target}"
+            );
+            assert!(
+                filter.would_enable(target, &tracing::Level::INFO),
+                "{target}"
+            );
+        }
     }
 }

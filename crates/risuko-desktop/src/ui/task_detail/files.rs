@@ -10,16 +10,16 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, relative, uniform_list, AnyElement, Context, Div, InteractiveElement as _,
     IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _,
+    Styled as _, TestSupportExt as _,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::utils::format::{bytes_to_size, calc_progress};
 
 use super::TaskDetailPanel;
-use crate::ui::model::TaskItem;
+use crate::ui::model::{TaskFile, TaskItem, TaskStatus};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
-use crate::ui::widgets::IconBtn;
+use crate::ui::widgets::{IconBtn, FILE_TYPE_WIDTH};
 
 pub(super) const VIDEO_AND_SUB_EXTS: &[&str] = &[
     "avi", "m3u8", "m4v", "mkv", "mov", "mp4", "mpg", "rmvb", "ts", "vob", "wmv", "ass", "idx",
@@ -51,13 +51,19 @@ pub(super) fn replace_selection_by_exts(
 }
 
 fn render_file_row(
-    f: &crate::ui::model::TaskFile,
+    f: &TaskFile,
+    status: &TaskStatus,
     checked: bool,
     palette: RisukoPalette,
     cx: &mut Context<TaskDetailPanel>,
 ) -> Div {
     let idx = f.index;
     let pct = calc_progress(f.length, f.completed_length);
+    let (percent, done) = if status.still_to_check(f) {
+        ("—".to_string(), "—".to_string())
+    } else {
+        (format!("{pct:.1}"), bytes_to_size(f.completed_length))
+    };
     let bar_col = if f.failed {
         palette.danger
     } else {
@@ -97,6 +103,7 @@ fn render_file_row(
                 .child(
                     div()
                         .id(SharedString::from(format!("file-name-{idx}")))
+                        .test_support()
                         .flex_1()
                         .min_w_0()
                         .truncate()
@@ -114,7 +121,7 @@ fn render_file_row(
                 )
                 .child(
                     div()
-                        .w(px(42.))
+                        .w(FILE_TYPE_WIDTH)
                         .flex_shrink_0()
                         .truncate()
                         .text_color(palette.text_3)
@@ -126,7 +133,7 @@ fn render_file_row(
                         .flex_shrink_0()
                         .text_end(cx)
                         .text_color(palette.text_2)
-                        .child(format!("{pct:.1}")),
+                        .child(percent),
                 )
                 .child(
                     div()
@@ -134,7 +141,7 @@ fn render_file_row(
                         .flex_shrink_0()
                         .text_end(cx)
                         .text_color(palette.text_2)
-                        .child(bytes_to_size(f.completed_length)),
+                        .child(done),
                 )
                 .child(
                     div()
@@ -147,6 +154,8 @@ fn render_file_row(
         )
         .child(
             div()
+                .flex()
+                .flex_row_dir(cx)
                 .w_full()
                 .h(px(2.))
                 .bg(palette.border)
@@ -161,10 +170,11 @@ fn render_files_toolbar(
     palette: RisukoPalette,
     cx: &mut Context<TaskDetailPanel>,
 ) -> Div {
+    let all = selected_files.len() == task.files.len();
     let sel_total: u64 = task
         .files
         .iter()
-        .filter(|f| selected_files.contains(&f.index))
+        .filter(|f| all || selected_files.contains(&f.index))
         .map(|f| f.length)
         .sum();
     let summary = t.t_args(
@@ -239,9 +249,7 @@ pub(super) fn render_files(
     palette: RisukoPalette,
     cx: &mut Context<TaskDetailPanel>,
 ) -> Div {
-    let all_selected =
-        !task.files.is_empty() && task.files.iter().all(|f| selected_files.contains(&f.index));
-    let all_indices: Vec<usize> = task.files.iter().map(|f| f.index).collect();
+    let all_selected = !task.files.is_empty() && selected_files.len() == task.files.len();
 
     let header = h_flex()
         .flex_row_dir(cx)
@@ -259,7 +267,10 @@ pub(super) fn render_files(
                 .checked(all_selected)
                 .on_click(cx.listener(move |this, val: &bool, _, cx| {
                     if *val {
-                        this.selected_files = all_indices.iter().copied().collect();
+                        if let Some(model) = &this.model {
+                            this.selected_files =
+                                model.task.files.iter().map(|f| f.index).collect();
+                        }
                     } else {
                         this.selected_files.clear();
                     }
@@ -269,7 +280,7 @@ pub(super) fn render_files(
         .child(div().flex_1().min_w_0().child(t.t("task.file-name")))
         .child(
             div()
-                .w(px(42.))
+                .w(FILE_TYPE_WIDTH)
                 .flex_shrink_0()
                 .truncate()
                 .child(t.t("task.file-extension")),
@@ -279,6 +290,7 @@ pub(super) fn render_files(
             div()
                 .w(px(64.))
                 .flex_shrink_0()
+                .truncate()
                 .text_end(cx)
                 .child(t.t("task.file-completed-size")),
         )
@@ -286,6 +298,7 @@ pub(super) fn render_files(
             div()
                 .w(px(64.))
                 .flex_shrink_0()
+                .truncate()
                 .text_end(cx)
                 .child(t.t("task.file-size")),
         );
@@ -303,6 +316,7 @@ pub(super) fn render_files(
                         let Some(m) = this.model.as_ref() else {
                             return Vec::new();
                         };
+                        let status = m.task.status.clone();
                         let files: Vec<_> = range
                             .filter_map(|ix| m.task.files.get(ix).cloned())
                             .collect();
@@ -313,7 +327,7 @@ pub(super) fn render_files(
                                 div()
                                     .w_full()
                                     .pb(gap::BOUND)
-                                    .child(render_file_row(f, checked, pal, cx))
+                                    .child(render_file_row(f, &status, checked, pal, cx))
                             })
                             .collect()
                     }),
@@ -323,9 +337,10 @@ pub(super) fn render_files(
             .into_any_element()
     } else {
         let mut list = v_flex().gap(gap::BOUND);
-        for f in &task.files {
+        for f in task.files.iter() {
             list = list.child(render_file_row(
                 f,
+                &task.status,
                 selected_files.contains(&f.index),
                 palette,
                 cx,

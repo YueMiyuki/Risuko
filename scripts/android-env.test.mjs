@@ -113,6 +113,18 @@ test("buildAndroidTargetEnv configures NDK linkers, 16KB pages, and size flags",
 	assert.equal(dbg.CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS, "-Z threads=0");
 });
 
+test("Android builds trim build paths when cargo can", () => {
+	const env = (baseEnv, canTrimPaths = true) =>
+		buildAndroidTargetEnv({ llvmBin: "/ndk/bin", baseEnv, canTrimPaths });
+	assert.equal(env({}, false).CARGO_PROFILE_RELEASE_TRIM_PATHS, undefined);
+	assert.equal(env({}).CARGO_PROFILE_RELEASE_TRIM_PATHS, "all");
+	assert.equal(
+		env({ CARGO_PROFILE_RELEASE_TRIM_PATHS: "none" })
+			.CARGO_PROFILE_RELEASE_TRIM_PATHS,
+		"none",
+	);
+});
+
 test("prepareAndroidCommandArgs adds build-std only for strict release Cargo builds", () => {
 	assert.deepEqual(
 		prepareAndroidCommandArgs({

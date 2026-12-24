@@ -166,7 +166,7 @@ jobs:
 
       - name: Tests
         working-directory: crates
-        run: cargo test --workspace --exclude risuko-napi --lib --bins --tests --locked
+        run: cargo test --workspace --exclude risuko-napi --lib --bins --tests --locked --no-fail-fast
 
   rust-desktop:
     name: Rust tests (${{ matrix.os }})
@@ -190,6 +190,7 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: nightly-2026-10-22
+          components: clippy
 
       - name: Cache cargo registry and build
         uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926
@@ -210,9 +211,13 @@ jobs:
       - name: Setup fast linker and parallel rustc frontend
         uses: ./.github/actions/setup-fast-linker
 
+      - name: Clippy
+        working-directory: crates
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+
       - name: Tests
         working-directory: crates
-        run: cargo test -p risuko-util -p risuko-http -p risuko-bt -p risuko-ed2k -p risuko-engine -p risuko-core -p risuko-desktop --locked
+        run: cargo test -p risuko-util -p risuko-http -p risuko-bt -p risuko-ed2k -p risuko-engine -p risuko-share -p risuko-core -p risuko-desktop --locked --no-fail-fast
 
   android:
     name: Android (unit tests, arm64 debug APK & CLI)

@@ -126,16 +126,16 @@ fn register_menu_actions(cx: &mut App) {
     cx.on_action(|_: &DeleteSelected, cx| emit(cx, ShellCommand::DeleteSelectedTasks));
     cx.on_action(|_: &ShowQuickPanel, cx| emit(cx, ShellCommand::ToggleFlyout));
     cx.on_action(|_: &OpenWebsite, _| {
-        let _ = super::os_services::open_url("https://risuko.app");
+        super::os_services::open_url_detached("https://risuko.app");
     });
     cx.on_action(|_: &OpenDocs, _| {
-        let _ = super::os_services::open_url("https://risuko.app/docs");
+        super::os_services::open_url_detached("https://risuko.app/docs");
     });
     cx.on_action(|_: &OpenReleaseNotes, _| {
-        let _ = super::os_services::open_url("https://github.com/YueMiyuki/Risuko/releases");
+        super::os_services::open_url_detached("https://github.com/YueMiyuki/Risuko/releases");
     });
     cx.on_action(|_: &OpenReportProblem, _| {
-        let _ = super::os_services::open_url("https://github.com/YueMiyuki/Risuko/issues");
+        super::os_services::open_url_detached("https://github.com/YueMiyuki/Risuko/issues");
     });
 }
 

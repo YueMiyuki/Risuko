@@ -13,7 +13,7 @@ use crate::shell::{
     windows, ShellBus, ShellCommand,
 };
 use crate::ui::model::{AppMenuMode, DesktopConfig, SpeedometerMode};
-use crate::ui::theme::apply_risuko_theme;
+use crate::ui::theme::{apply_risuko_theme, replace_arabic_letters};
 
 const APP_IDENTIFIER: &str = "app.risuko.Risuko";
 const LOGO_SVG: &[u8] = include_bytes!("../../../static/logo.svg");
@@ -39,6 +39,7 @@ gpui_kit::assets::icon_assets!(
         Dices,
         Download,
         Eraser,
+        FileCheck,
         FileKey,
         FilePlus,
         Files,
@@ -204,6 +205,7 @@ pub fn run() {
     app.on_reopen(move |_cx| reopen_bus.send(ShellCommand::ShowMain));
     app.run(move |cx| {
         gpui_kit::init(cx);
+        replace_arabic_letters(cx);
         cx.set_app_identity(APP_IDENTIFIER, "Risuko");
         cx.set_global(bus.clone());
         windows::install_app_lifecycle(lifecycle_guard.clone(), cx);

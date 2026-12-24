@@ -18,6 +18,11 @@ fn main() {
 
     if let Some(command) = command {
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .max_blocking_threads(if cfg!(target_pointer_width = "64") {
+                2048
+            } else {
+                512
+            })
             .enable_all()
             .build()
             .expect("Failed to build tokio runtime");

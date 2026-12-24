@@ -62,6 +62,10 @@ pub(crate) fn save(part_path: &Path, meta: &ResumeMeta) {
         delete(part_path);
         return;
     }
+    write(part_path, meta);
+}
+
+pub(crate) fn write(part_path: &Path, meta: &ResumeMeta) {
     let record = path(part_path);
     let written = serde_json::to_vec(meta)
         .map_err(|e| e.to_string())

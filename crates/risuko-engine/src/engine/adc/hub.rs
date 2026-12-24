@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
@@ -8,9 +7,11 @@ use tokio::time::timeout;
 use super::net::{self, Security, Stream};
 use super::proto::{self, Message, HASH_LEN};
 use super::types::HubInfo;
+use crate::engine::error_code::HUB_STAY_AWAY;
 
 const MAX_LINE: usize = 64 * 1024;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const MAX_HOLD_SECS: i64 = 600;
 pub(super) const PLAIN: &str = "ADC/1.0";
 pub(super) const SECURE: &str = "ADCS/0.10";
 
@@ -22,12 +23,6 @@ pub(super) struct Identity {
 }
 
 impl Identity {
-    pub fn for_this_run() -> Self {
-        static PRIVATE_ID: OnceLock<[u8; HASH_LEN]> = OnceLock::new();
-        let pid = *PRIVATE_ID.get_or_init(rand::random);
-        Self::new(pid)
-    }
-
     pub fn new(pid: [u8; HASH_LEN]) -> Self {
         Self {
             pid,
@@ -84,8 +79,41 @@ pub(super) enum HubEvent {
 pub(super) enum HubError {
     NickTaken,
     PasswordRequired,
-    Rejected(String),
+    // `hold` is how many seconds the hub wants us to stay away, negative for good
+    Rejected { reason: String, hold: Option<i64> },
     Io(String),
+    Cancelled,
+}
+
+impl HubError {
+    fn closed(message: &Message) -> Self {
+        Self::Rejected {
+            reason: message
+                .named_after(1, "MS")
+                .unwrap_or("the hub closed the session")
+                .to_string(),
+            hold: hold_time(message, 1),
+        }
+    }
+
+    pub fn hold(&self) -> Option<i64> {
+        match self {
+            Self::Rejected { hold, .. } => *hold,
+            _ => None,
+        }
+    }
+}
+
+fn hold_time(message: &Message, positional: usize) -> Option<i64> {
+    let raw = message.named_after(positional, "TL")?;
+    match raw.parse::<i64>() {
+        Ok(secs) => Some(secs),
+        Err(err) => match err.kind() {
+            std::num::IntErrorKind::PosOverflow => Some(i64::MAX),
+            std::num::IntErrorKind::NegOverflow => Some(-1),
+            _ => None,
+        },
+    }
 }
 
 impl std::fmt::Display for HubError {
@@ -95,8 +123,18 @@ impl std::fmt::Display for HubError {
             Self::PasswordRequired => {
                 f.write_str("the hub only admits registered users (it asked for a password)")
             }
-            Self::Rejected(reason) => write!(f, "the hub refused the connection: {reason}"),
+            Self::Rejected { reason, hold } => {
+                write!(f, "the hub refused the connection: {reason}")?;
+                match hold {
+                    Some(..0) => write!(f, "; {HUB_STAY_AWAY} for good"),
+                    Some(secs) if *secs > MAX_HOLD_SECS => {
+                        write!(f, "; {HUB_STAY_AWAY} for {secs} seconds")
+                    }
+                    _ => Ok(()),
+                }
+            }
             Self::Io(reason) => write!(f, "hub connection: {reason}"),
+            Self::Cancelled => f.write_str("cancelled"),
         }
     }
 }
@@ -146,9 +184,10 @@ impl Hub {
             match (message.kind, message.command.as_str()) {
                 ('I', "SUP") => {
                     if !message.params.iter().any(|feature| feature == "ADTIGR") {
-                        return Err(HubError::Rejected(
-                            "the hub does not use Tiger tree hashes".into(),
-                        ));
+                        return Err(HubError::Rejected {
+                            reason: "the hub does not use Tiger tree hashes".into(),
+                            hold: None,
+                        });
                     }
                 }
                 ('I', "SID") => {
@@ -177,12 +216,11 @@ impl Hub {
                 ('I', "GPA") => return Err(HubError::PasswordRequired),
                 ('I', "STA") => Self::check_status(&message)?,
                 ('I', "QUI") => {
-                    return Err(HubError::Rejected(
-                        message
-                            .named_after(1, "MS")
-                            .unwrap_or("the hub closed the session")
-                            .to_string(),
-                    ))
+                    let sid = message.params.first().cloned().unwrap_or_default();
+                    if self.sid.is_empty() || sid == self.sid {
+                        return Err(HubError::closed(&message));
+                    }
+                    self.users.remove(&sid);
                 }
                 ('B', "INF") => {
                     let own = message.from.as_deref() == Some(self.sid.as_str());
@@ -209,7 +247,11 @@ impl Hub {
         Err(match code % 100 {
             22 => HubError::NickTaken,
             23 => HubError::PasswordRequired,
-            _ => HubError::Rejected(format!("{text} (code {code})")),
+            _ => HubError::Rejected {
+                reason: format!("{text} (code {code})"),
+                // Code 31 is a permanent ban and may come without a time
+                hold: hold_time(message, 2).or((code % 100 == 31).then_some(-1)),
+            },
         })
     }
 
@@ -280,12 +322,7 @@ impl Hub {
                 ('I', "QUI") => {
                     let sid = message.params.first().cloned().unwrap_or_default();
                     if sid == self.sid {
-                        return Err(HubError::Rejected(
-                            message
-                                .named_after(1, "MS")
-                                .unwrap_or("the hub closed the session")
-                                .to_string(),
-                        ));
+                        return Err(HubError::closed(&message));
                     }
                     self.users.remove(&sid);
                     return Ok(HubEvent::Left { sid });
@@ -351,5 +388,36 @@ impl Hub {
 
     pub fn user(&self, sid: &str) -> Option<&User> {
         self.users.get(sid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hold_time_treats_overflowing_ban_durations_as_permanent_or_max() {
+        let msg = |line: &str| Message::parse(line).unwrap();
+
+        assert_eq!(hold_time(&msg("IQUI AAAA TL60\n"), 1), Some(60));
+        assert_eq!(hold_time(&msg("IQUI AAAA TL-1\n"), 1), Some(-1));
+        assert_eq!(
+            hold_time(&msg("IQUI AAAA TL99999999999999999999999\n"), 1),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            hold_time(&msg("IQUI AAAA TL-99999999999999999999999\n"), 1),
+            Some(-1)
+        );
+        assert_eq!(hold_time(&msg("IQUI AAAA TLabc\n"), 1), None);
+        assert_eq!(hold_time(&msg("IQUI AAAA MSbye\n"), 1), None);
+
+        let pos = HubError::closed(&msg("IQUI AAAA MSbanned TL99999999999999999999999\n"));
+        assert_eq!(pos.hold(), Some(i64::MAX));
+        assert!(pos.to_string().contains(HUB_STAY_AWAY), "{pos}");
+
+        let neg = HubError::closed(&msg("IQUI AAAA MSbanned TL-99999999999999999999999\n"));
+        assert_eq!(neg.hold(), Some(-1));
+        assert!(neg.to_string().contains("for good"), "{neg}");
     }
 }

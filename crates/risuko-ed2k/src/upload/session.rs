@@ -82,6 +82,8 @@ struct SlotRun {
 impl Drop for SlotRun {
     fn drop(&mut self) {
         self.task.abort();
+        // a kept handle would hide a deleted or replaced file and hold its disk space
+        self.file.release_handle();
         self.file.stats().peer_left();
     }
 }
@@ -90,6 +92,7 @@ struct Peer {
     user: [u8; 16],
     ext: bool,
     large_files: bool,
+    port: u16,
     dial: Option<SocketAddrV4>,
 }
 
@@ -324,6 +327,14 @@ impl Session {
                 true
             }
             (PROTO_EMULE, OP_PUBLIC_IP_REQ) => self.send(build_public_ip_answer(self.ip)).await,
+            // the connection stays open: an uploader drops the slot if it closes
+            (PROTO_EDONKEY, OP_SLOT_GIVEN) => {
+                if let Some(peer) = &self.peer {
+                    let from = SocketAddrV4::new(self.ip, peer.port);
+                    self.shared.registry.offer_slot(from);
+                }
+                true
+            }
             _ => true,
         }
     }
@@ -347,6 +358,7 @@ impl Session {
             user: hello.user_hash,
             ext: hello.caps.emule_version.is_some(),
             large_files: hello.caps.large_files(),
+            port: hello.port,
             dial,
         });
         if !answer {
@@ -366,7 +378,7 @@ impl Session {
 
     async fn on_slot_request(&mut self, hash: [u8; 16]) -> bool {
         let Some(file) = self.shareable(&hash) else {
-            return true;
+            return self.send(build_no_file(&hash)).await;
         };
         let Some(peer) = &self.peer else {
             return false;
@@ -488,7 +500,7 @@ impl Session {
     async fn start_slot(&mut self, hash: [u8; 16]) -> bool {
         let Some(file) = self.shareable(&hash) else {
             self.end_slot();
-            return true;
+            return self.send(build_no_file(&hash)).await;
         };
         let Some(peer) = &self.peer else {
             return false;

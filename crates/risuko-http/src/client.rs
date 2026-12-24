@@ -475,7 +475,7 @@ impl ClientBuilder {
     }
 
     pub fn build(self) -> Result<Client> {
-        let tls = build_tls(self.danger_accept_invalid_certs, self.http1_only);
+        install_crypto_provider();
 
         let no_proxy_matcher = self
             .no_proxy
@@ -489,7 +489,9 @@ impl ClientBuilder {
         let proxy = self.proxy.map(Arc::new);
         let no_proxy = has_proxy.then(|| Arc::new(no_proxy_matcher));
         let connector = Connector {
-            tls,
+            tls: Arc::default(),
+            accept_invalid_certs: self.danger_accept_invalid_certs,
+            http1_only: self.http1_only,
             resolver: self.resolver.unwrap_or_else(|| Arc::new(GlobalResolver)),
             proxy: proxy.clone(),
             no_proxy: no_proxy.clone(),
@@ -552,7 +554,7 @@ impl Default for ClientBuilder {
 const H2_STREAM_WINDOW: u32 = 6 << 20;
 const H2_CONN_WINDOW: u32 = 15 << 20;
 
-fn build_tls(danger_accept_invalid: bool, http1_only: bool) -> Arc<ClientConfig> {
+pub(crate) fn build_tls(danger_accept_invalid: bool, http1_only: bool) -> Arc<ClientConfig> {
     static VERIFIED: [std::sync::OnceLock<Arc<ClientConfig>>; 2] =
         [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
     if danger_accept_invalid {
@@ -589,11 +591,15 @@ fn add_system_certs(roots: &mut RootCertStore, certs: Vec<CertificateDer<'static
         .count()
 }
 
-fn make_tls(danger_accept_invalid: bool, http1_only: bool) -> ClientConfig {
+fn install_crypto_provider() {
     static INSTALL_PROVIDER: std::sync::Once = std::sync::Once::new();
     INSTALL_PROVIDER.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
+}
+
+fn make_tls(danger_accept_invalid: bool, http1_only: bool) -> ClientConfig {
+    install_crypto_provider();
 
     let mut config = ClientConfig::builder()
         .with_root_certificates(tls_roots())

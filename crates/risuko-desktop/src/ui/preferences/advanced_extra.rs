@@ -18,14 +18,16 @@ use serde_json::json;
 
 use crate::shell::{protocol_handlers, ShellBus, ShellCommand};
 use crate::ui::motion::rtl_icon;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
-use crate::ui::widgets::{pill_badge, BtnSize, IconBtn, UiBtn};
+use crate::ui::widgets::{narrow_control, pill_badge, BtnSize, IconBtn, UiBtn};
 use crate::ui::{control_input, control_select, control_textarea, prompt_directory};
 
 use super::helpers::{
-    cfg_u64, checkbox_row, field_column, fields_row, pref_banner, section_card, SectionHeaderSpec,
+    cfg_u64, checkbox_row, field_column, fields_row, pending_checkbox_row, pref_banner,
+    section_card, SectionHeaderSpec,
 };
 use super::state::{set_input_value, set_textarea_value, PrefModal};
 use super::PreferencesView;
@@ -61,9 +63,11 @@ impl PreferencesView {
             .child(field_column(
                 t.t("preferences.ed2k-kad-port"),
                 Some(t.t("preferences.ed2k-kad-port-tips")),
-                control_input(&self.adv_inputs.ed2k_kad_port, palette)
-                    .w(px(160.))
-                    .into_any_element(),
+                narrow_control(
+                    px(160.),
+                    control_input(&self.adv_inputs.ed2k_kad_port, palette, cx),
+                    cx,
+                ),
                 palette,
             ))
             .child(self.draft_checkbox_row(
@@ -104,13 +108,13 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("preferences.ftp-username"),
                         None,
-                        control_input(&self.adv_inputs.ftp_user, palette).into_any_element(),
+                        control_input(&self.adv_inputs.ftp_user, palette, cx).into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("preferences.ftp-password"),
                         None,
-                        control_input(&self.adv_inputs.ftp_passwd, palette)
+                        control_input(&self.adv_inputs.ftp_passwd, palette, cx)
                             .content_type(InputContentType::Password)
                             .mask_toggle()
                             .into_any_element(),
@@ -122,14 +126,14 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("preferences.sftp-private-key"),
                         None,
-                        control_input(&self.adv_inputs.sftp_private_key, palette)
+                        control_input(&self.adv_inputs.sftp_private_key, palette, cx)
                             .into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("preferences.sftp-key-passphrase"),
                         None,
-                        control_input(&self.adv_inputs.sftp_passphrase, palette)
+                        control_input(&self.adv_inputs.sftp_passphrase, palette, cx)
                             .content_type(InputContentType::Password)
                             .mask_toggle()
                             .into_any_element(),
@@ -328,10 +332,7 @@ impl PreferencesView {
             field_column(
                 t.t("preferences.m3u8-output-format-label"),
                 None,
-                div()
-                    .w(px(200.))
-                    .child(control_select(&self.adv_selects.m3u8_format))
-                    .into_any_element(),
+                narrow_control(px(200.), control_select(&self.adv_selects.m3u8_format), cx),
                 palette,
             ),
             palette,
@@ -357,7 +358,7 @@ impl PreferencesView {
             field_column(
                 t.t("preferences.media-format"),
                 Some(t.t("preferences.media-format-tips")),
-                control_input(&self.adv_inputs.media_format, palette).into_any_element(),
+                control_input(&self.adv_inputs.media_format, palette, cx).into_any_element(),
                 palette,
             ),
             palette,
@@ -381,10 +382,7 @@ impl PreferencesView {
             .child(field_column(
                 t.t("preferences.rpc-host"),
                 None,
-                div()
-                    .w(px(280.))
-                    .child(control_select(&self.adv_selects.rpc_host))
-                    .into_any_element(),
+                narrow_control(px(280.), control_select(&self.adv_selects.rpc_host), cx),
                 palette,
             ))
             .when(exposed, |el| {
@@ -393,6 +391,7 @@ impl PreferencesView {
                     t.t("preferences.rpc-host-exposed-tips"),
                     palette.warning,
                     palette.warning_soft,
+                    cx,
                 ))
             })
             .child(self.render_adv_rpc_port_and_secret(t, palette, cx))
@@ -439,7 +438,7 @@ impl PreferencesView {
             .w_full()
             .items_center()
             .gap(gap::PEER)
-            .child(control_input(&self.adv_inputs.rpc_port, palette).flex_1())
+            .child(control_input(&self.adv_inputs.rpc_port, palette, cx).flex_1())
             .child(
                 IconBtn::new("roll-rpc-port", IconName::Dices)
                     .input_addon()
@@ -456,7 +455,7 @@ impl PreferencesView {
             .items_center()
             .gap(gap::PEER)
             .child(
-                control_input(&self.adv_inputs.rpc_secret, palette)
+                control_input(&self.adv_inputs.rpc_secret, palette, cx)
                     .content_type(InputContentType::Password)
                     .mask_toggle()
                     .flex_1(),
@@ -497,7 +496,8 @@ impl PreferencesView {
             .gap(gap::GROUP)
             .child(
                 h_flex()
-                    .id("rpc-wiki-link")
+                    .flex_row_dir(cx)
+                    .id("rpc-docs-link")
                     .gap(gap::BOUND)
                     .items_center()
                     .cursor_pointer()
@@ -505,7 +505,7 @@ impl PreferencesView {
                     .text_color(palette.primary)
                     .on_click(cx.listener(|v, _, w, cx| {
                         toast::open_url(
-                            "https://github.com/YueMiyuki/Risuko/wiki/RPC",
+                            "https://risuko.app/docs/architecture/rpc",
                             &v.core.i18n(),
                             w,
                             cx,
@@ -570,7 +570,7 @@ impl PreferencesView {
                 .w_full()
                 .items_center()
                 .gap(gap::PEER)
-                .child(control_input(&self.adv_inputs.pbh_port, palette).flex_1())
+                .child(control_input(&self.adv_inputs.pbh_port, palette, cx).flex_1())
                 .child(
                     IconBtn::new("roll-pbh-port", IconName::Dices)
                         .input_addon()
@@ -587,7 +587,7 @@ impl PreferencesView {
                 .items_center()
                 .gap(gap::PEER)
                 .child(
-                    control_input(&self.adv_inputs.pbh_secret, palette)
+                    control_input(&self.adv_inputs.pbh_secret, palette, cx)
                         .content_type(InputContentType::Password)
                         .mask_toggle()
                         .flex_1(),
@@ -621,7 +621,10 @@ impl PreferencesView {
             div()
                 .text_size(sp(11.))
                 .text_color(palette.text_3)
-                .child(t.t_args("preferences.pbh-endpoint-hint", &[("port", &port_val)])),
+                .child(paragraph(t.t_args(
+                    "preferences.pbh-endpoint-hint",
+                    &[("port", &port_val)],
+                ))),
         );
         section_card(
             SectionHeaderSpec {
@@ -654,7 +657,7 @@ impl PreferencesView {
                 .w_full()
                 .items_center()
                 .gap(gap::PEER)
-                .child(control_input(input, palette).flex_1())
+                .child(control_input(input, palette, cx).flex_1())
                 .child(
                     IconBtn::new(id, IconName::Dices)
                         .input_addon()
@@ -713,16 +716,16 @@ impl PreferencesView {
     ) -> Div {
         let mut body = v_flex().w_full().gap(gap::BOUND);
         for (group, _) in protocol_handlers::PROTOCOL_GROUPS {
-            let checked = self
-                .default_clients
-                .groups
-                .get(group)
-                .copied()
-                .unwrap_or(false);
+            let id = SharedString::from(format!("proto-{group}"));
+            let title = t.t(&format!("preferences.protocols-{group}"));
+            let Some(checked) = self.default_clients.groups.get(group).copied() else {
+                body = body.child(pending_checkbox_row(id, title, palette));
+                continue;
+            };
             let group_s = group.to_string();
             body = body.child(checkbox_row(
-                SharedString::from(format!("proto-{group}")),
-                t.t(&format!("preferences.protocols-{group}")),
+                id,
+                title,
                 None,
                 checked,
                 palette,
@@ -813,7 +816,7 @@ impl PreferencesView {
                 highlighted: self.is_highlighted("preferences.cookies"),
                 action: None,
             },
-            control_input(&self.adv_inputs.load_cookies, palette),
+            control_input(&self.adv_inputs.load_cookies, palette, cx),
             palette,
             cx,
         )
@@ -976,7 +979,7 @@ impl PreferencesView {
         let body = v_flex()
             .w_full()
             .gap(gap::PEER)
-            .child(control_input(&self.adv_inputs.netrc_path, palette))
+            .child(control_input(&self.adv_inputs.netrc_path, palette, cx))
             .child(self.draft_checkbox_row(
                 "cb-no-netrc",
                 "no-netrc",
@@ -1219,6 +1222,7 @@ impl PreferencesView {
     ) {
         match protocol_handlers::set_default_client(&group, enabled) {
             Ok(next) => {
+                self.default_clients_seq += 1;
                 self.default_clients = next;
                 let mut off: Vec<String> = self
                     .config
@@ -1245,8 +1249,7 @@ impl PreferencesView {
                     t.t("preferences.protocols-change-failed")
                 };
                 toast::error(msg, window, cx);
-                self.default_clients = protocol_handlers::query_default_clients();
-                cx.notify();
+                self.refresh_default_clients(window, cx);
             }
         }
     }

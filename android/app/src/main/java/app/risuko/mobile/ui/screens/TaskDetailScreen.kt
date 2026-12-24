@@ -2,7 +2,9 @@ package app.risuko.mobile.ui.screens
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,10 +12,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,7 +38,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -46,7 +53,9 @@ import app.risuko.mobile.bridge.RisukoBridge
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.TaskItemModel
+import app.risuko.mobile.bridge.hasFilesToCheck
 import app.risuko.mobile.bridge.optCleanString
+import app.risuko.mobile.bridge.verifiedLength
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.TaskFlight
 import app.risuko.mobile.ui.TaskFlightEnd
@@ -54,6 +63,7 @@ import app.risuko.mobile.ui.taskSurface
 import app.risuko.mobile.ui.taskTitle
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -69,11 +79,15 @@ fun TaskDetailScreen(
     snackbarHostState: SnackbarHostState,
     onBack: () -> Unit,
     onChanged: () -> Unit,
+    onCheckFiles: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var detail by remember { mutableStateOf<JSONObject?>(null) }
     var tabIndex by remember { mutableIntStateOf(0) }
     var selectedFiles by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var filesRead by remember { mutableIntStateOf(0) }
+    var optionsRead by remember { mutableStateOf(false) }
+    var menuOpen by remember { mutableStateOf(false) }
     var trackerInput by remember { mutableStateOf("") }
     var dlLimit by remember { mutableStateOf("") }
     var ulLimit by remember { mutableStateOf("") }
@@ -81,37 +95,42 @@ fun TaskDetailScreen(
     var notice by remember { mutableStateOf<String?>(null) }
     var noticeIsError by remember { mutableStateOf(false) }
 
-    fun load() {
-        scope.launch {
-            val callRes = RisukoBridge.call("task_detail", JSONObject().put("gid", gid))
-            if (callRes.isFailure) {
+    suspend fun load() {
+        val callRes = RisukoBridge.call("task_detail", JSONObject().put("gid", gid))
+        if (callRes.isFailure) {
+            if (detail == null) {
                 notice = callRes.exceptionOrNull()?.message ?: "Failed to load task details"
                 noticeIsError = true
-                return@launch
             }
-            val res = callRes.getOrNull() as? JSONObject
-            if (res != null) {
-                detail = res
-                val files = res.optJSONObject("task")?.optJSONArray("files")
-                if (files != null && selectedFiles.isEmpty()) {
-                    val sel = mutableSetOf<Int>()
-                    for (i in 0 until files.length()) {
-                        val f = files.optJSONObject(i) ?: continue
-                        if (f.optCleanString("selected", "true") == "true") sel.add(i + 1)
-                    }
-                    selectedFiles = sel
-                }
-                val opts = res.optJSONObject("options")
-                if (opts != null && dlLimit.isEmpty() && ulLimit.isEmpty() && split.isEmpty()) {
-                    dlLimit = opts.optCleanString("max-download-limit")
-                    ulLimit = opts.optCleanString("max-upload-limit")
-                    split = opts.optCleanString("split")
+            return
+        }
+        val res = callRes.getOrNull() as? JSONObject ?: return
+        if (detail == null) notice = null
+        detail = res
+        val files = res.optJSONObject("task")?.optJSONArray("files")
+        // A magnet lists one placeholder until its files are known
+        if (files != null && files.length() != filesRead) {
+            filesRead = files.length()
+            selectedFiles = buildSet {
+                for (i in 0 until files.length()) {
+                    val f = files.optJSONObject(i) ?: continue
+                    if (f.optCleanString("selected", "true") == "true") add(i + 1)
                 }
             }
         }
+        val opts = res.optJSONObject("options")
+        if (opts != null && !optionsRead) {
+            optionsRead = true
+            dlLimit = opts.optCleanString("max-download-limit")
+            ulLimit = opts.optCleanString("max-upload-limit")
+            split = opts.optCleanString("split")
+        }
     }
 
-    LaunchedEffect(gid) { load() }
+    val listReads by rememberUpdatedState(state.listReads)
+    LaunchedEffect(gid) {
+        snapshotFlow { listReads }.conflate().collect { load() }
+    }
 
     var name by remember { mutableStateOf(item?.name.orEmpty()) }
     if (item != null && item.name != name) name = item.name
@@ -132,7 +151,7 @@ fun TaskDetailScreen(
             TopAppBar(
                 title = {
                     Text(
-                        name,
+                        state.isolate(name),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.fillMaxWidth().taskTitle(gid, flight),
@@ -144,6 +163,29 @@ fun TaskDetailScreen(
                             RisukoIcons.ArrowBack,
                             contentDescription = state.t("sync.login-back", "Back"),
                         )
+                    }
+                },
+                actions = {
+                    val live = detail?.optJSONObject("task")
+                    if (live != null && live.hasFilesToCheck()) {
+                        Box {
+                            IconButton(onClick = { menuOpen = true }) {
+                                Icon(
+                                    RisukoIcons.MoreVert,
+                                    contentDescription = state.t("task.more-actions", "More actions"),
+                                )
+                            }
+                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                DropdownMenuItem(
+                                    text = { Text(state.t("task.check-files", "Check files again")) },
+                                    enabled = live.verifiedLength == null,
+                                    onClick = {
+                                        menuOpen = false
+                                        onCheckFiles(name)
+                                    },
+                                )
+                            }
+                        }
                     }
                 },
             )
@@ -167,13 +209,74 @@ fun TaskDetailScreen(
                 }
             }
 
+            val noticeText: @Composable () -> Unit = {
+                notice?.let {
+                    Text(
+                        state.isolate(it),
+                        color = if (noticeIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+
             val snap = detail
             val task = snap?.optJSONObject("task") ?: item?.raw
             if (task == null || (snap == null && tabIndex != 0)) {
-                if (notice != null && noticeIsError) {
-                    Text(notice!!, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(Inset.Page))
-                } else {
-                    Text(state.t("stats.loading", "Loading..."), modifier = Modifier.padding(Inset.Page))
+                notice?.takeIf { noticeIsError }?.let {
+                    Text(state.isolate(it), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(Inset.Page))
+                } ?: Text(state.t("stats.loading", "Loading..."), modifier = Modifier.padding(Inset.Page))
+            } else if (tabIndex == 1) {
+                val files = snap?.optJSONObject("task")?.optJSONArray("files")
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(Inset.Page),
+                    verticalArrangement = Arrangement.spacedBy(Gap.Group),
+                ) {
+                    items(files?.length() ?: 0) { i ->
+                        val f = files?.optJSONObject(i) ?: return@items
+                        val idx = i + 1
+                        val path = f.optString("path")
+                        val len = f.optString("length", "0").toLongOrNull() ?: 0L
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = selectedFiles.contains(idx),
+                                onCheckedChange = { checked ->
+                                    selectedFiles = if (checked) selectedFiles + idx else selectedFiles - idx
+                                },
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(state.isolate(File(path).name.ifBlank { path }), style = MaterialTheme.typography.bodySmall)
+                                Text(state.size(len), style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                    item {
+                        Button(onClick = {
+                            if (selectedFiles.isNotEmpty()) {
+                                scope.launch {
+                                    val spec = selectedFiles.sorted().joinToString(",")
+                                    val res = RisukoBridge.call(
+                                        "change_task_option",
+                                        JSONObject().put("gid", gid).put("options", JSONObject().put("select-file", spec)),
+                                    )
+                                    if (res.isFailure) {
+                                        notice = res.exceptionOrNull()?.message ?: "Failed to update selection"
+                                        noticeIsError = true
+                                    } else {
+                                        notice = state.t("task.edit-success", "Task updated")
+                                        noticeIsError = false
+                                        onChanged()
+                                    }
+                                }
+                            }
+                        }) { Text(state.t("app.save", "Save")) }
+                    }
+                    if (notice != null) {
+                        item { noticeText() }
+                    }
                 }
             } else {
                 Column(
@@ -189,10 +292,16 @@ fun TaskDetailScreen(
                             val done = task.optString("completedLength", "0").toLongOrNull() ?: 0L
                             val dl = task.optString("downloadSpeed", "0").toLongOrNull() ?: 0L
                             val ul = task.optString("uploadSpeed", "0").toLongOrNull() ?: 0L
+                            val checked = task.verifiedLength
+                            val activity = if (checked == null) {
+                                "↓ ${state.speed(dl)} ↑ ${state.speed(ul)}"
+                            } else {
+                                state.t("task.checking-files", "Checking files")
+                            }
                             Text("${state.t("task.task-gid", "GID")}: $gid", style = MaterialTheme.typography.bodySmall)
-                            Text("${state.t("task.task-dir", "Save to")}: ${task.optString("dir")}", style = MaterialTheme.typography.bodySmall)
+                            Text("${state.t("task.task-dir", "Save to")}: ${state.isolate(task.optString("dir"))}", style = MaterialTheme.typography.bodySmall)
                             Text(
-                                "${RisukoViewModel.formatBytes(done)} / ${RisukoViewModel.formatBytes(total)} • ↓ ${RisukoViewModel.formatBytes(dl)}/s ↑ ${RisukoViewModel.formatBytes(ul)}/s",
+                                "${state.sizeOf(checked ?: done, total)} • $activity",
                                 style = MaterialTheme.typography.bodySmall,
                             )
 
@@ -252,51 +361,6 @@ fun TaskDetailScreen(
                                 }
                             }
                         }
-                        1 -> {
-                            val files = task.optJSONArray("files")
-                            if (files != null) {
-                                for (i in 0 until files.length()) {
-                                    val f = files.optJSONObject(i) ?: continue
-                                    val idx = i + 1
-                                    val path = f.optString("path")
-                                    val len = f.optString("length", "0").toLongOrNull() ?: 0L
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Checkbox(
-                                            checked = selectedFiles.contains(idx),
-                                            onCheckedChange = { checked ->
-                                                selectedFiles = if (checked) selectedFiles + idx else selectedFiles - idx
-                                            },
-                                        )
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(File(path).name.ifBlank { path }, style = MaterialTheme.typography.bodySmall)
-                                            Text(RisukoViewModel.formatBytes(len), style = MaterialTheme.typography.labelSmall)
-                                        }
-                                    }
-                                }
-                            }
-                            Button(onClick = {
-                                if (selectedFiles.isNotEmpty()) {
-                                    scope.launch {
-                                        val spec = selectedFiles.sorted().joinToString(",")
-                                        val res = RisukoBridge.call(
-                                            "change_task_option",
-                                            JSONObject().put("gid", gid).put("options", JSONObject().put("select-file", spec)),
-                                        )
-                                        if (res.isFailure) {
-                                            notice = res.exceptionOrNull()?.message ?: "Failed to update selection"
-                                            noticeIsError = true
-                                        } else {
-                                            notice = state.t("task.edit-success", "Task updated")
-                                            noticeIsError = false
-                                            onChanged()
-                                        }
-                                    }
-                                }
-                            }) { Text(state.t("app.save", "Save")) }
-                        }
                         2 -> {
                             val peers = snap?.optJSONArray("peers")
                             if (peers == null || peers.length() == 0) {
@@ -307,7 +371,7 @@ fun TaskDetailScreen(
                                     val dl = p.optString("downloadSpeed", "0").toLongOrNull() ?: 0L
                                     val ul = p.optString("uploadSpeed", "0").toLongOrNull() ?: 0L
                                     Text(
-                                        "${p.optString("ip")}:${p.optString("port")}  ↓ ${RisukoViewModel.formatBytes(dl)}/s  ↑ ${RisukoViewModel.formatBytes(ul)}/s",
+                                        "${state.isolate("${p.optString("ip")}:${p.optString("port")}")}  ↓ ${state.speed(dl)}  ↑ ${state.speed(ul)}",
                                         style = MaterialTheme.typography.bodySmall,
                                     )
                                 }
@@ -355,7 +419,7 @@ fun TaskDetailScreen(
                                 for (i in 0 until tiers.length()) {
                                     val tier = tiers.optJSONArray(i) ?: continue
                                     for (j in 0 until tier.length()) {
-                                        Text(tier.optString(j), style = MaterialTheme.typography.bodySmall)
+                                        Text(state.isolate(tier.optString(j)), style = MaterialTheme.typography.bodySmall)
                                     }
                                 }
                             }
@@ -404,13 +468,7 @@ fun TaskDetailScreen(
                             }) { Text(state.t("app.save", "Save")) }
                         }
                     }
-                    notice?.let {
-                        Text(
-                            it,
-                            color = if (noticeIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
+                    noticeText()
                 }
             }
         }

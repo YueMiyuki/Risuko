@@ -1,7 +1,6 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::base::FocusTrapElement as _;
-use gpui_kit::base::LogicalStyledExt as _;
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::base::{FocusTrapElement as _, LayoutDirection, LogicalStyledExt as _};
+use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::{
     div, px, App, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
@@ -9,7 +8,8 @@ use gpui_kit::{
 use risuko_core::i18n::I18n;
 
 use crate::ui::action::{Dispatch, ModalAction, WorkspaceAction};
-use crate::ui::motion::{mo_enter, EnterPreset};
+use crate::ui::motion::{mo_enter, rtl_icon, EnterPreset};
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, RisukoPalette};
 
@@ -71,7 +71,7 @@ fn legal_link(
         })
         .child(label)
         .child(
-            Icon::new(IconName::ExternalLink)
+            rtl_icon(IconName::ExternalLink, LayoutDirection::global(cx).is_rtl())
                 .size(px(13.))
                 .text_color(palette.text_2),
         )
@@ -113,7 +113,7 @@ pub fn render_legal_gate(
                 .mt(gap::GROUP)
                 .text_size(sp(14.))
                 .text_color(palette.text_2)
-                .child(t.t("app.legal-body")),
+                .child(paragraph(t.t("app.legal-body"))),
         )
         .child(
             h_flex()

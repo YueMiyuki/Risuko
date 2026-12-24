@@ -181,7 +181,8 @@ impl BlockChecks {
         let (block, count) = (leaves.block, leaves.hashes.len());
         // bytes that were already there cannot be pinned on whoever completes their block
         let senders = {
-            let plan = target.plan();
+            let mut plan = target.plan();
+            plan.set_grain(block);
             (0..count)
                 .map(|index| {
                     let (start, end) = leaves.range(index, target.size);
@@ -487,6 +488,22 @@ mod tests {
         );
         assert_eq!(parse_leaves(&[], 5000, &root), None);
         assert_eq!(parse_leaves(&leaves_of(&data, 1024), 100_000, &root), None);
+    }
+
+    #[test]
+    fn an_accepted_tree_lines_claims_up_with_its_blocks() {
+        let data = sample(5000);
+        let leaves = parse_leaves(&leaves_of(&data, 1024), 5000, &block_hash(&data)).unwrap();
+        let plan = Mutex::new(Plan::new(5000, Default::default()));
+        let completed = AtomicU64::new(0);
+        let target = PartFile {
+            plan: &plan,
+            part_path: Path::new("unused"),
+            size: 5000,
+            completed: &completed,
+        };
+        BlockChecks::default().offer(leaves, &target).unwrap();
+        assert_eq!(target.plan().claim(1500, None, None), Some((0, 1024)));
     }
 
     #[test]

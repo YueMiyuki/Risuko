@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -13,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use risuko_util::limiter::RateLimiter;
 
 use super::chunks::ED2K_BLOCK_SIZE;
+use super::download::QueuedSources;
 use super::md4::Md4;
 use super::protocol::{is_user_hash, new_user_hash};
 use super::types::*;
@@ -337,6 +339,10 @@ impl SharedFile {
         Ok(file)
     }
 
+    pub(crate) fn release_handle(&self) {
+        self.handle.lock().take();
+    }
+
     fn withdraw(&self) {
         if !self.withdrawn.swap(true, Ordering::Relaxed) {
             if let Some(registry) = self.registry.upgrade() {
@@ -369,6 +375,7 @@ fn ed2k_part_count(file_size: u64) -> u16 {
 pub struct ShareRegistry {
     files: RwLock<HashMap<[u8; 16], Vec<Arc<SharedFile>>>>,
     changed: watch::Sender<u64>,
+    downloads: Mutex<Vec<Weak<QueuedSources>>>,
 }
 
 fn preferred(shares: &[Arc<SharedFile>]) -> Option<&Arc<SharedFile>> {
@@ -382,6 +389,7 @@ impl ShareRegistry {
         Arc::new(Self {
             files: RwLock::new(HashMap::new()),
             changed: watch::channel(0).0,
+            downloads: Mutex::new(Vec::new()),
         })
     }
 
@@ -437,6 +445,26 @@ impl ShareRegistry {
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    // A peer gives us one slot, for the file it was asked for last
+    pub(crate) fn offer_slot(&self, from: SocketAddrV4) {
+        let last = self
+            .downloads
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter_map(|queued| Some((queued.asked(from)?, queued)))
+            .max_by_key(|(asked, _)| *asked);
+        if let Some((_, queued)) = last {
+            queued.hasten(from);
+        }
+    }
+
+    pub(crate) fn watch_offers(&self, queued: &Arc<QueuedSources>) {
+        let mut downloads = self.downloads.lock();
+        downloads.retain(|queued| queued.strong_count() > 0);
+        downloads.push(Arc::downgrade(queued));
     }
 
     fn remove(&self, file: &Arc<SharedFile>) {

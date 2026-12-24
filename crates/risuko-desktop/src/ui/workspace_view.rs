@@ -22,7 +22,8 @@ use gpui_kit::{
     Subscription, TestSupportExt as _, WeakEntity, Window, WindowControlArea,
 };
 use risuko_core::cloud_auth::LinkLoginOutcome;
-use risuko_core::runtime_policies::{CoreEvent, MissedScheduleItem};
+use risuko_core::runtime_policies::{CheckedFiles, CoreEvent, MissedScheduleItem};
+use risuko_core::utils::format::bytes_to_size;
 use risuko_core::utils::speed_limit::EngineMode;
 use risuko_core::{RisukoCore, TaskCounts, TaskSortBy, TaskViewFilter};
 use serde_json::{json, Value};
@@ -47,8 +48,8 @@ use super::dialogs::schedule::{MissedScheduleDialogView, ScheduleDialogView};
 use super::health_view::HealthView;
 use super::log_inspector::LogInspectorView;
 use super::model::{
-    AppMenuMode, BackgroundRefreshMode, DeleteConfirm, DesktopConfig, SidebarLayout,
-    SpeedometerMode, TaskItem, TaskStatus, TaskToggleOp, TaskViewState,
+    parse_snapshot, AppMenuMode, BackgroundRefreshMode, Completion, DeleteConfirm, DesktopConfig,
+    SidebarLayout, SpeedometerMode, TaskItem, TaskStatus, TaskToggleOp, TaskViewState,
 };
 use super::motion::{modal_presence, overlay_opacity, page_swap};
 use super::preferences_view::{PreferencesCallbacks, PreferencesView};
@@ -67,6 +68,12 @@ use super::{input_is_composing, run_on_core, spawn_on_core, NavSection, TaskDens
 enum SortDir {
     Asc,
     Desc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitState {
+    Running,
+    Quitting,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +217,8 @@ pub struct WorkspaceView {
     filter: TaskViewFilter,
     tasks_criteria: TaskListCriteria,
     refresh_seq: u64,
+    refresh_running: Option<u64>,
+    reordered_at: u64,
     last_top_pill_y: f32,
     last_bottom_pill_y: f32,
     selected_tag: Option<String>,
@@ -242,6 +251,7 @@ pub struct WorkspaceView {
     shutdown_seconds: Option<u32>,
     update_state: AboutUpdateState,
     external_pauses: BTreeSet<String>,
+    starts_by_user: BTreeSet<String>,
     clipboard_notice_pending: bool,
     search_input: Entity<InputState>,
     share_view: Entity<ShareView>,
@@ -257,6 +267,7 @@ pub struct WorkspaceView {
     pending_add_task: Option<PendingAddTask>,
     pending_script_approvals: VecDeque<(String, String)>,
     poll_running: bool,
+    quit_state: QuitState,
     app_nap_guard: Option<ActivityGuard>,
     _subscriptions: Vec<Subscription>,
 }
@@ -477,6 +488,8 @@ impl WorkspaceView {
             sort_dir: init.criteria.sort_dir,
             tasks_criteria: init.criteria,
             refresh_seq: 0,
+            refresh_running: None,
+            reordered_at: 0,
             last_top_pill_y: 0.0,
             last_bottom_pill_y: 0.0,
             page: init.page,
@@ -506,6 +519,7 @@ impl WorkspaceView {
             shutdown_seconds: None,
             update_state: AboutUpdateState::Idle,
             external_pauses: BTreeSet::new(),
+            starts_by_user: BTreeSet::new(),
             clipboard_notice_pending,
             search_input,
             share_view,
@@ -521,6 +535,7 @@ impl WorkspaceView {
             pending_add_task: None,
             pending_script_approvals: VecDeque::new(),
             poll_running: false,
+            quit_state: QuitState::Running,
             app_nap_guard: None,
             _subscriptions: subs,
         };
@@ -553,6 +568,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.section == NavSection::Stats {
+            self.stats_view.update(cx, |v, cx| v.refresh(window, cx));
+        } else if self.section == NavSection::Preferences {
+            self.preferences_view
+                .update(cx, |p, cx| p.set_visible(true, window, cx));
+        }
         if self.legal_accepted {
             self.focus_handle.focus(window, cx);
             if self.clipboard_notice_pending {
@@ -597,6 +618,9 @@ impl WorkspaceView {
         }
         self.health_view.update(cx, |h, cx| {
             h.set_visible(next == NavSection::Health, window, cx)
+        });
+        self.preferences_view.update(cx, |p, cx| {
+            p.set_visible(next == NavSection::Preferences, window, cx)
         });
         self.sync_background_refresh_guard(window, cx);
     }
@@ -809,7 +833,7 @@ impl WorkspaceView {
                 .read_with(cx, |ws, _| {
                     let ms = 1500u64
                         .saturating_sub(80u64.saturating_mul(ws.counts.active as u64))
-                        .clamp(800, 6000);
+                        .clamp(1000, 6000);
                     Duration::from_millis(ms)
                 })
                 .unwrap_or(Duration::from_secs(2));
@@ -837,7 +861,13 @@ impl WorkspaceView {
 
     pub fn refresh_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
-        let seq = self.refresh_seq;
+        if self.refresh_running.is_none() {
+            self.query_tasks(window, cx);
+        }
+    }
+
+    fn query_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_running = Some(self.refresh_seq);
         let criteria = self.current_criteria(cx);
         let filter = criteria.filter;
         let query = criteria.query.clone();
@@ -850,15 +880,21 @@ impl WorkspaceView {
             move |core| async move {
                 core.list_tasks(filter, &query, &tag, sort_by, sort_desc)
                     .await
+                    .map(parse_snapshot)
             },
             window,
             cx,
             move |ws, res, w, cx| {
-                if ws.refresh_seq != seq {
+                let Some(seq) = ws.refresh_running.take() else {
                     return;
+                };
+                // Shown even if newer requests wait, or steady events would starve the list
+                let current = ws.current_criteria(cx) == criteria;
+                if !current || ws.refresh_seq != seq {
+                    ws.query_tasks(w, cx);
                 }
-                if let Ok(snap) = res {
-                    ws.tasks = snap.tasks.iter().map(TaskItem::from_value).collect();
+                if let Some((snap, tasks)) = res.ok().filter(|_| current && seq > ws.reordered_at) {
+                    ws.tasks = tasks;
                     ws.tab_bytes = TabByteTotals {
                         total: snap.tab_total_bytes,
                         completed: snap.tab_completed_bytes,
@@ -910,6 +946,7 @@ impl WorkspaceView {
             completed,
             stopped,
             scheduled,
+            ..TaskCounts::default()
         };
         self.ensure_active_poll(window, cx);
         self.sync_background_refresh_guard(window, cx);
@@ -924,6 +961,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.forget_start_that_never_came(&ev);
         match ev {
             CoreEvent::TaskListChanged => {
                 self.refresh_tasks(window, cx);
@@ -950,12 +988,11 @@ impl WorkspaceView {
                 ];
                 self.apply_global_stat(download_speed, upload_speed, c, window, cx);
             }
-            CoreEvent::DownloadStarted { name, .. } => {
-                self.toast_task_name("task.download-start-message", &name, window, cx);
-            }
+            CoreEvent::DownloadStarted { gid, name } => self.toast_started(&gid, &name, window, cx),
             CoreEvent::DownloadStopped { name, .. } => {
                 self.toast_task_name("task.download-stop-message", &name, window, cx);
             }
+            CoreEvent::FilesChecked(found) => self.toast_files_checked(&found, window, cx),
             CoreEvent::DownloadPaused {
                 gid,
                 user_initiated: false,
@@ -963,8 +1000,14 @@ impl WorkspaceView {
             } => {
                 self.handle_external_pause(gid, window, cx);
             }
-            CoreEvent::DownloadComplete { name, seeded, .. } => {
-                self.notify_download_complete(&name, seeded, window, cx);
+            CoreEvent::DownloadComplete {
+                name,
+                seeded,
+                missing_parts,
+                ..
+            } => {
+                let completion = Completion::new(seeded, missing_parts);
+                self.notify_download_complete(&name, completion, window, cx);
             }
             CoreEvent::DownloadError {
                 gid,
@@ -975,16 +1018,13 @@ impl WorkspaceView {
                 ..
             } => {
                 if !will_retry {
-                    self.handle_download_error(
-                        DownloadErrorNotice {
-                            gid,
-                            name,
-                            error_code,
-                            error_message,
-                        },
-                        window,
-                        cx,
-                    );
+                    let notice = DownloadErrorNotice {
+                        gid,
+                        name,
+                        error_code,
+                        error_message,
+                    };
+                    self.handle_download_error(notice, window, cx);
                 }
                 self.refresh_tasks(window, cx);
             }
@@ -1002,17 +1042,14 @@ impl WorkspaceView {
                 task_name,
                 retried,
             } => {
-                self.open_cloudflare_dialog(
-                    CloudflareSpec {
-                        gid,
-                        host,
-                        url,
-                        task_name,
-                        retried,
-                    },
-                    window,
-                    cx,
-                );
+                let spec = CloudflareSpec {
+                    gid,
+                    host,
+                    url,
+                    task_name,
+                    retried,
+                };
+                self.open_cloudflare_dialog(spec, window, cx);
             }
             CoreEvent::ScriptApprovalRequired { command, args, .. } => {
                 self.open_modal(ActiveModal::ScriptApproval { command, args }, cx);
@@ -1035,9 +1072,54 @@ impl WorkspaceView {
         }
     }
 
+    fn forget_start_that_never_came(&mut self, ev: &CoreEvent) {
+        if let CoreEvent::DownloadComplete { gid, .. }
+        | CoreEvent::DownloadError {
+            gid,
+            will_retry: false,
+            ..
+        }
+        | CoreEvent::FilesChecked(CheckedFiles { gid, .. }) = ev
+        {
+            self.starts_by_user.remove(gid);
+        }
+    }
+
+    fn toast_started(
+        &mut self,
+        gid: &str,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = "task.download-start-message";
+        if self.starts_by_user.remove(gid) {
+            let msg = self.core.i18n().t_args(key, &[("taskName", name)]);
+            toast::info(msg, window, cx);
+        } else {
+            self.toast_task_name(key, name, window, cx);
+        }
+    }
+
     fn toast_task_name(&self, key: &str, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let msg = self.core.i18n().t_args(key, &[("taskName", name)]);
-        toast::info(msg, window, cx);
+        toast::push_about_task(ToastKind::Info, msg, window, cx);
+    }
+
+    fn toast_files_checked(
+        &self,
+        found: &CheckedFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (kind, key) = match found.missing {
+            0 => (ToastKind::Success, "task.check-files-complete"),
+            _ if found.paused => (ToastKind::Info, "task.check-files-missing"),
+            _ => (ToastKind::Warning, "task.check-files-damaged"),
+        };
+        let size = bytes_to_size(found.missing);
+        let args = [("taskName", found.name.as_str()), ("size", size.as_str())];
+        toast::push(kind, self.core.i18n().t_args(key, &args), window, cx);
     }
 
     fn handle_auth_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1057,22 +1139,28 @@ impl WorkspaceView {
     fn notify_download_complete(
         &mut self,
         name: &str,
-        seeded: bool,
+        completion: Completion,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let t = self.core.i18n();
-        let key = if seeded {
-            "task.bt-download-complete-message"
-        } else {
-            "task.download-complete-message"
+        let message = |key| t.t_args(key, &[("taskName", name)]);
+        let (kind, text) = match completion {
+            Completion::Whole => (
+                ToastKind::Success,
+                message("task.download-complete-message"),
+            ),
+            Completion::MissingParts => (ToastKind::Warning, message("task.missing-parts-message")),
+            Completion::Seeding => (
+                ToastKind::Success,
+                format!(
+                    "{}\n{}",
+                    message("task.bt-download-complete-message"),
+                    t.t("task.bt-download-complete-tips")
+                ),
+            ),
         };
-        let mut text = t.t_args(key, &[("taskName", name)]);
-        if seeded {
-            text.push('\n');
-            text.push_str(&t.t("task.bt-download-complete-tips"));
-        }
-        toast::success(text, window, cx);
+        toast::push_about_task(kind, text, window, cx);
         self.refresh_tasks(window, cx);
     }
 
@@ -1412,6 +1500,9 @@ impl WorkspaceView {
     }
 
     fn handle_confirm_quit_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_state == QuitState::Quitting {
+            return;
+        }
         if matches!(self.modal, OverlaySlot::Open(ActiveModal::ConfirmQuit)) {
             self.perform_quit(window, cx);
             return;
@@ -1526,12 +1617,10 @@ impl WorkspaceView {
             }
             WorkspaceAction::EditTask(gid) => self.open_edit_task(gid, window, cx),
             WorkspaceAction::ScheduleTask(gid) => self.open_schedule_dialog(gid, window, cx),
-            WorkspaceAction::ToggleFiles(gid) => {
-                if !self.collapsed_files_gids.insert(gid.clone()) {
-                    self.collapsed_files_gids.remove(&gid);
-                }
-                cx.notify();
+            WorkspaceAction::CheckFiles { gid, name } => {
+                self.run_check_files(gid, name, window, cx);
             }
+            WorkspaceAction::ToggleFiles(gid) => self.toggle_files(gid, cx),
             WorkspaceAction::MoveTask(mv) => self.run_move_task(mv, window, cx),
             WorkspaceAction::SelectTag(tag) => {
                 self.selected_tag = tag;
@@ -1588,6 +1677,13 @@ impl WorkspaceView {
         }
     }
 
+    fn toggle_files(&mut self, gid: String, cx: &mut Context<Self>) {
+        if !self.collapsed_files_gids.insert(gid.clone()) {
+            self.collapsed_files_gids.remove(&gid);
+        }
+        cx.notify();
+    }
+
     fn select_filter(&mut self, flt: TaskViewFilter, window: &mut Window, cx: &mut Context<Self>) {
         self.set_section(NavSection::Tasks, window, cx);
         self.filter = flt;
@@ -1631,7 +1727,7 @@ impl WorkspaceView {
         self.set_section(sec, window, cx);
         self.open_toolbar_menu = None;
         if sec == NavSection::Stats {
-            self.stats_view.update(cx, |v, cx| v.reload(window, cx));
+            self.stats_view.update(cx, |v, cx| v.refresh(window, cx));
         } else if sec == NavSection::Share {
             self.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
         }
@@ -1861,6 +1957,15 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let started = gid.clone();
+        match op {
+            TaskToggleOp::StartNow | TaskToggleOp::Resume | TaskToggleOp::Restart => {
+                self.starts_by_user.insert(gid.clone());
+            }
+            TaskToggleOp::StopSeeding | TaskToggleOp::Pause => {
+                self.starts_by_user.remove(&gid);
+            }
+        }
         spawn_core_result(
             &self.core,
             move |c| async move {
@@ -1896,6 +2001,7 @@ impl WorkspaceView {
                         TaskToggleOp::StartNow | TaskToggleOp::Resume | TaskToggleOp::Restart => {}
                     },
                     Err(_) => {
+                        ws.starts_by_user.remove(&started);
                         let key = match op {
                             TaskToggleOp::StopSeeding | TaskToggleOp::Pause => {
                                 "task.pause-task-fail"
@@ -1905,6 +2011,37 @@ impl WorkspaceView {
                         };
                         toast::error(t.t_args(key, &[("taskName", &name)]), w, cx);
                     }
+                }
+                ws.refresh_tasks(w, cx);
+                ws.refresh_open_detail(w, cx);
+            },
+        );
+    }
+
+    fn run_check_files(
+        &mut self,
+        gid: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = self.core.i18n();
+        // Told first, since a small torrent is checked before the call returns
+        toast::info(
+            t.t_args("task.check-files-message", &[("taskName", &name)]),
+            window,
+            cx,
+        );
+        spawn_core_result(
+            &self.core,
+            move |c| async move { c.check_task_files(&gid).await },
+            window,
+            cx,
+            move |ws, res, w, cx| {
+                if let Err(e) = res {
+                    let t = ws.core.i18n();
+                    let failed = t.t_args("task.check-files-fail", &[("taskName", &name)]);
+                    toast::error(format!("{failed}: {e}"), w, cx);
                 }
                 ws.refresh_tasks(w, cx);
                 ws.refresh_open_detail(w, cx);
@@ -1922,6 +2059,7 @@ impl WorkspaceView {
         if self.task_action_loading.is_some() || gids.is_empty() {
             return;
         }
+        self.starts_by_user.retain(|gid| !gids.contains(gid));
         if let Some(panel) = self.detail.value() {
             if gids.iter().any(|g| g == panel.read(cx).gid()) {
                 panel.update(cx, |p, _| p.stop_polling());
@@ -2116,6 +2254,8 @@ impl WorkspaceView {
             rest.extend(moved);
         }
         self.tasks = rest;
+        // A list read before this move would put the row back for a moment
+        self.reordered_at = self.refresh_seq;
         cx.notify();
         spawn_core_result(
             &self.core,
@@ -2228,12 +2368,22 @@ impl WorkspaceView {
     }
 
     fn perform_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = run_on_core(&self.core, |c| async move {
+        if self.quit_state == QuitState::Quitting {
+            return;
+        }
+        self.quit_state = QuitState::Quitting;
+        if matches!(self.modal.value(), Some(ActiveModal::ConfirmQuit)) {
+            self.modal = OverlaySlot::Hidden;
+            cx.notify();
+        }
+        let saving = self.core.i18n().t("app.quit-saving");
+        let stopped = run_on_core(&self.core, |c| async move {
             let _ = c.stop_engine().await;
         });
         cx.spawn_in(window, async move |_, cx| {
-            let _ = rx.await;
-            let _ = cx.update(|_, cx| cx.quit());
+            let _ = toast::tell_if_slow(stopped, saving, cx).await;
+            // The window may be closed by now
+            (**cx).update(|cx| cx.quit());
         })
         .detach();
     }
@@ -2951,7 +3101,7 @@ fn build_child_views(
             let _ = w_share.update(cx, |ws, cx| ws.open_login(w, cx));
         })
     });
-    let stats_view = cx.new(|cx| StatsView::new(core.clone(), window, cx));
+    let stats_view = cx.new(|cx| StatsView::new(core.clone(), cx));
     let w_health = weak.clone();
     let w_logs = weak.clone();
     let health_view = cx.new(|_| {
@@ -3552,7 +3702,7 @@ async fn install_downloaded_update(
     match install_rx.await.map_err(|e| e.to_string())? {
         Ok(()) => {
             let relaunch = t.t("app.update-relaunching");
-            let _ = this.update_in(cx, |_, _, cx| cx.quit());
+            (**cx).update(|cx| cx.quit());
             Ok((
                 AboutUpdateState::Downloaded(relaunch.clone()),
                 ToastKind::Success,
@@ -3560,9 +3710,7 @@ async fn install_downloaded_update(
             ))
         }
         Err(err) => {
-            let _ = this.update_in(cx, |_, _, cx| {
-                windows::restore_single_instance_guard(cx);
-            });
+            (**cx).update(|cx| windows::restore_single_instance_guard(cx));
             let msg = t.t_args("app.update-error", &[("error", &err)]);
             Ok((AboutUpdateState::Failed(msg.clone()), ToastKind::Error, msg))
         }
@@ -3615,6 +3763,9 @@ fn push_error_toast(
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) {
+    if !toast::has_room(ToastKind::Error, window, cx) {
+        return;
+    }
     if let Some(url) = doc_url {
         let open_failed = t.t("app.open-url-failed");
         toast::error_with_action_for(
@@ -3622,9 +3773,14 @@ fn push_error_toast(
             action_label,
             duration,
             move |w, cx| {
-                if os_services::open_url(&url).is_err() {
-                    toast::error(open_failed.clone(), w, cx);
-                }
+                let url = url.clone();
+                let failed = open_failed.clone();
+                toast::open_off_thread(
+                    move || os_services::open_url(&url).map_err(|_| failed),
+                    |_, _| {},
+                    w,
+                    cx,
+                );
             },
             window,
             cx,
@@ -3635,25 +3791,27 @@ fn push_error_toast(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::{
         px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext,
         VisualTestContext, WindowBounds, WindowOptions, WindowVisibility,
     };
     use risuko_core::paths::AppPaths;
-    use risuko_core::runtime_policies::CoreEvent;
+    use risuko_core::runtime_policies::{CheckedFiles, CoreEvent};
     use risuko_core::RisukoCore;
     use serde_json::json;
 
     use crate::shell::{app_menu, ShellBus};
-    use crate::ui::model::BackgroundRefreshMode;
+    use crate::ui::model::{BackgroundRefreshMode, TaskToggleOp};
+    use crate::ui::toast::{LastToast, ToastKind};
 
-    use super::WorkspaceView;
+    use super::{ActiveModal, OverlaySlot, QuitState, WorkspaceView};
 
-    fn open_test_workspace(
+    pub(crate) fn open_test_workspace(
         cx: &mut TestAppContext,
     ) -> (
         tempfile::TempDir,
@@ -3716,8 +3874,11 @@ mod tests {
                         num_paused: 0,
                         num_stopped: 0,
                         num_scheduled: 0,
+                        num_missed: 0,
                         num_completed: 0,
                         num_stopped_error: 0,
+                        num_retrying: 0,
+                        num_checking: 0,
                         progress: 0.25,
                     },
                     window,
@@ -3728,8 +3889,272 @@ mod tests {
         .expect("emit active stat");
     }
 
+    static ENGINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) fn lock_engine() -> std::sync::MutexGuard<'static, ()> {
+        ENGINE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn settle_tasks(cx: &mut TestAppContext, view: &Entity<WorkspaceView>) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if cx.update(|cx| view.read(cx).refresh_running.is_none()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the task list refresh never finished");
+    }
+
+    fn request_refresh(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<WorkspaceView>,
+    ) -> (Option<u64>, u64) {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |ws, cx| {
+                ws.refresh_tasks(window, cx);
+                (ws.refresh_running, ws.refresh_seq)
+            })
+        })
+        .expect("refresh tasks")
+    }
+
+    #[gpui_kit::test]
+    fn refreshes_share_one_query_and_always_run_a_trailing_one(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, _core, handle, view) = open_test_workspace(cx);
+        settle_tasks(cx, &view);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = seen.clone();
+        let _watch = cx.update(|cx| {
+            cx.observe(&view, move |view, cx| {
+                log.borrow_mut().push(view.read(cx).refresh_running);
+            })
+        });
+
+        let (running, first) = request_refresh(cx, handle, &view);
+        assert_eq!(running, Some(first));
+        let (running, second) = request_refresh(cx, handle, &view);
+        assert_eq!(running, Some(first), "a second query started");
+
+        settle_tasks(cx, &view);
+        assert!(seen.borrow().contains(&Some(second)), "no trailing query");
+    }
+
+    fn finished(i: usize) -> CoreEvent {
+        CoreEvent::DownloadComplete {
+            gid: i.to_string(),
+            name: format!("{i}.bin"),
+            folder_path: None,
+            seeded: i.is_multiple_of(2),
+            missing_parts: false,
+        }
+    }
+
+    fn tell(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<WorkspaceView>,
+        events: impl IntoIterator<Item = CoreEvent>,
+    ) -> usize {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |ws, cx| {
+                for event in events {
+                    ws.handle_ui_core_event(event, window, cx);
+                }
+            });
+            window.notifications(cx).len()
+        })
+        .expect("tell the events")
+    }
+
+    #[gpui_kit::test]
+    fn a_start_the_user_asked_for_is_told_next_to_many_messages(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, _core, handle, view) = open_test_workspace(cx);
+        let started = |gid: &str| CoreEvent::DownloadStarted {
+            gid: gid.into(),
+            name: format!("{gid}.bin"),
+        };
+        assert_eq!(tell(cx, handle, &view, (0..9).map(finished)), 5);
+        let ops = [
+            (TaskToggleOp::StartNow, 6),
+            (TaskToggleOp::Resume, 7),
+            (TaskToggleOp::Restart, 8),
+            (TaskToggleOp::Pause, 8),
+        ];
+        for (op, messages) in ops {
+            let gid = format!("{op:?}");
+            let shown = cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |ws, cx| {
+                    ws.run_task_toggle(gid.clone(), gid.clone(), op, window, cx);
+                    ws.handle_ui_core_event(started(&gid), window, cx);
+                    ws.handle_ui_core_event(started(&gid), window, cx);
+                });
+                window.notifications(cx).len()
+            });
+            assert_eq!(shown.expect("start"), messages, "{op:?}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_start_that_never_comes_is_not_remembered(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, _core, handle, view) = open_test_workspace(cx);
+        let failed = CoreEvent::DownloadError {
+            gid: "1".into(),
+            name: "1.bin".into(),
+            error_code: "404".into(),
+            error_message: String::new(),
+            will_retry: false,
+            usenet_repair_failure: None,
+        };
+        let checked = CoreEvent::FilesChecked(CheckedFiles {
+            gid: "2".into(),
+            name: "2.bin".into(),
+            missing: 0,
+            paused: false,
+        });
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |ws, cx| {
+                ws.starts_by_user = ["0", "1", "2", "3", "4"].map(String::from).into();
+                for event in [finished(0), failed, checked] {
+                    ws.handle_ui_core_event(event, window, cx);
+                }
+                assert_eq!(ws.starts_by_user, ["3", "4"].map(String::from).into());
+                ws.run_delete_tasks(vec!["3".into()], false, window, cx);
+                assert_eq!(ws.starts_by_user, ["4"].map(String::from).into());
+            });
+        })
+        .expect("window");
+    }
+
+    #[gpui_kit::test]
+    fn the_result_of_a_check_is_told(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, core, handle, view) = open_test_workspace(cx);
+        assert_eq!(tell(cx, handle, &view, (0..9).map(finished)), 5);
+        for (missing, paused, kind, key) in [
+            (0, false, ToastKind::Success, "task.check-files-complete"),
+            (0, true, ToastKind::Success, "task.check-files-complete"),
+            (2048, true, ToastKind::Info, "task.check-files-missing"),
+            (2048, false, ToastKind::Warning, "task.check-files-damaged"),
+        ] {
+            let found = CoreEvent::FilesChecked(CheckedFiles {
+                gid: "a".into(),
+                name: "a.bin".into(),
+                missing,
+                paused,
+            });
+            let toast = cx
+                .update_window(handle, |_, window, cx| {
+                    view.update(cx, |ws, cx| ws.handle_ui_core_event(found, window, cx));
+                    cx.global::<LastToast>().clone()
+                })
+                .expect("tell the result");
+            let args = [("taskName", "a.bin"), ("size", "2.00 KB")];
+            assert_eq!(toast.kind, kind);
+            assert_eq!(toast.message, core.i18n().t_args(key, &args));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_burst_of_finished_downloads_queues_no_more_messages_than_fit(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, _core, handle, view) = open_test_workspace(cx);
+        let failed = |i: usize| CoreEvent::DownloadError {
+            gid: i.to_string(),
+            name: format!("{i}.bin"),
+            error_code: "404".into(),
+            error_message: String::new(),
+            will_retry: false,
+            usenet_repair_failure: None,
+        };
+        assert_eq!(tell(cx, handle, &view, (0..40).map(finished)), 5);
+        let told = tell(cx, handle, &view, [failed(40)]);
+        assert_eq!(told, 6, "the failure went unseen");
+        assert_eq!(tell(cx, handle, &view, (41..80).map(failed)), 10);
+    }
+
+    #[gpui_kit::test]
+    fn a_list_read_before_a_row_move_is_not_shown_after_it(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (dir, core, handle, view) = open_test_workspace(cx);
+        let options = json!({ "pause": "true", "dir": dir.path() });
+        let c = core.clone();
+        core.runtime_handle()
+            .block_on(async move {
+                let uris = ["first", "second"].map(|n| format!("http://127.0.0.1:9/{n}.bin"));
+                c.add_uri(uris.into(), None, Some(options)).await
+            })
+            .expect("add paused tasks");
+        request_refresh(cx, handle, &view);
+        settle_tasks(cx, &view);
+        let gids: Vec<String> = cx.update(|cx| {
+            let tasks = &view.read(cx).tasks;
+            tasks.iter().map(|t| t.gid.clone()).collect()
+        });
+        assert_eq!(gids.len(), 2);
+
+        request_refresh(cx, handle, &view);
+        // Lets that query read the old order
+        std::thread::sleep(Duration::from_millis(300));
+        let heads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = heads.clone();
+        let _watch = cx.update(|cx| {
+            cx.observe(&view, move |view, cx| {
+                let head = view.read(cx).tasks.first().map(|t| t.gid.clone());
+                log.borrow_mut().push(head);
+            })
+        });
+        let mv = crate::ui::action::TaskMove {
+            gids: vec![gids[0].clone()],
+            target: gids[1].clone(),
+            after: true,
+        };
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |ws, cx| ws.run_move_task(mv, window, cx));
+        })
+        .expect("move task");
+        std::thread::sleep(Duration::from_millis(300));
+        settle_tasks(cx, &view);
+        let heads = heads.borrow();
+        assert!(!heads.is_empty());
+        assert!(
+            heads.iter().all(|head| head.as_ref() == Some(&gids[1])),
+            "{heads:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn many_active_tasks_are_polled_once_a_second(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, _core, handle, view) = open_test_workspace(cx);
+        settle_tasks(cx, &view);
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        vcx.update(|window, _| window.activate_window());
+        settle_tasks(&mut vcx, &view);
+        vcx.update(|window, cx| {
+            view.update(cx, |ws, cx| {
+                ws.apply_global_stat(0, 0, [20, 0, 0, 0, 0, 0], window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let seq = vcx.update(|_, cx| view.read(cx).refresh_seq);
+        vcx.executor().advance_clock(Duration::from_millis(900));
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| view.read(cx).refresh_seq), seq);
+        vcx.executor().advance_clock(Duration::from_millis(200));
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| view.read(cx).refresh_seq), seq + 1);
+    }
+
     #[gpui_kit::test]
     fn active_poll_respects_background_refresh_mode_and_window_visibility(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
         let (_dir, core, handle, view) = open_test_workspace(cx);
         let mut vcx = VisualTestContext::from_window(handle, cx);
 
@@ -3806,5 +4231,32 @@ mod tests {
             vcx.update(|_, cx| view.read(cx).refresh_seq) > seq_before_hidden,
             "becoming visible again should immediately refresh tasks"
         );
+    }
+
+    #[gpui_kit::test]
+    fn confirm_quit_closes_immediately_and_blocks_reentry(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, _core, handle, view) = open_test_workspace(cx);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |ws, cx| {
+                ws.handle_confirm_quit_cmd(window, cx);
+                assert_eq!(ws.quit_state, QuitState::Running);
+                assert!(matches!(
+                    ws.modal,
+                    OverlaySlot::Open(ActiveModal::ConfirmQuit)
+                ));
+
+                ws.dispatch_modal_action(crate::ui::action::ModalAction::ConfirmQuit, window, cx);
+                assert_eq!(ws.quit_state, QuitState::Quitting);
+                assert!(matches!(ws.modal, OverlaySlot::Hidden));
+
+                ws.handle_confirm_quit_cmd(window, cx);
+                assert!(matches!(ws.modal, OverlaySlot::Hidden));
+
+                ws.perform_quit(window, cx);
+                assert_eq!(ws.quit_state, QuitState::Quitting);
+            });
+        })
+        .expect("confirm quit");
     }
 }

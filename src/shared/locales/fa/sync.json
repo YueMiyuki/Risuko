@@ -1,9 +1,9 @@
 {
 	"cloud-sync": "همگام‌سازی ابری",
 	"cloud-sync-description": "ترجیحات خود را با استفاده از فضای ذخیرهٔ ابری بین دستگاه‌ها همگام کنید.",
-	"cloud-sync-server-url": "URL سرور",
+	"cloud-sync-server-url": "\u200fURL سرور",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"cloud-sync-server-url-description": "URL سرور همگام‌سازی Risuko خودمیزبان خود را وارد کنید.",
+	"cloud-sync-server-url-description": "\u200fURL سرور همگام‌سازی Risuko خودمیزبان خود را وارد کنید.",
 	"server-connected": "به سرور همگام‌سازی متصل شد",
 	"server-unreachable": "اتصال به سرور همگام‌سازی ممکن نیست",
 	"cloud-sync-categories": "دسته‌های همگام‌سازی",

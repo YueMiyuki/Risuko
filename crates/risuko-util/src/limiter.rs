@@ -180,6 +180,27 @@ impl Throttle {
         &self.task
     }
 
+    pub fn quantum_for(limit_bps: u64) -> usize {
+        match limit_bps {
+            0 => usize::MAX,
+            limit => usize::try_from(limit / 20)
+                .unwrap_or(usize::MAX)
+                .max(16 * 1024),
+        }
+    }
+
+    pub fn quantum(&self) -> usize {
+        Self::quantum_for(tightest(self.global.limit_bps(), self.task.limit_bps()))
+    }
+
+    pub async fn acquire_sliced(&self, mut bytes: usize) {
+        while bytes > 0 {
+            let part = bytes.min(self.quantum());
+            self.acquire(part).await;
+            bytes -= part;
+        }
+    }
+
     pub async fn acquire(&self, bytes: usize) {
         if bytes == 0 {
             return;
@@ -426,6 +447,44 @@ mod tests {
         let waited = before.elapsed();
         assert!(waited >= Duration::from_millis(900), "waited {waited:?}");
         assert!(waited <= Duration::from_millis(1100), "waited {waited:?}");
+    }
+
+    #[test]
+    fn quantum_follows_the_tighter_limit() {
+        let t = Throttle::unlimited();
+        assert_eq!(t.quantum(), usize::MAX);
+        t.task().set_limit(10 * KIB as u64);
+        assert_eq!(t.quantum(), 16 * KIB);
+        t.task().set_limit(1000 * KIB as u64);
+        assert_eq!(t.quantum(), 50 * KIB);
+        t.global().set_limit(400 * KIB as u64);
+        assert_eq!(t.quantum(), 20 * KIB);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sliced_acquire_only_owes_the_slice_it_waits_for() {
+        let global = Arc::new(RateLimiter::new(100 * KIB as u64));
+        let t = Throttle::new(global.clone(), Arc::new(RateLimiter::unlimited()));
+        t.acquire(100 * KIB).await;
+        let waited =
+            tokio::time::timeout(Duration::from_millis(10), t.acquire_sliced(1000 * KIB)).await;
+        assert!(waited.is_err());
+        let before = Instant::now();
+        t.acquire(KIB).await;
+        assert!(
+            before.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            before.elapsed()
+        );
+    }
+
+    #[test]
+    fn quantum_for_computes_from_explicit_limit() {
+        assert_eq!(Throttle::quantum_for(0), usize::MAX);
+        assert_eq!(Throttle::quantum_for(1), 16 * KIB);
+        assert_eq!(Throttle::quantum_for(10 * KIB as u64), 16 * KIB);
+        assert_eq!(Throttle::quantum_for(400 * KIB as u64), 20 * KIB);
+        assert_eq!(Throttle::quantum_for(1000 * KIB as u64), 50 * KIB);
     }
 
     #[test]
