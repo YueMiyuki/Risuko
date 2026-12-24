@@ -199,6 +199,21 @@ pub fn push(kind: ToastKind, msg: impl Into<SharedString>, window: &mut Window, 
     push_with_duration(kind, msg, DEFAULT_TOAST_DURATION, window, cx);
 }
 
+pub fn push_about_task(kind: ToastKind, msg: String, window: &mut Window, cx: &mut App) {
+    if has_room(kind, window, cx) {
+        push(kind, msg, window, cx);
+    }
+}
+
+// gpui-kit draws every toast as it ends, also those it never had room for, so a burst of task events must not queue up
+pub fn has_room(kind: ToastKind, window: &mut Window, cx: &mut App) -> bool {
+    let most = match kind {
+        ToastKind::Info | ToastKind::Success => 5,
+        ToastKind::Warning | ToastKind::Error => 10,
+    };
+    window.notifications(cx).len() < most
+}
+
 type ToastActionCb = Rc<dyn Fn(&mut Window, &mut App)>;
 
 pub fn error_with_action_for(
