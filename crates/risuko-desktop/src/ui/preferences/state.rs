@@ -864,9 +864,11 @@ fn extract_dirs_and_rules(
             }
         }
     }
-    let mut routing_rules = Vec::new();
+    let mut routing_rules: Vec<RoutingRuleDraft> = Vec::new();
     if let Some(arr) = cfg.get("task-routing-rules").and_then(Value::as_array) {
-        for (idx, item) in arr.iter().enumerate() {
+        for item in arr {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+            let usable = !id.is_empty() && routing_rules.iter().all(|rule| rule.id != id);
             let pat = item.get("pattern").and_then(Value::as_str).unwrap_or("");
             let lbl = item.get("label").and_then(Value::as_str).unwrap_or("");
             let dir = item.get("dir").and_then(Value::as_str).unwrap_or("");
@@ -878,7 +880,11 @@ fn extract_dirs_and_rules(
             let d_in = make_input("", window, cx);
             set_input_value(&d_in, dir, window, cx);
             routing_rules.push(RoutingRuleDraft {
-                id: format!("rr-{idx}-{}", new_uuid_v4()),
+                id: if usable {
+                    id.to_string()
+                } else {
+                    new_uuid_v4()
+                },
                 pattern: p_in,
                 label: l_in,
                 dir: d_in,

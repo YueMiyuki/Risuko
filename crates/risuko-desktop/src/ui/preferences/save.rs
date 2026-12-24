@@ -142,6 +142,7 @@ impl PreferencesView {
                 }
                 let lbl = r.label.read(cx).value().trim().to_string();
                 Some(json!({
+                    "id": r.id,
                     "pattern": pat,
                     "label": lbl,
                     "dir": dir,

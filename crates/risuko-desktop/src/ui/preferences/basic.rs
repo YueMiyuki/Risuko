@@ -288,7 +288,7 @@ impl PreferencesView {
             .on_click(cx.listener(|v, _, w, cx| {
                 let tr = v.core.i18n();
                 let rule = RoutingRuleDraft {
-                    id: format!("rr-{}", new_uuid_v4()),
+                    id: new_uuid_v4(),
                     pattern: make_input(
                         tr.t("preferences.task-routing-rule-pattern-placeholder"),
                         w,

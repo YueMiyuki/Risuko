@@ -1410,14 +1410,12 @@ async fn check_routing_rule(
         .map_err(invalid_params)
 }
 
-async fn keeps_stored_dir(state: &RpcState, rule: &super::routing::TaskRoutingRule) -> bool {
-    state
-        .manager
-        .list_routing_rules()
-        .await
-        .into_iter()
-        .find(|stored| stored.id == rule.id)
-        .is_some_and(|stored| stored.dir == rule.dir)
+async fn stored_routing_rule(
+    state: &RpcState,
+    id: &str,
+) -> Option<super::routing::TaskRoutingRule> {
+    let rules = state.manager.list_routing_rules().await;
+    rules.into_iter().find(|stored| stored.id == id)
 }
 
 fn decode_base64(data: &str) -> Result<Vec<u8>, RpcError> {
@@ -1924,10 +1922,16 @@ fn dispatch_method<'a>(
                     .into_iter()
                     .next()
                     .ok_or_else(|| RpcError::from("Invalid routing rule".to_string()))?;
-                let rule = serde_json::from_value::<super::routing::TaskRoutingRule>(rule_value)
-                    .map_err(|e| RpcError::from(format!("Invalid routing rule: {e}")))?;
-                if !keeps_stored_dir(state, &rule).await {
+                let has_label = rule_value.get("label").is_some();
+                let mut rule =
+                    serde_json::from_value::<super::routing::TaskRoutingRule>(rule_value)
+                        .map_err(|e| RpcError::from(format!("Invalid routing rule: {e}")))?;
+                let stored = stored_routing_rule(state, &rule.id).await;
+                if stored.as_ref().is_none_or(|stored| stored.dir != rule.dir) {
                     check_routing_rule(state, &rule).await?;
+                }
+                if let Some(stored) = stored.filter(|_| !has_label) {
+                    rule.label = stored.label;
                 }
                 state.manager.update_routing_rule(rule).await?;
                 Ok(Value::String("OK".into()))
@@ -3800,6 +3804,11 @@ mod tests {
         assert_eq!(stored[0].label, "Images");
         assert_eq!(stored[0].pattern, "*.img");
         assert_eq!(stored[0].dir, mine);
+
+        let unlabelled = json!({"id": "m", "pattern": "*.img", "dir": mine});
+        let response = call(&state, "aria2.updateRoutingRule", vec![unlabelled]).await;
+        assert_eq!(response["result"], "OK", "{response}");
+        assert_eq!(state.manager.list_routing_rules().await, stored);
 
         for (id, dir) in [("m", &other), ("x", &mine), ("x", &other), ("d", &mine)] {
             let response = call(

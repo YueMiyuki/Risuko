@@ -636,6 +636,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(manager.preview_routing("disk.iso").await.dir, rule_dir);
+        assert_eq!(manager.preview_routing("disk.iso.part").await.dir, rule_dir);
         assert_eq!(manager.preview_routing("film.mkv").await.dir, category_dir);
 
         manager

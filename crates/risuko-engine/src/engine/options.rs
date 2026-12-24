@@ -473,7 +473,7 @@ impl EngineOptions {
     pub fn task_routing_rules(&self) -> Vec<super::routing::TaskRoutingRule> {
         self.global
             .get("task-routing-rules")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .map(super::routing::parse_rules)
             .unwrap_or_default()
     }
 

@@ -943,6 +943,45 @@ fn seeding_preferences_preserve_inactive_limits(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_saved_routing_rule_carries_the_id_the_engine_asks_for(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let rules = json!([
+        { "pattern": "*.iso", "label": "Images", "dir": "/images", "enabled": true },
+        { "id": "own", "pattern": "*.mkv", "label": "Films", "dir": "/films", "enabled": true },
+    ]);
+    core.runtime_handle()
+        .block_on(core.save_preference(
+            json!({ "task-routing-rules": rules, "clipboard-watch-notice-seen": true }),
+            true,
+        ))
+        .expect("save initial rules");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
+    let before_save = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-preferences", cx);
+            window.render_frame(cx);
+            window.click("rr-en-0", cx);
+            window.render_frame(cx);
+            let prev = cx.try_global::<LastToast>().map_or(0, |t| t.seq);
+            window.click("pref-save-all", cx);
+            prev
+        })
+        .expect("switch a rule off and save");
+    assert_eq!(
+        wait_for_toast(cx, handle, before_save).kind,
+        ToastKind::Success
+    );
+    let cfg = core.get_config().expect("saved config");
+    let saved = &cfg["task-routing-rules"];
+    assert_eq!(saved[0]["enabled"], false);
+    assert!(saved[0]["id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(saved[1]["id"], "own");
+}
+
+#[gpui_kit::test]
 fn preference_restart_engine_vs_app_relaunch(cx: &mut TestAppContext) {
     struct StopEngineOnDrop(Arc<RisukoCore>);
     impl Drop for StopEngineOnDrop {

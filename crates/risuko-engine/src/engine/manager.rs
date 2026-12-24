@@ -2658,7 +2658,9 @@ impl TaskManager {
         let picked = picks_own_dir(options, &opts_guard.dir());
         drop(opts_guard);
 
-        let decision = resolve_routing(&rules, filename_hint, &raw_dir, &file_category_dirs);
+        // The app hands over names with the suffix they carry while downloading
+        let filename = strip_part_suffix(filename_hint);
+        let decision = resolve_routing(&rules, filename, &raw_dir, &file_category_dirs);
         if picked {
             return (raw_dir, decision.tag);
         }
@@ -2766,7 +2768,7 @@ impl TaskManager {
         };
 
         let (dir, tag) = self
-            .resolve_routing_for_task(&options, strip_part_suffix(&filename_hint))
+            .resolve_routing_for_task(&options, &filename_hint)
             .await;
 
         self.enqueue(DownloadTask::new_http(gid, uris, dir, tag, options))
@@ -3586,7 +3588,7 @@ impl TaskManager {
         };
 
         let (dir, tag) = self
-            .resolve_routing_for_task(&options, strip_part_suffix(&filename_hint))
+            .resolve_routing_for_task(&options, &filename_hint)
             .await;
 
         self.enqueue(DownloadTask::new_ftp(
@@ -3692,7 +3694,12 @@ impl TaskManager {
         let rules = opts.task_routing_rules();
         let file_category_dirs = opts.file_category_dirs();
         drop(opts);
-        resolve_routing(&rules, filename, &raw_dir, &file_category_dirs)
+        resolve_routing(
+            &rules,
+            strip_part_suffix(filename),
+            &raw_dir,
+            &file_category_dirs,
+        )
     }
 
     fn spawn_legacy_p2p_download(&self, task: &DownloadTask) {
@@ -11925,12 +11932,10 @@ mod tests {
                 .insert("dir".into(), Value::String(default_dir.clone()));
             options.global.insert(
                 "task-routing-rules".into(),
-                serde_json::json!([{
-                    "id": "all",
-                    "label": "Everything",
-                    "pattern": "*",
-                    "dir": routed_dir,
-                }]),
+                serde_json::json!([
+                    { "pattern": "*.mkv" },
+                    { "label": "Films", "pattern": "*.mkv", "dir": routed_dir },
+                ]),
             );
         }
         let with_dir = |dir: &str| {
@@ -11942,13 +11947,15 @@ mod tests {
         let picked = mgr
             .resolve_routing_for_task(&with_dir(&picked_dir), "film.mkv")
             .await;
-        assert_eq!(picked, (picked_dir, Some("Everything".to_string())));
+        assert_eq!(picked, (picked_dir, Some("Films".to_string())));
         let untouched = mgr
             .resolve_routing_for_task(&with_dir(&default_dir), "film.mkv")
             .await;
         assert_eq!(untouched.0, routed_dir);
-        let unset = mgr.resolve_routing_for_task(&Map::new(), "film.mkv").await;
-        assert_eq!(unset.0, routed_dir);
+        for name in ["film.mkv", "film.mkv.part"] {
+            let unset = mgr.resolve_routing_for_task(&Map::new(), name).await;
+            assert_eq!(unset.0, routed_dir, "{name}");
+        }
     }
 
     #[test]
