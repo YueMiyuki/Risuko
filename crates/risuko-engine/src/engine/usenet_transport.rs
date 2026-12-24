@@ -1294,11 +1294,11 @@ mod tests {
         let mut p = profile("plain", 0);
         p.port = port;
         let mut connection = NntpConnection::connect(&p, None).await.unwrap();
+        let start = std::time::Instant::now();
         connection.set_throttle(Throttle::new(
             Arc::new(risuko_bt::limiter::RateLimiter::unlimited()),
             Arc::new(risuko_bt::limiter::RateLimiter::new(64 * 1024)),
         ));
-        let start = std::time::Instant::now();
         let article = connection.article("id@example").await.unwrap();
         assert_eq!(article.len(), 96 * 1023);
         assert!(

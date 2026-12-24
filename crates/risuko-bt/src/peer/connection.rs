@@ -1997,11 +1997,11 @@ mod tests {
             rx_b.recv().await.unwrap(),
             PeerEvent::Handshook { .. }
         ));
+        let start = std::time::Instant::now();
         b.gate.set(Throttle::new(
             Arc::new(RateLimiter::unlimited()),
             Arc::new(RateLimiter::new(64 * 1024)),
         ));
-        let start = std::time::Instant::now();
         for i in 0..8u32 {
             a.tx.send(PeerCommand::Send(Message::Piece {
                 index: 0,
