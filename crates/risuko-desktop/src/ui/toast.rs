@@ -713,8 +713,11 @@ mod tests {
         .expect("reset toast");
         assert_eq!(message(cx), t.t("app.open-url-failed"));
 
+        let missing_abs = std::env::temp_dir().join("risuko-missing").join("file");
+        assert!(missing_abs.is_absolute());
+        let missing_abs = missing_abs.to_string_lossy().into_owned();
         cx.update_window(window, |_, window, cx| {
-            open_path("/risuko-missing/file", "file", &t, window, cx);
+            open_path(&missing_abs, "file", &t, window, cx);
             assert_eq!(
                 cx.global::<LastToast>().message.as_ref(),
                 t.t("app.open-url-failed"),
