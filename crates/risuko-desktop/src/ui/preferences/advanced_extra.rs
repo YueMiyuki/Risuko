@@ -506,7 +506,7 @@ impl PreferencesView {
                     .text_color(palette.primary)
                     .on_click(cx.listener(|v, _, w, cx| {
                         toast::open_url(
-                            "https://github.com/YueMiyuki/Risuko/wiki/RPC",
+                            "https://risuko.app/docs/architecture/rpc",
                             &v.core.i18n(),
                             w,
                             cx,
