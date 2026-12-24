@@ -808,6 +808,10 @@ fn remove_file_clearing_readonly(path: &Path) {
             if let Ok(meta) = std::fs::metadata(path) {
                 let mut perms = meta.permissions();
                 if perms.readonly() {
+                    #[expect(
+                        clippy::permissions_set_readonly_false,
+                        reason = "non-Unix only; clears Windows read-only attribute before unlink"
+                    )]
                     perms.set_readonly(false);
                     let _ = std::fs::set_permissions(path, perms);
                     let _ = std::fs::remove_file(path);
