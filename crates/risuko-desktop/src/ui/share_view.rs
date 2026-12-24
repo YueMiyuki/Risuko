@@ -23,6 +23,7 @@ use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset, page_inset};
 
 use super::motion::{mo_enter, rtl_icon, spinning_icon, EnterPreset};
@@ -413,7 +414,7 @@ impl ShareView {
                     .text_size(sp(12.5))
                     .text_color(palette.text_2)
                     .text_center()
-                    .child(t.t("share.login-required-description")),
+                    .child(paragraph(t.t("share.login-required-description"))),
             )
             .child(
                 UiBtn::new("share-login-btn", t.t("sync.login"))
@@ -448,7 +449,7 @@ impl ShareView {
                         div()
                             .text_size(sp(11.5))
                             .text_color(palette.text_3)
-                            .child(t.t("share.qr-hint")),
+                            .child(paragraph(t.t("share.qr-hint"))),
                     ),
                 )
             })
@@ -598,7 +599,7 @@ impl ShareView {
                                         div()
                                             .text_size(sp(12.))
                                             .text_color(palette.text_3)
-                                            .child(hint),
+                                            .child(paragraph(hint)),
                                     )
                                 }),
                         ),
@@ -612,7 +613,7 @@ impl ShareView {
         }
 
         card.when(show_prog, |col| {
-            col.child(progress_bar(pct, palette.primary, 5.0, palette))
+            col.child(progress_bar(pct, palette.primary, 5.0, palette, cx))
                 .child(
                     div()
                         .text_size(sp(12.))
@@ -622,7 +623,7 @@ impl ShareView {
                 )
         })
         .child(
-            h_flex().flex_row_dir(cx).justify_end().child(
+            h_flex().flex_row_dir(cx).justify_flex_end().child(
                 UiBtn::new("share-cancel-active", t.t("share.cancel"))
                     .loading(cancelling)
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -734,7 +735,7 @@ impl ShareView {
                                     .text_size(sp(12.5))
                                     .text_color(palette.text_3)
                                     .text_center()
-                                    .child(t.t("share.empty-hint")),
+                                    .child(paragraph(t.t("share.empty-hint"))),
                             )
                     })
                     .when(has_staged, |box_el| {
@@ -767,7 +768,7 @@ impl ShareView {
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .justify_end()
+                    .justify_flex_end()
                     .gap(gap::GROUP)
                     .when(has_staged, |row| {
                         row.child(div().text_size(sp(12.)).text_color(palette.text_3).child(
@@ -834,7 +835,7 @@ impl ShareView {
                                     this.lookup_receive(window, cx);
                                 }
                             }))
-                            .child(control_input(&self.receive_input, palette)),
+                            .child(control_input(&self.receive_input, palette, cx)),
                     )
                     .child(
                         UiBtn::new("share-lookup-btn", t.t("share.look-up"))
@@ -923,7 +924,7 @@ impl ShareView {
                 .child(
                     h_flex()
                         .flex_row_dir(cx)
-                        .justify_end()
+                        .justify_flex_end()
                         .gap(gap::PEER)
                         .child(
                             UiBtn::new("share-incoming-cancel", t.t("share.cancel"))
@@ -1092,14 +1093,14 @@ impl ShareView {
                             }),
                     )
                     .when(show_bar, |col| {
-                        col.child(progress_bar(pct, bar_col, 4.0, palette))
+                        col.child(progress_bar(pct, bar_col, 4.0, palette, cx))
                     })
                     .when_some(err_msg, |col, msg| {
                         col.child(
                             div()
                                 .text_size(sp(11.5))
                                 .text_color(palette.danger)
-                                .child(msg),
+                                .child(paragraph(msg)),
                         )
                     }),
             )
@@ -1290,7 +1291,12 @@ fn section_heading(
                         .child(title),
                 )
                 .when_some(desc, |col, d| {
-                    col.child(div().text_size(sp(12.)).text_color(palette.text_3).child(d))
+                    col.child(
+                        div()
+                            .text_size(sp(12.))
+                            .text_color(palette.text_3)
+                            .child(paragraph(d)),
+                    )
                 }),
         )
 }

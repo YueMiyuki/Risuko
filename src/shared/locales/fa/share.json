@@ -39,7 +39,7 @@
 	"dismiss": "رد کردن",
 	"untitled": "بدون عنوان",
 	"n-files": "{{count}} پرونده",
-	"path-direct": "P2P مستقیم",
+	"path-direct": "\u200fP2P مستقیم",
 	"path-relay": "از طریق رله",
 	"path-direct-short": "P2P",
 	"path-relay-short": "رله",

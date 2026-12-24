@@ -10,9 +10,9 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{h_flex, v_flex, Icon, IndexPath, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, font, px, uniform_list, AppContext as _, Context, Div, Entity, Font, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ListHorizontalSizingBehavior, ParentElement as _, Pixels,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    div, font, px, uniform_list, App, AppContext as _, Context, Div, Entity, Font, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, ListHorizontalSizingBehavior, ParentElement as _,
+    Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     TestSupportExt as _, TextRun, UniformListScrollHandle, Window,
 };
 use risuko_core::i18n::I18n;
@@ -492,7 +492,7 @@ impl LogInspectorView {
             )
             .child(div().flex_1().min_w(px(200.)).child(field_box(
                 t.t("health.logs-search"),
-                search_input(&self.search_input, palette, 30.).bg(palette.bg),
+                search_input(&self.search_input, palette, 30., cx).bg(palette.bg),
                 palette,
             )))
             .child(
@@ -525,6 +525,7 @@ impl Render for LogInspectorView {
                 ),
                 t.t("health.logs-loading"),
                 palette,
+                cx,
             )
             .into_any_element()
         } else if self.files.is_empty() {
@@ -535,6 +536,7 @@ impl Render for LogInspectorView {
                     .into_any_element(),
                 t.t("health.logs-no-files"),
                 palette,
+                cx,
             )
             .into_any_element()
         } else if self.visible.is_empty() {
@@ -545,6 +547,7 @@ impl Render for LogInspectorView {
                     .into_any_element(),
                 t.t("health.logs-empty"),
                 palette,
+                cx,
             )
             .into_any_element()
         } else {
@@ -556,6 +559,7 @@ impl Render for LogInspectorView {
             .size_full()
             .p(inset::DIALOG)
             .gap(gap::GROUP)
+            .rounded(px(7.))
             .bg(palette.bg)
             .child(self.render_header(&t, palette, cx))
             .child(self.render_toolbar(&t, palette, cx))
@@ -572,7 +576,7 @@ impl Render for LogInspectorView {
                 col.child(
                     h_flex()
                         .flex_row_dir(cx)
-                        .justify_end()
+                        .justify_flex_end()
                         .pt(gap::BOUND)
                         .child(
                             UiBtn::new("log-footer-close", t.t("window.close"))
@@ -588,8 +592,14 @@ impl Render for LogInspectorView {
     }
 }
 
-fn render_log_state(icon: gpui_kit::AnyElement, label: String, palette: RisukoPalette) -> Div {
+fn render_log_state(
+    icon: gpui_kit::AnyElement,
+    label: String,
+    palette: RisukoPalette,
+    cx: &App,
+) -> Div {
     h_flex()
+        .flex_row_dir(cx)
         .flex_1()
         .min_h(px(140.))
         .items_center()
@@ -679,6 +689,7 @@ fn render_log_row(
         .border_color(palette.border.opacity(0.6))
         .gap(gap::PEER)
         .items_start()
+        .text_left()
         .cursor_pointer()
         .whitespace_nowrap()
         .hover(|s| s.bg(palette.surface_2))
@@ -716,7 +727,6 @@ fn render_log_row(
             div()
                 .flex_1()
                 .min_w(px(320.))
-                .text_left()
                 .text_color(palette.text_1)
                 .child(row_message(entry).to_string()),
         )

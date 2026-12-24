@@ -99,6 +99,7 @@
 	"unfavorite-directory": "Remove directory from favorites",
 	"remove-history-directory": "Remove directory from history",
 	"startup": "Startup",
+	"two-topics": "{{first}} & {{second}}",
 	"open-at-login": "Open at login",
 	"auto-resume-all": "Automatically resume all unfinished tasks",
 	"default-dir": "Default Path",

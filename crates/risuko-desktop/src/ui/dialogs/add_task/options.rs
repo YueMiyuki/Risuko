@@ -25,10 +25,11 @@ use crate::ui::dialogs::date_time_picker::{ClearPolicy, DateTimePicker, PastPoli
 use crate::ui::dialogs::history_dir::render_history_dir_popover;
 use crate::ui::model::DesktopConfig;
 use crate::ui::motion::{inline_presence, rtl_icon};
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core, spawn_core_result};
-use crate::ui::widgets::{field_box, IconBtn};
+use crate::ui::widgets::{field_box, narrow_control, IconBtn};
 use crate::ui::{
     control_input, control_textarea, header_value, input_is_composing, prompt_directory,
 };
@@ -383,7 +384,7 @@ fn render_cookie_picker_popover(
                     .py(inset::CONTROL)
                     .text_size(sp(11.5))
                     .text_color(palette.text_3)
-                    .child(t_clone.t("task.task-cookie-import-no-browsers"));
+                    .child(paragraph(t_clone.t("task.task-cookie-import-no-browsers")));
             }
             let mut list = v_flex().w(px(260.)).gap(gap::BOUND);
             for b in &browsers {
@@ -574,7 +575,7 @@ pub fn render_shared_options(
                         this.submit(w, cx);
                     }
                 }))
-                .child(control_input(&view.shared.out, palette).disabled(view.busy)),
+                .child(control_input(&view.shared.out, palette, cx).disabled(view.busy)),
             palette,
         ))
         .child(
@@ -592,10 +593,9 @@ pub fn render_shared_options(
                             .gap(gap::BOUND)
                             .child(history_btn)
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(control_input(&view.shared.dir, palette).readonly(true)),
+                                div().flex_1().min_w_0().child(
+                                    control_input(&view.shared.dir, palette, cx).readonly(true),
+                                ),
                             )
                             .child(
                                 IconBtn::new("add-browse-dir", IconName::FolderOpen)
@@ -634,7 +634,7 @@ pub fn render_shared_options(
                 )
                 .child(div().w(px(88.)).flex_shrink_0().child(field_box(
                     t.t("task.task-split"),
-                    control_input(&view.shared.split, palette).disabled(view.busy),
+                    control_input(&view.shared.split, palette, cx).disabled(view.busy),
                     palette,
                 ))),
         )
@@ -779,7 +779,7 @@ fn render_proxy_field(
                         .child(rtl_icon(IconName::ExternalLink, t.is_rtl()).size(px(10.))),
                 ),
         )
-        .child(control_input(&view.shared.proxy, palette))
+        .child(control_input(&view.shared.proxy, palette, cx))
 }
 
 fn render_script_override(
@@ -802,18 +802,22 @@ fn render_script_override(
         .when(view.shared.script_override, |col| {
             col.child(field_box(
                 t.t("preferences.completion-script-command"),
-                control_input(&view.shared.script_command, palette),
+                control_input(&view.shared.script_command, palette, cx),
                 palette,
             ))
             .child(field_box(
                 t.t("preferences.completion-script-args"),
-                control_input(&view.shared.script_args, palette),
+                control_input(&view.shared.script_args, palette, cx),
                 palette,
             ))
-            .child(div().w(px(180.)).child(field_box(
-                t.t("preferences.completion-script-timeout"),
-                control_input(&view.shared.script_timeout_ms, palette),
-                palette,
-            )))
+            .child(narrow_control(
+                px(180.),
+                field_box(
+                    t.t("preferences.completion-script-timeout"),
+                    control_input(&view.shared.script_timeout_ms, palette, cx),
+                    palette,
+                ),
+                cx,
+            ))
         })
 }

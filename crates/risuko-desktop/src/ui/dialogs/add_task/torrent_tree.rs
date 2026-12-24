@@ -20,9 +20,10 @@ use risuko_core::torrent_ops::{ResolvedTorrentItem, ResolvedTorrentPayload};
 use risuko_core::utils::format::bytes_to_size;
 
 use crate::ui::motion::directional_icon;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
-use crate::ui::widgets::{BtnSize, IconBtn, UiBtn};
+use crate::ui::widgets::{BtnSize, IconBtn, UiBtn, FILE_TYPE_WIDTH};
 use crate::ui::VIRTUAL_ROWS_ABOVE;
 
 use super::AddTaskView;
@@ -628,7 +629,7 @@ fn render_flat_file_row(
         )
         .child(
             div()
-                .w(px(40.))
+                .w(FILE_TYPE_WIDTH)
                 .flex_shrink_0()
                 .truncate()
                 .text_color(palette.text_3)
@@ -813,14 +814,16 @@ pub fn render_flat_file_selector(
         .child(div().flex_1().min_w_0().child(t.t("task.file-name")))
         .child(
             div()
-                .w(px(40.))
+                .w(FILE_TYPE_WIDTH)
                 .flex_shrink_0()
+                .truncate()
                 .child(t.t("task.file-extension")),
         )
         .child(
             div()
                 .w(px(60.))
                 .flex_shrink_0()
+                .truncate()
                 .text_end(cx)
                 .child(t.t("task.file-size")),
         );
@@ -885,10 +888,10 @@ pub fn render_torrent_preview(
                     div()
                         .text_size(sp(11.))
                         .text_color(palette.text_2)
-                        .child(notice),
+                        .child(paragraph(notice)),
                 )
                 .child(
-                    h_flex().child(
+                    h_flex().flex_row_dir(cx).child(
                         UiBtn::new(
                             SharedString::from(format!("add-preview-torrent-{item_id}")),
                             t.t(if preview.loading {
@@ -986,13 +989,13 @@ fn render_paged_explorer(
             div()
                 .text_size(sp(10.5))
                 .text_color(palette.text_3)
-                .child(t.t_args(
+                .child(paragraph(t.t_args(
                     "task.torrent-preview-root-tip",
                     &[
                         ("rootCount", &preview.root_items.len().to_string()),
                         ("fileCount", &preview.total_count.to_string()),
                     ],
-                )),
+                ))),
         )
         .child(
             div()

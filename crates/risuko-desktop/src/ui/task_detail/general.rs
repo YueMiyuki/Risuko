@@ -16,10 +16,11 @@ use risuko_core::utils::format::{
 
 use super::TaskDetailPanel;
 use crate::ui::model::{format_epoch_local, TaskItem, TaskStatus};
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, tabular_nums, RisukoPalette};
 use crate::ui::toast;
-use crate::ui::widgets::{card_box, pill_badge, BtnSize, IconBtn, UiBtn};
+use crate::ui::widgets::{card_box, items_flex_end, pill_badge, BtnSize, IconBtn, UiBtn};
 
 pub(super) fn stat_tile(label: String, value: String, palette: RisukoPalette) -> Div {
     v_flex()
@@ -72,7 +73,7 @@ pub(super) fn kv_row(
             h_flex()
                 .flex_row_dir(cx)
                 .items_start()
-                .justify_end()
+                .justify_flex_end()
                 .flex_1()
                 .gap(gap::BOUND)
                 .min_w_0()
@@ -83,7 +84,7 @@ pub(super) fn kv_row(
                         .text_end(cx)
                         .text_color(palette.text_1)
                         .when(mono, |el| el.font_family(mono_font_family()))
-                        .child(value),
+                        .child(paragraph(value)),
                 )
                 .when_some(extra, |el, x| el.child(x)),
         )
@@ -329,11 +330,10 @@ fn render_error_row(
                     .child(t.t("task.task-error-info")),
             )
             .child(
-                v_flex()
+                items_flex_end(v_flex(), cx)
                     .min_w_0()
                     .gap(gap::BOUND)
-                    .items_end()
-                    .child(div().text_color(palette.danger).child(text))
+                    .child(div().text_color(palette.danger).child(paragraph(text)))
                     .when_some(doc_url, |el, url| {
                         el.child(
                             UiBtn::new("detail-error-ref", t.t("task.open-error-code-reference"))

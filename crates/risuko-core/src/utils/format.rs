@@ -253,7 +253,8 @@ pub fn format_duration_localized(secs: u64, t: &I18n) -> String {
     if rem_s > 0 || parts.is_empty() {
         parts.push(format!("{rem_s}{}", t.t("app.second")));
     }
-    parts.join("")
+    let units_are_words = t.t("app.second").starts_with(' ');
+    parts.join(if units_are_words { " " } else { "" })
 }
 
 pub fn calc_progress(total: u64, completed: u64) -> f64 {
@@ -548,6 +549,14 @@ mod tests {
         assert_eq!(format_eta_localized(5, 10, &t), "1s");
         assert_eq!(format_eta_localized(3661, 1, &t), "1h1m1s");
         assert_eq!(format_eta_localized(90_000, 1, &t), t.t("app.gt1d"));
+        assert_eq!(
+            format_eta_localized(62, 1, &I18n::new("vi")),
+            "1 phút 2 giây"
+        );
+        assert_eq!(
+            format_eta_localized(62, 1, &I18n::new("fa")),
+            "1 دقیقه 2 ثانیه"
+        );
     }
 
     #[test]

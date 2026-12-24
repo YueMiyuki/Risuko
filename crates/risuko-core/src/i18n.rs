@@ -303,6 +303,10 @@ impl I18n {
     pub fn t_args(&self, key: &str, args: &[(&str, &str)]) -> String {
         let mut out = self.t(key);
         for (name, value) in args {
+            // Right-to-left text turns "6.68 MB" around without the marks, and "3/5" with them
+            let is_number = value.bytes().all(|b| b.is_ascii_digit());
+            let marked = (self.is_rtl() && !is_number).then(|| format!("\u{2068}{value}\u{2069}"));
+            let value = marked.as_deref().unwrap_or(value);
             let pattern_tight = format!("{{{{{name}}}}}");
             let pattern_spaced = format!("{{{{ {name} }}}}");
             if out.contains(&pattern_tight) {
@@ -402,5 +406,12 @@ mod tests {
         let sample = en.t_args("task.download-complete-message", &[("taskName", "a.zip")]);
         assert!(sample.contains("a.zip"));
         assert_ne!(sample, "task.download-complete-message");
+        let args = [("taskName", "a.zip")];
+        let arabic = I18n::new("ar").t_args("task.download-complete-message", &args);
+        assert!(arabic.contains("\u{2068}a.zip\u{2069}"));
+        assert!(!sample.contains('\u{2068}'));
+        let counts = [("ok", "3"), ("total", "5")];
+        let arabic = I18n::new("ar").t_args("task.batch-partial-success", &counts);
+        assert!(arabic.contains("3/5"), "{arabic}");
     }
 }

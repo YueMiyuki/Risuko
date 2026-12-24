@@ -13,6 +13,7 @@ use risuko_core::utils::format::format_local_datetime_with_secs;
 use serde_json::{json, Value};
 
 use crate::ui::control_input;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{apply_risuko_theme, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
@@ -73,13 +74,13 @@ fn render_sync_categories_heading(
             div()
                 .text_size(sp(11.))
                 .text_color(palette.text_3)
-                .child(t.t("sync.cloud-sync-categories-description")),
+                .child(paragraph(t.t("sync.cloud-sync-categories-description"))),
         )
 }
 
 struct SyncCategories<'a> {
     logged_in: bool,
-    columns: u16,
+    columns: usize,
     all: &'a [String],
     selected: &'a BTreeSet<String>,
 }
@@ -176,7 +177,7 @@ impl PreferencesView {
                     .w_full()
                     .items_center()
                     .gap(gap::PEER)
-                    .child(control_input(&self.adv_inputs.sync_server, palette).flex_1())
+                    .child(control_input(&self.adv_inputs.sync_server, palette, cx).flex_1())
                     .child(
                         UiBtn::new("sync-server-save", t.t("app.save"))
                             .size(BtnSize::Sm)
@@ -193,6 +194,7 @@ impl PreferencesView {
                     t.t("sync.cloud-sync-server-url-unencrypted"),
                     palette.warning,
                     palette.warning_soft,
+                    cx,
                 ))
             });
 
@@ -252,7 +254,7 @@ impl PreferencesView {
                     div()
                         .text_size(sp(12.5))
                         .text_color(palette.text_3)
-                        .child(t.t("sync.login-required")),
+                        .child(paragraph(t.t("sync.login-required"))),
                 )
                 .child(
                     UiBtn::new("sync-login-btn", t.t("sync.login"))
@@ -307,6 +309,7 @@ impl PreferencesView {
                 t.t("sync.cloud-sync-login-required"),
                 palette.text_2,
                 palette.surface_2,
+                cx,
             ));
         }
         let auto_row = if logged_in {
@@ -432,12 +435,7 @@ impl PreferencesView {
                     ),
             );
         }
-        let mut cats_grid = div()
-            .grid()
-            .grid_cols(columns)
-            .w_full()
-            .gap(gap::PEER)
-            .when(!logged_in, |el| el.opacity(0.55));
+        let mut cells = Vec::with_capacity(all_cats.len());
         for cat in all_cats {
             let checked = selected.contains(cat);
             let cat_id = cat.clone();
@@ -459,8 +457,9 @@ impl PreferencesView {
                         v.save_immediate_patch(json!({ "cloud-sync-categories": list }), w, cx);
                     }))
                 });
-            cats_grid = cats_grid.child(
+            cells.push(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .px(inset::CONTROL)
                     .py(inset::CHIP)
@@ -470,6 +469,19 @@ impl PreferencesView {
                     .border_color(palette.border)
                     .child(cb),
             );
+        }
+        while !cells.len().is_multiple_of(columns) {
+            cells.push(div().flex_1().px(inset::CONTROL).border_1());
+        }
+        let mut cats_grid = v_flex()
+            .w_full()
+            .gap(gap::PEER)
+            .when(!logged_in, |el| el.opacity(0.55));
+        let mut cells = cells.into_iter().peekable();
+        while cells.peek().is_some() {
+            let row = cells.by_ref().take(columns);
+            let line = h_flex().flex_row_dir(cx).items_stretch().gap(gap::PEER);
+            cats_grid = cats_grid.child(line.children(row));
         }
         v_flex()
             .w_full()
@@ -523,7 +535,7 @@ impl PreferencesView {
                         div()
                             .text_size(sp(11.5))
                             .text_color(palette.text_3)
-                            .child(t.t("sync.cloud-sync-actions-description")),
+                            .child(paragraph(t.t("sync.cloud-sync-actions-description"))),
                     )
                     .child(
                         h_flex()

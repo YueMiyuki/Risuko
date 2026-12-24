@@ -363,6 +363,7 @@ fn render_meta_right(
     if task.uploads {
         right = right.child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(gap::BOUND)
                 .text_color(palette.status_seeding)
@@ -376,6 +377,7 @@ fn render_meta_right(
     if !is_seeder {
         right = right.child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(gap::BOUND)
                 .text_color(palette.status_active)
@@ -399,6 +401,7 @@ fn render_meta_right(
     if wide && task.is_bt {
         right = right.child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(gap::BOUND)
                 .child(Icon::new(IconName::Magnet).size(px(10.)))
@@ -408,6 +411,7 @@ fn render_meta_right(
     if wide {
         right = right.child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(gap::BOUND)
                 .child(Icon::new(IconName::Network).size(px(10.)))
@@ -564,7 +568,7 @@ fn render_bt_file_row(
                     )
                 }),
         )
-        .child(progress_bar(frac, bar_col, 3., palette))
+        .child(progress_bar(frac, bar_col, 3., palette, cx))
         .child(
             div()
                 .text_size(sp(10.5))
@@ -946,6 +950,7 @@ fn mirror_row_view(
         meta = meta
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .items_center()
                     .gap(gap::BOUND)
                     .child(Icon::new(IconName::ArrowDown).size(px(10.)))
@@ -956,6 +961,7 @@ fn mirror_row_view(
             )
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .id(SharedString::from(format!(
                         "mirror-conn-{}-{idx}",
                         task.gid
@@ -992,7 +998,7 @@ fn mirror_row_view(
                     format_progress_percent(task.total_length, m.completed_length),
                 )),
         )
-        .child(progress_bar(frac, bar_col, 3., palette))
+        .child(progress_bar(frac, bar_col, 3., palette, cx))
         .child(meta)
 }
 

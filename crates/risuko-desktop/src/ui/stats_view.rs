@@ -35,6 +35,7 @@ use super::toast;
 use super::widgets::{
     card_box, chip_btn, field_box, page_header, segmented_tabs, status_banner, IconBtn, SegTabItem,
 };
+use crate::ui::paragraph::paragraph;
 
 const TOP_PROTOCOL_COUNT: usize = 5;
 const MAX_SPEED_POINTS: usize = 1000;
@@ -734,7 +735,7 @@ impl StatsView {
             return card.child(render_loading_box(t.t("stats.loading"), palette, cx));
         }
         if lines.is_empty() {
-            return card.child(render_empty_box(t.t("stats.speed-empty"), palette));
+            return card.child(render_empty_box(t.t("stats.speed-empty"), palette, cx));
         }
 
         let legend = render_speed_legend(&lines, palette, cx);
@@ -1137,11 +1138,11 @@ fn render_received_card(
         return if loading {
             card.child(render_loading_box(t.t("stats.loading"), palette, cx))
         } else {
-            card.child(render_empty_box(t.t("stats.empty"), palette))
+            card.child(render_empty_box(t.t("stats.empty"), palette, cx))
         };
     };
     if stats.summary.total_received == 0 {
-        return card.child(render_empty_box(t.t("stats.empty"), palette));
+        return card.child(render_empty_box(t.t("stats.empty"), palette, cx));
     }
 
     let bars = received_bars(&stats.received.buckets, visible_protos, t, palette);
@@ -1268,7 +1269,7 @@ fn render_protocol_card(
     }
     if total_received == 0 {
         return card
-            .child(render_empty_box(t.t("stats.empty"), palette))
+            .child(render_empty_box(t.t("stats.empty"), palette, cx))
             .test_support()
             .into_any_element();
     }
@@ -1358,15 +1359,16 @@ fn render_protocol_row(
             div()
                 .w(sp(72.))
                 .flex_shrink_0()
-                .text_right()
+                .text_end(cx)
                 .font_features(tabular_nums())
                 .text_color(palette.text_2)
                 .child(bytes_to_size(bytes)),
         )
 }
 
-fn render_note_box(palette: RisukoPalette) -> Div {
+fn render_note_box(palette: RisukoPalette, cx: &App) -> Div {
     h_flex()
+        .flex_row_dir(cx)
         .w_full()
         .flex_grow(1.)
         .min_h(px(72.))
@@ -1383,7 +1385,7 @@ fn render_note_box(palette: RisukoPalette) -> Div {
 }
 
 fn render_loading_box(msg: String, palette: RisukoPalette, cx: &App) -> Div {
-    render_note_box(palette)
+    render_note_box(palette, cx)
         .child(spinning_icon(
             IconName::LoaderCircle,
             px(15.),
@@ -1391,11 +1393,11 @@ fn render_loading_box(msg: String, palette: RisukoPalette, cx: &App) -> Div {
             "stats-loading-spin",
             cx,
         ))
-        .child(msg)
+        .child(paragraph(msg))
 }
 
-fn render_empty_box(msg: String, palette: RisukoPalette) -> Div {
-    render_note_box(palette).child(msg)
+fn render_empty_box(msg: String, palette: RisukoPalette, cx: &App) -> Div {
+    render_note_box(palette, cx).child(paragraph(msg))
 }
 
 fn render_speed_tooltip(

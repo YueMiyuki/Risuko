@@ -16,7 +16,7 @@ use serde_json::json;
 use crate::ui::dialogs::history_dir::render_history_dir_popover;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
-use crate::ui::widgets::{card_box, BtnSize, IconBtn, UiBtn};
+use crate::ui::widgets::{card_box, narrow_control, BtnSize, IconBtn, UiBtn};
 use crate::ui::{control_input, control_select, control_textarea, prompt_directory};
 
 use super::helpers::{
@@ -105,10 +105,12 @@ impl PreferencesView {
         section_card(
             SectionHeaderSpec {
                 icon: IconName::Globe,
-                title: format!(
-                    "{} & {}",
-                    t.t("preferences.language"),
-                    t.t("preferences.startup")
+                title: t.t_args(
+                    "preferences.two-topics",
+                    &[
+                        ("first", &t.t("preferences.language")),
+                        ("second", &t.t("preferences.startup")),
+                    ],
                 ),
                 subtitle: None,
                 highlighted: self.is_highlighted("preferences.language")
@@ -165,7 +167,7 @@ impl PreferencesView {
             .gap(gap::PEER)
             .child(history_btn)
             .child(
-                control_input(&self.basic_inputs.dir, palette)
+                control_input(&self.basic_inputs.dir, palette, cx)
                     .readonly(true)
                     .flex_1(),
             )
@@ -330,9 +332,9 @@ impl PreferencesView {
                                 }
                             })),
                     )
-                    .child(control_input(&rule.pattern, palette).w(px(140.)))
-                    .child(control_input(&rule.label, palette).w(px(110.)))
-                    .child(control_input(&rule.dir, palette).flex_1())
+                    .child(control_input(&rule.pattern, palette, cx).w(px(140.)))
+                    .child(control_input(&rule.label, palette, cx).w(px(110.)))
+                    .child(control_input(&rule.dir, palette, cx).flex_1())
                     .child(
                         IconBtn::new(
                             SharedString::from(format!("rr-pick-{idx}")),
@@ -410,7 +412,7 @@ impl PreferencesView {
                         .flex_1()
                         .min_w_0()
                         .test_support()
-                        .child(control_input(&self.basic_inputs.ul_limit, palette)),
+                        .child(control_input(&self.basic_inputs.ul_limit, palette, cx)),
                 )
                 .child(
                     div()
@@ -437,7 +439,7 @@ impl PreferencesView {
                         .flex_1()
                         .min_w_0()
                         .test_support()
-                        .child(control_input(&self.basic_inputs.dl_limit, palette)),
+                        .child(control_input(&self.basic_inputs.dl_limit, palette, cx)),
                 )
                 .child(
                     div()
@@ -520,7 +522,8 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("preferences.seed-ratio"),
                         None,
-                        control_input(&self.basic_inputs.seed_ratio, palette).into_any_element(),
+                        control_input(&self.basic_inputs.seed_ratio, palette, cx)
+                            .into_any_element(),
                         palette,
                     ))
                     .child(field_column(
@@ -530,7 +533,7 @@ impl PreferencesView {
                             t.t("preferences.seed-time-unit")
                         ),
                         None,
-                        control_input(&self.basic_inputs.seed_time, palette).into_any_element(),
+                        control_input(&self.basic_inputs.seed_time, palette, cx).into_any_element(),
                         palette,
                     )),
             )
@@ -578,12 +581,11 @@ impl PreferencesView {
                 .w_full()
                 .items_center()
                 .gap(gap::PEER)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(control_input(&self.basic_inputs.bt_ul_limit, palette)),
-                )
+                .child(div().flex_1().min_w_0().child(control_input(
+                    &self.basic_inputs.bt_ul_limit,
+                    palette,
+                    cx,
+                )))
                 .child(
                     div()
                         .w(px(90.))
@@ -626,14 +628,14 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("preferences.max-concurrent-downloads"),
                         None,
-                        control_input(&self.basic_inputs.max_concurrent, palette)
+                        control_input(&self.basic_inputs.max_concurrent, palette, cx)
                             .into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("preferences.connections-per-task"),
                         None,
-                        control_input(&self.basic_inputs.split, palette).into_any_element(),
+                        control_input(&self.basic_inputs.split, palette, cx).into_any_element(),
                         palette,
                     )),
             )
@@ -710,7 +712,7 @@ impl PreferencesView {
                                     t.t("preferences.auto-retry-interval-unit")
                                 ),
                                 None,
-                                control_input(&self.basic_inputs.retry_interval, palette)
+                                control_input(&self.basic_inputs.retry_interval, palette, cx)
                                     .into_any_element(),
                                 palette,
                             )),
@@ -720,14 +722,14 @@ impl PreferencesView {
                             .child(field_column(
                                 t.t("preferences.auto-retry-max-attempts"),
                                 None,
-                                control_input(&self.basic_inputs.retry_max_attempts, palette)
+                                control_input(&self.basic_inputs.retry_max_attempts, palette, cx)
                                     .into_any_element(),
                                 palette,
                             ))
                             .child(field_column(
                                 t.t("preferences.worker-max-retries"),
                                 None,
-                                control_input(&self.basic_inputs.worker_max_retries, palette)
+                                control_input(&self.basic_inputs.worker_max_retries, palette, cx)
                                     .into_any_element(),
                                 palette,
                             )),
@@ -750,9 +752,11 @@ impl PreferencesView {
                     t.t("preferences.low-speed-threshold-unit")
                 ),
                 None,
-                control_input(&self.basic_inputs.low_speed_threshold, palette)
-                    .w(px(180.))
-                    .into_any_element(),
+                narrow_control(
+                    px(180.),
+                    control_input(&self.basic_inputs.low_speed_threshold, palette, cx),
+                    cx,
+                ),
                 palette,
             ));
         }

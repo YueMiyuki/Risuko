@@ -99,6 +99,7 @@
 	"unfavorite-directory": "从收藏中移除目录",
 	"remove-history-directory": "从历史记录中移除目录",
 	"startup": "启动",
+	"two-topics": "{{first}} & {{second}}",
 	"open-at-login": "开机自动启动",
 	"auto-resume-all": "自动开始未完成的任务",
 	"default-dir": "默认下载路径",

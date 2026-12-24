@@ -320,9 +320,10 @@ fn render_calendar_grid(
     selected_parts: Option<LocalDateTimeParts>,
     allow_past: bool,
     palette: RisukoPalette,
+    cx: &App,
 ) -> Div {
     let cells = month_calendar_grid(view_year, view_month, allow_past);
-    let mut header_row = h_flex().gap(gap::BOUND);
+    let mut header_row = h_flex().flex_row_dir(cx).gap(gap::BOUND);
     for wd in WEEKDAYS {
         header_row = header_row.child(
             div()
@@ -336,7 +337,7 @@ fn render_calendar_grid(
     }
     let mut col = v_flex().gap(gap::BOUND).child(header_row);
     for week in cells.chunks(7) {
-        let mut row = h_flex().gap(gap::BOUND);
+        let mut row = h_flex().flex_row_dir(cx).gap(gap::BOUND);
         for &cell in week {
             let is_selected = selected_parts
                 .is_some_and(|p| p.year == cell.year && p.month == cell.month && p.day == cell.day);
@@ -490,19 +491,9 @@ fn render_time_row(
     let e_mt = entity.clone();
     let e_ap = entity.clone();
     let e_fmt = entity;
-    h_flex()
-        .flex_row_dir(cx)
-        .mt(gap::PEER)
-        .pt(gap::PEER)
-        .border_t_1()
-        .border_color(palette.border)
+    let hours_and_minutes = h_flex()
         .items_center()
         .gap(gap::BOUND)
-        .child(
-            Icon::new(IconName::Clock)
-                .size(px(13.))
-                .text_color(palette.text_3),
-        )
         .child(render_stepper_unit(
             "dtp-hr",
             display_hour,
@@ -524,7 +515,21 @@ fn render_time_row(
             move |w, cx| e_mi.update(cx, |this, cx| this.step_minute(1, w, cx)),
             move |d, w, cx| e_mt.update(cx, |this, cx| this.type_minute_digit(d, w, cx)),
             palette,
-        ))
+        ));
+    h_flex()
+        .flex_row_dir(cx)
+        .mt(gap::PEER)
+        .pt(gap::PEER)
+        .border_t_1()
+        .border_color(palette.border)
+        .items_center()
+        .gap(gap::BOUND)
+        .child(
+            Icon::new(IconName::Clock)
+                .size(px(13.))
+                .text_color(palette.text_3),
+        )
+        .child(hours_and_minutes)
         .when(!clock.is_24h(), |row| {
             row.child(
                 div()
@@ -635,6 +640,7 @@ impl Render for DateTimePicker {
                         selected_parts,
                         allow_past,
                         palette,
+                        cx,
                     ))
                     .child(render_time_row(
                         e_body.clone(),

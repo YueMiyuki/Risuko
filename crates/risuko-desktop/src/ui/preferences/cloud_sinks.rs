@@ -18,10 +18,13 @@ use risuko_core::i18n::I18n;
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::utils::saved_login::{same_login_server, saved_logins};
 
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core, spawn_core_result};
-use crate::ui::widgets::{chip_btn, pill_badge, BtnSize, IconBtn, ModalFrame, UiBtn};
+use crate::ui::widgets::{
+    chip_btn, items_flex_end, pill_badge, progress_bar, BtnSize, IconBtn, ModalFrame, UiBtn,
+};
 use crate::ui::{control_input, control_select, control_textarea, Choice};
 
 use super::helpers::{
@@ -124,7 +127,7 @@ impl PreferencesView {
                     div()
                         .text_size(sp(12.))
                         .text_color(palette.text_3)
-                        .child(t.t("cloudSinks.emptyHint")),
+                        .child(paragraph(t.t("cloudSinks.emptyHint"))),
                 )
         } else {
             let mut list = v_flex().w_full().gap(gap::PEER);
@@ -398,11 +401,11 @@ impl PreferencesView {
                     div()
                         .text_size(sp(12.))
                         .text_color(palette.text_3)
-                        .child(t.t(if no_sinks {
+                        .child(paragraph(t.t(if no_sinks {
                             "cloudSinks.rulesNeedSink"
                         } else {
                             "cloudSinks.rulesEmpty"
-                        })),
+                        }))),
                 )
         } else {
             let mut list = v_flex().w_full().gap(gap::PEER);
@@ -666,24 +669,10 @@ impl PreferencesView {
                             .text_color(palette.text_1)
                             .child(job.name.clone()),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.))
-                            .rounded(px(2.))
-                            .bg(palette.surface_2)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(gpui_kit::relative(pct as f32 / 100.0))
-                                    .bg(fg),
-                            ),
-                    ),
+                    .child(progress_bar(pct as f32 / 100.0, fg, 4.0, palette, cx)),
             )
             .child(
-                v_flex()
-                    .items_end()
+                items_flex_end(v_flex(), cx)
                     .gap(gap::BOUND)
                     .text_size(sp(11.))
                     .child(
@@ -727,7 +716,7 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("cloudSinks.label"),
                         None,
-                        control_input(&self.sink_inputs.label, palette).into_any_element(),
+                        control_input(&self.sink_inputs.label, palette, cx).into_any_element(),
                         palette,
                     ))
                     .child(field_column(
@@ -751,7 +740,7 @@ impl PreferencesView {
                         el.child(field_column(
                             t.t("cloudSinks.moveTarget"),
                             None,
-                            control_input(&self.sink_inputs.move_target, palette)
+                            control_input(&self.sink_inputs.move_target, palette, cx)
                                 .into_any_element(),
                             palette,
                         ))
@@ -764,6 +753,7 @@ impl PreferencesView {
                 err.clone(),
                 palette.danger,
                 palette.danger_soft,
+                cx,
             ));
         }
 
@@ -798,7 +788,7 @@ impl PreferencesView {
 
         ModalFrame::new("cloud-sink-dialog", px(540.), title, body)
             .footer(footer)
-            .render(palette)
+            .render(palette, cx)
             .into_any_element()
     }
 
@@ -828,13 +818,13 @@ impl PreferencesView {
             .child(field_column(
                 t.t("cloudSinks.endpoint"),
                 None,
-                control_input(&self.sink_inputs.webdav_endpoint, palette).into_any_element(),
+                control_input(&self.sink_inputs.webdav_endpoint, palette, cx).into_any_element(),
                 palette,
             ))
             .child(field_column(
                 t.t("cloudSinks.basePath"),
                 Some(t.t("cloudSinks.basePathHint")),
-                control_input(&self.sink_inputs.webdav_base_path, palette).into_any_element(),
+                control_input(&self.sink_inputs.webdav_base_path, palette, cx).into_any_element(),
                 palette,
             ))
             .child(
@@ -842,13 +832,14 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("cloudSinks.username"),
                         None,
-                        control_input(&self.sink_inputs.webdav_user, palette).into_any_element(),
+                        control_input(&self.sink_inputs.webdav_user, palette, cx)
+                            .into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("cloudSinks.password"),
                         None,
-                        control_input(&self.sink_inputs.webdav_pass, palette)
+                        control_input(&self.sink_inputs.webdav_pass, palette, cx)
                             .content_type(InputContentType::Password)
                             .mask_toggle()
                             .into_any_element(),
@@ -877,7 +868,7 @@ impl PreferencesView {
             .child(field_column(
                 t.t("cloudSinks.s3Endpoint"),
                 None,
-                control_input(&self.sink_inputs.s3_endpoint, palette).into_any_element(),
+                control_input(&self.sink_inputs.s3_endpoint, palette, cx).into_any_element(),
                 palette,
             ))
             .child(
@@ -885,13 +876,13 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("cloudSinks.s3Region"),
                         None,
-                        control_input(&self.sink_inputs.s3_region, palette).into_any_element(),
+                        control_input(&self.sink_inputs.s3_region, palette, cx).into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("cloudSinks.s3Bucket"),
                         None,
-                        control_input(&self.sink_inputs.s3_bucket, palette).into_any_element(),
+                        control_input(&self.sink_inputs.s3_bucket, palette, cx).into_any_element(),
                         palette,
                     )),
             )
@@ -900,13 +891,14 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("cloudSinks.s3AccessKey"),
                         None,
-                        control_input(&self.sink_inputs.s3_access_key, palette).into_any_element(),
+                        control_input(&self.sink_inputs.s3_access_key, palette, cx)
+                            .into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("cloudSinks.s3SecretKey"),
                         None,
-                        control_input(&self.sink_inputs.s3_secret_key, palette)
+                        control_input(&self.sink_inputs.s3_secret_key, palette, cx)
                             .content_type(InputContentType::Password)
                             .mask_toggle()
                             .into_any_element(),
@@ -916,7 +908,7 @@ impl PreferencesView {
             .child(field_column(
                 t.t("cloudSinks.s3Prefix"),
                 Some(t.t("cloudSinks.s3PrefixHint")),
-                control_input(&self.sink_inputs.s3_prefix, palette).into_any_element(),
+                control_input(&self.sink_inputs.s3_prefix, palette, cx).into_any_element(),
                 palette,
             ))
             .child(self.sink_flag_checkbox(
@@ -949,13 +941,13 @@ impl PreferencesView {
                 .child(field_column(
                     t.t("cloudSinks.host"),
                     None,
-                    control_input(&self.sink_inputs.sftp_host, palette).into_any_element(),
+                    control_input(&self.sink_inputs.sftp_host, palette, cx).into_any_element(),
                     palette,
                 ))
                 .child(div().w(px(90.)).flex_shrink_0().child(field_column(
                     t.t("cloudSinks.port"),
                     None,
-                    control_input(&self.sink_inputs.sftp_port, palette).into_any_element(),
+                    control_input(&self.sink_inputs.sftp_port, palette, cx).into_any_element(),
                     palette,
                 ))),
         )
@@ -964,13 +956,13 @@ impl PreferencesView {
                 .child(field_column(
                     t.t("cloudSinks.username"),
                     None,
-                    control_input(&self.sink_inputs.sftp_user, palette).into_any_element(),
+                    control_input(&self.sink_inputs.sftp_user, palette, cx).into_any_element(),
                     palette,
                 ))
                 .child(field_column(
                     t.t("cloudSinks.password"),
                     None,
-                    control_input(&self.sink_inputs.sftp_pass, palette)
+                    control_input(&self.sink_inputs.sftp_pass, palette, cx)
                         .content_type(InputContentType::Password)
                         .mask_toggle()
                         .into_any_element(),
@@ -980,7 +972,7 @@ impl PreferencesView {
         .child(field_column(
             t.t("cloudSinks.sftpBasePath"),
             None,
-            control_input(&self.sink_inputs.sftp_base_path, palette).into_any_element(),
+            control_input(&self.sink_inputs.sftp_base_path, palette, cx).into_any_element(),
             palette,
         ))
         .child(field_column(
@@ -1013,13 +1005,13 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("cloudSinks.host"),
                         None,
-                        control_input(&self.sink_inputs.ftp_host, palette).into_any_element(),
+                        control_input(&self.sink_inputs.ftp_host, palette, cx).into_any_element(),
                         palette,
                     ))
                     .child(div().w(px(90.)).flex_shrink_0().child(field_column(
                         t.t("cloudSinks.port"),
                         None,
-                        control_input(&self.sink_inputs.ftp_port, palette).into_any_element(),
+                        control_input(&self.sink_inputs.ftp_port, palette, cx).into_any_element(),
                         palette,
                     ))),
             )
@@ -1028,13 +1020,13 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("cloudSinks.username"),
                         None,
-                        control_input(&self.sink_inputs.ftp_user, palette).into_any_element(),
+                        control_input(&self.sink_inputs.ftp_user, palette, cx).into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("cloudSinks.password"),
                         None,
-                        control_input(&self.sink_inputs.ftp_pass, palette)
+                        control_input(&self.sink_inputs.ftp_pass, palette, cx)
                             .content_type(InputContentType::Password)
                             .mask_toggle()
                             .into_any_element(),
@@ -1044,7 +1036,7 @@ impl PreferencesView {
             .child(field_column(
                 t.t("cloudSinks.basePath"),
                 Some(t.t("cloudSinks.ftpBasePathHint")),
-                control_input(&self.sink_inputs.ftp_base_path, palette).into_any_element(),
+                control_input(&self.sink_inputs.ftp_base_path, palette, cx).into_any_element(),
                 palette,
             ))
             .child(self.sink_flag_checkbox(
@@ -1094,7 +1086,12 @@ impl PreferencesView {
                     })),
             )
             .when_some(hint, |el, h| {
-                el.child(div().text_size(sp(11.)).text_color(palette.text_3).child(h))
+                el.child(
+                    div()
+                        .text_size(sp(11.))
+                        .text_color(palette.text_3)
+                        .child(paragraph(h)),
+                )
             })
     }
 
@@ -1108,7 +1105,7 @@ impl PreferencesView {
             .child(field_column(
                 t.t("cloudSinks.ruleExtensions"),
                 None,
-                control_input(&self.rule_inputs.extensions, palette).into_any_element(),
+                control_input(&self.rule_inputs.extensions, palette, cx).into_any_element(),
                 palette,
             ))
             .child(field_column(
@@ -1118,14 +1115,14 @@ impl PreferencesView {
                     .flex_row_dir(cx)
                     .items_center()
                     .gap(gap::PEER)
-                    .child(control_input(&self.rule_inputs.min_size_mb, palette).flex_1())
+                    .child(control_input(&self.rule_inputs.min_size_mb, palette, cx).flex_1())
                     .child(
                         div()
                             .text_size(sp(12.))
                             .text_color(palette.text_3)
                             .child("→"),
                     )
-                    .child(control_input(&self.rule_inputs.max_size_mb, palette).flex_1())
+                    .child(control_input(&self.rule_inputs.max_size_mb, palette, cx).flex_1())
                     .into_any_element(),
                 palette,
             ))
@@ -1153,7 +1150,7 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("cloudSinks.label"),
                         None,
-                        control_input(&self.rule_inputs.label, palette).into_any_element(),
+                        control_input(&self.rule_inputs.label, palette, cx).into_any_element(),
                         palette,
                     ))
                     .child(field_column(
@@ -1180,7 +1177,7 @@ impl PreferencesView {
                 div()
                     .text_size(sp(11.))
                     .text_color(palette.text_3)
-                    .child(t.t("cloudSinks.ruleConditionsHint")),
+                    .child(paragraph(t.t("cloudSinks.ruleConditionsHint"))),
             )
             .child(
                 v_flex()
@@ -1199,7 +1196,7 @@ impl PreferencesView {
                         div()
                             .text_size(sp(11.))
                             .text_color(palette.text_3)
-                            .child(t.t("cloudSinks.ruleEnabledHint")),
+                            .child(paragraph(t.t("cloudSinks.ruleEnabledHint"))),
                     ),
             );
 
@@ -1209,13 +1206,14 @@ impl PreferencesView {
                 err.clone(),
                 palette.danger,
                 palette.danger_soft,
+                cx,
             ));
         }
 
         let footer = self.render_rule_modal_footer(t, palette, cx);
         ModalFrame::new("cloud-rule-dialog", px(540.), title, body)
             .footer(footer)
-            .render(palette)
+            .render(palette, cx)
             .into_any_element()
     }
 

@@ -15,6 +15,7 @@ use risuko_core::utils::format::{format_local_datetime, next_two_am_epoch};
 use risuko_core::RisukoCore;
 
 use crate::ui::dialogs::date_time_picker::{ClearPolicy, DateTimePicker, PastPolicy};
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
@@ -137,7 +138,7 @@ impl Render for ScheduleDialogView {
                 div()
                     .text_size(sp(12.))
                     .text_color(palette.text_2)
-                    .child(t.t("task.schedule-dialog-hint")),
+                    .child(paragraph(t.t("task.schedule-dialog-hint"))),
             )
             .when(!self.task_name.is_empty(), |col| {
                 col.child(
@@ -183,7 +184,7 @@ impl Render for ScheduleDialogView {
         .icon_badge(IconName::Clock, palette.warning, palette.warning_soft)
         .footer(footer)
         .test_support()
-        .render(palette)
+        .render(palette, cx)
     }
 }
 
@@ -385,7 +386,7 @@ impl Render for MissedScheduleDialogView {
                 div()
                     .text_size(sp(12.))
                     .text_color(palette.text_2)
-                    .child(t.t("task.missed-schedule-hint")),
+                    .child(paragraph(t.t("task.missed-schedule-hint"))),
             );
         for (idx, item) in self.items.iter().enumerate() {
             list = list.child(self.render_item_row(idx, item, &t, palette, cx));
@@ -429,6 +430,6 @@ impl Render for MissedScheduleDialogView {
         )
         .footer(footer)
         .test_support()
-        .render(palette)
+        .render(palette, cx)
     }
 }

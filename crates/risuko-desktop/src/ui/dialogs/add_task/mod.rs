@@ -32,13 +32,16 @@ use serde_json::{json, Map, Value};
 use crate::ui::dialogs::modals::{render_script_approval_body, script_approval_copy};
 use crate::ui::model::DesktopConfig;
 use crate::ui::motion::{mo_enter, EnterPreset, SmoothHeight};
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
-use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
+use crate::ui::theme::{sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core, spawn_core_result};
 use crate::ui::widgets::{
     loading_overlay, segmented_tabs, status_banner, BtnSize, IconBtn, ModalFrame, SegTabItem, UiBtn,
 };
-use crate::ui::{control_textarea, prompt_files, BoxUiActionArg, VIRTUAL_ROWS_ABOVE};
+use crate::ui::{
+    control_textarea, mono_textarea, prompt_files, BoxUiActionArg, VIRTUAL_ROWS_ABOVE,
+};
 
 use self::item_card::{
     render_queued_item, ItemStatus, MediaInfoState, MediaPicker, QueuedItem, QueuedKind,
@@ -1443,7 +1446,7 @@ impl AddTaskView {
                     .size(px(13.))
                     .text_color(palette.text_3),
             )
-            .child(t.t("task.batch-drop-hint"))
+            .child(paragraph(t.t("task.batch-drop-hint")))
             .child(
                 UiBtn::new("add-pick-files", t.t("app.browse"))
                     .size(BtnSize::Xs)
@@ -1489,7 +1492,7 @@ impl AddTaskView {
                 .justify_center()
                 .text_size(sp(12.))
                 .text_color(palette.text_3)
-                .child(t.t("task.batch-queue-empty"))
+                .child(paragraph(t.t("task.batch-queue-empty")))
                 .test_support()
                 .into_any_element()
         } else {
@@ -1589,18 +1592,14 @@ impl AddTaskView {
                 div()
                     .id("add-task-mirrors")
                     .w_full()
-                    .child(
-                        control_textarea(&self.mirrors_input, palette)
-                            .font_family(mono_font_family())
-                            .disabled(self.busy),
-                    )
+                    .child(mono_textarea(&self.mirrors_input, palette, cx).disabled(self.busy))
                     .test_support(),
             )
             .child(
                 div()
                     .text_size(sp(11.5))
                     .text_color(palette.text_3)
-                    .child(t.t("task.mirror-list-hint")),
+                    .child(paragraph(t.t("task.mirror-list-hint"))),
             )
             .when(!mirror_list.rejected.is_empty(), |col| {
                 col.child(status_banner(
@@ -1960,7 +1959,7 @@ impl AddTaskView {
                             )
                             .warning_badge(palette)
                             .footer(footer)
-                            .render(palette),
+                            .render(palette, cx),
                         ),
                 )
                 .into_any_element(),

@@ -356,7 +356,7 @@ impl TaskDetailPanel {
     ) -> Div {
         let all = task.trackers.join("\n");
         let mut col = v_flex().gap(gap::PEER).child(
-            h_flex().justify_end().child(
+            h_flex().flex_row_dir(cx).justify_flex_end().child(
                 UiBtn::new("copy-all-trackers", t.t("task.copy-link"))
                     .icon(IconName::Copy)
                     .disabled(task.trackers.is_empty())
@@ -447,6 +447,7 @@ impl TaskDetailPanel {
         if p.download_speed > 0 || p.upload_speed > 0 {
             card = card.child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .gap(gap::PEER)
                     .text_size(sp(11.))
                     .font_features(tabular_nums())
@@ -779,12 +780,13 @@ impl Render for TaskDetailPanel {
             self.tab = DetailTab::General;
         }
         let active_idx = tabs.iter().position(|&tb| tb == self.tab).unwrap_or(0);
+        let no_room_for_icons = self.inline_mode && is_bt;
         let tab_items: Vec<SegTabItem> = tabs
             .iter()
             .copied()
             .map(|tb| {
                 let (key, icon) = tb.meta();
-                SegTabItem::new(
+                let tab = SegTabItem::new(
                     SharedString::from(format!("detail-tab-{tb:?}")),
                     t.t(key),
                     cx.listener(move |this, _, w, cx| {
@@ -798,8 +800,12 @@ impl Render for TaskDetailPanel {
                         cx.notify();
                     }),
                 )
-                .icon(icon)
-                .test_support()
+                .test_support();
+                if no_room_for_icons {
+                    tab
+                } else {
+                    tab.icon(icon)
+                }
             })
             .collect();
 

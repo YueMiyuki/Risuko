@@ -23,6 +23,7 @@ use risuko_core::{RisukoCore, TaskCounts, TaskSortBy, TaskViewFilter};
 use serde_json::Value;
 
 use crate::shell::{os_services, windows, ShellBus, ShellCommand};
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 
 use super::model::{
@@ -554,7 +555,7 @@ impl FlyoutView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_filter(flt, cx);
                     }))
-                    .child(Icon::new(icon).size(px(15.)).text_color(fg))
+                    .child(rtl_icon(icon, rtl).size(px(15.)).text_color(fg))
                     .when(count > 0, |r| {
                         r.child(
                             div()
@@ -755,7 +756,7 @@ impl FlyoutView {
                                     .child(pct),
                             ),
                     )
-                    .child(progress_bar(prog, bar_col, 4.0, palette))
+                    .child(progress_bar(prog, bar_col, 4.0, palette, cx))
                     .child(render_row_meta(task, show_dl, show_ul, t, palette, cx)),
             )
             .child(self.render_row_actions(task, group_id, t, rtl, palette, cx))
@@ -914,7 +915,7 @@ impl FlyoutView {
                                 }))
                                 .child(
                                     gpui_kit::Styled::h(
-                                        control_input(&self.quick_url, palette),
+                                        control_input(&self.quick_url, palette, cx),
                                         px(30.),
                                     )
                                     .disabled(busy || !is_open)
@@ -946,7 +947,7 @@ impl FlyoutView {
                         div()
                             .text_size(sp(11.))
                             .text_color(palette.danger)
-                            .child(msg),
+                            .child(paragraph(msg)),
                     )
                 }),
         )
@@ -1411,7 +1412,7 @@ fn render_search_box(
         .pt(inset::CONTROL)
         .pb(inset::CHIP)
         .child(
-            search_input(input, palette, 30.)
+            search_input(input, palette, 30., cx)
                 .text_size(sp(12.5))
                 .bg(gpui_kit::transparent_black())
                 .focus_bordered(false)

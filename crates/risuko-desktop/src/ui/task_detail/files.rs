@@ -19,7 +19,7 @@ use super::TaskDetailPanel;
 use crate::ui::model::{TaskFile, TaskItem, TaskStatus};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
-use crate::ui::widgets::IconBtn;
+use crate::ui::widgets::{IconBtn, FILE_TYPE_WIDTH};
 
 pub(super) const VIDEO_AND_SUB_EXTS: &[&str] = &[
     "avi", "m3u8", "m4v", "mkv", "mov", "mp4", "mpg", "rmvb", "ts", "vob", "wmv", "ass", "idx",
@@ -121,7 +121,7 @@ fn render_file_row(
                 )
                 .child(
                     div()
-                        .w(px(42.))
+                        .w(FILE_TYPE_WIDTH)
                         .flex_shrink_0()
                         .truncate()
                         .text_color(palette.text_3)
@@ -154,6 +154,8 @@ fn render_file_row(
         )
         .child(
             div()
+                .flex()
+                .flex_row_dir(cx)
                 .w_full()
                 .h(px(2.))
                 .bg(palette.border)
@@ -278,7 +280,7 @@ pub(super) fn render_files(
         .child(div().flex_1().min_w_0().child(t.t("task.file-name")))
         .child(
             div()
-                .w(px(42.))
+                .w(FILE_TYPE_WIDTH)
                 .flex_shrink_0()
                 .truncate()
                 .child(t.t("task.file-extension")),
@@ -288,6 +290,7 @@ pub(super) fn render_files(
             div()
                 .w(px(64.))
                 .flex_shrink_0()
+                .truncate()
                 .text_end(cx)
                 .child(t.t("task.file-completed-size")),
         )
@@ -295,6 +298,7 @@ pub(super) fn render_files(
             div()
                 .w(px(64.))
                 .flex_shrink_0()
+                .truncate()
                 .text_end(cx)
                 .child(t.t("task.file-size")),
         );

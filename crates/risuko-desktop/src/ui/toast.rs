@@ -20,6 +20,7 @@ use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
 use crate::ui::motion::spinning_icon;
+use crate::ui::paragraph::paragraph;
 use crate::ui::run_on_core;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, RisukoPalette};
@@ -79,7 +80,7 @@ fn render_toast_row(
                 .flex_1()
                 .min_w_0()
                 .text_start(cx)
-                .child(text)
+                .child(paragraph(text))
                 .test_support(),
         )
         .test_support()
@@ -266,7 +267,7 @@ pub fn error_with_action_for(
                                     .min_w_0()
                                     .text_start(cx)
                                     .text_color(fg)
-                                    .child(text.clone()),
+                                    .child(paragraph(text.clone())),
                             ),
                     )
                     .child(
@@ -357,7 +358,13 @@ pub fn update_progress(
                             "update-download-spin",
                             cx,
                         ))
-                        .child(div().flex_1().min_w_0().text_start(cx).child(label.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_start(cx)
+                                .child(paragraph(label.clone())),
+                        )
                         .into_any_element()
                 }),
             ToastKind::Info,

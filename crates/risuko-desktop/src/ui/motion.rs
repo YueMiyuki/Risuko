@@ -43,7 +43,15 @@ pub fn directional_icon(icon: IconName, rtl: bool) -> IconName {
 pub fn rtl_icon(icon: IconName, rtl: bool) -> Icon {
     let mapped = directional_icon(icon, rtl);
     let ic = Icon::new(mapped);
-    if rtl && (icon == IconName::ExternalLink || icon == IconName::LogIn) {
+    let has_a_side = matches!(
+        icon,
+        IconName::ExternalLink
+            | IconName::LogIn
+            | IconName::LayoutList
+            | IconName::ListChecks
+            | IconName::FolderTree
+    );
+    if rtl && has_a_side {
         ic.transform(Transformation::scale(size(-1.0, 1.0)))
     } else {
         ic

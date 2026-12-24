@@ -4,6 +4,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::animation::cubic_bezier;
 use gpui_kit::base::motion::Transition;
+use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::input::{Enter as InputEnter, InputContentType, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -16,6 +17,7 @@ use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
 use crate::ui::motion::swap_content;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::gap;
 use crate::ui::theme::{sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
@@ -274,7 +276,7 @@ impl LoginDialogView {
                 div()
                     .text_size(sp(13.))
                     .text_color(palette.text_2)
-                    .child(instruction),
+                    .child(paragraph(instruction)),
             )
             .when(!link_only, |col| {
                 col.child(field_box(
@@ -290,7 +292,7 @@ impl LoginDialogView {
                             }
                         }))
                         .child(
-                            control_input(&self.code_input, palette)
+                            control_input(&self.code_input, palette, cx)
                                 .text_center()
                                 .text_size(sp(18.))
                                 .content_type(InputContentType::OneTimeCode),
@@ -300,6 +302,7 @@ impl LoginDialogView {
             })
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .justify_between()
                     .gap(gap::PEER)
                     .child(
@@ -383,7 +386,7 @@ impl LoginDialogView {
                             }
                         }))
                         .child(
-                            control_input(&self.email_input, palette)
+                            control_input(&self.email_input, palette, cx)
                                 .content_type(InputContentType::EmailAddress),
                         ),
                     palette,
@@ -416,6 +419,7 @@ impl LoginDialogView {
             .when(github_enabled, |col| {
                 col.child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .gap(gap::PEER)
                         .child(
                             div().flex_1().child(
@@ -455,7 +459,7 @@ impl LoginDialogView {
                     div()
                         .text_size(sp(13.))
                         .text_color(palette.text_3)
-                        .child(t.t("sync.login-no-methods")),
+                        .child(paragraph(t.t("sync.login-no-methods"))),
                 )
             })
             .into_any_element()
@@ -578,13 +582,14 @@ impl Render for LoginDialogView {
         ModalFrame::new("login-dialog", px(400.), t.t("sync.login-title"), body)
             .closable(
                 "login-close",
+                t.t("window.close"),
                 cx.listener(|this, _, w, cx| {
                     if !this.busy {
                         (this.on_close)(w, cx);
                     }
                 }),
             )
-            .render(palette)
+            .render(palette, cx)
     }
 }
 

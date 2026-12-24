@@ -170,6 +170,7 @@ fn render_speed_trend(model: &TaskDetailModel, t: &I18n, palette: RisukoPalette,
         .gap(gap::GROUP)
         .child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(gap::BOUND)
                 .text_size(sp(11.))
@@ -181,6 +182,7 @@ fn render_speed_trend(model: &TaskDetailModel, t: &I18n, palette: RisukoPalette,
     if uploads {
         legend = legend.child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(gap::BOUND)
                 .text_size(sp(11.))
@@ -304,6 +306,8 @@ fn render_split_bars(splits: &[(String, u8)], palette: RisukoPalette, cx: &App) 
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_row_dir(cx)
                             .flex_1()
                             .h(px(4.))
                             .rounded(px(2.))
@@ -399,6 +403,7 @@ fn render_progress_section(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx
             task.status.bar_color(&palette),
             5.,
             palette,
+            cx,
         ));
     if !task.split_progress.is_empty() {
         box_el = box_el.child(render_split_bars(&task.split_progress, palette, cx));

@@ -19,6 +19,7 @@ use risuko_core::utils::format::format_local_datetime_with_secs;
 use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset, page_inset};
 
 use super::model::{BackgroundRefreshMode, DesktopConfig};
@@ -662,8 +663,17 @@ impl Render for HealthView {
                     .border_color(palette.danger.opacity(0.35))
                     .text_size(sp(13.))
                     .text_color(palette.danger)
-                    .child(Icon::new(IconName::CircleAlert).size(px(16.)))
-                    .child(t.t_args("health.error", &[("error", err)])),
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .size(px(16.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(paragraph(t.t_args("health.error", &[("error", err)]))),
+                    ),
             );
         }
 
@@ -690,6 +700,7 @@ impl Render for HealthView {
         } else if self.loading_all {
             inner = inner.child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .py(inset::EMPTY)
                     .items_center()
                     .justify_center()

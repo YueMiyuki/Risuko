@@ -1044,7 +1044,7 @@ impl PreferencesView {
         h_flex()
             .flex_row_dir(cx)
             .w_full()
-            .justify_end()
+            .justify_flex_end()
             .gap(gap::PEER)
             .px(side)
             .py(inset::WELL)
@@ -1385,7 +1385,7 @@ impl PreferencesView {
             body,
         )
         .footer(footer)
-        .render(palette)
+        .render(palette, cx)
     }
 
     fn approve_and_continue_script(
@@ -1620,7 +1620,7 @@ impl Render for PreferencesView {
                     .id("pref-search-box")
                     .w(px(240.))
                     .test_support()
-                    .child(search_input(&self.search_input, palette, 30.))
+                    .child(search_input(&self.search_input, palette, 30., cx))
                     .into_any_element(),
             ),
             window.viewport_size().width,

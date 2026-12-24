@@ -393,6 +393,32 @@ fn preferences_rtl_language_switches_layout_direction(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_dialog_is_mirrored_in_a_right_to_left_language(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), WindowOptions::default()).expect("open window");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        press_mod(window, "q", cx);
+        window.render_frame(cx);
+    })
+    .expect("ask to quit");
+    cx.executor().advance_clock(Duration::from_millis(60));
+
+    cx.update_window(handle, |_, window, cx| {
+        for (locale, at_the_left) in [("en-US", false), ("ar", true)] {
+            apply_risuko_theme(&json!({ "locale": locale }), WindowAppearance::Dark, cx);
+            window.render_frame(cx);
+            let dialog = window.find("confirm-quit-dialog").bounds().center().x;
+            let button = window.find("quit-cancel").bounds().center().x;
+            assert_eq!(button < dialog, at_the_left, "{locale}");
+        }
+    })
+    .expect("mirror the dialog");
+}
+
+#[gpui_kit::test]
 fn flyout_and_clip_prompt_render_cleanly(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (_tmp, core) = temp_core(true).expect("temp core");
