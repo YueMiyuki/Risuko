@@ -1366,6 +1366,7 @@ pub async fn run_http_download_tracked(
     let mut tried: Vec<usize> = Vec::new();
     let mut last_err: Option<String> = None;
     let mut left_early: Vec<usize> = Vec::new();
+    let mut begun_filename: Option<String> = None;
 
     loop {
         let picked = super::uri_selector::pick(strategy, uris, &stats, &tried);
@@ -1398,10 +1399,14 @@ pub async fn run_http_download_tracked(
         }
 
         // The next mirror goes on with the partial file of an earlier one
-        let begun = adopted_filename.lock().clone().filter(|name| {
-            let part = Path::new(dir).join(format!("{name}{PART_SUFFIX}"));
-            fs::metadata(part).is_ok_and(|part| part.len() > 0)
-        });
+        let begun = adopted_filename
+            .lock()
+            .clone()
+            .or_else(|| begun_filename.clone())
+            .filter(|name| {
+                let part = part_file_path(Path::new(dir), name);
+                fs::metadata(part).is_ok_and(|part| part.len() > 0)
+            });
 
         let attempt_token = cancel_token.child_token();
         let result = run_single_uri_download(
@@ -1418,6 +1423,7 @@ pub async fn run_http_download_tracked(
             throttle.clone(),
             chunk_completed.clone(),
             adopted_filename.clone(),
+            &mut begun_filename,
             false,
             tracker,
             clients,
@@ -1462,6 +1468,7 @@ async fn run_single_uri_download(
     throttle: Throttle,
     chunk_completed: Vec<Arc<AtomicU64>>,
     adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
+    begun_filename: &mut Option<String>,
     is_stale_retry: bool,
     tracker: &MirrorTracker,
     clients: &ClientCache,
@@ -1686,10 +1693,12 @@ async fn run_single_uri_download(
         part_path = renamed.part_path;
         existing_size = 0;
     }
+    let has_sidecar = existing_size > 0 && chunk_meta_path(&part_path).exists();
     // An earlier mirror that saved nothing may have used another name
     if let Some(adopted) = adopted_filename.lock().as_mut() {
         adopted.clone_from(&filename);
     }
+    *begun_filename = Some(filename.clone());
 
     if let Some(e) = probe_error {
         if has_sidecar {
@@ -1699,13 +1708,15 @@ async fn run_single_uri_download(
                 format!("Range probe failed, partial progress kept: {e}")
             });
         }
-        if let Some(gave_up_early) = fallback.filter(|_| existing_size == 0) {
-            gave_up_early.store(true, Ordering::Relaxed);
-            return Err(e);
+        if is_probe_transport_error(&e) {
+            if let Some(gave_up_early) = fallback.filter(|_| existing_size == 0) {
+                gave_up_early.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
         }
     }
 
-    let resume_multi = existing_size > 0 && chunk_meta_path(&part_path).exists();
+    let resume_multi = has_sidecar;
     let sidecar_probe = if is_http && probe_for_name.is_none() && resume_multi {
         probe_from_sidecar(&part_path)
     } else {
@@ -1823,10 +1834,12 @@ async fn run_single_uri_download(
 
     let mut single_attempt: u32 = 0;
     let mut high_water = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+    let mut skip_if_range = false;
     let result = if let Some(e) = stale_from_multi {
         Err(e)
     } else {
         loop {
+            let was_skipping_if_range = skip_if_range;
             let attempt = run_single_download(
                 single_client,
                 uri,
@@ -1846,12 +1859,14 @@ async fn run_single_uri_download(
                 idle_timeout,
                 (&piece_checksums, &whole_checksum),
                 probe_response.take(),
+                &mut skip_if_range,
             )
             .await;
 
             match attempt {
                 Err(ref e)
                     if !cancel_token.is_cancelled()
+                        && !(was_skipping_if_range && e == "HTTP error: 412")
                         && is_transient_single_error(e, all_uris.len() <= 1) =>
                 {
                     let resumed = completed.load(Ordering::Relaxed);
@@ -1916,6 +1931,7 @@ async fn run_single_uri_download(
                 throttle,
                 chunk_completed,
                 adopted_filename,
+                begun_filename,
                 true,
                 tracker,
                 clients,
@@ -2842,12 +2858,7 @@ impl MirrorPool {
             self.throttle.task().limit_bps(),
         );
         // Under a limit every connection waits its turn, which must not look like a stall
-        let stall_after = match limit {
-            0 => RECLAIM_STALL,
-            limit => RECLAIM_STALL.max(std::time::Duration::from_secs_f64(
-                4.0 * leases.len() as f64 * self.throttle.quantum() as f64 / limit as f64,
-            )),
-        };
+        let stall_after = reclaim_stall_after(limit, leases.len());
         let idle = self.endgame.load(Ordering::Acquire) && self.idle.load(Ordering::Acquire) > 0;
         let mut found = Vec::new();
         for (&piece, lease) in leases.iter_mut() {
@@ -4293,6 +4304,18 @@ fn is_transient_single_error(e: &str, sole_source: bool) -> bool {
         || e.contains("connection")
 }
 
+fn reclaim_stall_after(limit: u64, active_leases: usize) -> std::time::Duration {
+    match limit {
+        0 => RECLAIM_STALL,
+        limit => RECLAIM_STALL.max(
+            std::time::Duration::try_from_secs_f64(
+                4.0 * active_leases as f64 * Throttle::quantum_for(limit) as f64 / limit as f64,
+            )
+            .unwrap_or(std::time::Duration::MAX),
+        ),
+    }
+}
+
 async fn run_single_download(
     client: &Client,
     uri: &str,
@@ -4315,6 +4338,7 @@ async fn run_single_download(
         &Option<super::hasher::WholeChecksum>,
     ),
     probed: Option<risuko_http::Response>,
+    skip_if_range: &mut bool,
 ) -> Result<(PathBuf, Option<String>), String> {
     let on_disk = if part_path.exists() {
         fs::metadata(part_path).map(|m| m.len()).unwrap_or(0)
@@ -4342,15 +4366,17 @@ async fn run_single_download(
     let mut sent_if_range = false;
     if existing_size > 0 {
         req = req.header(RANGE, format!("bytes={existing_size}-"));
-        let validator = saved.as_ref().and_then(|meta| {
-            meta.etag
-                .as_deref()
-                .filter(|tag| is_strong_etag(tag))
-                .or(meta.last_modified.as_deref())
-        });
-        if let Some(validator) = validator {
-            req = req.header(IF_RANGE, validator);
-            sent_if_range = true;
+        if !*skip_if_range {
+            let validator = saved.as_ref().and_then(|meta| {
+                meta.etag
+                    .as_deref()
+                    .filter(|tag| is_strong_etag(tag))
+                    .or(meta.last_modified.as_deref())
+            });
+            if let Some(validator) = validator {
+                req = req.header(IF_RANGE, validator);
+                sent_if_range = true;
+            }
         }
     } else if force_range {
         req = req.header(RANGE, "bytes=0-");
@@ -4385,6 +4411,20 @@ async fn run_single_download(
         return Err(err);
     }
 
+    let content_range = (status == 206)
+        .then(|| {
+            resp.headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+        })
+        .flatten();
+    let current_size = match status {
+        200 => resp.content_length(),
+        206 => content_range.as_ref().and_then(|cr| cr.total),
+        416 => unsatisfied_range_total(resp.headers()),
+        _ => None,
+    };
     let current = ResumeMeta {
         etag: resp
             .headers()
@@ -4396,17 +4436,20 @@ async fn run_single_download(
             .get(LAST_MODIFIED)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
+        size: current_size,
         ..Default::default()
     };
     let remote_changed = saved
         .as_ref()
         .is_some_and(|saved| saved.conflicts_with(&current));
+    let if_range_size_ok = !*skip_if_range
+        || matches!(
+            (saved.as_ref().and_then(|meta| meta.size), current.size),
+            (Some(saved_size), Some(resp_size)) if saved_size == resp_size
+        );
 
-    if status == 416
-        && existing_size > 0
-        && unsatisfied_range_total(resp.headers()) == Some(existing_size)
-    {
-        if remote_changed {
+    if status == 416 && existing_size > 0 && current_size == Some(existing_size) {
+        if remote_changed || !if_range_size_ok {
             tracing::warn!(
                 "Got 416 for a complete .part, but the remote file changed since the partial \
                  was started; deleting stale .part"
@@ -4458,9 +4501,9 @@ async fn run_single_download(
         if status == 412 && sent_if_range {
             tracing::warn!(
                 "Server rejected the If-Range validator with 412; \
-                 the next attempt resumes without one"
+                 the next attempt retries without If-Range"
             );
-            resume_meta::delete(part_path);
+            *skip_if_range = true;
         }
         return Err(format!("HTTP error: {status}"));
     }
@@ -4473,13 +4516,12 @@ async fn run_single_download(
         completed.store(0, Ordering::Relaxed);
         0
     } else if existing_size > 0 && status == 206 {
-        let range_valid = resp
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range)
-            .map(|cr| cr.start)
-            == Some(existing_size);
+        let range_valid = content_range.as_ref().is_some_and(|cr| {
+            cr.start == existing_size
+                && cr
+                    .total
+                    .is_none_or(|total| cr.end.checked_add(1) == Some(total))
+        });
 
         if !range_valid {
             tracing::warn!(
@@ -4493,7 +4535,7 @@ async fn run_single_download(
             resume_meta::delete(part_path);
             return Err(format!("Download will retry: {STALE_PART_REMOVED}"));
         }
-        if remote_changed {
+        if remote_changed || !if_range_size_ok {
             tracing::warn!(
                 "Server returned 206, but the remote file changed since the partial was started; \
                  deleting stale .part and retrying"
@@ -4528,10 +4570,15 @@ async fn run_single_download(
         filename.to_string()
     };
 
-    let size = match resp.content_length() {
-        Some(left) if left > 0 => write_offset + left,
-        _ => 0,
-    };
+    let size = content_range
+        .as_ref()
+        .and_then(|cr| cr.total)
+        .or_else(|| {
+            resp.content_length()
+                .filter(|&left| left > 0)
+                .map(|left| write_offset + left)
+        })
+        .unwrap_or(0);
     total.store(size, Ordering::Relaxed);
 
     let file = {
@@ -4684,12 +4731,31 @@ async fn run_single_download(
             Ok((final_path, resp_last_modified))
         }
         Err(e) => {
-            // The record also marks a part without validators as safe to resume
-            if write_offset == 0 && (record_deferred || current.is_empty()) && part_path.exists() {
-                let meta_path = part_path.to_path_buf();
-                let _ =
-                    tokio::task::spawn_blocking(move || resume_meta::write(&meta_path, &current))
+            if part_path.exists() {
+                // The record also marks a part without validators as safe to resume
+                if write_offset == 0 && (record_deferred || current.is_empty()) {
+                    let meta_path = part_path.to_path_buf();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        resume_meta::write(&meta_path, &current)
+                    })
+                    .await;
+                } else if write_offset > 0 && current.size.is_some() {
+                    let updated = match saved {
+                        Some(mut meta) if meta.size.is_none() => {
+                            meta.size = current.size;
+                            Some(meta)
+                        }
+                        None => Some(current),
+                        Some(_) => None,
+                    };
+                    if let Some(meta) = updated {
+                        let meta_path = part_path.to_path_buf();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            resume_meta::write(&meta_path, &meta)
+                        })
                         .await;
+                    }
+                }
             }
             Err(e)
         }
@@ -7010,5 +7076,41 @@ mod tests {
         cancel.cancel();
         handle.await.unwrap();
         assert_eq!(speed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn reclaim_stall_after_uses_explicit_limit_and_saturates_without_panic() {
+        assert_eq!(reclaim_stall_after(0, 4), RECLAIM_STALL);
+        let limit = 10 * 1024;
+        let expected = std::time::Duration::from_secs_f64(
+            4.0 * 4.0 * Throttle::quantum_for(limit) as f64 / limit as f64,
+        );
+        assert_eq!(reclaim_stall_after(limit, 4), expected.max(RECLAIM_STALL));
+        assert_eq!(reclaim_stall_after(1, usize::MAX), std::time::Duration::MAX);
+
+        use super::super::uri_selector::Strategy;
+        let global = Arc::new(SpeedLimiter::new(1));
+        let task = Arc::new(SpeedLimiter::new(0));
+        let mut pool = MirrorPool::new(vec!["http://a.test/f".into()], Strategy::Feedback, 4, None);
+        pool.throttle = Throttle::new(global.clone(), task);
+        let now = std::time::Instant::now();
+        let completed = Arc::new(AtomicU32::new(0));
+        pool.leases.lock().insert(
+            0,
+            PieceLease {
+                mirror: 0,
+                started: now - std::time::Duration::from_secs(60),
+                start_completed: 0,
+                completed,
+                length: PIECE_SIZE as u32,
+                stop: CancellationToken::new(),
+                watch: None,
+            },
+        );
+        pool.endgame.store(true, Ordering::Release);
+        pool.idle.store(1, Ordering::Release);
+        assert!(pool.lagging_leases(now).is_empty());
+        global.set_limit(0);
+        assert_eq!(pool.lagging_leases(now).len(), 1);
     }
 }

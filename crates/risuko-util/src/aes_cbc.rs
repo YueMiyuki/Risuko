@@ -10,15 +10,21 @@ pub fn aes128_cbc_decrypt_in_place(
     unpad: bool,
 ) -> Result<usize, String> {
     let decryptor = cbc::Decryptor::<aes::Aes128>::new(key.into(), (&*iv).into());
-    if let Some(last) = data.len().checked_sub(16) {
-        iv.copy_from_slice(&data[last..]);
-    }
+    let next_iv = (data.len() >= 16 && data.len().is_multiple_of(16)).then(|| {
+        let mut block = [0u8; 16];
+        block.copy_from_slice(&data[data.len() - 16..]);
+        block
+    });
     let plain = if unpad {
         decryptor.decrypt_padded::<Pkcs7>(data)
     } else {
         decryptor.decrypt_padded::<NoPadding>(data)
     };
-    plain.map(<[u8]>::len).map_err(|e| e.to_string())
+    let len = plain.map(<[u8]>::len).map_err(|e| e.to_string())?;
+    if let Some(next_iv) = next_iv {
+        *iv = next_iv;
+    }
+    Ok(len)
 }
 
 #[cfg(test)]
@@ -55,9 +61,18 @@ mod tests {
     }
 
     #[test]
-    fn bad_padding_and_partial_blocks_are_errors() {
+    fn bad_padding_and_partial_blocks_are_errors_and_leave_iv_unchanged() {
         let mut data = CIPHERTEXT;
-        assert!(aes128_cbc_decrypt_in_place(&mut data, &KEY, &mut { IV }, true).is_err());
-        assert!(aes128_cbc_decrypt_in_place(&mut [0u8; 15], &KEY, &mut { IV }, false).is_err());
+        let mut iv = IV;
+        assert!(aes128_cbc_decrypt_in_place(&mut data, &KEY, &mut iv, true).is_err());
+        assert_eq!(iv, IV);
+
+        let mut short = [0xaa; 15];
+        assert!(aes128_cbc_decrypt_in_place(&mut short, &KEY, &mut iv, false).is_err());
+        assert_eq!(iv, IV);
+
+        let mut misaligned = [0xbb; 17];
+        assert!(aes128_cbc_decrypt_in_place(&mut misaligned, &KEY, &mut iv, false).is_err());
+        assert_eq!(iv, IV);
     }
 }

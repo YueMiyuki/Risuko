@@ -4685,4 +4685,44 @@ mod tests {
         let login = json!({ crate::engine::saved_login::OPTION: "dest-1" });
         assert!(refuse_saved_login(login.as_object().unwrap()).is_err());
     }
+
+    #[tokio::test]
+    async fn rpc_change_option_rejects_torrent_layout_mutations_and_tell_status_hides_internal_flags(
+    ) {
+        let (state, dir) = make_rpc_state("secret").await;
+        let mut pause = Map::new();
+        pause.insert("pause".into(), json!(true));
+        let gid = state
+            .manager
+            .add_magnet_task(&format!("magnet:?xt=urn:btih:{}", "ab".repeat(20)), pause)
+            .await
+            .unwrap();
+
+        for opts in [
+            json!({"dir": dir.path().join("sub").to_string_lossy()}),
+            json!({"out": "other.bin"}),
+            json!({"bt-create-subfolder": false}),
+        ] {
+            let resp = call(
+                &state,
+                "aria2.changeOption",
+                vec![json!(&gid), opts.clone()],
+            )
+            .await;
+            assert!(
+                resp.get("error").is_some(),
+                "expected rejection for {opts}: {resp}"
+            );
+        }
+
+        let detail = state.manager.tell_status_detail(&gid).await.unwrap();
+        assert_eq!(detail["btFilesInitialized"], json!(false));
+        assert_eq!(detail["seedInPlace"], json!(false));
+
+        let status = call(&state, "aria2.tellStatus", vec![json!(&gid)]).await;
+        let result = status.get("result").unwrap();
+        assert!(result.get("btFilesInitialized").is_none(), "{result}");
+        assert!(result.get("seedInPlace").is_none(), "{result}");
+        assert!(result.get("completedBeforeRemove").is_none(), "{result}");
+    }
 }

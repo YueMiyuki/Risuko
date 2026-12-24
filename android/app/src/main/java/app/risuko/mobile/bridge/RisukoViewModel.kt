@@ -9,6 +9,7 @@ import app.risuko.mobile.MainActivity
 import app.risuko.mobile.RisukoForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -280,7 +281,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 // Events can be dropped, so a live transfer is still read now and then
                 _state.map { s ->
                     s.shareTransfers.any { tr ->
-                        tr.optCleanString("status") in setOf("preparing", "waiting", "connecting", "transferring")
+                        tr.optCleanString("status") in LIVE_SHARE_STATUSES
                     }
                 }.distinctUntilChanged().collectLatest { live ->
                     while (live) {
@@ -396,6 +397,9 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
         RisukoNotifications.texts = RisukoUiState(config = cfg, isRtl = bundle.optBoolean("rtl", false), strings = map)
+        val app = getApplication<Application>()
+        RisukoForegroundService.refreshChannels(app)
+        RisukoNotifications.resync(app)
     }
 
     fun acceptLegal() {
@@ -700,49 +704,69 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private suspend fun refreshSharesInternal() {
+        val snapshotGen = currentShareSendGeneration()
         val arr = RisukoBridge.call("share_list").getOrNull() as? JSONArray ?: return
         // JSONObject compares by identity, so unchanged data would still recompose
         val json = arr.toString()
-        if (json == appliedShares) return
-        appliedShares = json
+        val unchanged = json == appliedShares
+        if (unchanged && !hasStagedShares()) return
         val list = buildList {
             for (i in 0 until arr.length()) {
                 arr.optJSONObject(i)?.let { add(it) }
             }
         }
+        reconcileStagedShares(list, snapshotGen)
+        if (unchanged) return
+        appliedShares = json
         _state.update { it.copy(shareTransfers = list) }
     }
 
     fun startShareSend(paths: List<String>, onDone: (() -> Unit)? = null) {
         viewModelScope.launch {
-            val res = RisukoBridge.call("share_start_send", JSONObject().put("paths", JSONArray(paths)))
-            onDone?.invoke()
+            beginShareSend()
+            var finished = false
             val stagingDir = File(getApplication<Application>().cacheDir, "share-staging")
             val staged = stagedCopies(paths, stagingDir)
-            val sent = res.getOrNull() as? JSONObject
-            val id = sent?.optNullableString("id")
-            if (id == null || sent.optCleanString("status") == "cancelled") {
-                staged.forEach { it.delete() }
-            } else {
-                stagedByShare[id] = staged
+            try {
+                val res = RisukoBridge.call("share_start_send", JSONObject().put("paths", JSONArray(paths)))
+                onDone?.invoke()
+                val sent = res.getOrNull() as? JSONObject
+                val id = sent?.optNullableString("id")
+                val status = sent?.optCleanString("status").orEmpty()
+                finished = true
+                deleteStagedFiles(finishShareSend(id, status, staged))
+                res.onFailure { showToast(it.message ?: _state.value.t("share.status-error", "Failed")) }
+                refreshShares()
+            } finally {
+                if (!finished) {
+                    val stale = finishShareSend(null, "", staged)
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        stale.forEach {
+                            try {
+                                it.delete()
+                            } catch (_: SecurityException) {
+                            }
+                        }
+                    }
+                }
             }
-            res.onFailure { showToast(it.message ?: _state.value.t("share.status-error", "Failed")) }
-            refreshShares()
         }
     }
 
     fun cancelShare(id: String) {
         viewModelScope.launch {
+            markShareCancelled(id)
             RisukoBridge.call("share_cancel", JSONObject().put("id", id))
-            stagedByShare.remove(id)?.forEach { it.delete() }
+            deleteStagedFiles(removeTrackedShare(id))
             refreshShares()
         }
     }
 
     fun removeShare(id: String) {
         viewModelScope.launch {
+            markShareCancelled(id)
             RisukoBridge.call("share_remove", JSONObject().put("id", id))
-            stagedByShare.remove(id)?.forEach { it.delete() }
+            deleteStagedFiles(removeTrackedShare(id))
             refreshShares()
         }
     }
@@ -918,9 +942,108 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     companion object {
-        private val stagedByShare = HashMap<String, List<File>>()
+        private val LIVE_SHARE_STATUSES = setOf("preparing", "waiting", "connecting", "transferring")
 
-        internal fun filesBeingShared(): Set<File> = stagedByShare.values.flatten().toSet()
+        private data class StagedShare(val generation: Long, val files: List<File>)
+
+        private val stagedLock = Any()
+        private val stagedByShare = HashMap<String, StagedShare>()
+        private val cancelledShares = HashSet<String>()
+        private var pendingShareSends = 0
+        private var shareSendGeneration = 0L
+
+        internal fun filesBeingShared(): Set<File> =
+            synchronized(stagedLock) { stagedByShare.values.flatMap { it.files }.toSet() }
+
+        internal fun hasStagedShares(): Boolean =
+            synchronized(stagedLock) { stagedByShare.isNotEmpty() }
+
+        internal fun currentShareSendGeneration(): Long =
+            synchronized(stagedLock) { shareSendGeneration }
+
+        internal fun beginShareSend() {
+            synchronized(stagedLock) { pendingShareSends += 1 }
+        }
+
+        internal fun finishShareSend(id: String?, status: String, staged: List<File>): List<File> =
+            synchronized(stagedLock) {
+                pendingShareSends = (pendingShareSends - 1).coerceAtLeast(0)
+                val cancelled = id != null && cancelledShares.remove(id)
+                if (pendingShareSends == 0) {
+                    cancelledShares.clear()
+                }
+                if (id == null || cancelled || status !in LIVE_SHARE_STATUSES) {
+                    staged
+                } else {
+                    if (staged.isNotEmpty()) {
+                        shareSendGeneration += 1
+                        stagedByShare[id] = StagedShare(shareSendGeneration, staged)
+                    }
+                    emptyList()
+                }
+            }
+
+        internal fun markShareCancelled(id: String) {
+            synchronized(stagedLock) {
+                if (id !in stagedByShare && pendingShareSends > 0) {
+                    cancelledShares.add(id)
+                }
+            }
+        }
+
+        internal fun removeTrackedShare(id: String): List<File> =
+            synchronized(stagedLock) {
+                stagedByShare.remove(id)?.files.orEmpty()
+            }
+
+        internal fun pruneStagedShares(
+            liveTransfers: List<JSONObject>,
+            snapshotGen: Long = Long.MAX_VALUE,
+        ): List<File> {
+            val liveIds = liveTransfers.mapNotNullTo(HashSet()) { tr ->
+                tr.optNullableString("id")?.takeIf { tr.optCleanString("status") in LIVE_SHARE_STATUSES }
+            }
+            return synchronized(stagedLock) {
+                val stale = mutableListOf<File>()
+                val iter = stagedByShare.entries.iterator()
+                while (iter.hasNext()) {
+                    val (id, entry) = iter.next()
+                    if (entry.generation <= snapshotGen && id !in liveIds) {
+                        stale.addAll(entry.files)
+                        iter.remove()
+                    }
+                }
+                stale
+            }
+        }
+
+        internal suspend fun reconcileStagedShares(
+            liveTransfers: List<JSONObject>,
+            snapshotGen: Long = Long.MAX_VALUE,
+        ) {
+            deleteStagedFiles(pruneStagedShares(liveTransfers, snapshotGen))
+        }
+
+        internal suspend fun deleteStagedFiles(files: List<File>) {
+            if (files.isEmpty()) return
+            withContext(Dispatchers.IO) {
+                files.forEach {
+                    try {
+                        it.delete()
+                    } catch (_: SecurityException) {
+                    }
+                }
+            }
+        }
+
+        internal fun resetStagedSharesForTest() {
+            synchronized(stagedLock) {
+                stagedByShare.clear()
+                cancelledShares.clear()
+                pendingShareSends = 0
+                shareSendGeneration = 0L
+            }
+        }
 
         internal fun stagedCopies(paths: List<String>, stagingDir: File): List<File> =
             paths.map(::File).filter { it.parentFile == stagingDir }

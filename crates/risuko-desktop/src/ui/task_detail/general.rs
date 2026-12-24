@@ -331,9 +331,16 @@ fn render_error_row(
             )
             .child(
                 items_flex_end(v_flex(), cx)
+                    .flex_1()
                     .min_w_0()
                     .gap(gap::BOUND)
-                    .child(div().text_color(palette.danger).child(paragraph(text)))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_end(cx)
+                            .text_color(palette.danger)
+                            .child(paragraph(text)),
+                    )
                     .when_some(doc_url, |el, url| {
                         el.child(
                             UiBtn::new("detail-error-ref", t.t("task.open-error-code-reference"))

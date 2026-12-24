@@ -80,6 +80,12 @@ pub enum PreferenceApplyEffect {
     AppRestartRequired,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SectionVisibility {
+    Hidden,
+    Visible,
+}
+
 pub fn classify_preference_effect(
     prev: &Value,
     patch: &Value,
@@ -151,6 +157,7 @@ pub struct PreferencesView {
     custom_schemes: appearance::CustomSchemePickers,
     pending_scheme_patch: serde_json::Map<String, Value>,
     pending_scheme_save: Option<gpui_kit::Task<()>>,
+    visibility: SectionVisibility,
     upload_poll: Option<gpui_kit::Task<()>>,
     pub(super) on_config_changed: BoxUiAction,
     pub(super) on_open_login: BoxUiAction,
@@ -248,6 +255,7 @@ impl PreferencesView {
             custom_schemes,
             pending_scheme_patch: serde_json::Map::new(),
             pending_scheme_save: None,
+            visibility: SectionVisibility::Hidden,
             upload_poll: None,
             on_config_changed: callbacks.on_config_changed,
             on_open_login: callbacks.on_open_login,
@@ -677,11 +685,36 @@ impl PreferencesView {
         cx.notify();
     }
 
-    pub fn on_upload_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let next = if visible {
+            SectionVisibility::Visible
+        } else {
+            SectionVisibility::Hidden
+        };
+        if self.visibility == next {
+            return;
+        }
+        self.visibility = next;
+        if !visible {
+            self.upload_poll = None;
+            return;
+        }
         if matches!(
             self.tab,
             PreferenceTab::CloudSinks | PreferenceTab::Advanced
         ) {
+            self.refresh_cloud_sinks_data(window, cx);
+        }
+        self.ensure_upload_jobs_poll(window, cx);
+    }
+
+    pub fn on_upload_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.visibility == SectionVisibility::Visible
+            && matches!(
+                self.tab,
+                PreferenceTab::CloudSinks | PreferenceTab::Advanced
+            )
+        {
             self.refresh_cloud_sinks_data(window, cx);
         }
     }
@@ -859,7 +892,8 @@ impl PreferencesView {
     }
 
     fn has_active_upload_jobs(&self) -> bool {
-        self.tab == PreferenceTab::CloudSinks
+        self.visibility == SectionVisibility::Visible
+            && self.tab == PreferenceTab::CloudSinks
             && self
                 .upload_jobs
                 .iter()
@@ -873,7 +907,11 @@ impl PreferencesView {
     }
 
     fn ensure_upload_jobs_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.upload_poll.is_some() || !self.has_active_upload_jobs() {
+        if !self.has_active_upload_jobs() {
+            self.upload_poll = None;
+            return;
+        }
+        if self.upload_poll.is_some() {
             return;
         }
         self.upload_poll = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1781,7 +1819,20 @@ mod tests {
         event(cx);
         settle(cx);
         assert_eq!(view.read_with(cx, |v, _| v.upload_jobs.len()), 1);
+
         view.update(cx, |v, _| v.tab = PreferenceTab::CloudSinks);
+        event(cx);
+        settle(cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.upload_jobs.len()),
+            1,
+            "preferences section is hidden"
+        );
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_visible(true, window, cx));
+        });
+        assert!(wait_for_no_jobs(&view, cx));
         event(cx);
         assert!(wait_for_no_jobs(&view, cx));
     }
@@ -1808,12 +1859,30 @@ mod tests {
         assert!(view.read_with(cx, |v, _| v.upload_poll.is_none()));
         assert!(!apply("active", cx), "another tab is open");
         view.update(cx, |v, _| v.tab = PreferenceTab::CloudSinks);
+        assert!(!apply("active", cx), "preferences section is hidden");
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_visible(true, window, cx));
+        });
+        assert!(wait_for_no_jobs(&view, cx));
         assert!(!apply("complete", cx));
         assert!(apply("queued", cx));
 
         assert!(tick(cx), "the first tick refreshes the list");
         assert!(wait_for_no_jobs(&view, cx));
         assert!(!tick(cx), "nothing is active any more");
+
+        assert!(apply("active", cx));
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_visible(false, window, cx));
+        });
+        assert!(view.read_with(cx, |v, _| v.upload_poll.is_none()));
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_visible(true, window, cx));
+        });
+        assert!(view.read_with(cx, |v, _| v.upload_poll.is_some()));
+        assert!(wait_for_no_jobs(&view, cx));
+        assert!(!tick(cx));
 
         assert!(apply("active", cx));
         view.update(cx, |v, _| v.tab = PreferenceTab::Basic);

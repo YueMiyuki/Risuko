@@ -4,7 +4,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::num::NonZeroU64;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -18,7 +18,12 @@ const ROUNDING: Duration = Duration::from_secs(2);
 
 static NEXT_WATCH: AtomicUsize = AtomicUsize::new(0);
 // Two files that are one on the disk hide each other's changes, so neither is trusted
-static WRITERS: LazyLock<Mutex<HashMap<NonZeroU64, Writer>>> = LazyLock::new(Mutex::default);
+static WRITERS: LazyLock<Mutex<HashMap<NonZeroU64, WriterEntry>>> = LazyLock::new(Mutex::default);
+
+struct WriterEntry {
+    writer: Writer,
+    active: usize,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Writer {
@@ -66,6 +71,7 @@ pub(crate) struct WatchedFile {
     idx: usize,
     lateness: Option<Duration>,
     watch: Arc<FileWatch>,
+    dirty_since_flush: AtomicBool,
 }
 
 impl WatchedFile {
@@ -75,6 +81,7 @@ impl WatchedFile {
             lateness: lateness_on(&file),
             watch: Arc::clone(watch),
             file,
+            dirty_since_flush: AtomicBool::new(false),
         };
         opened.look();
         opened
@@ -85,6 +92,7 @@ impl WatchedFile {
     }
 
     pub(crate) fn write<T>(&self, write: impl FnOnce(&File) -> T) -> T {
+        self.dirty_since_flush.store(true, Ordering::Release);
         self.watch.write_starts(self);
         let result = write(&self.file);
         self.watch.write_ended(self);
@@ -92,8 +100,20 @@ impl WatchedFile {
     }
 
     pub(crate) fn flush(&self) -> io::Result<()> {
+        let was_dirty = self.dirty_since_flush.swap(false, Ordering::AcqRel);
         let flush = || risuko_util::sync_data(&self.file);
-        self.watch.redated_by(self, flush)
+        let result = self.watch.redated_by(self, true, flush);
+        if result.is_err() {
+            if was_dirty {
+                self.dirty_since_flush.store(true, Ordering::Release);
+            }
+            self.watch.distrust(self.idx);
+        }
+        result
+    }
+
+    pub(crate) fn needs_drop_io(&self) -> bool {
+        cfg!(windows) && self.dirty_since_flush.load(Ordering::Acquire)
     }
 }
 
@@ -107,8 +127,8 @@ impl Deref for WatchedFile {
 
 impl Drop for WatchedFile {
     fn drop(&mut self) {
-        if cfg!(windows) {
-            self.watch.redated_by(self, || ());
+        if cfg!(windows) && *self.dirty_since_flush.get_mut() {
+            self.watch.redated_by(self, false, || ());
         }
     }
 }
@@ -157,7 +177,7 @@ impl FileWatch {
         if let Some(watched) = files.get_mut(idx) {
             let before = std::mem::take(watched);
             watched.changed = before.changed || (part.is_none() && before.identity.is_some());
-            self.release(idx, &before);
+            self.release(&before);
         }
     }
 
@@ -259,7 +279,7 @@ impl FileWatch {
     }
 
     // A flush or close moves the date where writes are dated late, and that hides earlier changes
-    fn redated_by<T>(&self, opened: &WatchedFile, work: impl FnOnce() -> T) -> T {
+    fn redated_by<T>(&self, opened: &WatchedFile, flushed: bool, work: impl FnOnce() -> T) -> T {
         let now = SystemTime::now();
         // Elsewhere what we wrote is written out by then, and a flush dates the writes of others
         let is_ours = |(_, latest)| cfg!(windows) || now <= latest;
@@ -273,7 +293,7 @@ impl FileWatch {
         let Some(watched) = files.get_mut(opened.idx) else {
             return result;
         };
-        if cfg!(windows) {
+        if cfg!(windows) && !flushed {
             let now = SystemTime::now() + ROUNDING;
             watched.late = watched.late.map(|(from, to)| (from, to.max(now)));
         } else if before.writing + watched.writing == 0 && watched.writes == before.writes {
@@ -293,8 +313,10 @@ impl FileWatch {
 
     fn is_only_writer(&self, idx: usize, watched: &Watched) -> bool {
         let writers = WRITERS.lock();
-        let writer = watched.place.and_then(|place| writers.get(&place));
-        writer == Some(&self.as_writer(idx))
+        watched
+            .place
+            .and_then(|place| writers.get(&place))
+            .is_some_and(|entry| entry.writer == self.as_writer(idx))
     }
 
     fn claim(&self, idx: usize, file: &File) {
@@ -310,22 +332,34 @@ impl FileWatch {
         if let Some(place) = place {
             let writer = self.as_writer(idx);
             let mut writers = WRITERS.lock();
-            let known = writers.entry(place).or_insert(writer);
-            if *known != writer {
-                *known = Writer::Several;
+            writers
+                .entry(place)
+                .and_modify(|entry| {
+                    entry.active += 1;
+                    if entry.writer != writer {
+                        entry.writer = Writer::Several;
+                    }
+                })
+                .or_insert(WriterEntry { writer, active: 1 });
+        }
+    }
+
+    fn release(&self, watched: &Watched) {
+        let Some(place) = watched.place else {
+            return;
+        };
+        let mut writers = WRITERS.lock();
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = writers.entry(place) {
+            entry.get_mut().active = entry.get().active.saturating_sub(1);
+            if entry.get().active == 0 {
+                entry.remove();
             }
         }
     }
 
-    fn release(&self, idx: usize, watched: &Watched) {
-        if let Some(place) = watched.place.filter(|_| self.is_only_writer(idx, watched)) {
-            WRITERS.lock().remove(&place);
-        }
-    }
-
     fn release_all(&self, files: &[Watched]) {
-        for (idx, watched) in files.iter().enumerate() {
-            self.release(idx, watched);
+        for watched in files {
+            self.release(watched);
         }
     }
 }
@@ -551,10 +585,10 @@ mod tests {
             if edited {
                 set_date(&path, SystemTime::now() - HOUR);
             }
-            watch.redated_by(&file, || set_date(&path, SystemTime::now()));
+            watch.redated_by(&file, true, || set_date(&path, SystemTime::now()));
             assert_eq!(trusts(&watch, 0, &path), expected);
             set_date(&path, SystemTime::now() + Duration::from_secs(5));
-            assert_eq!(trusts(&watch, 0, &path), expected && cfg!(windows));
+            assert!(!trusts(&watch, 0, &path));
         }
     }
 
@@ -563,7 +597,7 @@ mod tests {
         let (_tmp, path, watch) = an_old_file();
         let file = write_undated(&watch, &path, true);
         watch.write_starts(&file);
-        watch.redated_by(&file, || watch.write_ended(&file));
+        watch.redated_by(&file, true, || watch.write_ended(&file));
         set_date(&path, SystemTime::now() + Duration::from_secs(5));
         assert!(trusts(&watch, 0, &path));
     }
@@ -576,7 +610,7 @@ mod tests {
         let an_hour_ago = SystemTime::now() - HOUR;
         watch.files.lock()[0].late = Some((an_hour_ago, an_hour_ago));
         assert!(trusts(&watch, 0, &path));
-        watch.redated_by(&file, || set_date(&path, SystemTime::now()));
+        watch.redated_by(&file, true, || set_date(&path, SystemTime::now()));
         assert!(!trusts(&watch, 0, &path));
     }
 
@@ -691,5 +725,54 @@ mod tests {
             assert_eq!(trusts(&watch, 0, &path), expected);
             assert!(trusts(&watch, 1, &unwritten));
         }
+    }
+
+    #[test]
+    fn dropping_two_writers_clears_writer_several_for_a_later_watcher() {
+        let (_tmp, path, first) = an_old_file();
+        let second = Arc::new(FileWatch::new(1));
+        write_to(&first, 0, &path);
+        write_to(&first, 0, &path);
+        write_to(&second, 0, &path);
+        let place = first.files.lock()[0].place.unwrap();
+        assert!(!trusts(&first, 0, &path));
+        assert!(!trusts(&second, 0, &path));
+
+        drop(first);
+        assert!(!trusts(&second, 0, &path));
+        assert!(WRITERS.lock().contains_key(&place));
+
+        drop(second);
+        assert!(!WRITERS.lock().contains_key(&place));
+
+        let third = Arc::new(FileWatch::new(1));
+        write_to(&third, 0, &path);
+        assert!(trusts(&third, 0, &path));
+        drop(third);
+        assert!(!WRITERS.lock().contains_key(&place));
+    }
+
+    #[test]
+    fn unwritten_and_flushed_handles_do_not_inspect_on_drop() {
+        let (_tmp, path, watch) = an_old_file();
+        let readonly = open_watched(&watch, 0, &path);
+        assert!(!readonly.dirty_since_flush.load(Ordering::Acquire));
+        watch.files.lock()[0].late = Some((
+            SystemTime::now() - ROUNDING,
+            SystemTime::now() + Duration::from_secs(60),
+        ));
+        let looks_before = watch.looks.load(Ordering::Relaxed);
+        drop(readonly);
+        assert_eq!(watch.looks.load(Ordering::Relaxed), looks_before);
+
+        let writable = open_watched(&watch, 0, &path);
+        write(&writable);
+        assert!(writable.dirty_since_flush.load(Ordering::Acquire));
+        writable.flush().unwrap();
+        assert!(!writable.dirty_since_flush.load(Ordering::Acquire));
+        assert!(watch.files.lock()[0].late.is_none());
+        let looks_before = watch.looks.load(Ordering::Relaxed);
+        drop(writable);
+        assert_eq!(watch.looks.load(Ordering::Relaxed), looks_before);
     }
 }

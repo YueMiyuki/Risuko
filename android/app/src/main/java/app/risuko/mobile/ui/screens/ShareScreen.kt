@@ -610,7 +610,7 @@ private fun ShareTransferCard(
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Gap.Bound)) {
                     Text(
-                        text = state.isolate(firstName) + if (fileCount > 1) " (+${fileCount - 1})" else "",
+                        text = shareCardTitle(state, firstName, fileCount),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -803,3 +803,6 @@ private fun QrCanvas(qr: QrData, modifier: Modifier = Modifier) {
         }
     }
 }
+
+internal fun shareCardTitle(state: RisukoUiState, firstName: String, fileCount: Int): String =
+    state.isolate(firstName) + if (fileCount > 1) " ${state.isolate("(+${fileCount - 1})")}" else ""

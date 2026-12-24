@@ -105,7 +105,15 @@ impl HubError {
 }
 
 fn hold_time(message: &Message, positional: usize) -> Option<i64> {
-    message.named_after(positional, "TL")?.parse().ok()
+    let raw = message.named_after(positional, "TL")?;
+    match raw.parse::<i64>() {
+        Ok(secs) => Some(secs),
+        Err(err) => match err.kind() {
+            std::num::IntErrorKind::PosOverflow => Some(i64::MAX),
+            std::num::IntErrorKind::NegOverflow => Some(-1),
+            _ => None,
+        },
+    }
 }
 
 impl std::fmt::Display for HubError {
@@ -380,5 +388,36 @@ impl Hub {
 
     pub fn user(&self, sid: &str) -> Option<&User> {
         self.users.get(sid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hold_time_treats_overflowing_ban_durations_as_permanent_or_max() {
+        let msg = |line: &str| Message::parse(line).unwrap();
+
+        assert_eq!(hold_time(&msg("IQUI AAAA TL60\n"), 1), Some(60));
+        assert_eq!(hold_time(&msg("IQUI AAAA TL-1\n"), 1), Some(-1));
+        assert_eq!(
+            hold_time(&msg("IQUI AAAA TL99999999999999999999999\n"), 1),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            hold_time(&msg("IQUI AAAA TL-99999999999999999999999\n"), 1),
+            Some(-1)
+        );
+        assert_eq!(hold_time(&msg("IQUI AAAA TLabc\n"), 1), None);
+        assert_eq!(hold_time(&msg("IQUI AAAA MSbye\n"), 1), None);
+
+        let pos = HubError::closed(&msg("IQUI AAAA MSbanned TL99999999999999999999999\n"));
+        assert_eq!(pos.hold(), Some(i64::MAX));
+        assert!(pos.to_string().contains(HUB_STAY_AWAY), "{pos}");
+
+        let neg = HubError::closed(&msg("IQUI AAAA MSbanned TL-99999999999999999999999\n"));
+        assert_eq!(neg.hold(), Some(-1));
+        assert!(neg.to_string().contains("for good"), "{neg}");
     }
 }

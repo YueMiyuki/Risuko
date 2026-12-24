@@ -175,11 +175,13 @@ impl UploadSink for WebdavSink {
             }
             ensure_local_readable(&file.local_path).await?;
 
+            let mut created_parents = false;
             // a 409 can arrive only after the whole body was sent
             if file.size >= PRECREATE_DIRS_MIN_SIZE {
                 tokio::select! {
                     _ = ctl.cancel.cancelled() => return Err(UploadError::fatal("cancelled")),
                     made = self.ensure_parent_dirs(&target) => {
+                        created_parents = made.is_ok();
                         if let Err(e) = made {
                             tracing::debug!("WebDAV folders for {target} not created ahead: {e}");
                         }
@@ -187,7 +189,6 @@ impl UploadSink for WebdavSink {
                 }
             }
 
-            let mut created_parents = false;
             loop {
                 let resp = match self.put_file(&target, file, ctl).await {
                     Ok(r) => r,
@@ -433,5 +434,74 @@ mod tests {
             s.auth_header().unwrap(),
             "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
         );
+    }
+
+    #[tokio::test]
+    async fn precreated_parents_do_not_repeat_large_put_on_conflict_or_drop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for drop_put in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let requests = std::sync::Arc::new(risuko_util::sync::Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        head.push(socket.read_u8().await.unwrap());
+                    }
+                    let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+                    let line = head.lines().next().unwrap().to_string();
+                    seen.lock()
+                        .push(line.trim_end_matches(" http/1.1").to_string());
+                    if line.starts_with("mkcol") {
+                        let reply = "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                    } else if drop_put {
+                        drop(socket);
+                    } else {
+                        let body = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .map_or(0, |value| value.trim().parse().unwrap());
+                        tokio::io::copy(&mut (&mut socket).take(body), &mut tokio::io::sink())
+                            .await
+                            .unwrap();
+                        let reply = "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                    }
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let local_path = dir.path().join("large.bin");
+            std::fs::File::create(&local_path)
+                .unwrap()
+                .set_len(PRECREATE_DIRS_MIN_SIZE)
+                .unwrap();
+            let sink = WebdavSink::new(cfg(&format!("http://127.0.0.1:{port}"), "")).unwrap();
+            let (tx, _rx) = tokio::sync::watch::channel(super::super::sink::UploadProgress {
+                uploaded: 0,
+                total: 0,
+            });
+            let ctl = UploadControl {
+                cancel: tokio_util::sync::CancellationToken::new(),
+                progress: tx,
+            };
+            let file = UploadFile {
+                local_path,
+                remote_relative: "sub/large.bin".into(),
+                size: PRECREATE_DIRS_MIN_SIZE,
+            };
+            let err = sink.upload(&file, &ctl).await.unwrap_err();
+            assert_eq!(err.retryable, drop_put, "{err}");
+            server.abort();
+            assert_eq!(
+                requests.lock().as_slice(),
+                ["mkcol /sub/", "put /sub/large.bin"]
+            );
+        }
     }
 }

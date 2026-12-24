@@ -500,8 +500,12 @@ pub struct DownloadTask {
     pub bt_resume: Option<TaskResumeRecord>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub bt_files_initialized: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bt_initialized_files: Vec<usize>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub bt_paths_unchecked: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub completed_before_remove: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_flush_failed_boot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -620,7 +624,34 @@ impl DownloadTask {
     }
 
     pub(crate) fn has_initialized_bt_files(&self) -> bool {
-        self.bt_files_initialized || self.completed_length > 0 || !self.bt_file_stamps.is_empty()
+        self.bt_files_initialized
+            || !self.bt_initialized_files.is_empty()
+            || self.completed_length > 0
+            || !self.bt_file_stamps.is_empty()
+    }
+
+    pub(crate) fn has_new_initialized_bt_files(&self, owned: &[usize]) -> bool {
+        !owned.is_empty()
+            && (!self.bt_files_initialized
+                || owned
+                    .iter()
+                    .any(|idx| !self.bt_initialized_files.contains(idx)))
+    }
+
+    pub(crate) fn record_initialized_bt_files(&mut self, owned: &[usize]) -> bool {
+        if owned.is_empty() {
+            return false;
+        }
+        let mut changed = !self.bt_files_initialized;
+        if self.bt_initialized_files != owned {
+            let prev_len = self.bt_initialized_files.len();
+            self.bt_initialized_files.extend_from_slice(owned);
+            self.bt_initialized_files.sort_unstable();
+            self.bt_initialized_files.dedup();
+            changed |= self.bt_initialized_files.len() != prev_len;
+        }
+        self.bt_files_initialized = true;
+        changed
     }
 
     pub(crate) fn needs_path_check(&self) -> bool {

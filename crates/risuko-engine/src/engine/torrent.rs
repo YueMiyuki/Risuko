@@ -363,6 +363,12 @@ pub(crate) struct FoundMagnet {
     route: CancellationToken,
 }
 
+impl FoundMagnet {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 #[derive(Clone)]
 pub struct TorrentEngine {
     session: Option<Arc<bt::Session>>,
@@ -519,7 +525,7 @@ impl TorrentEngine {
         data: &[u8],
         options: &Map<String, Value>,
     ) -> Result<TorrentHandle, String> {
-        self.add_verified_torrent_bytes(data, options, bt::KnownFiles::Unchecked, None)
+        self.add_verified_torrent_bytes(data, options, bt::KnownFiles::Unchecked, Vec::new(), None)
             .await
     }
 
@@ -528,10 +534,11 @@ impl TorrentEngine {
         data: &[u8],
         options: &Map<String, Value>,
         known_files: bt::KnownFiles,
+        initial_owned_files: Vec<usize>,
         paths: Option<&mut NewTorrentPaths>,
     ) -> Result<TorrentHandle, String> {
         let meta = parse_torrent_file(data)?;
-        self.add_known_torrent(meta, options, known_files, paths)
+        self.add_known_torrent(meta, options, known_files, initial_owned_files, paths)
             .await
     }
 
@@ -540,6 +547,7 @@ impl TorrentEngine {
         meta: bt::TorrentMeta,
         options: &Map<String, Value>,
         known_files: bt::KnownFiles,
+        initial_owned_files: Vec<usize>,
         paths: Option<&mut NewTorrentPaths>,
     ) -> Result<TorrentHandle, String> {
         self.add_torrent_with_peer_sources(
@@ -548,6 +556,7 @@ impl TorrentEngine {
             KnownPeers::default(),
             None,
             known_files,
+            initial_owned_files,
             paths,
         )
         .await
@@ -594,6 +603,7 @@ impl TorrentEngine {
         peers: KnownPeers,
         magnet_select: Option<&[usize]>,
         known_files: bt::KnownFiles,
+        initial_owned_files: Vec<usize>,
         paths: Option<&mut NewTorrentPaths>,
     ) -> Result<TorrentHandle, String> {
         let session = self.get_session()?;
@@ -616,8 +626,7 @@ impl TorrentEngine {
 
         let is_on = |key: &str| options.get(key).and_then(super::options::json_bool) == Some(true);
         let keep_files = is_on("risuko-seed-in-place");
-        let allow_existing_files =
-            !is_on("risuko-rpc-untrusted") || keep_files || is_on("risuko-resumed");
+        let allow_existing_files = !is_on("risuko-rpc-untrusted") || keep_files;
 
         let add_opts = bt::AddTorrentOptions {
             output_folder: Some(dir.to_string()),
@@ -637,6 +646,7 @@ impl TorrentEngine {
             known_files,
             allow_existing_files,
             keep_files,
+            initial_owned_files,
         };
 
         tracing::info!("Adding torrent {} to dir={dir}", meta.info_hash.to_hex());
@@ -709,6 +719,7 @@ impl TorrentEngine {
         options: &Map<String, Value>,
         found: FoundMagnet,
         known_files: bt::KnownFiles,
+        initial_owned_files: Vec<usize>,
         paths: Option<&mut NewTorrentPaths>,
     ) -> Result<TorrentHandle, String> {
         let FoundMagnet {
@@ -720,15 +731,6 @@ impl TorrentEngine {
         } = found;
         if route.is_cancelled() {
             return Err(MAGNET_ROUTE_CHANGED.to_string());
-        }
-
-        if !was_saved {
-            // Not waited for, since other torrents cannot be added until this one is
-            drop(save_torrent_metadata_if_enabled(
-                &bytes,
-                options,
-                &self.output_dir,
-            ));
         }
 
         tracing::info!(
@@ -746,18 +748,31 @@ impl TorrentEngine {
         let magnet_select = bt::Magnet::parse(magnet_uri)
             .ok()
             .and_then(|magnet| magnet.select_only);
-        self.add_torrent_with_peer_sources(
-            meta,
-            options,
-            KnownPeers {
-                initial,
-                from_trackers,
-            },
-            magnet_select.as_deref(),
-            known_files,
-            paths,
-        )
-        .await
+        let handle = self
+            .add_torrent_with_peer_sources(
+                meta,
+                options,
+                KnownPeers {
+                    initial,
+                    from_trackers,
+                },
+                magnet_select.as_deref(),
+                known_files,
+                initial_owned_files,
+                paths,
+            )
+            .await?;
+
+        if !was_saved {
+            // Not waited for, since other torrents cannot be added until this one is
+            drop(save_torrent_metadata_if_enabled(
+                &bytes,
+                options,
+                &self.output_dir,
+            ));
+        }
+
+        Ok(handle)
     }
 
     pub async fn resolve_magnet_at_generation(
@@ -1035,6 +1050,7 @@ impl TorrentEngine {
             is_finished: stats.finished,
             name,
             file_progress: stats.file_progress,
+            owned_files: stats.owned_files,
             file_scan: stats.file_scan,
             file_details,
             resolved_root: Some(handle.root_dir.to_string_lossy().into_owned()),
@@ -1150,14 +1166,21 @@ impl TorrentEngine {
             session.with_torrents(|iter| iter.collect());
         let resume = session.shutdown_with_records(wants_record).await;
         drop(session);
-        let flush_failed = handles
-            .into_iter()
-            .filter(|(_, handle)| handle.stats().flush_failed)
-            .map(|(id, _)| id)
-            .collect();
+        let mut flush_failed = Vec::new();
+        let mut owned_files = Vec::new();
+        for (id, handle) in handles {
+            let stats = handle.stats();
+            if stats.flush_failed {
+                flush_failed.push(id);
+            }
+            if !stats.owned_files.is_empty() {
+                owned_files.push((id, stats.owned_files));
+            }
+        }
         StoppedTorrents {
             flush_failed,
             resume,
+            owned_files,
         }
     }
 }
@@ -1183,6 +1206,13 @@ fn extract_handle(response: bt::AddTorrentResponse) -> Result<TorrentHandle, Str
 
 pub fn adopt_stripped_v2_layout(meta: &bt::TorrentMeta, options: &Map<String, Value>) -> usize {
     use bt::storage::file_info::FileSet;
+    if options
+        .get("risuko-seed-in-place")
+        .and_then(super::options::json_bool)
+        == Some(true)
+    {
+        return 0;
+    }
     let info = &meta.info;
     if meta.meta_version != bt::core::MetaVersion::V2 || info.single_file_mode {
         return 0;
@@ -1457,6 +1487,7 @@ fn build_announce_list(meta: &bt::TorrentMeta) -> Vec<Vec<String>> {
 pub struct StoppedTorrents {
     pub flush_failed: Vec<usize>,
     pub resume: Vec<(usize, bt::ResumeRecord)>,
+    pub owned_files: Vec<(usize, Vec<usize>)>,
 }
 
 pub struct TorrentHandle {
@@ -1489,6 +1520,7 @@ pub struct TorrentStats {
     pub is_finished: bool,
     pub name: Option<String>,
     pub file_progress: Arc<Vec<u64>>,
+    pub owned_files: Vec<usize>,
     pub file_scan: bt::FileScan,
     pub file_details: Option<Arc<Vec<TorrentFileInfo>>>,
     pub resolved_root: Option<String>,
@@ -1864,6 +1896,26 @@ mod tests {
         assert_eq!(std::fs::read(root.join("Pack/a.bin")).unwrap(), b"new!");
     }
 
+    #[test]
+    fn seed_in_place_skips_stripped_v2_layout_adoption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source/Pack");
+        write(&source.join("Pack/a.bin"), b"aaaa");
+        write(&source.join("c.bin"), b"cc");
+        let torrent = v2_torrent(&source);
+
+        let downloads = tmp.path().join("downloads");
+        let root = downloads.join("Pack");
+        write(&root.join("a.bin"), b"aaaa");
+        write(&root.join("c.bin"), b"cc");
+        let mut options = dir_options(&downloads);
+        options.insert("risuko-seed-in-place".into(), Value::Bool(true));
+
+        assert_eq!(adopt_stripped_v2_layout(&parsed(&torrent), &options), 0);
+        assert!(root.join("a.bin").exists());
+        assert!(!root.join("Pack/a.bin").exists());
+    }
+
     fn parsed(data: &[u8]) -> bt::TorrentMeta {
         bt::parse_torrent(data).unwrap()
     }
@@ -2060,11 +2112,52 @@ mod tests {
         };
         let magnet = format!("magnet:?xt=urn:btih:{hash}");
         let unchecked = bt::KnownFiles::Unchecked;
-        let added = engine.add_found_magnet(&magnet, &options, found, unchecked, None);
+        let added = engine.add_found_magnet(&magnet, &options, found, unchecked, Vec::new(), None);
         let added = tokio::time::timeout(Duration::from_secs(10), added).await;
 
         assert_eq!(tokio::fs::read(&slow).await.unwrap(), bytes);
         added.expect("waited for the drive").unwrap();
+        engine.shutdown(|_| false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_found_magnet_does_not_write_saved_metadata() {
+        let bytes = v1_torrent("pack", &[(&["a.bin"], &[7u8; 100])]);
+        let hash = bt::parse_torrent(&bytes).unwrap().info_hash.to_hex();
+        let dir = tempfile::tempdir().unwrap();
+        let options = saved_metadata_options(dir.path());
+        let tuning = BtTuning {
+            enable_upnp: Some(false),
+            enable_lsd: Some(false),
+            ..Default::default()
+        };
+        let mut engine = TorrentEngine::new_with_tuning(dir.path(), tuning)
+            .await
+            .unwrap();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let found = FoundMagnet {
+            bytes,
+            peers: Vec::new(),
+            tracker_peers: Vec::new(),
+            was_saved: false,
+            route: cancelled,
+        };
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        let res = engine
+            .add_found_magnet(
+                &magnet,
+                &options,
+                found,
+                bt::KnownFiles::Unchecked,
+                Vec::new(),
+                None,
+            )
+            .await;
+        assert!(res.is_err());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!dir.path().join(format!("{hash}.torrent")).exists());
         engine.shutdown(|_| false).await;
     }
 
@@ -2621,7 +2714,10 @@ mod tests {
         }
         assert!(!engine.get_torrent_stats(handle.id).unwrap().flush_failed);
 
-        assert_eq!(engine.shutdown(|_| false).await, StoppedTorrents::default());
+        let stopped = engine.shutdown(|_| false).await;
+        assert!(stopped.flush_failed.is_empty());
+        assert!(stopped.resume.is_empty());
+        assert_eq!(stopped.owned_files, vec![(handle.id, vec![0])]);
         assert_eq!(engine.shutdown(|_| true).await, StoppedTorrents::default());
     }
 

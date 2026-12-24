@@ -640,6 +640,7 @@ impl RuntimePolicies {
                 this.evaluate_low_speed(&active_tasks, &mgr, &rt_handle)
                     .await;
 
+                let num_retrying = this.pending_retries();
                 this.emit(CoreEvent::GlobalStatUpdated {
                     download_speed,
                     upload_speed,
@@ -651,7 +652,7 @@ impl RuntimePolicies {
                     num_missed: parse_u64(stat.get("numScheduleMissed")),
                     num_completed,
                     num_stopped_error,
-                    num_retrying: this.pending_retries(),
+                    num_retrying,
                     num_checking,
                     progress,
                 });
@@ -673,7 +674,10 @@ impl RuntimePolicies {
                             .saturating_sub(parse_u64(stat.get("numPaused")))
                             .saturating_sub(parse_u64(stat.get("numScheduled")));
                         let uploading = this.has_pending_upload_jobs().await;
-                        if (next_active > 0 || next_pending > 0 || uploading)
+                        if (next_active > 0
+                            || next_pending > 0
+                            || uploading
+                            || this.pending_retries() != num_retrying)
                             && !this.polling_active.swap(true, Ordering::SeqCst)
                         {
                             continue;
@@ -697,6 +701,12 @@ impl RuntimePolicies {
         }
         if let Ok(mut st) = self.stats_accum.lock() {
             st.checked.extend(gids);
+        }
+    }
+
+    pub(crate) fn cancel_count_anew(&self, gid: &str) {
+        if let Ok(mut st) = self.stats_accum.lock() {
+            st.checked.remove(gid);
         }
     }
 
@@ -1215,6 +1225,7 @@ impl RuntimePolicies {
                         return;
                     };
                     let name = task_display_name(&task, &gid);
+                    this.count_anew_after_check(vec![gid.clone()]).await;
                     if paused {
                         this.record_active_samples(&[task]).await;
                         this.flush_stats().await;
@@ -1372,7 +1383,7 @@ impl RuntimePolicies {
             .unwrap_or(false)
     }
 
-    fn maybe_schedule_auto_retry(
+    pub(crate) fn maybe_schedule_auto_retry(
         self: &Arc<Self>,
         gid: &str,
         error_code: &str,
@@ -1432,6 +1443,7 @@ impl RuntimePolicies {
         self.clear_retry_timer(gid);
         let this = self.clone();
         let gid_owned = gid.to_string();
+        let rt_handle = rt.clone();
         let handle = rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             if !this.retry_now(&gid_owned).await {
@@ -1439,6 +1451,7 @@ impl RuntimePolicies {
                     handles.remove(&gid_owned);
                 }
                 this.sync_sleep_inhibit();
+                this.ensure_active_sampler(&rt_handle);
                 this.emit(CoreEvent::TaskListChanged);
             }
         });
@@ -1446,6 +1459,7 @@ impl RuntimePolicies {
             handles.insert(gid.to_string(), handle);
         }
         self.sync_sleep_inhibit();
+        self.ensure_active_sampler(rt);
         true
     }
 
@@ -2420,6 +2434,12 @@ mod tests {
             policies.record_active_samples(&[task(completed)]).await;
         }
         assert_eq!(received().await, 100 + 10);
+
+        policies.count_anew_after_check(vec!["g".into()]).await;
+        policies.cancel_count_anew("g");
+        assert!(!policies.stats_accum.lock().unwrap().checked.contains("g"));
+        policies.record_active_samples(&[task(940)]).await;
+        assert_eq!(received().await, 100 + 10 + 30);
     }
 
     #[tokio::test]

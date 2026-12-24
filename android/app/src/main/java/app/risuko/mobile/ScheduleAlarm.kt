@@ -46,12 +46,53 @@ internal fun awakeMillis(starts: List<Long>, now: Long): Long {
     return nearby + AWAKE_MS
 }
 
+internal fun hasNearbyStart(starts: List<Long>, now: Long): Boolean =
+    starts.any { it * 1000L - now in 0..NEAR_MS }
+
+internal interface AwakeLock {
+    val isHeld: Boolean
+    fun acquire(timeoutMs: Long)
+    fun release()
+}
+
+internal class WakeLockHolder {
+    private var lock: AwakeLock? = null
+
+    @Synchronized
+    fun hold(timeoutMs: Long, create: () -> AwakeLock?) {
+        releaseLocked()
+        val created = create() ?: return
+        created.acquire(timeoutMs)
+        lock = created
+    }
+
+    @Synchronized
+    fun release() {
+        releaseLocked()
+    }
+
+    @Synchronized
+    internal fun isHolding(): Boolean = lock?.isHeld == true
+
+    private fun releaseLocked() {
+        val current = lock ?: return
+        lock = null
+        if (current.isHeld) {
+            try {
+                current.release()
+            } catch (_: RuntimeException) {
+            }
+        }
+    }
+}
+
 object ScheduleAlarm {
     internal const val ACTION_START = "app.risuko.mobile.action.START_SCHEDULED"
     private const val TAG = "RisukoSchedule"
     private const val PREFS = "risuko_schedule"
     private const val KEY_STARTS = "starts"
     private const val KEY_ASKED = "asked_exact_alarm"
+    private val wakeLock = WakeLockHolder()
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -105,32 +146,72 @@ object ScheduleAlarm {
         }
     }
 
-    // Every start is kept, since a restarted phone sets the alarm again before the app runs
-    suspend fun refresh(context: Context) {
-        val app = context.applicationContext
-        val list = RisukoBridge.call("get_scheduled_starts").getOrNull() as? JSONArray ?: return
+    internal suspend fun refreshWith(
+        fetch: suspend () -> Any?,
+        readCurrent: () -> List<Long>,
+        writeAndApply: (List<Long>) -> Unit,
+    ): Boolean {
+        val list = fetch() as? JSONArray ?: return false
         val starts = List(list.length()) { list.optLong(it) }
-        if (starts == starts(app)) return
-        prefs(app).edit().putString(KEY_STARTS, starts.joinToString(",")).apply()
-        apply(app)
+        if (starts != readCurrent()) {
+            writeAndApply(starts)
+        }
+        return true
+    }
+
+    // Every start is kept, since a restarted phone sets the alarm again before the app runs
+    suspend fun refresh(context: Context): Boolean {
+        val app = context.applicationContext
+        return refreshWith(
+            fetch = { RisukoBridge.call("get_scheduled_starts").getOrNull() },
+            readCurrent = { starts(app) },
+            writeAndApply = { starts ->
+                prefs(app).edit().putString(KEY_STARTS, starts.joinToString(",")).apply()
+                apply(app)
+            },
+        )
     }
 
     internal fun holdAwake(context: Context) {
-        context.getSystemService(PowerManager::class.java)
-            ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "risuko:schedule")
-            ?.acquire(awakeMillis(starts(context), System.currentTimeMillis()))
+        val timeout = awakeMillis(starts(context), System.currentTimeMillis())
+        val pm = context.getSystemService(PowerManager::class.java) ?: return
+        wakeLock.hold(timeout) {
+            val raw = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "risuko:schedule").apply {
+                setReferenceCounted(false)
+            }
+            object : AwakeLock {
+                override val isHeld: Boolean get() = raw.isHeld
+                override fun acquire(timeoutMs: Long) = raw.acquire(timeoutMs)
+                override fun release() = raw.release()
+            }
+        }
+    }
+
+    fun releaseAwake() {
+        wakeLock.release()
     }
 
     internal suspend fun startDue(app: Context) {
-        if (RisukoBridge.start(app, opened = false).isSuccess) {
-            RisukoNotifications.loadTexts()
-            for (attempt in 0 until 10) {
-                // The engine starts what is due on its one-second tick
-                delay(3000)
-                if (RisukoNotifications.syncFromList(app)) return
+        var keepForNearby = false
+        try {
+            if (RisukoBridge.start(app, opened = false).isSuccess) {
+                RisukoNotifications.loadTexts()
+                for (attempt in 0 until 10) {
+                    // The engine starts what is due on its one-second tick
+                    delay(3000)
+                    if (RisukoNotifications.syncFromList(app)) {
+                        refresh(app)
+                        keepForNearby = hasNearbyStart(starts(app), System.currentTimeMillis())
+                        return
+                    }
+                }
+            }
+            RisukoForegroundService.hide(app)
+        } finally {
+            if (!keepForNearby) {
+                releaseAwake()
             }
         }
-        RisukoForegroundService.hide(app)
     }
 }
 

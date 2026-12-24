@@ -3188,3 +3188,412 @@ async fn a_pause_during_verification_keeps_the_part() {
     assert_eq!(std::fs::metadata(&part).unwrap().len(), LEN);
     assert!(!tmp.path().join("out.bin").exists());
 }
+
+#[tokio::test]
+async fn single_connection_mirror_with_different_size_on_206_does_not_splice() {
+    let payload_a = Arc::new(vec![b'A'; 10_000]);
+    let payload_b = Arc::new(vec![b'B'; 8_000]);
+
+    let a_hits = Arc::new(AtomicU32::new(0));
+    let m1 = raw_server({
+        let payload_a = payload_a.clone();
+        let a_hits = a_hits.clone();
+        move |_, head, mut stream| {
+            let payload_a = payload_a.clone();
+            let a_hits = a_hits.clone();
+            async move {
+                if a_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    send_range(&mut stream, &payload_a, &head, false, 3_000).await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        }
+    })
+    .await;
+    let m2 = raw_server({
+        let payload_b = payload_b.clone();
+        move |_, head, mut stream| {
+            let payload_b = payload_b.clone();
+            async move {
+                send_range(&mut stream, &payload_b, &head, false, usize::MAX).await;
+            }
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let uris = [
+        format!("http://{m1}/file.bin"),
+        format!("http://{m2}/file.bin"),
+    ];
+    let options = options_with(vec![
+        ("split", json!("1")),
+        ("uri-selector", json!("inorder")),
+        ("max-worker-retries", json!("1")),
+    ]);
+    let path = fetch_all(&uris, &tmp.path().to_string_lossy(), &options)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), *payload_b);
+}
+
+#[tokio::test]
+async fn single_connection_mirror_416_total_mismatch_does_not_finalize_truncated_file() {
+    let payload_a = Arc::new(vec![b'A'; 10_000]);
+    let payload_b = Arc::new(vec![b'B'; 3_000]);
+
+    let a_hits = Arc::new(AtomicU32::new(0));
+    let m1 = raw_server({
+        let payload_a = payload_a.clone();
+        let a_hits = a_hits.clone();
+        move |_, head, mut stream| {
+            let payload_a = payload_a.clone();
+            let a_hits = a_hits.clone();
+            async move {
+                if a_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    send_range(&mut stream, &payload_a, &head, false, 3_000).await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        }
+    })
+    .await;
+    let m2 = raw_server({
+        let payload_b = payload_b.clone();
+        move |_, head, mut stream| {
+            let payload_b = payload_b.clone();
+            async move {
+                if let Some((start, _)) = requested_range(&head) {
+                    if start >= payload_b.len() {
+                        let reply = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            payload_b.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                        return;
+                    }
+                }
+                send_range(&mut stream, &payload_b, &head, false, usize::MAX).await;
+            }
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let uris = [
+        format!("http://{m1}/file.bin"),
+        format!("http://{m2}/file.bin"),
+    ];
+    let options = options_with(vec![
+        ("split", json!("1")),
+        ("uri-selector", json!("inorder")),
+        ("max-worker-retries", json!("1")),
+    ]);
+    let path = fetch_all(&uris, &tmp.path().to_string_lossy(), &options)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), *payload_b);
+}
+
+#[tokio::test]
+async fn single_connection_partial_tail_206_is_not_finalized_truncated() {
+    let payload = Arc::new(small_payload(4_000));
+    let served = payload.clone();
+    let addr = serve_with(move |req| {
+        if let Some(range) = req.headers().get(hyper::header::RANGE) {
+            if range.to_str().unwrap_or("").starts_with("bytes=1000-") {
+                let slice = served[1000..2000].to_vec();
+                return Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header("Content-Length", slice.len().to_string())
+                    .header("Content-Range", "bytes 1000-1999/4000")
+                    .header("ETag", "\"v1\"")
+                    .body(Full::new(Bytes::from(slice)))
+                    .unwrap();
+            }
+        }
+        validated_response(&served, &req, "\"v1\"", true)
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("out.bin.part"), &payload[..1000]).unwrap();
+    std::fs::write(
+        tmp.path().join(format!("out.bin.part{RESUME_META_SUFFIX}")),
+        br#"{"etag":"\"v1\"","size":4000}"#,
+    )
+    .unwrap();
+
+    let path = fetch_single(addr, &tmp.path().to_string_lossy(), vec![])
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), *payload);
+}
+
+#[tokio::test]
+async fn single_connection_412_on_if_range_verifies_size_or_restarts() {
+    let payload = Arc::new(small_payload(4_000));
+
+    // Case 1: matching size + validator resumes cleanly on a single retry without If-Range
+    {
+        let without_if_range = Arc::new(AtomicU32::new(0));
+        let (p, plain) = (payload.clone(), without_if_range.clone());
+        let addr = serve_with(move |req| {
+            if req.headers().contains_key(hyper::header::IF_RANGE) {
+                return Response::builder()
+                    .status(StatusCode::PRECONDITION_FAILED)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            plain.fetch_add(1, Ordering::SeqCst);
+            validated_response(&p, &req, "\"v1\"", true)
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("out.bin.part"), &payload[..1000]).unwrap();
+        std::fs::write(
+            tmp.path().join(format!("out.bin.part{RESUME_META_SUFFIX}")),
+            br#"{"etag":"\"v1\"","size":4000}"#,
+        )
+        .unwrap();
+
+        let path = fetch_single(addr, &tmp.path().to_string_lossy(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), *payload);
+        assert_eq!(without_if_range.load(Ordering::SeqCst), 1);
+    }
+
+    // Case 2: size mismatch after 412 deletes stale .part and restarts cleanly
+    {
+        let p = payload.clone();
+        let addr = serve_with(move |req| {
+            if req.headers().contains_key(hyper::header::IF_RANGE) {
+                return Response::builder()
+                    .status(StatusCode::PRECONDITION_FAILED)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            let len = p.len() as u64;
+            if let Some((start, end, slice)) = parse_range(&p, &req) {
+                return Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header("Content-Length", slice.len().to_string())
+                    .header("Content-Range", format!("bytes {start}-{end}/{len}"))
+                    .body(Full::new(Bytes::from(slice)))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Length", len.to_string())
+                .body(Full::new(Bytes::from(p.as_ref().clone())))
+                .unwrap()
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("out.bin.part"), vec![0xFFu8; 1000]).unwrap();
+        std::fs::write(
+            tmp.path().join(format!("out.bin.part{RESUME_META_SUFFIX}")),
+            br#"{"etag":"\"v1\"","size":5000}"#,
+        )
+        .unwrap();
+
+        let path = fetch_single(addr, &tmp.path().to_string_lossy(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), *payload);
+    }
+
+    // Case 3: unknown total size in 206 (`bytes start-end/*`) after 412 restarts cleanly
+    {
+        let p = payload.clone();
+        let addr = serve_with(move |req| {
+            if req.headers().contains_key(hyper::header::IF_RANGE) {
+                return Response::builder()
+                    .status(StatusCode::PRECONDITION_FAILED)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            if let Some((start, end, slice)) = parse_range(&p, &req) {
+                return Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header("Content-Length", slice.len().to_string())
+                    .header("Content-Range", format!("bytes {start}-{end}/*"))
+                    .body(Full::new(Bytes::from(slice)))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Length", p.len().to_string())
+                .body(Full::new(Bytes::from(p.as_ref().clone())))
+                .unwrap()
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("out.bin.part"), vec![0xFFu8; 1000]).unwrap();
+        std::fs::write(
+            tmp.path().join(format!("out.bin.part{RESUME_META_SUFFIX}")),
+            br#"{"etag":"\"v1\"","size":4000}"#,
+        )
+        .unwrap();
+
+        let path = fetch_single(addr, &tmp.path().to_string_lossy(), vec![])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), *payload);
+    }
+}
+
+#[tokio::test]
+async fn mirror_failover_resumes_part_across_different_url_paths_and_part_suffix() {
+    let payload = Arc::new(small_payload(10_000));
+
+    for (out, path_a, path_b, expected_name) in [
+        ("", "/alpha.bin", "/beta.bin", "alpha.bin"),
+        ("archive.part", "/file.bin", "/other.bin", "archive"),
+    ] {
+        let a_hits = Arc::new(AtomicU32::new(0));
+        let b_ranges = Arc::new(risuko_util::sync::Mutex::new(Vec::<
+            Option<(usize, Option<usize>)>,
+        >::new()));
+        let m1 = raw_server({
+            let payload = payload.clone();
+            let a_hits = a_hits.clone();
+            move |_, head, mut stream| {
+                let payload = payload.clone();
+                let a_hits = a_hits.clone();
+                async move {
+                    if head.contains("range: bytes=0-0\r\n") {
+                        send_range(&mut stream, &payload, &head, false, usize::MAX).await;
+                    } else if a_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        send_range(&mut stream, &payload, &head, false, 3_000).await;
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                }
+            }
+        })
+        .await;
+        let m2 = raw_server({
+            let payload = payload.clone();
+            let b_ranges = b_ranges.clone();
+            move |_, head, mut stream| {
+                let payload = payload.clone();
+                let b_ranges = b_ranges.clone();
+                async move {
+                    b_ranges.lock().push(requested_range(&head));
+                    send_range(&mut stream, &payload, &head, false, usize::MAX).await;
+                }
+            }
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_string_lossy().to_string();
+        let uris = vec![
+            format!("http://{m1}{path_a}"),
+            format!("http://{m2}{path_b}"),
+        ];
+        let options = options_with(vec![
+            ("split", json!("1")),
+            ("uri-selector", json!("inorder")),
+            ("max-worker-retries", json!("1")),
+        ]);
+        let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
+        let saved = run_http_download_multi(
+            &uris,
+            &dir,
+            out,
+            &options,
+            total,
+            completed,
+            speed,
+            conns,
+            ct,
+            gl,
+            tl,
+            cc,
+            Arc::new(risuko_util::sync::Mutex::new(None)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(saved.file_name().unwrap().to_str().unwrap(), expected_name);
+        assert_eq!(std::fs::read(&saved).unwrap(), *payload);
+        assert_eq!(b_ranges.lock().as_slice(), &[Some((3_000, None))]);
+    }
+}
+
+#[tokio::test]
+async fn renamed_task_does_not_inherit_other_tasks_chunks_sidecar_on_probe_failure() {
+    let payload = Arc::new(small_payload(5_000));
+    let p = payload.clone();
+    let addr = serve_with(move |req| {
+        if req
+            .headers()
+            .get(hyper::header::RANGE)
+            .is_some_and(|v| v == "bytes=0-0")
+        {
+            return Response::builder()
+                .status(StatusCode::NOT_IMPLEMENTED)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Length", p.len().to_string())
+            .body(Full::new(Bytes::from(p.as_ref().clone())))
+            .unwrap()
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    let theirs = tmp.path().join("file.bin.part");
+    let their_chunks = tmp.path().join(format!("file.bin.part{CHUNK_META_SUFFIX}"));
+    std::fs::write(&theirs, b"task-a-bytes").unwrap();
+    std::fs::write(&their_chunks, br#"{"version":2}"#).unwrap();
+
+    let uris = vec![format!("http://{addr}/file.bin")];
+    let options = options_with(vec![
+        ("split", json!("4")),
+        ("max-worker-retries", json!("1")),
+        ("risuko-reserved-parts", json!([theirs.to_string_lossy()])),
+    ]);
+    let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
+    let saved = run_http_download_multi(
+        &uris,
+        &dir,
+        "file.bin",
+        &options,
+        total,
+        completed,
+        speed,
+        conns,
+        ct,
+        gl,
+        tl,
+        cc,
+        Arc::new(risuko_util::sync::Mutex::new(None)),
+    )
+    .await
+    .expect(
+        "renamed task must fall back to single connection instead of aborting on Task A's sidecar",
+    );
+
+    assert_eq!(saved, tmp.path().join("file.1.bin"));
+    assert_eq!(std::fs::read(&saved).unwrap(), *payload);
+    assert_eq!(std::fs::read(&theirs).unwrap(), b"task-a-bytes");
+    assert!(their_chunks.exists());
+}

@@ -32,16 +32,15 @@ pub struct UsedPaths {
 
 fn strip_part(s: &str) -> Option<&str> {
     #[cfg(any(target_os = "macos", target_os = "android", windows))]
-    {
+    let stem = {
         let cut = s.len().checked_sub(PART_SUFFIX.len())?;
         s.get(cut..)
             .filter(|tail| tail.eq_ignore_ascii_case(PART_SUFFIX))
             .map(|_| &s[..cut])
-    }
+    };
     #[cfg(not(any(target_os = "macos", target_os = "android", windows)))]
-    {
-        s.strip_suffix(PART_SUFFIX)
-    }
+    let stem = s.strip_suffix(PART_SUFFIX);
+    stem.filter(|stem| !stem.is_empty() && !stem.ends_with(['/', '\\']))
 }
 
 impl PathClaims {
@@ -92,6 +91,7 @@ fn hold_on_file(task: &DownloadTask, file: &DownloadFile) -> Hold {
                 Hold::Unfinished
             }
         }
+        TaskKind::Ed2k if task.seeder => Hold::Finished,
         TaskKind::Metalink | TaskKind::Usenet if file.has_all_bytes() => Hold::Finished,
         TaskKind::Ed2k | TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Usenet => {
             Hold::Part
@@ -118,7 +118,8 @@ impl DeletedDownload {
     fn replaced_the_file_of(&self, task: &DownloadTask) -> bool {
         let shares_it = match (&self.info_hash, &task.info_hash) {
             (Some(mine), Some(theirs)) => !mine.eq_ignore_ascii_case(theirs),
-            _ => false,
+            (None, None) => false,
+            _ => true,
         };
         self.replaces_files && task.created_at < self.created_at && !shares_it
     }
@@ -193,14 +194,13 @@ pub fn is_part_claimed(path: &Path) -> bool {
         .contains_key(&key)
 }
 
-// A cancelled holder is about to release the part, so it is worth waiting for
-fn held_by_running_download(path: &Path) -> bool {
-    let key = claim_key(path);
+pub fn is_part_claimed_within(folder: &Path) -> bool {
+    let key = normalized_path_key(folder);
     ACTIVE_PARTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&key)
-        .is_some_and(|holder| !holder.is_cancelled())
+        .keys()
+        .any(|p| p.starts_with(&key))
 }
 
 pub(crate) fn fold_component(name: &OsStr) -> OsString {
@@ -260,25 +260,47 @@ fn claim_key(path: &Path) -> PathBuf {
     normalized_path_key(path)
 }
 
+enum ClaimConflict {
+    Running(String),
+    Stopping(String),
+}
+
+impl ClaimConflict {
+    fn into_message(self) -> String {
+        match self {
+            Self::Running(msg) | Self::Stopping(msg) => msg,
+        }
+    }
+}
+
 impl PartClaim {
     #[cfg(test)]
     pub(crate) fn acquire(path: &Path) -> Result<Self, String> {
         Self::acquire_for(path, &CancellationToken::new())
     }
 
-    fn acquire_for(path: &Path, holder: &CancellationToken) -> Result<Self, String> {
+    fn try_acquire_for(path: &Path, holder: &CancellationToken) -> Result<Self, ClaimConflict> {
         let key = claim_key(path);
         let mut active = ACTIVE_PARTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if active.contains_key(&key) {
-            return Err(format!(
+        if let Some(existing) = active.get(&key) {
+            let msg = format!(
                 "Another active download is already writing {}",
                 path.display()
-            ));
+            );
+            return Err(if existing.is_cancelled() {
+                ClaimConflict::Stopping(msg)
+            } else {
+                ClaimConflict::Running(msg)
+            });
         }
         active.insert(key.clone(), holder.clone());
         Ok(Self(key))
+    }
+
+    fn acquire_for(path: &Path, holder: &CancellationToken) -> Result<Self, String> {
+        Self::try_acquire_for(path, holder).map_err(ClaimConflict::into_message)
     }
 }
 
@@ -310,15 +332,18 @@ fn part_reserved_elsewhere(options: &Map<String, Value>, part_path: &Path) -> bo
             })
 }
 
-pub(crate) async fn claim_part(
+async fn claim_part_inner(
     part_path: &Path,
     cancel_token: &CancellationToken,
+    wait_for_running: bool,
 ) -> Result<PartClaim, String> {
     let deadline = tokio::time::Instant::now() + PART_CLAIM_WAIT;
     loop {
-        match PartClaim::acquire_for(part_path, cancel_token) {
+        match PartClaim::try_acquire_for(part_path, cancel_token) {
             Ok(claim) => return Ok(claim),
-            Err(e) => {
+            Err(ClaimConflict::Running(e)) if !wait_for_running => return Err(e),
+            Err(conflict) => {
+                let e = conflict.into_message();
                 if tokio::time::Instant::now() >= deadline {
                     return Err(e);
                 }
@@ -331,12 +356,19 @@ pub(crate) async fn claim_part(
     }
 }
 
+pub(crate) async fn claim_part(
+    part_path: &Path,
+    cancel_token: &CancellationToken,
+) -> Result<PartClaim, String> {
+    claim_part_inner(part_path, cancel_token, true).await
+}
+
 fn claim_numbered_part(
     dir_path: &Path,
     filename: &str,
     holder: &CancellationToken,
 ) -> Option<(RenamedPart, PartClaim)> {
-    let name = filename.strip_suffix(PART_SUFFIX).unwrap_or(filename);
+    let name = strip_part(filename).unwrap_or(filename);
     let (stem, ext) = match name.rfind('.') {
         Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
         _ => (name, ""),
@@ -371,13 +403,8 @@ pub(crate) async fn claim_or_rename(
             "{} belongs to another unfinished download",
             part_path.display()
         ))
-    } else if auto_rename && held_by_running_download(part_path) {
-        Err(format!(
-            "Another active download is already writing {}",
-            part_path.display()
-        ))
     } else {
-        claim_part(part_path, cancel_token).await
+        claim_part_inner(part_path, cancel_token, !auto_rename).await
     };
     match claimed {
         Ok(claim) => Ok((claim, None)),
@@ -522,7 +549,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = PartClaim::acquire(&dir.path().join("Setup.exe.part")).unwrap();
         let second = PartClaim::acquire(&dir.path().join("setup.exe.part"));
-        assert_eq!(second.is_err(), cfg!(any(target_os = "macos", windows)));
+        assert_eq!(
+            second.is_err(),
+            cfg!(any(target_os = "macos", target_os = "android", windows))
+        );
         drop(first);
     }
 
@@ -647,5 +677,169 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn seeding_ed2k_holds_its_finished_file_until_removed() {
+        for status in [TaskStatus::Active, TaskStatus::Paused] {
+            let mut task = DownloadTask {
+                gid: "ed2k-seeder".into(),
+                kind: TaskKind::Ed2k,
+                status,
+                seeder: true,
+                completed_length: 10,
+                files: vec![DownloadFile {
+                    index: "1".into(),
+                    path: "/dl/shared.iso".into(),
+                    length: "10".into(),
+                    completed_length: "10".into(),
+                    selected: "true".into(),
+                    uris: Vec::new(),
+                }],
+                ..Default::default()
+            };
+            let deleted = DeletedTasks {
+                gids: Vec::new(),
+                downloads: vec![DeletedDownload {
+                    replaces_files: false,
+                    created_at: 1,
+                    info_hash: None,
+                    paths: vec!["/dl/shared.iso".into()],
+                }],
+            };
+            let claims = PathClaims::new(deleted.paths_still_used(&[task.clone()]));
+            assert!(claims.claims(Path::new("/dl/shared.iso")), "{status:?}");
+            assert!(
+                !claims.claims(Path::new("/dl/shared.iso.part")),
+                "{status:?}"
+            );
+
+            task.status = TaskStatus::Removed;
+            let claims = PathClaims::new(deleted.paths_still_used(&[task]));
+            assert!(!claims.claims(Path::new("/dl/shared.iso")));
+        }
+    }
+
+    #[test]
+    fn deleting_a_torrent_does_not_treat_a_non_torrent_file_as_replaced() {
+        let http_done = DownloadTask {
+            gid: "http".into(),
+            kind: TaskKind::Http,
+            status: TaskStatus::Complete,
+            created_at: 5,
+            completed_length: 10,
+            files: vec![DownloadFile {
+                index: "1".into(),
+                path: "/dl/pack.bin".into(),
+                length: "10".into(),
+                completed_length: "10".into(),
+                selected: "true".into(),
+                uris: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let bt_done = DownloadTask {
+            gid: "bt".into(),
+            kind: TaskKind::Torrent,
+            status: TaskStatus::Complete,
+            created_at: 5,
+            info_hash: Some("aa".repeat(20)),
+            completed_length: 10,
+            files: vec![DownloadFile {
+                index: "1".into(),
+                path: "/dl/bt.bin".into(),
+                length: "10".into(),
+                completed_length: "10".into(),
+                selected: "true".into(),
+                uris: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let deleted_bt = DeletedDownload {
+            replaces_files: true,
+            created_at: 10,
+            info_hash: Some("bb".repeat(20)),
+            paths: vec!["/dl/pack.bin".into()],
+        };
+        let deleted_http = DeletedDownload {
+            replaces_files: true,
+            created_at: 10,
+            info_hash: None,
+            paths: vec!["/dl/bt.bin".into()],
+        };
+        assert!(!deleted_bt.replaced_the_file_of(&http_done));
+        assert!(!deleted_http.replaced_the_file_of(&bt_done));
+    }
+
+    #[test]
+    fn is_part_claimed_within_matches_nested_parts_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("pack");
+        let sibling = dir.path().join("pack2");
+        std::fs::create_dir_all(pack.join("sub")).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let claim = PartClaim::acquire(&pack.join("sub").join("a.bin.part")).unwrap();
+        assert!(is_part_claimed_within(&pack));
+        assert!(is_part_claimed_within(&pack.join("sub")));
+        assert!(!is_part_claimed_within(&sibling));
+        drop(claim);
+        assert!(!is_part_claimed_within(&pack));
+    }
+
+    #[test]
+    fn strip_part_ignores_bare_part_filenames_and_handles_case() {
+        assert_eq!(strip_part(".part"), None);
+        assert_eq!(strip_part("/dl/.part"), None);
+        assert_eq!(strip_part("C:\\dl\\.part"), None);
+        assert_eq!(strip_part("/dl/a.bin.part"), Some("/dl/a.bin"));
+        let upper = strip_part("/dl/a.bin.PART");
+        if cfg!(any(target_os = "macos", target_os = "android", windows)) {
+            assert_eq!(upper, Some("/dl/a.bin"));
+        } else {
+            assert_eq!(upper, None);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let (renamed, _claim) = claim_numbered_part(dir.path(), "movie.mkv.PART", &cancel).unwrap();
+        if cfg!(any(target_os = "macos", target_os = "android", windows)) {
+            assert_eq!(renamed.filename, "movie.1.mkv");
+        } else {
+            assert_eq!(renamed.filename, "movie.mkv.1.PART");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn claim_or_rename_stops_polling_if_a_running_holder_takes_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path();
+        let part = dir_path.join("handover.bin.part");
+        let stopping = CancellationToken::new();
+        stopping.cancel();
+        let first = PartClaim::acquire_for(&part, &stopping).unwrap();
+        let runner = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let none = Map::new();
+
+        let handover = tokio::spawn({
+            let part = part.clone();
+            let runner = runner.clone();
+            async move {
+                tokio::time::sleep(PART_CLAIM_POLL).await;
+                drop(first);
+                let _second = PartClaim::acquire_for(&part, &runner).unwrap();
+                tokio::time::sleep(PART_CLAIM_WAIT * 2).await;
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        let (_claim, renamed) =
+            claim_or_rename(dir_path, "handover.bin", &part, &none, true, &cancel)
+                .await
+                .unwrap();
+        assert_eq!(renamed.unwrap().filename, "handover.1.bin");
+        assert!(started.elapsed() < PART_CLAIM_WAIT);
+        handover.abort();
     }
 }

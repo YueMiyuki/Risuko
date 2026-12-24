@@ -10,6 +10,9 @@ pub fn decode_yenc_line_inplace(
     decoded_cap: Option<u64>,
 ) -> Result<usize, String> {
     let max_out = decoded_cap.map_or(usize::MAX, |cap| cap.min(usize::MAX as u64) as usize);
+    if pos >= input.len() {
+        return Ok(input.len());
+    }
 
     #[cfg(target_arch = "aarch64")]
     {
@@ -80,29 +83,51 @@ pub fn decode_yenc_line_inplace(
 
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let line_end = find_line_end(&input[pos..]);
-        let mut line = &input[pos..pos + line_end];
-        output.reserve(line.len().min(max_out.saturating_sub(output.len())));
-        while !line.is_empty() {
-            if let Some(eq_pos) = memchr::memchr(b'=', line) {
-                if eq_pos > 0 {
-                    output.extend(line[..eq_pos].iter().map(|&b| b.wrapping_sub(42)));
-                }
-                if eq_pos + 1 >= line.len() {
-                    return Err("truncated yEnc escape".to_string());
-                }
-                output.push(line[eq_pos + 1].wrapping_sub(64).wrapping_sub(42));
-                line = &line[eq_pos + 2..];
-            } else {
-                output.extend(line.iter().map(|&b| b.wrapping_sub(42)));
-                break;
-            }
-        }
-        if output.len() > max_out {
-            return Err("yEnc payload exceeds the declared file size".into());
-        }
-        Ok(pos + line_end)
+        decode_yenc_line_scalar(input, pos, output, max_out)
     }
+}
+
+#[cfg(any(test, not(target_arch = "aarch64")))]
+fn decode_yenc_line_scalar(
+    input: &[u8],
+    pos: usize,
+    output: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<usize, String> {
+    if pos >= input.len() {
+        return Ok(input.len());
+    }
+    let line_end = find_line_end(&input[pos..]);
+    let mut line = &input[pos..pos + line_end];
+    let mut remaining = max_out.saturating_sub(output.len());
+    output.reserve(line.len().min(remaining));
+    while !line.is_empty() {
+        if let Some(eq_pos) = memchr::memchr(b'=', line) {
+            if eq_pos > remaining {
+                return Err("yEnc payload exceeds the declared file size".into());
+            }
+            if eq_pos > 0 {
+                output.extend(line[..eq_pos].iter().map(|&b| b.wrapping_sub(42)));
+                remaining -= eq_pos;
+            }
+            if eq_pos + 1 >= line.len() {
+                return Err("truncated yEnc escape".to_string());
+            }
+            if remaining == 0 {
+                return Err("yEnc payload exceeds the declared file size".into());
+            }
+            output.push(line[eq_pos + 1].wrapping_sub(64).wrapping_sub(42));
+            remaining -= 1;
+            line = &line[eq_pos + 2..];
+        } else {
+            if line.len() > remaining {
+                return Err("yEnc payload exceeds the declared file size".into());
+            }
+            output.extend(line.iter().map(|&b| b.wrapping_sub(42)));
+            break;
+        }
+    }
+    Ok(pos + line_end)
 }
 
 #[cfg(test)]
@@ -143,8 +168,49 @@ mod tests {
         let long = [b'a'; 100];
         for input in [&b"ab=\r\n"[..], b"ab=", b"0123456789abcdef0123=\n"] {
             assert!(decode_yenc_line_inplace(input, 0, &mut Vec::new(), None).is_err());
+            assert!(decode_yenc_line_scalar(input, 0, &mut Vec::new(), usize::MAX).is_err());
         }
         assert!(decode_yenc_line_inplace(&long, 0, &mut Vec::new(), Some(99)).is_err());
         assert!(decode_yenc_line_inplace(&long, 0, &mut Vec::new(), Some(100)).is_ok());
+        assert!(decode_yenc_line_scalar(&long, 0, &mut Vec::new(), 99).is_err());
+        assert!(decode_yenc_line_scalar(&long, 0, &mut Vec::new(), 100).is_ok());
+    }
+
+    #[test]
+    fn scalar_decoder_guards_pos_and_stops_before_allocating_oversized_lines() {
+        let input = b"abc";
+        let mut out = Vec::new();
+        assert_eq!(decode_yenc_line_scalar(input, 3, &mut out, 10), Ok(3));
+        assert_eq!(decode_yenc_line_scalar(input, 99, &mut out, 10), Ok(3));
+        assert_eq!(
+            decode_yenc_line_inplace(input, 99, &mut out, Some(10)),
+            Ok(3)
+        );
+        assert!(out.is_empty());
+
+        let huge_plain = vec![b'a'; 64 * 1024];
+        let mut out = Vec::new();
+        assert!(decode_yenc_line_scalar(&huge_plain, 0, &mut out, 16).is_err());
+        assert!(out.len() <= 16);
+        assert!(out.capacity() <= 64);
+
+        let mut escaped = Vec::new();
+        for _ in 0..4096 {
+            escaped.extend_from_slice(b"aa=J");
+        }
+        let mut out = Vec::new();
+        assert!(decode_yenc_line_scalar(&escaped, 0, &mut out, 7).is_err());
+        assert!(out.len() <= 7);
+        assert!(out.capacity() <= 64);
+
+        let mut exact_before_escape = Vec::new();
+        assert!(decode_yenc_line_scalar(b"aa=J", 0, &mut exact_before_escape, 2).is_err());
+        assert_eq!(exact_before_escape.len(), 2);
+
+        let mut truncated_at_cap = Vec::new();
+        assert_eq!(
+            decode_yenc_line_scalar(b"aa=", 0, &mut truncated_at_cap, 2),
+            Err("truncated yEnc escape".to_string())
+        );
     }
 }

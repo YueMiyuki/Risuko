@@ -153,6 +153,7 @@ pub struct TorrentInit {
     pub only_files: Option<Vec<usize>>,
     pub known_files: KnownFiles,
     pub allow_existing_files: bool,
+    pub initial_owned_files: Vec<usize>,
     pub keep_files: bool,
     pub max_outstanding_per_peer: Option<usize>,
     pub max_peers: Option<usize>,
@@ -357,6 +358,7 @@ pub struct ManagedTorrent {
     pub p2p_proxy_is_task_override: bool,
     pub(crate) cmd_tx: mpsc::Sender<TorrentCommand>,
     pub(crate) stats: Arc<Mutex<TorrentStats>>,
+    pub(crate) owned_files: Arc<Mutex<Vec<bool>>>,
     #[cfg(test)]
     pub(crate) upload_read_failures: Arc<AtomicU32>,
     pub(crate) limits: TorrentLimits,
@@ -385,7 +387,9 @@ impl ManagedTorrent {
         self.name.clone()
     }
     pub fn stats(&self) -> TorrentStats {
-        self.stats.lock().clone()
+        let mut stats = self.stats.lock().clone();
+        stats.owned_files = owned_file_indices_from(&self.owned_files);
+        stats
     }
     pub fn with_metadata<T>(&self, f: impl FnOnce(&TorrentMeta) -> T) -> Result<T, &'static str> {
         match self.metadata.load().as_ref() {
@@ -493,6 +497,10 @@ pub async fn spawn(
     let name = Some(init.meta.info.name.clone());
     let (cmd_tx, cmd_rx) = mpsc::channel::<TorrentCommand>(64);
     let file_lens: Vec<u64> = init.meta.info.iter_file_details().map(|f| f.len).collect();
+    let owned_files = Arc::new(Mutex::new(initial_owned_flags(
+        &init.initial_owned_files,
+        file_lens.len(),
+    )));
     let wanted = wanted_pieces(
         &FileSet::from_meta(&init.meta.info, &init.root_dir),
         &init.lengths,
@@ -500,6 +508,7 @@ pub async fn spawn(
     );
     let left_bytes = PieceTracker::bytes_of(&init.lengths, |i| wanted[i]);
     let mut initial = TorrentStats::initial(init.lengths.total_length(), left_bytes, file_lens);
+    initial.owned_files = owned_file_indices_from(&owned_files);
     initial.finished_signal = init.finished_signal.clone();
     let stats = Arc::new(Mutex::new(initial));
     let metadata_swap = MetadataSlot::new(Some(Arc::clone(&init.meta)));
@@ -538,6 +547,7 @@ pub async fn spawn(
         p2p_proxy_is_task_override: init.p2p_proxy_is_task_override,
         cmd_tx,
         stats: stats.clone(),
+        owned_files: Arc::clone(&owned_files),
         #[cfg(test)]
         upload_read_failures: Arc::clone(&upload_read_failures),
         limits: init.limits.clone(),
@@ -549,12 +559,32 @@ pub async fn spawn(
         listen_port,
         cmd_rx,
         stats,
+        owned_files,
         upload_read_failures,
         advertise_v2_flag,
         upload_only_flag,
         handle.ext_handshake_builder.clone(),
     ));
     Ok(handle)
+}
+
+fn initial_owned_flags(indices: &[usize], file_count: usize) -> Vec<bool> {
+    let mut flags = vec![false; file_count];
+    for &idx in indices {
+        if let Some(slot) = flags.get_mut(idx) {
+            *slot = true;
+        }
+    }
+    flags
+}
+
+fn owned_file_indices_from(owned_files: &Mutex<Vec<bool>>) -> Vec<usize> {
+    owned_files
+        .lock()
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &owned)| owned.then_some(idx))
+        .collect()
 }
 
 struct OurExtHandshake {
@@ -1815,6 +1845,7 @@ async fn torrent_loop(
     listen_port: u16,
     mut cmd_rx: mpsc::Receiver<TorrentCommand>,
     stats: Arc<Mutex<TorrentStats>>,
+    owned_files: Arc<Mutex<Vec<bool>>>,
     upload_read_failures: Arc<AtomicU32>,
     advertise_v2_flag: Arc<AtomicBool>,
     upload_only_flag: Arc<AtomicBool>,
@@ -1874,6 +1905,7 @@ async fn torrent_loop(
     let storage = Arc::new(
         FilesystemStorage::new(info, &init.root_dir)
             .with_allow_existing_files(init.allow_existing_files)
+            .with_shared_owned_files(owned_files)
             .with_keep_files(init.keep_files)
             .with_parts_dir(super::storage::parts_dir_for(
                 &init.root_dir,
@@ -1915,7 +1947,7 @@ async fn torrent_loop(
             // The torrent stays scanning until this closes, after the files are prepared
             let open = scan_tx.clone();
             let mut complete = false;
-            if storage.allows_existing_files() {
+            if storage.allows_existing_files() || storage.has_any_owned_files() {
                 let known = known_pieces(&storage, &meta.info, &lengths, known_files).await;
                 complete = known.len() == lengths.total_pieces() as usize;
                 mark_pieces_found(&known, &scan_tx).await;
@@ -1941,6 +1973,7 @@ async fn torrent_loop(
     {
         let mut s = stats.lock();
         s.file_progress = Arc::new(vec![0; storage.layout().files().len()]);
+        s.owned_files = storage.owned_file_indices();
         s.progress_bytes = 0;
         s.left_bytes = piece_tracker.bytes_left();
         s.finished = false;
@@ -2361,6 +2394,7 @@ async fn torrent_loop(
                         tracing::warn!("failed to close storage handles on pause: {e}");
                         recheck_on_resume = true;
                     }
+                    sync_owned_files(&storage, &stats);
                     note_failed_flush(&storage, &stats);
                     let _ = ack.send(());
                 }
@@ -2619,6 +2653,7 @@ async fn torrent_loop(
                     } else {
                         stamp_complete_files(&storage, info).await
                     };
+                    sync_owned_files(&storage, &stats);
                     note_failed_flush(&storage, &stats);
                     let _ = ack.send(stamps);
                 }
@@ -2728,9 +2763,10 @@ async fn torrent_loop(
                                 let storage = Arc::clone(&storage);
                                 let selection = Arc::clone(&selection);
                                 let hold = scan_hold.subscribe();
+                                let only_empty = has_every_piece(&piece_tracker, &lengths);
                                 scan_task = Some(tokio::spawn(async move {
                                     let prepared =
-                                        prepare_files(&storage, &selection, false, hold).await;
+                                        prepare_files(&storage, &selection, only_empty, hold).await;
                                     drop(tx);
                                     prepared
                                 }));
@@ -2754,6 +2790,7 @@ async fn torrent_loop(
                         }
                         scanning = false;
                         stats.lock().left_bytes = piece_tracker.bytes_left();
+                        sync_owned_files(&storage, &stats);
                         note_failed_flush(&storage, &stats);
                         if let Some(error) = finish_if_complete(
                             &storage,
@@ -3187,6 +3224,7 @@ async fn torrent_loop(
                 } else {
                     None
                 };
+                sync_owned_files(&storage, &stats);
                 note_failed_flush(&storage, &stats);
                 {
                     let mut s = stats.lock();
@@ -3376,6 +3414,7 @@ async fn torrent_loop(
     } else {
         tokio::join!(finish_files, stop_trackers).0
     };
+    sync_owned_files(&storage, &stats);
     note_failed_flush(&storage, &stats);
     {
         let mut stats = stats.lock();
@@ -3532,6 +3571,7 @@ async fn select_files(
     ));
     drop_unwanted_partial_pieces(piece_tracker, chunk_tracker, piece_assemblies, lengths);
     stats.lock().left_bytes = piece_tracker.bytes_left();
+    sync_owned_files(storage, stats);
     if scanning {
         return (only_files, applied, None);
     }
@@ -4227,17 +4267,31 @@ async fn serve_upload(job: UploadJob) {
         let _turn = turn.lock().await;
         if !lane.is_closed() && pending.lock().contains(&request_key) {
             let cost = piece_frame_cost(length as usize);
-            let prepaid = {
+            let mut paid = {
                 let mut pending = pending.lock();
                 let prepaid = pending.paid.min(cost);
                 pending.paid -= prepaid;
                 prepaid
             };
-            limiter.acquire(cost - prepaid).await;
+            while paid < cost {
+                if !pending.lock().contains(&request_key) {
+                    break;
+                }
+                let slice = (cost - paid).min(limiter.quantum());
+                tokio::select! {
+                    biased;
+                    () = lane.closed() => break,
+                    () = limiter.acquire(slice) => {
+                        paid += slice;
+                    }
+                }
+            }
             // What was paid for a block canceled during the wait goes to the next one
-            let mut pending = pending.lock();
-            if !pending.contains(&request_key) {
-                pending.paid += cost;
+            if !lane.is_closed() {
+                let mut pending = pending.lock();
+                if !pending.contains(&request_key) {
+                    pending.paid += paid;
+                }
             }
         }
     }
@@ -4306,6 +4360,13 @@ impl UploadLane {
         match self {
             Self::Piece(tx) => tx.is_closed(),
             Self::Control(tx) => tx.is_closed(),
+        }
+    }
+
+    async fn closed(&self) {
+        match self {
+            Self::Piece(tx) => tx.closed().await,
+            Self::Control(tx) => tx.closed().await,
         }
     }
 
@@ -4996,10 +5057,24 @@ async fn process_peer_event(
                         }
                         None => {}
                     }
-                    let unwanted = late
-                        && (!piece_tracker.is_useful(vpi)
-                            || peer.rests_from(index, Instant::now()));
-                    if piece_tracker.has_local(vpi) || unwanted {
+                    let chunk_index = begin / super::core::CHUNK_SIZE;
+                    if piece_tracker.has_local(vpi) {
+                        kick = true;
+                        return kick;
+                    }
+                    if !piece_tracker.is_useful(vpi) {
+                        chunk_tracker.reject_chunk(vpi, chunk_index, pid);
+                        if !chunk_tracker.has_live_requests(index) {
+                            piece_assemblies.remove(&index);
+                            chunk_tracker.forget_piece(vpi);
+                        }
+                        if chunk_tracker.has_missing(vpi) {
+                            piece_tracker.clear_in_flight(vpi);
+                        }
+                        kick = true;
+                        return kick;
+                    }
+                    if late && peer.rests_from(index, Instant::now()) {
                         kick = true;
                         return kick;
                     }
@@ -5016,7 +5091,6 @@ async fn process_peer_event(
                                 .collect(),
                             completed: false,
                         });
-                    let chunk_index = begin / super::core::CHUNK_SIZE;
                     let begin_usz = begin as usize;
                     let end_usz = begin_usz + data.len();
                     let chunk_len = data.len();
@@ -5034,11 +5108,14 @@ async fn process_peer_event(
                     }
                     let cinfo = super::core::ChunkInfo {
                         piece_index: vpi,
-                        chunk_index: begin / super::core::CHUNK_SIZE,
+                        chunk_index,
                         size: data.len() as u32,
                         offset: begin,
                     };
                     let piece_done = chunk_tracker.mark_received(cinfo);
+                    if !chunk_tracker.has_missing(vpi) {
+                        piece_tracker.mark_in_flight(vpi);
+                    }
                     kick = true;
                     if piece_done {
                         let Some(assembly) = piece_assemblies.get_mut(&index) else {
@@ -5445,6 +5522,7 @@ async fn process_verify_result(
                 Vec::new()
             };
             s.left_bytes = piece_tracker.bytes_left();
+            s.owned_files = storage.owned_file_indices();
             completed
         };
         storage.files_completed(&completed_files).await;
@@ -5497,6 +5575,14 @@ async fn finish_if_complete(
 fn note_failed_flush(storage: &FilesystemStorage, stats: &Mutex<TorrentStats>) {
     if !stats.lock().flush_failed && storage.flush_has_failed() {
         stats.lock().flush_failed = true;
+    }
+}
+
+fn sync_owned_files(storage: &FilesystemStorage, stats: &Mutex<TorrentStats>) {
+    let owned = storage.owned_file_indices();
+    let mut s = stats.lock();
+    if s.owned_files != owned {
+        s.owned_files = owned;
     }
 }
 
@@ -7706,10 +7792,13 @@ async fn stamped_files_unchanged(
         .files()
         .iter()
         .zip(&info.files)
-        .filter(|(file, _)| !file.padding && file.length > 0)
-        .map(|(file, meta)| {
-            by_path
-                .get(meta.path.as_slice())
+        .enumerate()
+        .filter(|(_, (file, _))| !file.padding && file.length > 0)
+        .map(|(idx, (file, meta))| {
+            storage
+                .can_open_existing(idx)
+                .then(|| by_path.get(meta.path.as_slice()))
+                .flatten()
                 .filter(|stamp| stamp.length == file.length)
                 .map(|stamp| (file.path.clone(), stamp.length, stamp.modified))
         })
@@ -7748,6 +7837,15 @@ async fn stamp_complete_files(
     }
     if let Err(e) = storage.sync_written().await {
         tracing::warn!("could not flush a finished torrent before stamping its files: {e}");
+        return None;
+    }
+    if storage
+        .layout()
+        .files()
+        .iter()
+        .enumerate()
+        .any(|(idx, file)| !file.padding && file.length > 0 && !storage.can_open_existing(idx))
+    {
         return None;
     }
     let files: Vec<(PathBuf, u64, Vec<String>)> = storage
@@ -19432,5 +19530,499 @@ mod tracker_list_tests {
         let check = scanned(&SCAN_BUDGET, &storage, &meta, &[]);
         let found = tokio::time::timeout(Duration::from_secs(60), check).await;
         assert_eq!(found.expect("the check must not hang"), Vec::<u32>::new());
+    }
+
+    #[tokio::test]
+    async fn late_block_filling_last_missing_chunk_marks_piece_in_flight() {
+        let chunk = crate::core::CHUNK_SIZE as usize;
+        let payload = vec![5u8; 2 * chunk];
+        let meta = files_torrent(&[&payload], 2 * chunk);
+        let lengths = Lengths::new(meta.info.total_length(), meta.info.piece_length).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(
+            lengths.total_length(),
+            lengths.total_length(),
+            vec![lengths.total_length()],
+        )));
+        let verifier = PieceVerifier::from_meta(&meta).unwrap();
+        let registry_scope = Arc::new(());
+        let upload_tick = Arc::new(AtomicU64::new(0));
+        let upload_read_failures = Arc::new(AtomicU32::new(0));
+        let (peer_src_tx, _peer_src_rx) = mpsc::channel(8);
+        let generation = GenerationToken::new();
+        let upload_limiter = Throttle::unlimited();
+        let leaf_pool = LeafHashPool::new(1, upload_limiter.clone());
+        let blocklist = RwLock::new(BlockList::default());
+        let ctx = TorrentCtx {
+            torrent_id: 1,
+            info_hash: meta.info_hash,
+            private_torrent: false,
+            our_peer_id: Id20([1; 20]),
+            registry_scope: &registry_scope,
+            lengths: &lengths,
+            storage: &storage,
+            stats: &stats,
+            upload_tick: &upload_tick,
+            upload_read_failures: &upload_read_failures,
+            peer_src_tx: &peer_src_tx,
+            generation: &generation,
+            verifier: &verifier,
+            failed_copies: None,
+            info_bytes: &meta.info_bytes,
+            hash_tables: None,
+            leaf_pool: &leaf_pool,
+            pipeline_floor: 4,
+            pipeline_cap: 16,
+            max_peers: 8,
+            upload_limiter: &upload_limiter,
+            blocklist: &blocklist,
+            listen_port: 6881,
+        };
+
+        let mut piece_tracker = PieceTracker::new(lengths);
+        let mut chunk_tracker = ChunkTracker::new(lengths);
+        let p0 = lengths.validate_piece(0).unwrap();
+        let r0 = chunk_tracker.next_chunk(p0, 1).unwrap();
+        let _r1 = chunk_tracker.next_chunk(p0, 2).unwrap();
+        chunk_tracker.reject_chunk(p0, r0.info.chunk_index, 1);
+        assert!(chunk_tracker.has_missing(p0));
+        assert_eq!(piece_tracker.requestable_remaining(), 1);
+
+        let (cmd_tx1, _cmd_rx1) = mpsc::channel(8);
+        let (cmd_tx2, _cmd_rx2) = mpsc::channel(8);
+        let mut peer1 = Peer::connected(
+            "127.0.0.1:41001".parse().unwrap(),
+            cmd_tx1,
+            1,
+            4,
+            16,
+            true,
+            true,
+            None,
+        );
+        peer1
+            .canceled_requests
+            .insert((0, r0.info.offset, r0.info.size));
+        let peer2 = Peer::connected(
+            "127.0.0.1:41002".parse().unwrap(),
+            cmd_tx2,
+            1,
+            4,
+            16,
+            true,
+            true,
+            None,
+        );
+        let mut peers = HashMap::from([(1, peer1), (2, peer2)]);
+        let mut piece_assemblies = HashMap::new();
+        let mut bytes_this_tick = (0, 0);
+        let mut write_tasks = DiskQueue::new(1024 * 1024);
+        let mut pending_dials = HashMap::new();
+        let mut outbound_aborts = HashMap::new();
+        let mut known_addrs = HashSet::new();
+        let mut queues = PeerQueues::default();
+        let mut useful_peers = HashMap::new();
+        let mut dial_failures = HashMap::new();
+        let mut pex_source = HashMap::new();
+        let mut holepunch = HolepunchState::new(false, 6881, None);
+        let mut ip_budgets = IpBudgets::default();
+        let mut choke_dirty = false;
+
+        let kick = process_peer_event(
+            &ctx,
+            1,
+            PeerEvent::Message(Message::Piece {
+                index: 0,
+                begin: r0.info.offset,
+                data: Bytes::from(vec![5u8; chunk]),
+            }),
+            false,
+            SwarmRefs {
+                peers: &mut peers,
+                piece_tracker: &mut piece_tracker,
+                chunk_tracker: &mut chunk_tracker,
+                piece_assemblies: &mut piece_assemblies,
+                bytes_this_tick: &mut bytes_this_tick,
+                write_tasks: &mut write_tasks,
+                pending_dials: &mut pending_dials,
+                outbound_aborts: &mut outbound_aborts,
+                known_addrs: &mut known_addrs,
+                queues: &mut queues,
+                useful_peers: &mut useful_peers,
+                dial_failures: &mut dial_failures,
+                pex_source: &mut pex_source,
+                holepunch: &mut holepunch,
+                ip_budgets: &mut ip_budgets,
+                choke_dirty: &mut choke_dirty,
+            },
+            None,
+            &HashSet::new(),
+            Route::Direct,
+        )
+        .await;
+        assert!(kick);
+        assert!(!chunk_tracker.has_missing(p0));
+        assert_eq!(piece_tracker.requestable_remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn unwanted_piece_block_cleans_up_without_assembly_and_rest_stays_gated_on_late() {
+        let chunk = crate::core::CHUNK_SIZE as usize;
+        let payload = vec![6u8; 4 * chunk];
+        let meta = files_torrent(&[&payload], 2 * chunk);
+        let lengths = Lengths::new(meta.info.total_length(), meta.info.piece_length).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(
+            lengths.total_length(),
+            lengths.total_length(),
+            vec![lengths.total_length()],
+        )));
+        let verifier = PieceVerifier::from_meta(&meta).unwrap();
+        let registry_scope = Arc::new(());
+        let upload_tick = Arc::new(AtomicU64::new(0));
+        let upload_read_failures = Arc::new(AtomicU32::new(0));
+        let (peer_src_tx, _peer_src_rx) = mpsc::channel(8);
+        let generation = GenerationToken::new();
+        let upload_limiter = Throttle::unlimited();
+        let leaf_pool = LeafHashPool::new(1, upload_limiter.clone());
+        let blocklist = RwLock::new(BlockList::default());
+        let ctx = TorrentCtx {
+            torrent_id: 1,
+            info_hash: meta.info_hash,
+            private_torrent: false,
+            our_peer_id: Id20([2; 20]),
+            registry_scope: &registry_scope,
+            lengths: &lengths,
+            storage: &storage,
+            stats: &stats,
+            upload_tick: &upload_tick,
+            upload_read_failures: &upload_read_failures,
+            peer_src_tx: &peer_src_tx,
+            generation: &generation,
+            verifier: &verifier,
+            failed_copies: None,
+            info_bytes: &meta.info_bytes,
+            hash_tables: None,
+            leaf_pool: &leaf_pool,
+            pipeline_floor: 4,
+            pipeline_cap: 16,
+            max_peers: 8,
+            upload_limiter: &upload_limiter,
+            blocklist: &blocklist,
+            listen_port: 6881,
+        };
+
+        let mut piece_tracker = PieceTracker::new(lengths);
+        let mut chunk_tracker = ChunkTracker::new(lengths);
+        let p0 = lengths.validate_piece(0).unwrap();
+        let p1 = lengths.validate_piece(1).unwrap();
+        let r0 = chunk_tracker.next_chunk(p0, 1).unwrap();
+        let r1 = chunk_tracker.next_chunk(p1, 1).unwrap();
+        piece_tracker.set_wanted(vec![false, true]);
+
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let mut peer = Peer::connected(
+            "127.0.0.1:41010".parse().unwrap(),
+            cmd_tx,
+            1,
+            4,
+            16,
+            true,
+            true,
+            None,
+        );
+        peer.outstanding.insert(0, r0.info.offset, r0.info.size);
+        peer.canceled_requests
+            .insert((1, r1.info.offset, r1.info.size));
+        peer.rest_failed_piece(1, Duration::from_secs(60));
+        let mut peers = HashMap::from([(1, peer)]);
+        let mut piece_assemblies = HashMap::new();
+        let mut bytes_this_tick = (0, 0);
+        let mut write_tasks = DiskQueue::new(1024 * 1024);
+        let mut pending_dials = HashMap::new();
+        let mut outbound_aborts = HashMap::new();
+        let mut known_addrs = HashSet::new();
+        let mut queues = PeerQueues::default();
+        let mut useful_peers = HashMap::new();
+        let mut dial_failures = HashMap::new();
+        let mut pex_source = HashMap::new();
+        let mut holepunch = HolepunchState::new(false, 6881, None);
+        let mut ip_budgets = IpBudgets::default();
+        let mut choke_dirty = false;
+
+        let kick = process_peer_event(
+            &ctx,
+            1,
+            PeerEvent::Message(Message::Piece {
+                index: 0,
+                begin: r0.info.offset,
+                data: Bytes::from(vec![6u8; chunk]),
+            }),
+            false,
+            SwarmRefs {
+                peers: &mut peers,
+                piece_tracker: &mut piece_tracker,
+                chunk_tracker: &mut chunk_tracker,
+                piece_assemblies: &mut piece_assemblies,
+                bytes_this_tick: &mut bytes_this_tick,
+                write_tasks: &mut write_tasks,
+                pending_dials: &mut pending_dials,
+                outbound_aborts: &mut outbound_aborts,
+                known_addrs: &mut known_addrs,
+                queues: &mut queues,
+                useful_peers: &mut useful_peers,
+                dial_failures: &mut dial_failures,
+                pex_source: &mut pex_source,
+                holepunch: &mut holepunch,
+                ip_budgets: &mut ip_budgets,
+                choke_dirty: &mut choke_dirty,
+            },
+            None,
+            &HashSet::new(),
+            Route::Direct,
+        )
+        .await;
+        assert!(kick);
+        assert!(!piece_assemblies.contains_key(&0));
+        assert!(!chunk_tracker.is_tracked(0));
+        assert!(!chunk_tracker.has_live_requests(0));
+
+        let kick_late_rest = process_peer_event(
+            &ctx,
+            1,
+            PeerEvent::Message(Message::Piece {
+                index: 1,
+                begin: r1.info.offset,
+                data: Bytes::from(vec![6u8; chunk]),
+            }),
+            false,
+            SwarmRefs {
+                peers: &mut peers,
+                piece_tracker: &mut piece_tracker,
+                chunk_tracker: &mut chunk_tracker,
+                piece_assemblies: &mut piece_assemblies,
+                bytes_this_tick: &mut bytes_this_tick,
+                write_tasks: &mut write_tasks,
+                pending_dials: &mut pending_dials,
+                outbound_aborts: &mut outbound_aborts,
+                known_addrs: &mut known_addrs,
+                queues: &mut queues,
+                useful_peers: &mut useful_peers,
+                dial_failures: &mut dial_failures,
+                pex_source: &mut pex_source,
+                holepunch: &mut holepunch,
+                ip_budgets: &mut ip_budgets,
+                choke_dirty: &mut choke_dirty,
+            },
+            None,
+            &HashSet::new(),
+            Route::Direct,
+        )
+        .await;
+        assert!(kick_late_rest);
+        assert!(!piece_assemblies.contains_key(&1));
+
+        peers
+            .get_mut(&1)
+            .unwrap()
+            .outstanding
+            .insert(1, r1.info.offset, r1.info.size);
+        let kick_on_time_rest = process_peer_event(
+            &ctx,
+            1,
+            PeerEvent::Message(Message::Piece {
+                index: 1,
+                begin: r1.info.offset,
+                data: Bytes::from(vec![6u8; chunk]),
+            }),
+            false,
+            SwarmRefs {
+                peers: &mut peers,
+                piece_tracker: &mut piece_tracker,
+                chunk_tracker: &mut chunk_tracker,
+                piece_assemblies: &mut piece_assemblies,
+                bytes_this_tick: &mut bytes_this_tick,
+                write_tasks: &mut write_tasks,
+                pending_dials: &mut pending_dials,
+                outbound_aborts: &mut outbound_aborts,
+                known_addrs: &mut known_addrs,
+                queues: &mut queues,
+                useful_peers: &mut useful_peers,
+                dial_failures: &mut dial_failures,
+                pex_source: &mut pex_source,
+                holepunch: &mut holepunch,
+                ip_budgets: &mut ip_budgets,
+                choke_dirty: &mut choke_dirty,
+            },
+            None,
+            &HashSet::new(),
+            Route::Direct,
+        )
+        .await;
+        assert!(kick_on_time_rest);
+        assert!(piece_assemblies.contains_key(&1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_upload_stops_immediately_on_closed_lane_and_limits_slice_debt() {
+        let piece = 128 * 1024;
+        let payload = vec![7u8; piece];
+        let (_tmp, storage, pending, tx, rx) = upload_fixture(piece, &payload).await;
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(piece as u64, 0, vec![])));
+        let slow = Arc::new(RateLimiter::new(1024));
+        slow.acquire(2048).await;
+        let limiter = Throttle::new(slow.clone(), Arc::new(RateLimiter::unlimited()));
+        let key = (0, 0, piece as u32);
+        pending.lock().insert(key);
+        let job = UploadJob {
+            pending: pending.clone(),
+            storage: storage.clone(),
+            lane: UploadLane::Piece(tx),
+            stats: stats.clone(),
+            upload_tick: Arc::new(AtomicU64::new(0)),
+            read_failures: Arc::new(AtomicU32::new(0)),
+            peer_uploaded: Arc::new(AtomicU64::new(0)),
+            peer_uploaded_total: Arc::new(AtomicU64::new(0)),
+            limiter: limiter.clone(),
+            supports_fast: true,
+            key,
+            offset: 0,
+            extent: None,
+            wanted: true,
+            live: LiveUpload {
+                pending: pending.clone(),
+                bytes: piece as u64,
+            },
+        };
+        let served = tokio::spawn(serve_upload(job));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before_close = tokio::time::Instant::now();
+        drop(rx);
+        served.await.unwrap();
+        assert!(before_close.elapsed() < Duration::from_millis(50));
+        assert_eq!(pending.lock().paid, 0);
+
+        let before_other = tokio::time::Instant::now();
+        slow.acquire(1024).await;
+        assert!(
+            before_other.elapsed() < Duration::from_secs(20),
+            "closed peer charged {:?}",
+            before_other.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serve_upload_canceled_mid_multislice_credits_only_acquired_slices() {
+        let piece = 64 * 1024;
+        let payload = vec![7u8; piece];
+        let (_tmp, storage, pending, tx, _rx) = upload_fixture(piece, &payload).await;
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(piece as u64, 0, vec![])));
+        let cap = 16 * 1024;
+        let slow = Arc::new(RateLimiter::new(cap as u64));
+        slow.acquire(2 * cap).await;
+        let limiter = Throttle::new(slow, Arc::new(RateLimiter::unlimited()));
+        assert_eq!(limiter.quantum(), cap);
+        let key = (0, 0, piece as u32);
+        pending.lock().insert(key);
+        let job = UploadJob {
+            pending: pending.clone(),
+            storage: storage.clone(),
+            lane: UploadLane::Piece(tx),
+            stats: stats.clone(),
+            upload_tick: Arc::new(AtomicU64::new(0)),
+            read_failures: Arc::new(AtomicU32::new(0)),
+            peer_uploaded: Arc::new(AtomicU64::new(0)),
+            peer_uploaded_total: Arc::new(AtomicU64::new(0)),
+            limiter,
+            supports_fast: true,
+            key,
+            offset: 0,
+            extent: None,
+            wanted: true,
+            live: LiveUpload {
+                pending: pending.clone(),
+                bytes: piece as u64,
+            },
+        };
+        let started = tokio::time::Instant::now();
+        let served = tokio::spawn(serve_upload(job));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(pending.lock().remove(&key));
+        served.await.unwrap();
+        assert_eq!(pending.lock().paid, 2 * cap);
+        assert!(started.elapsed() < Duration::from_millis(2500));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reprepare_of_complete_stamped_torrent_only_creates_empty_files() {
+        use crate::storage::HOLD_PREPARE_UNDER;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f0");
+        std::fs::write(&path, [3u8; 100]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        HOLD_PREPARE_UNDER.lock().push(tmp.path().to_path_buf());
+        let session = quiet_session(tmp.path()).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0, 1]),
+            known_files: KnownFiles::Complete(vec![crate::create::FileStamp {
+                path: vec!["f0".into()],
+                length: 100,
+                modified: std::fs::metadata(&path).unwrap().modified().unwrap(),
+            }]),
+            ..Default::default()
+        };
+        let meta = files_torrent(&[&[3u8; 100], &[], &[]], 1024);
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        eventually("the stamped piece to be marked local", || {
+            handle.stats().progress_bytes == 100
+        })
+        .await;
+        handle.set_only_files(None).await.unwrap();
+        HOLD_PREPARE_UNDER.lock().retain(|dir| dir != tmp.path());
+
+        eventually("re-prepare to finish", || {
+            handle.stats().file_scan == FileScan::Done
+        })
+        .await;
+        assert!(tmp.path().join("f1").exists());
+        assert!(tmp.path().join("f2").exists());
+        assert!(handle.stats().finished);
+        assert_eq!(handle.stats().error, None);
+        session.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn untrusted_resume_with_initial_owned_files_blocks_preexisting_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f0"), [7u8; 1024]).unwrap();
+        std::fs::write(tmp.path().join("f1"), [9u8; 1024]).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let meta = files_torrent(&[&[7u8; 1024], &[8u8; 1024]], 1024);
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            allow_existing_files: false,
+            initial_owned_files: vec![0],
+            ..Default::default()
+        };
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        eventually("owned file 0 to resume", || {
+            handle.stats().file_scan == FileScan::Done && handle.stats().finished
+        })
+        .await;
+        assert_eq!(handle.stats().owned_files, vec![0]);
+
+        assert!(handle.set_only_files(None).await.is_err());
+        assert_eq!(handle.stats().owned_files, vec![0]);
+        assert_eq!(std::fs::read(tmp.path().join("f1")).unwrap(), [9u8; 1024]);
+
+        std::fs::remove_file(tmp.path().join("f1")).unwrap();
+        handle.set_only_files(None).await.unwrap();
+        assert_eq!(handle.stats().owned_files, vec![0, 1]);
+        session.shutdown().await;
     }
 }

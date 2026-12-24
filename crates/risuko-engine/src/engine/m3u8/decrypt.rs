@@ -43,9 +43,8 @@ pub(super) async fn fetch_decryption_key(
     Ok(key)
 }
 
-pub fn iv_from_sequence(sequence_number: u64) -> [u8; 16] {
-    let val = sequence_number as u128;
-    val.to_be_bytes()
+pub fn iv_from_sequence(sequence_number: u128) -> [u8; 16] {
+    sequence_number.to_be_bytes()
 }
 
 pub(super) struct SegmentDecryptor {
@@ -191,6 +190,10 @@ mod tests {
         let iv = iv_from_sequence(256);
         assert_eq!(iv[14], 1);
         assert_eq!(iv[15], 0);
+
+        let iv = iv_from_sequence(u128::from(u64::MAX) + 1);
+        assert_eq!(iv[7], 1);
+        assert_eq!(iv[8..16], [0u8; 8]);
     }
 
     #[test]

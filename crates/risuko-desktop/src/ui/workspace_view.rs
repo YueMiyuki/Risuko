@@ -70,6 +70,12 @@ enum SortDir {
     Desc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitState {
+    Running,
+    Quitting,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TaskListCriteria {
     filter: TaskViewFilter,
@@ -261,6 +267,7 @@ pub struct WorkspaceView {
     pending_add_task: Option<PendingAddTask>,
     pending_script_approvals: VecDeque<(String, String)>,
     poll_running: bool,
+    quit_state: QuitState,
     app_nap_guard: Option<ActivityGuard>,
     _subscriptions: Vec<Subscription>,
 }
@@ -528,6 +535,7 @@ impl WorkspaceView {
             pending_add_task: None,
             pending_script_approvals: VecDeque::new(),
             poll_running: false,
+            quit_state: QuitState::Running,
             app_nap_guard: None,
             _subscriptions: subs,
         };
@@ -562,6 +570,9 @@ impl WorkspaceView {
     ) {
         if self.section == NavSection::Stats {
             self.stats_view.update(cx, |v, cx| v.refresh(window, cx));
+        } else if self.section == NavSection::Preferences {
+            self.preferences_view
+                .update(cx, |p, cx| p.set_visible(true, window, cx));
         }
         if self.legal_accepted {
             self.focus_handle.focus(window, cx);
@@ -607,6 +618,9 @@ impl WorkspaceView {
         }
         self.health_view.update(cx, |h, cx| {
             h.set_visible(next == NavSection::Health, window, cx)
+        });
+        self.preferences_view.update(cx, |p, cx| {
+            p.set_visible(next == NavSection::Preferences, window, cx)
         });
         self.sync_background_refresh_guard(window, cx);
     }
@@ -1486,6 +1500,9 @@ impl WorkspaceView {
     }
 
     fn handle_confirm_quit_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_state == QuitState::Quitting {
+            return;
+        }
         if matches!(self.modal, OverlaySlot::Open(ActiveModal::ConfirmQuit)) {
             self.perform_quit(window, cx);
             return;
@@ -2351,6 +2368,14 @@ impl WorkspaceView {
     }
 
     fn perform_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_state == QuitState::Quitting {
+            return;
+        }
+        self.quit_state = QuitState::Quitting;
+        if matches!(self.modal.value(), Some(ActiveModal::ConfirmQuit)) {
+            self.modal = OverlaySlot::Hidden;
+            cx.notify();
+        }
         let saving = self.core.i18n().t("app.quit-saving");
         let stopped = run_on_core(&self.core, |c| async move {
             let _ = c.stop_engine().await;
@@ -3784,7 +3809,7 @@ pub(crate) mod tests {
     use crate::ui::model::{BackgroundRefreshMode, TaskToggleOp};
     use crate::ui::toast::{LastToast, ToastKind};
 
-    use super::WorkspaceView;
+    use super::{ActiveModal, OverlaySlot, QuitState, WorkspaceView};
 
     pub(crate) fn open_test_workspace(
         cx: &mut TestAppContext,
@@ -4206,5 +4231,32 @@ pub(crate) mod tests {
             vcx.update(|_, cx| view.read(cx).refresh_seq) > seq_before_hidden,
             "becoming visible again should immediately refresh tasks"
         );
+    }
+
+    #[gpui_kit::test]
+    fn confirm_quit_closes_immediately_and_blocks_reentry(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, _core, handle, view) = open_test_workspace(cx);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |ws, cx| {
+                ws.handle_confirm_quit_cmd(window, cx);
+                assert_eq!(ws.quit_state, QuitState::Running);
+                assert!(matches!(
+                    ws.modal,
+                    OverlaySlot::Open(ActiveModal::ConfirmQuit)
+                ));
+
+                ws.dispatch_modal_action(crate::ui::action::ModalAction::ConfirmQuit, window, cx);
+                assert_eq!(ws.quit_state, QuitState::Quitting);
+                assert!(matches!(ws.modal, OverlaySlot::Hidden));
+
+                ws.handle_confirm_quit_cmd(window, cx);
+                assert!(matches!(ws.modal, OverlaySlot::Hidden));
+
+                ws.perform_quit(window, cx);
+                assert_eq!(ws.quit_state, QuitState::Quitting);
+            });
+        })
+        .expect("confirm quit");
     }
 }

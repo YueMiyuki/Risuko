@@ -455,6 +455,9 @@ mod tests {
 
     #[test]
     fn a_check_of_the_files_reaches_the_engine() {
+        let _guard = crate::ENGINE_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().expect("tempdir");
         let core =
             RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)

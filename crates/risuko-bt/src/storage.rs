@@ -134,13 +134,14 @@ impl HandleQuota {
         });
     }
 
-    fn evict_oldest(&self, keep: &HandleCache, keep_idx: usize) {
+    fn evict_oldest(&self, keep: &HandleCache, keep_idx: usize) -> Vec<Arc<WatchedFile>> {
         if !self.over_budget() {
-            return;
+            return Vec::new();
         }
+        let mut dropped = Vec::new();
         let registry = self.registry.lock();
         if !self.over_budget() {
-            return;
+            return dropped;
         }
         let target = eviction_target(self.limit.load(Ordering::Relaxed));
         let mut remaining = self.cached().saturating_sub(target);
@@ -152,12 +153,14 @@ impl HandleQuota {
             if remaining == 0 {
                 break;
             }
-            let evicted = evict_globally_oldest(&caches, keep, keep_idx, remaining);
+            let evicted = evict_globally_oldest(&caches, keep, keep_idx, remaining, &mut dropped);
             if evicted == 0 {
                 break;
             }
             remaining = remaining.saturating_sub(evicted);
         }
+        drop(registry);
+        dropped
     }
 }
 
@@ -193,6 +196,7 @@ fn evict_globally_oldest(
     keep: &HandleCache,
     keep_idx: usize,
     count: usize,
+    dropped: &mut Vec<Arc<WatchedFile>>,
 ) -> usize {
     let mut candidates: Vec<(u64, usize, usize)> = Vec::new();
     for (c, cache) in caches.iter().enumerate() {
@@ -235,6 +239,7 @@ fn evict_globally_oldest(
             taken
         };
         evicted += taken.len();
+        dropped.extend(taken.into_iter().map(|slot| slot.file));
     }
     evicted
 }
@@ -334,12 +339,15 @@ pub struct FilesystemStorage {
     unsynced: Arc<UnsyncedPaths>,
     quota: HandleQuota,
     io_gate: Arc<tokio::sync::RwLock<()>>,
+    prepare_gate: Arc<tokio::sync::Mutex<()>>,
     prepare_epoch: Arc<AtomicUsize>,
     dirty: std::sync::atomic::AtomicBool,
     flush_failed: std::sync::atomic::AtomicBool,
     read_cache: super::read_cache::ReadCache,
     #[cfg(test)]
     write_hold: Mutex<Option<WriteHold>>,
+    #[cfg(test)]
+    fail_next_promote_copy: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -376,12 +384,15 @@ impl FilesystemStorage {
             unsynced,
             quota,
             io_gate: Arc::default(),
+            prepare_gate: Arc::default(),
             prepare_epoch: Arc::default(),
             dirty: std::sync::atomic::AtomicBool::new(false),
             flush_failed: std::sync::atomic::AtomicBool::new(false),
             read_cache: super::read_cache::ReadCache::default(),
             #[cfg(test)]
             write_hold: Mutex::new(None),
+            #[cfg(test)]
+            fail_next_promote_copy: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -437,6 +448,40 @@ impl FilesystemStorage {
         self.allow_existing_files
     }
 
+    pub fn with_initial_owned_files(self, indices: impl IntoIterator<Item = usize>) -> Self {
+        {
+            let mut owned = self.owned_files.lock();
+            for idx in indices {
+                if let Some(slot) = owned.get_mut(idx) {
+                    *slot = true;
+                }
+            }
+        }
+        self
+    }
+
+    pub(crate) fn with_shared_owned_files(mut self, owned_files: Arc<Mutex<Vec<bool>>>) -> Self {
+        self.owned_files = owned_files;
+        self
+    }
+
+    pub fn owned_file_indices(&self) -> Vec<usize> {
+        self.owned_files
+            .lock()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &owned)| owned.then_some(idx))
+            .collect()
+    }
+
+    pub fn can_open_existing(&self, idx: usize) -> bool {
+        self.allow_existing_files || self.owned_files.lock().get(idx).copied().unwrap_or(false)
+    }
+
+    pub fn has_any_owned_files(&self) -> bool {
+        self.owned_files.lock().iter().any(|&owned| owned)
+    }
+
     pub fn with_keep_files(mut self, keep: bool) -> Self {
         self.keep_files = keep;
         self
@@ -462,7 +507,7 @@ impl FilesystemStorage {
         let _exclusive = self.io_gate.write().await;
         self.read_cache.invalidate_all();
         let starting = !self.has_selection.swap(true, Ordering::Relaxed);
-        let candidates: Vec<(usize, PathBuf, bool)> = self
+        let candidates: Vec<(usize, PathBuf, bool, bool)> = self
             .layout
             .files()
             .iter()
@@ -470,22 +515,22 @@ impl FilesystemStorage {
             .filter(|(idx, f)| !f.padding && f.length > 0 && !self.is_shadowed(*idx))
             .map(|(idx, f)| {
                 let unselected = selected.is_some_and(|set| !set.contains(&idx));
-                (idx, f.path.clone(), unselected)
+                (idx, f.path.clone(), unselected, self.can_open_existing(idx))
             })
             .collect();
         let newly_shadowed = task::spawn_blocking(move || {
             candidates
                 .into_iter()
-                .filter(|(idx, path, unselected)| {
+                .filter(|(idx, path, unselected, owned)| {
                     let has_part = || parts_dir.join(idx.to_string()).exists();
-                    if path.exists() {
+                    if *owned && path.exists() {
                         // Our data is in the part file, so this one belongs to someone else
                         starting && *unselected && has_part()
                     } else {
                         *unselected || has_part()
                     }
                 })
-                .map(|(idx, _, _)| idx)
+                .map(|(idx, _, _, _)| idx)
                 .collect::<Vec<_>>()
         })
         .await
@@ -519,8 +564,10 @@ impl FilesystemStorage {
         let file = &self.layout.files()[idx];
         let ranges = boundary_ranges(file.offset, file.length, self.piece_length);
         // Closed before the move, on Windows that can still change the date of the part file
-        if self.shadow_handles.lock().remove(&idx).is_some() {
+        let removed = self.shadow_handles.lock().remove(&idx);
+        if let Some(removed) = removed {
             self.unsynced.lock().insert(shadow_path.clone());
+            drop_watched_files(vec![removed.file]).await;
         }
         let copy_from = shadow_path.clone();
         let watch = Arc::clone(&self.watch);
@@ -538,10 +585,19 @@ impl FilesystemStorage {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         self.pause_at_write_hold().await;
+        #[cfg(test)]
+        let fail_copy = self.fail_next_promote_copy.swap(false, Ordering::Relaxed);
         let copied = task::spawn_blocking(move || -> io::Result<()> {
             let Some(shadow) = shadow else {
                 return Ok(());
             };
+            #[cfg(test)]
+            if fail_copy {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected promote copy failure",
+                ));
+            }
             let shadow_len = shadow.metadata()?.len();
             for (start, len) in ranges {
                 let end = (start + len).min(shadow_len);
@@ -556,7 +612,13 @@ impl FilesystemStorage {
         })
         .await;
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-        copied.map_err(|e| io::Error::other(e.to_string()))??;
+        let copied = copied
+            .map_err(|e| io::Error::other(e.to_string()))
+            .and_then(|res| res);
+        if let Err(err) = copied {
+            self.watch.distrust(idx);
+            return Err(err.into());
+        }
         self.shadowed.lock()[idx] = false;
         self.queue_evicted_targets(&target);
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -574,7 +636,10 @@ impl FilesystemStorage {
         if !is_back.unwrap_or(false) {
             return Err(StorageError::Io(io::Error::other(KEPT_FILES_CHANGED)));
         }
-        self.shadow_handles.lock().remove(&idx);
+        let removed = self.shadow_handles.lock().remove(&idx);
+        if let Some(removed) = removed {
+            drop_watched_files(vec![removed.file]).await;
+        }
         self.watch.distrust(idx);
         self.shadowed.lock()[idx] = false;
         self.remove_part_file(shadow_path).await;
@@ -610,7 +675,12 @@ impl FilesystemStorage {
                 self.layout
                     .files()
                     .get(idx)
-                    .filter(|f| f.executable && f.length > 0 && !self.is_shadowed(idx))
+                    .filter(|f| {
+                        f.executable
+                            && f.length > 0
+                            && !self.is_shadowed(idx)
+                            && self.can_open_existing(idx)
+                    })
                     .map(|f| f.path.clone())
             })
             .collect();
@@ -650,8 +720,9 @@ impl FilesystemStorage {
             .layout
             .files()
             .iter()
-            .filter(|f| f.length > 0 && !f.padding)
-            .map(|f| f.path.clone())
+            .enumerate()
+            .filter(|(idx, f)| f.length > 0 && !f.padding && self.can_open_existing(*idx))
+            .map(|(_, f)| f.path.clone())
             .collect();
         let parts_dir = self.parts_dir.clone();
         task::spawn_blocking(move || {
@@ -720,7 +791,7 @@ impl FilesystemStorage {
     ) -> Option<([u8; 32], Vec<usize>)> {
         let root = self.layout.root().to_path_buf();
         let parts_dir = self.parts_dir.clone();
-        let files: Vec<(usize, PathBuf, Option<PathBuf>, bool)> = self
+        let files: Vec<(usize, PathBuf, Option<PathBuf>, bool, bool)> = self
             .layout
             .files()
             .iter()
@@ -728,7 +799,13 @@ impl FilesystemStorage {
             .filter(|(_, file)| !file.padding && file.length > 0)
             .map(|(idx, file)| {
                 let part = self.shadow_path(idx);
-                (idx, file.path.clone(), part, self.is_shadowed(idx))
+                (
+                    idx,
+                    file.path.clone(),
+                    part,
+                    self.is_shadowed(idx),
+                    self.can_open_existing(idx),
+                )
             })
             .collect();
         let survey = move || -> io::Result<([u8; 32], Vec<usize>)> {
@@ -736,11 +813,15 @@ impl FilesystemStorage {
             let mut dirs = PlainDirs::default();
             let mut state = Sha256::new();
             let mut picked = Vec::new();
-            for (idx, path, part, shadowed) in files {
+            for (idx, path, part, shadowed, can_read_real) in files {
                 if deadline.is_some_and(|at| Instant::now() >= at) {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
-                let file = plain_file(&path, &root, &mut dirs)?;
+                let file = if can_read_real {
+                    plain_file(&path, &root, &mut dirs)?
+                } else {
+                    None
+                };
                 let part = match part.filter(|_| has_parts) {
                     Some(part) => plain_file(&part, &root, &mut dirs)?,
                     None => None,
@@ -904,13 +985,14 @@ impl FilesystemStorage {
     }
 
     pub async fn close_handles(&self) -> Result<(), StorageError> {
-        let snapshot: Vec<Arc<WatchedFile>> = [&self.handles, &self.shadow_handles]
+        let drained: Vec<HandleSlot> = [&self.handles, &self.shadow_handles]
             .into_iter()
             .flat_map(|cache| {
                 let mut guard = cache.lock();
-                writable_handles(guard.drain().map(|(_, slot)| slot))
+                guard.drain().map(|(_, slot)| slot).collect::<Vec<_>>()
             })
             .collect();
+        let snapshot = writable_handles(drained);
         #[cfg(test)]
         if self.sync_fails_in_test() {
             let evicted = self.take_unsynced();
@@ -920,6 +1002,7 @@ impl FilesystemStorage {
             return Ok(());
         }
         if !self.dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            drop_watched_files(snapshot).await;
             return Ok(());
         }
         let evicted = self.take_unsynced();
@@ -985,6 +1068,7 @@ impl FilesystemStorage {
     pub async fn stop_preparing(&self) {
         self.prepare_epoch.fetch_add(1, Ordering::SeqCst);
         drop(self.io_gate.write().await);
+        drop(self.prepare_gate.lock().await);
     }
 
     pub async fn preallocate_selected(
@@ -1022,10 +1106,12 @@ impl FilesystemStorage {
         let owned_files = Arc::clone(&self.owned_files);
         let shadowed = Arc::clone(&self.shadowed);
         let gate = Arc::clone(&self.io_gate);
+        let prepare_gate = Arc::clone(&self.prepare_gate);
         let epoch = Arc::clone(&self.prepare_epoch);
         let watch = Arc::clone(&self.watch);
         let started = epoch.load(Ordering::SeqCst);
         let finished = task::spawn_blocking(move || -> io::Result<bool> {
+            let _prepare = prepare_gate.blocking_lock();
             // Remembered, a resume right after a stop must not make the rest look prepared
             let interrupted = std::cell::Cell::new(false);
             let stopped = || {
@@ -1089,7 +1175,7 @@ impl FilesystemStorage {
                     file.write(|file| resize_in_steps(file, target_len, &gate, stopped, set_len))?;
                 }
                 #[cfg(unix)]
-                if _executable && target_len == 0 {
+                if _executable && target_len == 0 && !stopped() {
                     if let Err(e) = set_executable(&path) {
                         tracing::debug!("could not mark {} executable: {e}", path.display());
                     }
@@ -1322,16 +1408,22 @@ async fn open_cached(
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(libc::O_NOFOLLOW);
         }
+        let already_owned = owned_files
+            .as_ref()
+            .is_some_and(|set| set.lock().get(idx).copied().unwrap_or(false));
         if !write {
+            if !allow_existing && !already_owned {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("refusing to read unowned file at {}", path.display()),
+                ));
+            }
             return Ok(WatchedFile::new(opts.open(&path)?, idx, &watch));
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
             verify_no_symlink_components(&root, parent)?;
         }
-        let already_owned = owned_files
-            .as_ref()
-            .is_some_and(|set| set.lock().get(idx).copied().unwrap_or(false));
         if !allow_existing && !already_owned {
             opts.create_new(true).write(true);
         } else {
@@ -1351,7 +1443,7 @@ async fn open_cached(
     .await
     .map_err(|e| io::Error::other(e.to_string()))??;
     let arc = Arc::new(file);
-    {
+    let (replaced, evicted_slots) = {
         let mut guard = cache.lock();
         if let Some(existing) = guard.get_mut(&idx) {
             if existing.writable || !write {
@@ -1359,7 +1451,7 @@ async fn open_cached(
                 return Ok(existing.file.clone());
             }
         }
-        guard.insert(
+        let replaced = guard.insert(
             idx,
             HandleSlot {
                 file: arc.clone(),
@@ -1369,12 +1461,31 @@ async fn open_cached(
                 _counted: quota.count(),
             },
         );
-        unsynced
-            .lock()
-            .extend(evict_lru(&mut guard, idx, MAX_OPEN_HANDLES));
-    }
-    quota.evict_oldest(cache, idx);
+        let evicted_slots = evict_lru(&mut guard, idx, MAX_OPEN_HANDLES);
+        unsynced.lock().extend(
+            evicted_slots
+                .iter()
+                .filter(|slot| slot.writable)
+                .map(|slot| slot.path.clone()),
+        );
+        (replaced, evicted_slots)
+    };
+    let mut to_drop: Vec<Arc<WatchedFile>> = replaced
+        .into_iter()
+        .chain(evicted_slots)
+        .map(|slot| slot.file)
+        .collect();
+    to_drop.extend(quota.evict_oldest(cache, idx));
+    drop_watched_files(to_drop).await;
     Ok(arc)
+}
+
+async fn drop_watched_files(files: Vec<Arc<WatchedFile>>) {
+    if files.iter().any(|file| file.needs_drop_io()) {
+        let _ = task::spawn_blocking(move || drop(files)).await;
+    } else {
+        drop(files);
+    }
 }
 
 fn writable_handles(slots: impl IntoIterator<Item = HandleSlot>) -> Vec<Arc<WatchedFile>> {
@@ -1400,7 +1511,7 @@ fn sync_path(path: &Path) -> io::Result<()> {
     }
 }
 
-fn evict_lru(slots: &mut HashMap<usize, HandleSlot>, keep: usize, cap: usize) -> Vec<PathBuf> {
+fn evict_lru(slots: &mut HashMap<usize, HandleSlot>, keep: usize, cap: usize) -> Vec<HandleSlot> {
     let excess = slots.len().saturating_sub(cap);
     if excess == 0 {
         return Vec::new();
@@ -1415,8 +1526,6 @@ fn evict_lru(slots: &mut HashMap<usize, HandleSlot>, keep: usize, cap: usize) ->
         .into_iter()
         .take(excess)
         .filter_map(|(_, i)| slots.remove(&i))
-        .filter(|slot| slot.writable)
-        .map(|slot| slot.path)
         .collect()
 }
 
@@ -1980,7 +2089,11 @@ mod tests {
                 (i, slot)
             })
             .collect();
-        let mut evicted = evict_lru(&mut slots, 0, MAX_OPEN_HANDLES);
+        let mut evicted: Vec<PathBuf> = evict_lru(&mut slots, 0, MAX_OPEN_HANDLES)
+            .into_iter()
+            .filter(|slot| slot.writable)
+            .map(|slot| slot.path)
+            .collect();
         evicted.sort();
         assert_eq!(slots.len(), MAX_OPEN_HANDLES);
         assert!(slots.contains_key(&0), "kept index survives");
@@ -3275,5 +3388,125 @@ mod tests {
         stopping.await.unwrap();
         preparing.await.unwrap().unwrap();
         assert!(!tmp.path().join("f0").exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_promotion_copy_leaves_its_file_in_doubt() {
+        let meta = parse_torrent(&build_multi_file_torrent()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let parts = parts_dir_for(&root, "abcd");
+        let storage = FilesystemStorage::new(&meta.info, &root).with_parts_dir(parts.clone());
+        let only_second: HashSet<usize> = [1].into_iter().collect();
+        storage.set_selection(Some(&only_second)).await;
+        storage.write_at(0, &[7; 30]).await.unwrap();
+        storage.set_selection(None).await;
+
+        storage
+            .fail_next_promote_copy
+            .store(true, Ordering::Relaxed);
+        assert!(storage.promote_file(0).await.is_err());
+        assert!(storage.is_shadowed(0));
+
+        std::fs::remove_file(parts.join("0")).unwrap();
+        storage.promote_file(0).await.unwrap();
+        storage.preallocate().await.unwrap();
+        storage.close_handles().await.unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let settled = storage.settled_disk_state(vec![10, 20], deadline).await;
+        assert!(settled.unwrap().1.contains(&0));
+    }
+
+    #[tokio::test]
+    async fn stop_preparing_waits_for_prepare_gate_after_io_gate_is_free() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&flat_torrent(&[10], 16), tmp.path()));
+        let held = storage.prepare_gate.lock().await;
+        let spawned = Arc::clone(&storage);
+        let mut stopping = tokio::spawn(async move { spawned.stop_preparing().await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut stopping)
+                .await
+                .is_err()
+        );
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), stopping)
+            .await
+            .expect("stop_preparing must finish once prepare_gate is released")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unowned_preexisting_files_are_rejected_while_owned_files_resume() {
+        let meta = parse_torrent(&build_multi_file_torrent()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), [1u8; 10]).unwrap();
+        std::fs::write(root.join("sub").join("b.bin"), [9u8; 20]).unwrap();
+
+        let storage = FilesystemStorage::new(&meta.info, &root)
+            .with_allow_existing_files(false)
+            .with_initial_owned_files([0])
+            .with_parts_dir(parts_dir_for(&root, "abcd"));
+        assert_eq!(storage.owned_file_indices(), vec![0]);
+
+        let only_first: HashSet<usize> = [0].into_iter().collect();
+        assert!(storage.set_selection(Some(&only_first)).await.is_empty());
+        assert!(storage.is_shadowed(1));
+        assert!(storage.has_existing_payload_files().await);
+        let mut head = [0u8; 10];
+        storage.read_at(0, &mut head).await.unwrap();
+        assert_eq!(head, [1u8; 10]);
+
+        storage
+            .preallocate_selected(Some(&only_first), false, || false)
+            .await
+            .unwrap();
+
+        assert_eq!(storage.set_selection(None).await, vec![1]);
+        let err = storage.promote_file(1).await.unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::Io(ref io_err) if io_err.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert!(storage.is_shadowed(1));
+        assert_eq!(storage.owned_file_indices(), vec![0]);
+        assert_eq!(
+            std::fs::read(root.join("sub").join("b.bin")).unwrap(),
+            [9u8; 20]
+        );
+
+        std::fs::remove_file(root.join("sub").join("b.bin")).unwrap();
+        storage.promote_file(1).await.unwrap();
+        assert!(!storage.is_shadowed(1));
+        assert_eq!(storage.owned_file_indices(), vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn unowned_files_are_neither_read_nor_counted_as_existing_payload() {
+        let meta = parse_torrent(&build_multi_file_torrent()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("b.bin"), [9u8; 20]).unwrap();
+
+        let storage = FilesystemStorage::new(&meta.info, &root)
+            .with_allow_existing_files(false)
+            .with_initial_owned_files([0]);
+        assert!(!storage.has_existing_payload_files().await);
+        assert!(storage.read_owned(10, 20).await.is_err());
+        let err = storage
+            .preallocate_selected(None, false, || false)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::Io(ref io_err) if io_err.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(
+            std::fs::read(root.join("sub").join("b.bin")).unwrap(),
+            [9u8; 20]
+        );
     }
 }

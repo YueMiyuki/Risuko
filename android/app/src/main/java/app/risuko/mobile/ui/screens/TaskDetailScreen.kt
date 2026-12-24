@@ -222,11 +222,9 @@ fun TaskDetailScreen(
             val snap = detail
             val task = snap?.optJSONObject("task") ?: item?.raw
             if (task == null || (snap == null && tabIndex != 0)) {
-                if (notice != null && noticeIsError) {
-                    Text(notice!!, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(Inset.Page))
-                } else {
-                    Text(state.t("stats.loading", "Loading..."), modifier = Modifier.padding(Inset.Page))
-                }
+                notice?.takeIf { noticeIsError }?.let {
+                    Text(state.isolate(it), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(Inset.Page))
+                } ?: Text(state.t("stats.loading", "Loading..."), modifier = Modifier.padding(Inset.Page))
             } else if (tabIndex == 1) {
                 val files = snap?.optJSONObject("task")?.optJSONArray("files")
                 LazyColumn(

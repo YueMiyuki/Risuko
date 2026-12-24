@@ -164,6 +164,9 @@ async fn bind_endpoint() -> Result<Endpoint> {
 fn receive_endpoint_builder() -> iroh::endpoint::Builder {
     let transport = QuicTransportConfig::builder()
         .stream_receive_window(VarInt::from_u32(RECEIVE_WINDOW))
+        .receive_window(VarInt::from_u32(RECEIVE_WINDOW * 2))
+        .max_concurrent_bidi_streams(VarInt::from_u32(0))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
         .build();
     endpoint_builder().transport_config(transport)
 }
@@ -323,6 +326,38 @@ impl Drop for ReceiveFinishGuard {
     }
 }
 
+type PreparingMap = Arc<Mutex<HashMap<String, (u64, Arc<CancelSignal>)>>>;
+
+struct PrepareGuard {
+    preparing: PreparingMap,
+    id: String,
+    generation: u64,
+    cancel: Arc<CancelSignal>,
+}
+
+impl Drop for PrepareGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let mut guard = self.preparing.lock().unwrap();
+        if guard
+            .get(&self.id)
+            .is_some_and(|(gen, _)| *gen == self.generation)
+        {
+            guard.remove(&self.id);
+        }
+    }
+}
+
+async fn close_endpoint_task(
+    cancel: &CancelSignal,
+    endpoint_task: tokio::task::JoinHandle<Result<Endpoint>>,
+) {
+    cancel.cancel();
+    if let Ok(Ok(endpoint)) = endpoint_task.await {
+        endpoint.close().await;
+    }
+}
+
 fn stale_dirs(data_dir: &Path) -> Vec<PathBuf> {
     let Ok(read) = std::fs::read_dir(data_dir) else {
         return Vec::new();
@@ -431,7 +466,7 @@ pub struct ShareManager {
     events: UnboundedSender<ShareEnvelope>,
     active: Arc<Mutex<HashMap<String, ActiveTransfer>>>,
     receives: Arc<Mutex<HashMap<String, ReceiveHandle>>>,
-    preparing: Mutex<HashMap<String, Arc<CancelSignal>>>,
+    preparing: PreparingMap,
 }
 
 impl ShareManager {
@@ -453,40 +488,68 @@ impl ShareManager {
             events,
             active: Arc::new(Mutex::new(HashMap::new())),
             receives: Arc::new(Mutex::new(HashMap::new())),
-            preparing: Mutex::new(HashMap::new()),
+            preparing: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub async fn start_send(&self, id: String, paths: Vec<PathBuf>) -> Result<SendInfo> {
+        self.start_send_with(id, paths, bind_endpoint).await
+    }
+
+    async fn start_send_with<F, Fut>(
+        &self,
+        id: String,
+        paths: Vec<PathBuf>,
+        bind: F,
+    ) -> Result<SendInfo>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Endpoint>> + Send + 'static,
+    {
         anyhow::ensure!(is_valid_transfer_id(&id), "invalid transfer id");
         anyhow::ensure!(!paths.is_empty(), "no files selected");
         let (generation, blobs_dir) = unique_send_blobs_dir(&self.data_dir, &id);
         let cancel = Arc::new(CancelSignal::new());
-        self.preparing
+        if let Some((_, prev)) = self
+            .preparing
             .lock()
             .unwrap()
-            .insert(id.clone(), cancel.clone());
+            .insert(id.clone(), (generation, cancel.clone()))
+        {
+            prev.cancel();
+        }
+        let prepare_guard = PrepareGuard {
+            preparing: self.preparing.clone(),
+            id: id.clone(),
+            generation,
+            cancel: cancel.clone(),
+        };
         let result = self
-            .start_send_inner(id.clone(), paths, generation, blobs_dir.clone(), cancel)
+            .start_send_inner(id, paths, generation, blobs_dir.clone(), cancel, bind)
             .await;
-        self.preparing.lock().unwrap().remove(&id);
+        drop(prepare_guard);
         if result.is_err() {
             remove_dir_all_retrying(&blobs_dir).await;
         }
         result
     }
 
-    async fn start_send_inner(
+    async fn start_send_inner<F, Fut>(
         &self,
         id: String,
         paths: Vec<PathBuf>,
         generation: u64,
         blobs_dir: PathBuf,
         cancel: Arc<CancelSignal>,
-    ) -> Result<SendInfo> {
+        bind: F,
+    ) -> Result<SendInfo>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Endpoint>> + Send + 'static,
+    {
         let endpoint_cancel = cancel.clone();
         let endpoint_task = tokio::spawn(async move {
-            let endpoint = bind_endpoint().await?;
+            let endpoint = bind().await?;
             tokio::select! {
                 _ = endpoint_cancel.cancelled() => {}
                 _ = tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()) => {}
@@ -504,10 +567,13 @@ impl ShareManager {
         };
         let (event_tx, mut event_rx) = EventSender::channel(64, mask);
 
-        let store: Store = FsStore::load(&blobs_dir)
-            .await
-            .context("failed to open blob store")?
-            .into();
+        let store: Store = match FsStore::load(&blobs_dir).await {
+            Ok(store) => store.into(),
+            Err(err) => {
+                close_endpoint_task(&cancel, endpoint_task).await;
+                return Err(err).context("failed to open blob store");
+            }
+        };
 
         let imported = tokio::select! {
             biased;
@@ -517,16 +583,23 @@ impl ShareManager {
         let (files, ticket_hash, ticket_format) = match imported {
             Ok(imported) => imported,
             Err(err) => {
-                cancel.cancel();
-                if let Ok(Ok(endpoint)) = endpoint_task.await {
-                    endpoint.close().await;
-                }
+                close_endpoint_task(&cancel, endpoint_task).await;
                 shutdown_store(store).await;
                 return Err(err);
             }
         };
 
-        let endpoint = endpoint_task.await??;
+        let endpoint = match endpoint_task.await {
+            Ok(Ok(endpoint)) => endpoint,
+            Ok(Err(err)) => {
+                shutdown_store(store).await;
+                return Err(err);
+            }
+            Err(err) => {
+                shutdown_store(store).await;
+                return Err(err.into());
+            }
+        };
         let addr = endpoint.addr();
 
         let blobs = BlobsProtocol::new(&store, Some(event_tx));
@@ -773,7 +846,7 @@ impl ShareManager {
     }
 
     pub async fn cancel(&self, id: &str) {
-        if let Some(signal) = self.preparing.lock().unwrap().get(id) {
+        if let Some((_, signal)) = self.preparing.lock().unwrap().get(id) {
             signal.cancel();
         }
         let transfer = self.active.lock().unwrap().remove(id);
@@ -1705,8 +1778,25 @@ fn reclaim_abandoned_staging_record(record_path: &Path) {
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let _ = std::fs::remove_dir(&staged_path);
-            discard_if_online(file);
+            if !is_destination_volume_online(&staged_path, recorded_vol.as_ref()) {
+                return;
+            }
+            let discard = match std::fs::remove_dir(&staged_path) {
+                Ok(()) => true,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    true
+                }
+                Err(_) => false,
+            };
+            drop(file);
+            if discard {
+                let _ = std::fs::remove_file(record_path);
+            }
             return;
         }
         Ok(_) => {
@@ -5256,5 +5346,382 @@ mod tests {
             std::fs::read(foreign_stage.join("keep.txt")).unwrap(),
             b"keep"
         );
+    }
+
+    #[tokio::test]
+    async fn receive_transport_disallows_peer_streams_and_caps_connection_window() {
+        const ALPN: &[u8] = b"risuko-share-cap-test";
+        const STREAM_PAYLOAD: usize = 3 << 20;
+        let server_transport = QuicTransportConfig::builder().send_window(64 << 20).build();
+        let server = endpoint_builder()
+            .transport_config(server_transport)
+            .bind()
+            .await
+            .unwrap();
+        server.set_alpns(vec![ALPN.to_vec()]);
+        let addr = direct_addr(&server).await;
+
+        let (stall_tx, stall_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let endpoint = receive_endpoint_builder().bind().await.unwrap();
+                let conn = endpoint.connect(addr, ALPN).await.unwrap();
+                let mut streams = Vec::new();
+                for _ in 0..3 {
+                    let (mut send, recv) = conn.open_bi().await.unwrap();
+                    send.write_all(b"?").await.unwrap();
+                    streams.push((send, recv));
+                }
+                stall_rx.await.unwrap();
+                let _ = release_rx.recv();
+                drop(streams);
+            });
+        });
+
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let mut sends = Vec::new();
+        for _ in 0..3 {
+            let (send, mut recv) = conn.accept_bi().await.unwrap();
+            recv.read_exact(&mut [0u8; 1]).await.unwrap();
+            sends.push(send);
+        }
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), conn.open_bi())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), conn.open_uni())
+                .await
+                .is_err()
+        );
+
+        stall_tx.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let chunk = vec![0u8; STREAM_PAYLOAD];
+        tokio::time::timeout(Duration::from_secs(10), sends[0].write_all(&chunk))
+            .await
+            .expect("first stream within connection window")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), sends[1].write_all(&chunk))
+            .await
+            .expect("second stream within connection window")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), sends[2].write_all(&chunk))
+                .await
+                .is_err()
+        );
+
+        release_tx.send(()).unwrap();
+        client.join().unwrap();
+        server.close().await;
+    }
+
+    #[test]
+    fn reclaim_ownerless_staging_dir_requires_verified_online_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        let current_vol = recovery_volume_id(&dest);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let offline_vol = match current_vol.clone() {
+            Some(RecoveryVolumeId::LinuxFsid { fs_type, fsid, .. }) => {
+                RecoveryVolumeId::LinuxFsid {
+                    fs_type,
+                    fsid,
+                    mount_root: b"/bind-source".to_vec(),
+                    mount_point: b"/unmounted-ownerless-target".to_vec(),
+                }
+            }
+            Some(RecoveryVolumeId::LinuxDev { dev, .. }) => RecoveryVolumeId::LinuxDev {
+                dev,
+                mount_root: b"/bind-source".to_vec(),
+                mount_point: b"/unmounted-ownerless-target".to_vec(),
+            },
+            None => RecoveryVolumeId::LinuxFsid {
+                fs_type: u64::MAX,
+                fsid: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                mount_root: b"/bind-source".to_vec(),
+                mount_point: b"/unmounted-ownerless-target".to_vec(),
+            },
+        };
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+        let offline_vol = RecoveryVolumeId::Fsid(u64::MAX, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        #[cfg(windows)]
+        let offline_vol = RecoveryVolumeId::WindowsGuid(
+            "\\\\?\\volume{00000000-0000-0000-0000-000000000000}\\".to_string(),
+        );
+        #[cfg(all(not(unix), not(windows)))]
+        let offline_vol = RecoveryVolumeId::Unknown;
+
+        let empty_offline = dest.join(format!("{STAGING_PREFIX}offline-empty"));
+        std::fs::create_dir_all(&empty_offline).unwrap();
+        let offline_record = data.join(format!(
+            "{STAGING_RECORD_PREFIX}offline-empty{STAGING_RECORD_SUFFIX}"
+        ));
+        std::fs::write(
+            &offline_record,
+            encode_staging_record("tok-off", &empty_offline, Some(&offline_vol)).unwrap(),
+        )
+        .unwrap();
+        if current_vol.as_ref() != Some(&offline_vol) {
+            reclaim_abandoned_staging_record(&offline_record);
+            assert!(empty_offline.is_dir());
+            assert!(offline_record.exists());
+        }
+
+        let empty_v1 = dest.join(format!("{STAGING_PREFIX}v1-empty"));
+        std::fs::create_dir_all(&empty_v1).unwrap();
+        let v1_record = data.join(format!(
+            "{STAGING_RECORD_PREFIX}v1-empty{STAGING_RECORD_SUFFIX}"
+        ));
+        let token = b"tok-v1";
+        let path_bytes = encode_path_bytes(&empty_v1);
+        let mut v1_bytes = Vec::new();
+        v1_bytes.extend_from_slice(STAGING_RECORD_MAGIC_V1);
+        v1_bytes.extend_from_slice(&(token.len() as u32).to_le_bytes());
+        v1_bytes.extend_from_slice(token);
+        v1_bytes.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+        v1_bytes.extend_from_slice(&path_bytes);
+        std::fs::write(&v1_record, v1_bytes).unwrap();
+        reclaim_abandoned_staging_record(&v1_record);
+        assert!(empty_v1.is_dir());
+        assert!(v1_record.exists());
+
+        let nonempty_online = dest.join(format!("{STAGING_PREFIX}online-nonempty"));
+        std::fs::create_dir_all(&nonempty_online).unwrap();
+        std::fs::write(nonempty_online.join("keep.txt"), b"keep").unwrap();
+        let nonempty_record = data.join(format!(
+            "{STAGING_RECORD_PREFIX}online-nonempty{STAGING_RECORD_SUFFIX}"
+        ));
+        std::fs::write(
+            &nonempty_record,
+            encode_staging_record("tok-nonempty", &nonempty_online, current_vol.as_ref()).unwrap(),
+        )
+        .unwrap();
+        reclaim_abandoned_staging_record(&nonempty_record);
+        assert!(nonempty_online.is_dir());
+        assert_eq!(
+            std::fs::read(nonempty_online.join("keep.txt")).unwrap(),
+            b"keep"
+        );
+        assert!(!nonempty_record.exists());
+
+        let empty_online = dest.join(format!("{STAGING_PREFIX}online-empty"));
+        std::fs::create_dir_all(&empty_online).unwrap();
+        let online_record = data.join(format!(
+            "{STAGING_RECORD_PREFIX}online-empty{STAGING_RECORD_SUFFIX}"
+        ));
+        std::fs::write(
+            &online_record,
+            encode_staging_record("tok-online", &empty_online, current_vol.as_ref()).unwrap(),
+        )
+        .unwrap();
+        reclaim_abandoned_staging_record(&online_record);
+        assert!(!empty_online.exists());
+        assert!(!online_record.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reclaim_ownerless_staging_dir_keeps_record_on_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid has no preconditions
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        let staged = dest.join(format!("{STAGING_PREFIX}perm-denied"));
+        std::fs::create_dir_all(&staged).unwrap();
+        let record_path = data.join(format!(
+            "{STAGING_RECORD_PREFIX}perm-denied{STAGING_RECORD_SUFFIX}"
+        ));
+        std::fs::write(
+            &record_path,
+            encode_staging_record("tok-perm", &staged, recovery_volume_id(&dest).as_ref()).unwrap(),
+        )
+        .unwrap();
+
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o500)).unwrap();
+        reclaim_abandoned_staging_record(&record_path);
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(staged.is_dir());
+        assert!(record_path.exists());
+
+        reclaim_abandoned_staging_record(&record_path);
+        assert!(!staged.exists());
+        assert!(!record_path.exists());
+    }
+
+    #[tokio::test]
+    async fn start_send_preparing_tracks_generations_and_cleans_up_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let file = dir.path().join("payload.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let manager = Arc::new(ShareManager::new(data, tx));
+
+        let (entered1_tx, entered1_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release1_tx, release1_rx) = tokio::sync::oneshot::channel::<()>();
+        let send1 = tokio::spawn({
+            let manager = manager.clone();
+            let file = file.clone();
+            async move {
+                manager
+                    .start_send_with("same".to_string(), vec![file], move || async move {
+                        let _ = entered1_tx.send(());
+                        let _ = release1_rx.await;
+                        bind_endpoint().await
+                    })
+                    .await
+            }
+        });
+        entered1_rx.await.unwrap();
+
+        let (gen1, cancel1) = manager
+            .preparing
+            .lock()
+            .unwrap()
+            .get("same")
+            .cloned()
+            .unwrap();
+        assert!(!cancel1.is_cancelled());
+
+        let (entered2_tx, entered2_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_release2_tx, release2_rx) = tokio::sync::oneshot::channel::<()>();
+        let send2 = tokio::spawn({
+            let manager = manager.clone();
+            let file = file.clone();
+            async move {
+                manager
+                    .start_send_with("same".to_string(), vec![file], move || async move {
+                        let _ = entered2_tx.send(());
+                        if release2_rx.await.is_err() {
+                            anyhow::bail!("aborted");
+                        }
+                        bind_endpoint().await
+                    })
+                    .await
+            }
+        });
+        entered2_rx.await.unwrap();
+
+        assert!(cancel1.is_cancelled());
+        let (gen2, cancel2) = manager
+            .preparing
+            .lock()
+            .unwrap()
+            .get("same")
+            .cloned()
+            .unwrap();
+        assert_ne!(gen1, gen2);
+        assert!(!cancel2.is_cancelled());
+
+        let _ = release1_tx.send(());
+        let err1 = send1.await.unwrap().unwrap_err();
+        assert_eq!(err1.to_string(), SEND_CANCELLED);
+
+        let current_gen = manager
+            .preparing
+            .lock()
+            .unwrap()
+            .get("same")
+            .map(|(g, _)| *g);
+        assert_eq!(current_gen, Some(gen2));
+
+        send2.abort();
+        let _ = send2.await;
+        assert!(cancel2.is_cancelled());
+        assert!(manager.preparing.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_send_closes_endpoint_when_store_load_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked_data = dir.path().join("not-a-dir");
+        std::fs::write(&blocked_data, b"file").unwrap();
+        let file = dir.path().join("payload.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let manager = ShareManager::new(blocked_data, tx);
+        let (bound_tx, bound_rx) = tokio::sync::oneshot::channel::<Endpoint>();
+
+        let err = manager
+            .start_send_with("bad-store".to_string(), vec![file], move || async move {
+                let endpoint = bind_endpoint().await?;
+                let _ = bound_tx.send(endpoint.clone());
+                Ok(endpoint)
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("failed to open blob store"));
+
+        let endpoint = bound_rx.await.unwrap();
+        assert!(endpoint.is_closed());
+        assert!(manager.preparing.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_send_shuts_down_store_when_endpoint_task_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let file = dir.path().join("payload.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let manager = ShareManager::new(data.clone(), tx);
+
+        let (generation, blobs_dir) = unique_send_blobs_dir(&data, "bad-ep");
+        let cancel = Arc::new(CancelSignal::new());
+        let err = manager
+            .start_send_inner(
+                "bad-ep".to_string(),
+                vec![file.clone()],
+                generation,
+                blobs_dir.clone(),
+                cancel,
+                || async { anyhow::bail!("synthetic bind failure") },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("synthetic bind failure"));
+
+        let reopened = FsStore::load(&blobs_dir).await.unwrap();
+        shutdown_store(reopened.into()).await;
+        std::fs::remove_dir_all(&blobs_dir).unwrap();
+
+        let err = manager
+            .start_send_with("bad-ep-2".to_string(), vec![file], || async {
+                anyhow::bail!("synthetic bind failure")
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("synthetic bind failure"));
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+        assert!(manager.preparing.lock().unwrap().is_empty());
+        assert!(manager.active.lock().unwrap().is_empty());
     }
 }

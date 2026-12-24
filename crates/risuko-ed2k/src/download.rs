@@ -104,7 +104,7 @@ struct QueuedSource {
     candidate: SourceCandidate,
     // None when the peer was not asked for a slot
     rank: Option<u16>,
-    added: Instant,
+    asked: Option<Instant>,
     due: Instant,
 }
 
@@ -125,8 +125,14 @@ impl QueuedSources {
         })
     }
 
-    fn add(&self, candidate: SourceCandidate, rank: Option<u16>, delay: Duration) -> bool {
-        let added = Instant::now();
+    fn add(
+        &self,
+        candidate: SourceCandidate,
+        rank: Option<u16>,
+        asked: Option<Instant>,
+        delay: Duration,
+    ) -> bool {
+        let now = Instant::now();
         {
             let mut sources = self.sources.lock();
             if sources.len() >= self.limit && !sources.contains_key(&candidate.addr) {
@@ -137,8 +143,8 @@ impl QueuedSources {
                 QueuedSource {
                     candidate,
                     rank,
-                    added,
-                    due: added + delay,
+                    asked: rank.and(asked),
+                    due: now + delay,
                 },
             );
         }
@@ -174,8 +180,7 @@ impl QueuedSources {
 
     pub(crate) fn asked(&self, addr: SocketAddrV4) -> Option<Instant> {
         let sources = self.sources.lock();
-        let source = sources.get(&addr)?;
-        source.rank.map(|_| source.added)
+        sources.get(&addr)?.asked
     }
 
     pub(crate) fn hasten(&self, addr: SocketAddrV4) {
@@ -318,6 +323,10 @@ impl SourceBook {
 
     fn may_ask(&mut self, addr: SocketAddrV4, now: Instant) -> bool {
         self.asks.entry(addr).or_default().admit(now)
+    }
+
+    fn last_asked(&self, addr: SocketAddrV4) -> Option<Instant> {
+        self.asks.get(&addr).and_then(|asks| asks.last)
     }
 }
 
@@ -1455,14 +1464,16 @@ fn spawn_peer_task_with_permit(
         .await;
         let requeued = match result {
             Ok(PeerOutcome::Queued(rank)) => {
-                let added = queued.add(candidate, Some(rank), reask_delay());
+                let asked = sources.lock().last_asked(addr);
+                let added = queued.add(candidate, Some(rank), asked, reask_delay());
                 if added {
                     tracing::debug!("[ed2k] Peer {} queued us at rank {}", addr, rank);
                 }
                 added
             }
-            Ok(PeerOutcome::Recheck) => queued.add(candidate, None, VERIFY_RECHECK_DELAY),
-            Ok(PeerOutcome::NothingNeeded) => queued.add(candidate, None, reask_delay()),
+            Ok(PeerOutcome::RateLimited) => queued.add(candidate, None, None, reask_delay()),
+            Ok(PeerOutcome::Recheck) => queued.add(candidate, None, None, VERIFY_RECHECK_DELAY),
+            Ok(PeerOutcome::NothingNeeded) => queued.add(candidate, None, None, reask_delay()),
             _ => false,
         };
         sources
@@ -1521,6 +1532,7 @@ pub(crate) enum PeerOutcome {
     Finished,
     NothingNeeded,
     Queued(u16),
+    RateLimited,
     Recheck,
 }
 
@@ -1653,7 +1665,7 @@ pub(crate) async fn peer_session(
                 Err(_) => {
                     if std::mem::take(&mut slot_lost) {
                         if !queue.may_ask() {
-                            return Ok(PeerOutcome::Queued(u16::MAX));
+                            return Ok(PeerOutcome::RateLimited);
                         }
                         slot_requested = true;
                         peer.request_slot(file_hash).await?;
@@ -1708,7 +1720,7 @@ pub(crate) async fn peer_session(
                     peer_parts = parts;
                     if needs && got_hello {
                         if !queue.may_ask() {
-                            return Ok(PeerOutcome::Queued(u16::MAX));
+                            return Ok(PeerOutcome::RateLimited);
                         }
                         slot_requested = true;
                         peer.request_slot(file_hash).await?;
@@ -2697,9 +2709,12 @@ mod tests {
         started.recv().await.expect("first dial");
         assert!(scheduler.is_idle());
 
-        assert!(scheduler
-            .queued
-            .add(candidate, Some(9), FILE_REASK_INTERVAL));
+        assert!(scheduler.queued.add(
+            candidate,
+            Some(9),
+            Some(Instant::now()),
+            FILE_REASK_INTERVAL
+        ));
         assert!(!scheduler.is_idle());
         assert!(!scheduler.submit(candidate));
 
@@ -2723,7 +2738,7 @@ mod tests {
         started.recv().await.expect("first dial");
 
         let delay = reask_delay();
-        let requeued = scheduler.queued.add(candidate, None, delay);
+        let requeued = scheduler.queued.add(candidate, None, None, delay);
         let end = session_end(&Ok(PeerOutcome::NothingNeeded), requeued);
         assert_eq!(end, SessionEnd::Requeued);
         end_session(&scheduler, candidate.addr, end, Instant::now());
@@ -2744,10 +2759,19 @@ mod tests {
         let (dispatcher, _started) = recording_dispatcher();
         let scheduler = SourceScheduler::with_dispatcher(cancel.clone(), 2, 2, dispatcher);
         let delay = Duration::from_secs(60);
-        assert!(scheduler.queued.add(queued_candidate(1), Some(1), delay));
-        assert!(scheduler.queued.add(queued_candidate(2), Some(2), delay));
-        assert!(!scheduler.queued.add(queued_candidate(3), Some(3), delay));
-        assert!(scheduler.queued.add(queued_candidate(1), Some(4), delay));
+        let now = Some(Instant::now());
+        assert!(scheduler
+            .queued
+            .add(queued_candidate(1), Some(1), now, delay));
+        assert!(scheduler
+            .queued
+            .add(queued_candidate(2), Some(2), now, delay));
+        assert!(!scheduler
+            .queued
+            .add(queued_candidate(3), Some(3), now, delay));
+        assert!(scheduler
+            .queued
+            .add(queued_candidate(1), Some(4), now, delay));
         assert_eq!(scheduler.queued.sources.lock().len(), 2);
         assert_eq!(
             scheduler.queued.sources.lock()[&public_addr(1)].rank,
@@ -2769,9 +2793,12 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(scheduler.submit(queued_candidate(3)));
 
-        assert!(scheduler
-            .queued
-            .add(queued_candidate(4), Some(1), Duration::from_secs(1)));
+        assert!(scheduler.queued.add(
+            queued_candidate(4),
+            Some(1),
+            Some(Instant::now()),
+            Duration::from_secs(1)
+        ));
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert_eq!(scheduler.queued.sources.lock().len(), 1);
 
@@ -3343,11 +3370,10 @@ mod tests {
             vec![super::super::protocol::build_queue_ranking(5)],
         ]
         .concat();
-        let nowhere = u16::MAX;
-        for (then, allowed, asked, rank) in [
-            (ranked, 9, 1, 5),
-            (taken(), 1, 2, nowhere),
-            (Vec::new(), 0, 1, nowhere),
+        for (then, allowed, asked, expected) in [
+            (ranked, 9, 1, PeerOutcome::Queued(5)),
+            (taken(), 1, 2, PeerOutcome::RateLimited),
+            (Vec::new(), 0, 1, PeerOutcome::RateLimited),
         ] {
             let (data, _hashes, file_hash) = two_part_fixture();
             let addr = fake_peer_offering(file_hash, 0b11, then).await;
@@ -3366,8 +3392,8 @@ mod tests {
             )
             .await
             .expect("the session ends once the peer said nothing more");
-            assert_eq!(outcome, Ok(PeerOutcome::Queued(rank)));
-            assert_eq!(queue.asked, asked, "rank {rank}");
+            assert_eq!(outcome, Ok(expected));
+            assert_eq!(queue.asked, asked, "{expected:?}");
         }
     }
 
@@ -3557,6 +3583,7 @@ mod tests {
         assert!(scheduler.queued.add(
             source_candidate(seeder_addr, 0, 0),
             Some(1),
+            Some(Instant::now()),
             FILE_REASK_INTERVAL
         ));
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3585,7 +3612,10 @@ mod tests {
             let scheduler = SourceScheduler::with_dispatcher(cancel.clone(), 4, 4, dispatcher);
             registry.watch_offers(&scheduler.queued);
             tokio::time::sleep(Duration::from_secs(1)).await;
-            assert!(scheduler.queued.add(candidate, rank, FILE_REASK_INTERVAL));
+            let asked = rank.map(|_| Instant::now());
+            assert!(scheduler
+                .queued
+                .add(candidate, rank, asked, FILE_REASK_INTERVAL));
             downloads.push((scheduler, dials));
         }
         registry.offer_slot(candidate.addr);
@@ -3596,6 +3626,329 @@ mod tests {
             .collect();
         assert_eq!(dialled, [false, true, false]);
         cancel.cancel();
+    }
+
+    async fn wait_for_idle_peers(peers: &AtomicU32) {
+        timeout(Duration::from_secs(5), async {
+            while peers.load(Ordering::Relaxed) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("peer task should finish");
+    }
+
+    #[tokio::test]
+    async fn rate_limited_download_does_not_steal_offered_slot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (data, _hashes, file_hash) = two_part_fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let peer_addr = match listener.local_addr().expect("addr") {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!("bound to an IPv4 address"),
+        };
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while stream.read_buf(&mut buf).await.is_ok_and(|n| n > 0) {
+                        while let Some(request) =
+                            Ed2kPacket::decode(&mut buf).expect("decode request")
+                        {
+                            let reply = match (request.protocol, request.opcode) {
+                                (PROTO_EDONKEY, OP_HELLO_CLIENT) => {
+                                    Ed2kPacket::new(PROTO_EDONKEY, OP_HELLO_ANSWER, vec![0; 26])
+                                }
+                                (PROTO_EDONKEY, OP_FILE_STATUS_REQUEST)
+                                    if request.payload == file_hash =>
+                                {
+                                    let mut status = file_hash.to_vec();
+                                    status.extend_from_slice(&2u16.to_le_bytes());
+                                    status.push(0b11);
+                                    Ed2kPacket::new(PROTO_EDONKEY, OP_FILE_STATUS, status)
+                                }
+                                (PROTO_EDONKEY, OP_SLOT_REQUEST)
+                                    if request.payload == file_hash =>
+                                {
+                                    Ed2kPacket::new(
+                                        PROTO_EMULE,
+                                        OP_EMULE_QUEUE_RANKING,
+                                        4u16.to_le_bytes().to_vec(),
+                                    )
+                                }
+                                _ => continue,
+                            };
+                            if stream.write_all(&reply.encode()).await.is_err() {
+                                return;
+                            }
+                            if request.opcode == OP_SLOT_REQUEST {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let registry = ShareRegistry::new();
+        let cancel = CancellationToken::new();
+
+        let (disp_a, mut dials_a) = recording_dispatcher();
+        let sched_a = SourceScheduler::with_dispatcher(cancel.clone(), 4, 4, disp_a);
+        registry.watch_offers(&sched_a.queued);
+
+        let (disp_b, mut dials_b) = recording_dispatcher();
+        let sched_b = SourceScheduler::with_dispatcher(cancel.clone(), 4, 4, disp_b);
+        registry.watch_offers(&sched_b.queued);
+        assert!(sched_b.sources.lock().admit(peer_addr, Instant::now()));
+
+        let dir_a = tempfile::tempdir().expect("tempdir");
+        let dir_b = tempfile::tempdir().expect("tempdir");
+        let chunks_a = fixture_chunks(dir_a.path(), data.len() as u64, file_hash).await;
+        let chunks_b = fixture_chunks(dir_b.path(), data.len() as u64, file_hash).await;
+        let candidate = source_candidate(peer_addr, 0, 0);
+
+        let peers_b = Arc::new(AtomicU32::new(0));
+        let gate_b = Arc::new(TestGate::new(1));
+        spawn_peer_task_with_permit(
+            candidate,
+            sched_b.queued.clone(),
+            sched_b.sources.clone(),
+            peer_addr,
+            [2; 16],
+            0,
+            4662,
+            0,
+            0,
+            file_hash,
+            chunks_b,
+            Arc::new(AtomicU64::new(0)),
+            cancel.clone(),
+            peers_b.clone(),
+            gate_b.try_acquire_owned().expect("permit"),
+            Arc::new(TestGate::new(1)),
+            risuko_http::ProxyConnector::direct(),
+            Throttle::unlimited(),
+            sched_b.wake.clone(),
+        );
+        wait_for_idle_peers(&peers_b).await;
+        assert!(sched_b.queued.asked(peer_addr).is_some());
+
+        {
+            let mut book = sched_a.sources.lock();
+            let now = Instant::now();
+            assert!(book.admit(peer_addr, now));
+            for _ in 0..=MAX_EARLY_SLOT_ASKS {
+                assert!(book.may_ask(peer_addr, now));
+            }
+        }
+
+        let peers_a = Arc::new(AtomicU32::new(0));
+        let gate_a = Arc::new(TestGate::new(1));
+        spawn_peer_task_with_permit(
+            candidate,
+            sched_a.queued.clone(),
+            sched_a.sources.clone(),
+            peer_addr,
+            [1; 16],
+            0,
+            4662,
+            0,
+            0,
+            file_hash,
+            chunks_a,
+            Arc::new(AtomicU64::new(0)),
+            cancel.clone(),
+            peers_a.clone(),
+            gate_a.try_acquire_owned().expect("permit"),
+            Arc::new(TestGate::new(1)),
+            risuko_http::ProxyConnector::direct(),
+            Throttle::unlimited(),
+            sched_a.wake.clone(),
+        );
+        wait_for_idle_peers(&peers_a).await;
+        assert!(sched_a.queued.asked(peer_addr).is_none());
+        assert!(!sched_a.queued.is_empty());
+
+        registry.offer_slot(peer_addr);
+        let chosen = timeout(Duration::from_secs(2), dials_b.recv())
+            .await
+            .expect("download B should receive the offered slot")
+            .expect("channel open");
+        assert_eq!(chosen.addr, peer_addr);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(dials_a.try_recv().is_err());
+
+        cancel.cancel();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn offer_slot_uses_last_ask_time_not_session_exit_time() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (data, _hashes, file_hash) = two_part_fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let peer_addr = match listener.local_addr().expect("addr") {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!("bound to an IPv4 address"),
+        };
+        let (a_asked_tx, a_asked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_a_tx, release_a_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let mut first = Some((a_asked_tx, release_a_rx));
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let hold = first.take();
+                tokio::spawn(async move {
+                    let mut buf = bytes::BytesMut::new();
+                    while stream.read_buf(&mut buf).await.is_ok_and(|n| n > 0) {
+                        while let Some(request) =
+                            Ed2kPacket::decode(&mut buf).expect("decode request")
+                        {
+                            let reply = match (request.protocol, request.opcode) {
+                                (PROTO_EDONKEY, OP_HELLO_CLIENT) => {
+                                    Ed2kPacket::new(PROTO_EDONKEY, OP_HELLO_ANSWER, vec![0; 26])
+                                }
+                                (PROTO_EDONKEY, OP_FILE_STATUS_REQUEST)
+                                    if request.payload == file_hash =>
+                                {
+                                    let mut status = file_hash.to_vec();
+                                    status.extend_from_slice(&2u16.to_le_bytes());
+                                    status.push(0b11);
+                                    Ed2kPacket::new(PROTO_EDONKEY, OP_FILE_STATUS, status)
+                                }
+                                (PROTO_EDONKEY, OP_SLOT_REQUEST)
+                                    if request.payload == file_hash =>
+                                {
+                                    Ed2kPacket::new(
+                                        PROTO_EMULE,
+                                        OP_EMULE_QUEUE_RANKING,
+                                        5u16.to_le_bytes().to_vec(),
+                                    )
+                                }
+                                _ => continue,
+                            };
+                            if stream.write_all(&reply.encode()).await.is_err() {
+                                return;
+                            }
+                            if request.opcode == OP_SLOT_REQUEST {
+                                if let Some((asked_tx, release_rx)) = hold {
+                                    let _ = asked_tx.send(());
+                                    let _ = release_rx.await;
+                                }
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let registry = ShareRegistry::new();
+        let cancel = CancellationToken::new();
+
+        let (disp_a, mut dials_a) = recording_dispatcher();
+        let sched_a = SourceScheduler::with_dispatcher(cancel.clone(), 4, 4, disp_a);
+        registry.watch_offers(&sched_a.queued);
+        assert!(sched_a.sources.lock().admit(peer_addr, Instant::now()));
+
+        let (disp_b, mut dials_b) = recording_dispatcher();
+        let sched_b = SourceScheduler::with_dispatcher(cancel.clone(), 4, 4, disp_b);
+        registry.watch_offers(&sched_b.queued);
+        assert!(sched_b.sources.lock().admit(peer_addr, Instant::now()));
+
+        let dir_a = tempfile::tempdir().expect("tempdir");
+        let dir_b = tempfile::tempdir().expect("tempdir");
+        let chunks_a = fixture_chunks(dir_a.path(), data.len() as u64, file_hash).await;
+        let chunks_b = fixture_chunks(dir_b.path(), data.len() as u64, file_hash).await;
+        let candidate = source_candidate(peer_addr, 0, 0);
+
+        let peers_a = Arc::new(AtomicU32::new(0));
+        let gate_a = Arc::new(TestGate::new(1));
+        spawn_peer_task_with_permit(
+            candidate,
+            sched_a.queued.clone(),
+            sched_a.sources.clone(),
+            peer_addr,
+            [1; 16],
+            0,
+            4662,
+            0,
+            0,
+            file_hash,
+            chunks_a,
+            Arc::new(AtomicU64::new(0)),
+            cancel.clone(),
+            peers_a.clone(),
+            gate_a.try_acquire_owned().expect("permit"),
+            Arc::new(TestGate::new(1)),
+            risuko_http::ProxyConnector::direct(),
+            Throttle::unlimited(),
+            sched_a.wake.clone(),
+        );
+        timeout(Duration::from_secs(5), a_asked_rx)
+            .await
+            .expect("download A should ask for a slot")
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let peers_b = Arc::new(AtomicU32::new(0));
+        let gate_b = Arc::new(TestGate::new(1));
+        spawn_peer_task_with_permit(
+            candidate,
+            sched_b.queued.clone(),
+            sched_b.sources.clone(),
+            peer_addr,
+            [2; 16],
+            0,
+            4662,
+            0,
+            0,
+            file_hash,
+            chunks_b,
+            Arc::new(AtomicU64::new(0)),
+            cancel.clone(),
+            peers_b.clone(),
+            gate_b.try_acquire_owned().expect("permit"),
+            Arc::new(TestGate::new(1)),
+            risuko_http::ProxyConnector::direct(),
+            Throttle::unlimited(),
+            sched_b.wake.clone(),
+        );
+        wait_for_idle_peers(&peers_b).await;
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = release_a_tx.send(());
+        wait_for_idle_peers(&peers_a).await;
+
+        let asked_a = sched_a.queued.asked(peer_addr).expect("download A asked");
+        let asked_b = sched_b.queued.asked(peer_addr).expect("download B asked");
+        assert!(asked_b > asked_a);
+
+        registry.offer_slot(peer_addr);
+        let chosen = timeout(Duration::from_secs(2), dials_b.recv())
+            .await
+            .expect("download B should win the offered slot")
+            .expect("channel open");
+        assert_eq!(chosen.addr, peer_addr);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(dials_a.try_recv().is_err());
+
+        cancel.cancel();
+        server_task.abort();
     }
 
     async fn fake_server(stay: bool) -> (String, tokio::sync::mpsc::UnboundedReceiver<Instant>) {

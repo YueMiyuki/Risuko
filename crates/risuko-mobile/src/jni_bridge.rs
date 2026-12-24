@@ -155,14 +155,12 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'lo
         };
 
         if let Some(core) = CORE.get() {
-            if opened {
-                let core = core.clone();
-                core.runtime_handle().spawn(async move {
-                    if let Err(err) = core.release_resume().await {
-                        tracing::error!("Android engine start failed: {err}");
-                    }
-                });
-            }
+            let core = core.clone();
+            core.runtime_handle().spawn(async move {
+                if let Err(err) = crate::ensure_warm_engine(&core, opened).await {
+                    tracing::error!("Android engine start failed: {err}");
+                }
+            });
             return env
                 .new_string(json!({ "ok": true, "alreadyInitialized": true }).to_string())
                 .map(|js| js.into_raw());
@@ -181,6 +179,8 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'lo
                     .map(|js| js.into_raw());
             }
         };
+
+        let _ = CORE.set(core.clone());
 
         let mut events = core.subscribe_lossless();
         core.runtime_handle().spawn(async move {
@@ -201,7 +201,6 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'lo
             }
         });
 
-        let _ = CORE.set(core);
         env.new_string(json!({ "ok": true }).to_string())
             .map(|js| js.into_raw())
     })

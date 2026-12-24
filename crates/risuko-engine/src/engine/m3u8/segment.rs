@@ -169,6 +169,10 @@ impl SegmentStats {
     }
 }
 
+fn segment_sequence(media_sequence: u64, index: usize) -> u128 {
+    u128::from(media_sequence) + index as u128
+}
+
 fn estimate_total(done_bytes: u64, done_segments: u64, total_segments: u64) -> u64 {
     if done_segments == 0 {
         return 0;
@@ -269,7 +273,7 @@ pub(super) async fn download_segments(
             let ctx = ctx.clone();
             let segment = segments[index].clone();
             let seg_path = segment_paths[index].clone();
-            let seq = media_sequence + index as u64;
+            let seq = segment_sequence(media_sequence, index);
             let worker_cancel = run_cancel.clone();
             running.spawn(async move {
                 ctx.connections.fetch_add(1, Ordering::Relaxed);
@@ -335,7 +339,7 @@ async fn cancel_and_drain(
 async fn download_single_segment(
     ctx: &SegmentCtx,
     segment: &Segment,
-    sequence_number: u64,
+    sequence_number: u128,
     output_path: &Path,
     cancel_token: &CancellationToken,
 ) -> Result<u64, String> {
@@ -413,7 +417,7 @@ fn encrypted_segment_too_large() -> AttemptError {
 async fn attempt_segment_download(
     ctx: &SegmentCtx,
     segment: &Segment,
-    sequence_number: u64,
+    sequence_number: u128,
     output_path: &Path,
     added: &mut u64,
     cancel_token: &CancellationToken,
@@ -1132,5 +1136,15 @@ mod tests {
         started.notified().await;
         cancel_and_drain(&cancel, &mut running).await;
         assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn segment_sequence_does_not_overflow_past_u64_max() {
+        let seq = segment_sequence(u64::MAX, 3);
+        assert_eq!(seq, u128::from(u64::MAX) + 3);
+        let iv = iv_from_sequence(seq);
+        assert_eq!(iv[7], 1);
+        assert_eq!(iv[8..15], [0u8; 7]);
+        assert_eq!(iv[15], 2);
     }
 }

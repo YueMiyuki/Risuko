@@ -378,6 +378,20 @@ struct SftpJob<'a> {
     read_timeout: Option<std::time::Duration>,
 }
 
+fn sftp_inactivity_timeout(read_timeout: Option<std::time::Duration>) -> std::time::Duration {
+    read_timeout.map_or(std::time::Duration::from_secs(120), |t| {
+        t.max(std::time::Duration::from_secs(60))
+    })
+}
+
+fn sftp_connect_error(e: russh::Error) -> String {
+    match e {
+        russh::Error::UnknownKey => format!("SSH host verification failed: {e}"),
+        russh::Error::NoCommonAlgo { .. } => format!("SSH handshake rejected: {e}"),
+        other => format!("SSH connect failed: {other}"),
+    }
+}
+
 async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
     let parsed = job.parsed;
     let options = job.options;
@@ -399,6 +413,7 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
         maximum_packet_size: 256 * 1024,
         nodelay: true,
         keepalive_interval: Some(std::time::Duration::from_secs(30)),
+        inactivity_timeout: Some(sftp_inactivity_timeout(read_timeout)),
         preferred: crate::engine::ssh_auth::preferred_algorithms(),
         ..Default::default()
     });
@@ -415,7 +430,7 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
         } else {
             client::connect(config, &addr, TofuHandler::new(addr.clone())).await
         }
-        .map_err(|e| format!("SSH connect failed: {e}"))
+        .map_err(sftp_connect_error)
     };
     let mut session = match read_timeout {
         Some(limit) => tokio::time::timeout(limit, connect)
@@ -423,6 +438,14 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
             .map_err(|_| "SSH connect failed: timed out".to_string())??,
         None => connect.await?,
     };
+    if let Err(e) = crate::engine::ssh_auth::verify_kex_host_signature(&session) {
+        let _ = tokio::time::timeout(
+            SFTP_CANCEL_CLOSE_TIMEOUT,
+            session.disconnect(russh::Disconnect::HostKeyNotVerifiable, "", ""),
+        )
+        .await;
+        return Err(e);
+    }
 
     let key = match private_key_source.filter(|source| !source.is_empty()) {
         Some(source) => match load_private_key(source, key_passphrase).await {
@@ -1006,5 +1029,36 @@ mod tests {
             .await
             .expect("the connect never gave up");
         assert_eq!(result, Err("SSH connect failed: timed out".to_string()));
+    }
+
+    #[test]
+    fn permanent_ssh_rejections_are_not_retried_and_inactivity_exceeds_keepalive() {
+        use super::super::ftp_download::is_transient_error;
+
+        let unknown = sftp_connect_error(russh::Error::UnknownKey);
+        assert!(!is_transient_error(&unknown), "{unknown}");
+
+        let no_common = sftp_connect_error(russh::Error::NoCommonAlgo {
+            kind: russh::AlgorithmKind::Key,
+            ours: vec!["ssh-ed25519".into()],
+            theirs: vec!["ssh-rsa".into()],
+        });
+        assert!(!is_transient_error(&no_common), "{no_common}");
+
+        let downgrade =
+            crate::engine::ssh_auth::verify_host_signature_blob(b"\x00\x00\x00\x07ssh-rsa")
+                .unwrap_err();
+        assert!(!is_transient_error(&downgrade), "{downgrade}");
+
+        let disconnect = sftp_connect_error(russh::Error::Disconnect);
+        assert!(is_transient_error(&disconnect), "{disconnect}");
+
+        let keepalive = std::time::Duration::from_secs(30);
+        assert!(sftp_inactivity_timeout(None) > keepalive);
+        assert!(sftp_inactivity_timeout(Some(std::time::Duration::from_secs(5))) > keepalive);
+        assert_eq!(
+            sftp_inactivity_timeout(Some(std::time::Duration::from_secs(180))),
+            std::time::Duration::from_secs(180)
+        );
     }
 }

@@ -1571,6 +1571,45 @@ async fn concatenate_segments(
     .map_err(|e| format!("Segment merge task failed: {e}"))?
 }
 
+async fn run_cancellable_command(
+    command: &mut tokio::process::Command,
+    cancel_token: &CancellationToken,
+) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+    use tokio::io::AsyncReadExt;
+
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("ffmpeg execution failed: {e}"))?;
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+    let status = tokio::select! {
+        status = child.wait() => status.map_err(|e| format!("ffmpeg execution failed: {e}")),
+        _ = cancel_token.cancelled() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(handle) = stderr_handle {
+                let _ = handle.await;
+            }
+            return Err("cancelled".to_string());
+        }
+    };
+    let stderr = match stderr_handle {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok((status?, stderr))
+}
+
 async fn remux_to_mp4(ts_path: &Path, cancel_token: &CancellationToken) -> Result<PathBuf, String> {
     let ffmpeg = crate::engine::media::find_ffmpeg()
         .await
@@ -1602,23 +1641,18 @@ async fn remux_to_mp4(ts_path: &Path, cancel_token: &CancellationToken) -> Resul
         .arg("-movflags")
         .arg("+faststart")
         .arg("-y")
-        .arg(&mp4_path)
-        .kill_on_drop(true);
-    let output = tokio::select! {
-        output = command.output() => output.map_err(|e| format!("ffmpeg execution failed: {e}")),
-        _ = cancel_token.cancelled() => Err("cancelled".to_string()),
-    };
-    let output = match output {
-        Ok(output) => output,
+        .arg(&mp4_path);
+    let (status, stderr) = match run_cancellable_command(&mut command, cancel_token).await {
+        Ok(result) => result,
         Err(e) => {
             let _ = tokio::fs::remove_file(&mp4_path).await;
             return Err(e);
         }
     };
 
-    if !output.status.success() {
+    if !status.success() {
         let _ = tokio::fs::remove_file(&mp4_path).await;
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = String::from_utf8_lossy(&stderr);
         return Err(format!("ffmpeg remux failed: {stderr}"));
     }
 
@@ -3012,5 +3046,52 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_cancellable_command_kills_and_reaps_child_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let cancel = CancellationToken::new();
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("echo $$ > '{}'; exec sleep 60", pid_file.display()));
+
+        let killer = cancel.clone();
+        let pid_check = pid_file.clone();
+        let trigger = tokio::spawn(async move {
+            for _ in 0..200 {
+                if let Ok(text) = tokio::fs::read_to_string(&pid_check).await {
+                    if !text.trim().is_empty() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            killer.cancel();
+        });
+
+        let err = run_cancellable_command(&mut command, &cancel)
+            .await
+            .unwrap_err();
+        trigger.await.unwrap();
+        assert_eq!(err, "cancelled");
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(
+            !alive,
+            "child process {pid} must be reaped before returning"
+        );
     }
 }

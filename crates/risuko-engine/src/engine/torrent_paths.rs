@@ -20,6 +20,8 @@ pub(crate) const PATH_CONFLICT: &str =
     "Another torrent in the list already uses this path for a different file";
 pub(crate) const ALREADY_REGISTERED: &str = "is already registered by task";
 const DISK_ANSWER_LIMIT: Duration = Duration::from_secs(5);
+const MAX_LOOKUPS_PER_CALL: usize = 8;
+const MAX_LOOKUPS_PER_ROOT: usize = 4;
 // For all adds together, since a lookup on a drive that is gone keeps its thread until the drive answers
 static FOLDER_LOOKUPS: Semaphore = Semaphore::const_new(32);
 
@@ -233,19 +235,51 @@ fn taken_path(
                 Some((layout, selection, index))
             };
             let is_written = torrent.selected.contains(&file.position)
-                || theirs().is_some_and(|(layout, selection, index)| {
-                    root_above(&file.path, &layout.file(index).path)
-                        .is_some_and(|root| layout.may_write(index, selection, &root))
-                });
+                || match theirs() {
+                    Some((layout, selection, index)) => {
+                        root_above(&file.path, &layout.file(index).path)
+                            .is_some_and(|root| layout.may_write(index, selection, &root))
+                    }
+                    None => !torrent.finished,
+                };
             let may_be_same = || {
                 theirs()
-                    .is_none_or(|(layout, _, theirs)| new.may_hold_the_same(index, layout, theirs))
+                    .is_some_and(|(layout, _, theirs)| new.may_hold_the_same(index, layout, theirs))
             };
             let same = own.length == file.length && (own.length == 0 || may_be_same());
             let conflict = is_written && !same && !(torrent.finished && !file.path.exists());
             conflict.then(|| own.path.clone())
         })
     })
+}
+
+fn lookup_root_key(folder: &Path) -> PathBuf {
+    let normalized = lexically_normalize(folder);
+    let mut comps = normalized.components();
+    let mut out = PathBuf::new();
+    match comps.next() {
+        Some(std::path::Component::Prefix(prefix)) => {
+            out.push(prefix.as_os_str());
+            if let Some(root @ std::path::Component::RootDir) = comps.next() {
+                out.push(root.as_os_str());
+            }
+        }
+        Some(std::path::Component::RootDir) => {
+            out.push(std::path::Component::RootDir.as_os_str());
+            if let Some(first) = comps.next() {
+                let first_str = first.as_os_str().to_string_lossy();
+                out.push(first.as_os_str());
+                if matches!(first_str.as_ref(), "volumes" | "Volumes" | "mnt" | "media") {
+                    if let Some(second) = comps.next() {
+                        out.push(second.as_os_str());
+                    }
+                }
+            }
+        }
+        Some(other) => out.push(other.as_os_str()),
+        None => {}
+    }
+    out
 }
 
 // A folder that does not answer, on a network drive that is gone, is only compared by its name
@@ -256,20 +290,31 @@ async fn folder_keys(
     key: impl Fn(&Path) -> PathBuf + Copy + Send + 'static,
 ) -> HashMap<PathBuf, PathBuf> {
     let deadline = tokio::time::Instant::now() + limit;
-    let keys = folders.into_iter().map(|folder| async move {
-        let asked = folder.clone();
-        let lookup = async move {
-            let permit = lookups.acquire().await.ok()?;
-            let answer = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                key(&asked)
-            });
-            answer.await.ok()
-        };
-        let answer = tokio::time::timeout_at(deadline, lookup).await;
-        let key = answer.ok().flatten();
-        let key = key.unwrap_or_else(|| lexically_normalize(&folder));
-        (folder, key)
+    let per_call = Arc::new(Semaphore::new(MAX_LOOKUPS_PER_CALL));
+    let mut per_root: HashMap<PathBuf, Arc<Semaphore>> = HashMap::new();
+    let keys = folders.into_iter().map(|folder| {
+        let root_gate = per_root
+            .entry(lookup_root_key(&folder))
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_LOOKUPS_PER_ROOT)))
+            .clone();
+        let call_gate = per_call.clone();
+        async move {
+            let asked = folder.clone();
+            let lookup = async move {
+                let root_permit = root_gate.acquire_owned().await.ok()?;
+                let call_permit = call_gate.acquire_owned().await.ok()?;
+                let permit = lookups.acquire().await.ok()?;
+                let answer = tokio::task::spawn_blocking(move || {
+                    let (_root, _call, _global) = (root_permit, call_permit, permit);
+                    key(&asked)
+                });
+                answer.await.ok()
+            };
+            let answer = tokio::time::timeout_at(deadline, lookup).await;
+            let key = answer.ok().flatten();
+            let key = key.unwrap_or_else(|| lexically_normalize(&folder));
+            (folder, key)
+        }
     });
     join_all(keys).await.into_iter().collect()
 }
@@ -588,5 +633,72 @@ mod tests {
         assert_eq!(taken(10, true), None);
         std::fs::write(&path, b"0123456789").unwrap();
         assert_eq!(taken(10, true), Some(path.clone()));
+    }
+
+    #[test]
+    fn missing_metadata_fails_closed_for_non_empty_and_unselected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = vec![5u8; PIECE];
+        let files: [(&str, &[u8]); 2] = [("a.bin", &data), ("b.bin", &data)];
+        let new = layout_in(dir.path(), &files, MetaVersion::V1, PIECE);
+        let path_a = dir.path().join("a.bin");
+        let path_b = dir.path().join("b.bin");
+        let folders = HashMap::from([(dir.path().to_path_buf(), dir.path().to_path_buf())]);
+
+        std::fs::write(&path_a, &data).unwrap();
+        let finished_same_len = ListedTorrent {
+            info_hash: "cd".repeat(20),
+            finished: true,
+            selected: HashSet::from([0]),
+            files: vec![ListedFile {
+                position: 0,
+                path: path_a.clone(),
+                length: PIECE as u64,
+            }],
+        };
+        assert_eq!(
+            taken_path(&new, None, &[finished_same_len], &folders, |_| None),
+            Some(path_a.clone())
+        );
+
+        let unfinished_unselected = ListedTorrent {
+            info_hash: "ef".repeat(20),
+            finished: false,
+            selected: HashSet::from([0]),
+            files: vec![ListedFile {
+                position: 1,
+                path: path_b.clone(),
+                length: PIECE as u64,
+            }],
+        };
+        assert_eq!(
+            taken_path(&new, None, &[unfinished_unselected], &folders, |_| None),
+            Some(path_b)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hung_share_cannot_exhaust_all_global_folder_lookup_permits() {
+        static LOOKUPS: Semaphore = Semaphore::const_new(32);
+        let hung = (0..20).map(|n| PathBuf::from(format!("/Volumes/hung/sub{n}")));
+        let keys = folder_keys(
+            hung.collect(),
+            Duration::from_millis(80),
+            &LOOKUPS,
+            |folder| {
+                std::thread::sleep(Duration::from_secs(2));
+                folder.to_path_buf()
+            },
+        )
+        .await;
+        assert_eq!(keys.len(), 20);
+        assert!(LOOKUPS.available_permits() >= 32 - MAX_LOOKUPS_PER_ROOT);
+
+        let local = HashSet::from([PathBuf::from("/local/./ok")]);
+        let fast = folder_keys(local, Duration::from_secs(1), &LOOKUPS, |folder| {
+            Path::new("/real").join(folder.file_name().unwrap())
+        })
+        .await;
+        assert_eq!(fast[Path::new("/local/./ok")], Path::new("/real/ok"));
     }
 }

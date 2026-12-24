@@ -522,14 +522,17 @@ pub struct SharedStats<'a> {
     baselines: &'a HashMap<String, TaskBaseline>,
     monthly: &'a BTreeMap<String, BTreeMap<String, u64>>,
     #[serde(serialize_with = "minutes_since")]
-    speed: (&'a BTreeMap<i64, SpeedMinuteBucket>, i64),
+    speed: (&'a BTreeMap<i64, SpeedMinuteBucket>, Option<i64>),
 }
 
 fn minutes_since<S: Serializer>(
-    (speed, since): &(&BTreeMap<i64, SpeedMinuteBucket>, i64),
+    (speed, since): &(&BTreeMap<i64, SpeedMinuteBucket>, Option<i64>),
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.collect_map(speed.range(since..))
+    match since {
+        Some(since) => serializer.collect_map(speed.range(since..)),
+        None => serializer.collect_map(std::iter::empty::<(&i64, &SpeedMinuteBucket)>()),
+    }
 }
 
 fn json_len<T: Serialize>(value: &T) -> Result<usize, String> {
@@ -556,7 +559,7 @@ pub fn shared_stats(store: &DownloadStatsStore) -> Result<Option<SharedStats<'_>
         version: store.version,
         baselines: &store.baselines,
         monthly: &store.monthly,
-        speed: (&store.speed, i64::MAX),
+        speed: (&store.speed, None),
     };
     let mut len = json_len(&shared)? + STATS_BODY_FRAME_BYTES;
     if len > MAX_SETTINGS_BODY_BYTES {
@@ -568,7 +571,7 @@ pub fn shared_stats(store: &DownloadStatsStore) -> Result<Option<SharedStats<'_>
         if len > MAX_SETTINGS_BODY_BYTES {
             break;
         }
-        shared.speed.1 = *minute;
+        shared.speed.1 = Some(*minute);
     }
     Ok(Some(shared))
 }
@@ -761,6 +764,13 @@ impl CloudSyncHttp {
             Err(format!(
                 "Failed to purge retired category {category_id} (HTTP {status})"
             ))
+        }
+    }
+
+    pub(crate) fn reset_stats_pacing(&self) {
+        self.stats_over_limit_logged.store(false, Ordering::Relaxed);
+        if let Ok(mut next) = self.next_stats_push.lock() {
+            *next = None;
         }
     }
 
@@ -1111,6 +1121,65 @@ mod tests {
         let first = 20_000 - sent.speed.len() as i64;
         assert!(first > 0);
         assert!(sent.speed.into_keys().eq((first..20_000).map(minute)));
+    }
+
+    #[test]
+    fn shared_stats_handles_i64_max_speed_bucket_without_breaking_truncation() {
+        let bucket: SpeedMinuteBucket = serde_json::from_value(json!({
+            "month": "2026-12",
+            "protocols": {
+                "http": { "downloadSum": 1, "uploadSum": 1, "samples": 1, "receivedBytes": 1 }
+            }
+        }))
+        .unwrap();
+
+        let mut small = DownloadStatsStore::default();
+        small.speed.insert(1_700_000_040, bucket.clone());
+        small.speed.insert(i64::MAX, bucket.clone());
+        let body = stats_push_body(&small, 1).unwrap().unwrap();
+        let sent: Value = serde_json::from_slice(&body).unwrap();
+        let data: DownloadStatsStore = serde_json::from_value(sent["data"].clone()).unwrap();
+        assert!(data.speed.contains_key(&1_700_000_040));
+        assert!(data.speed.contains_key(&i64::MAX));
+
+        let mut tight = DownloadStatsStore::default();
+        let empty_shared = SharedStats {
+            version: tight.version,
+            baselines: &tight.baselines,
+            monthly: &tight.monthly,
+            speed: (&tight.speed, None),
+        };
+        let empty_len = json_len(&empty_shared).unwrap() + STATS_BODY_FRAME_BYTES;
+        let sample_baseline = TaskBaseline {
+            completed_length: 1,
+            kind: "http".into(),
+            seen_minute: 1,
+        };
+        let baseline_overhead = json_len(&sample_baseline).unwrap() + 3;
+        let pad_len = MAX_SETTINGS_BODY_BYTES - empty_len - baseline_overhead - 20;
+        tight.baselines.insert("a".repeat(pad_len), sample_baseline);
+        tight.speed.insert(i64::MAX, bucket);
+
+        let shared = shared_stats(&tight)
+            .unwrap()
+            .expect("empty speed still fits");
+        let serialized = serde_json::to_value(&shared).unwrap();
+        assert_eq!(serialized["speed"], json!({}));
+        let body = stats_push_body(&tight, 1).unwrap().unwrap();
+        assert!(body.len() <= MAX_SETTINGS_BODY_BYTES);
+    }
+
+    #[test]
+    fn reset_stats_pacing_clears_wait_and_logged_flag() {
+        let sync = CloudSyncHttp::new();
+        *sync.next_stats_push.lock().unwrap() = Some(Instant::now() + Duration::from_secs(60));
+        sync.stats_over_limit_logged.store(true, Ordering::Relaxed);
+        assert!(sync.stats_push_wait() > Duration::ZERO);
+
+        sync.reset_stats_pacing();
+
+        assert_eq!(sync.stats_push_wait(), Duration::ZERO);
+        assert!(!sync.stats_over_limit_logged.load(Ordering::Relaxed));
     }
 
     #[tokio::test]

@@ -52,6 +52,63 @@ const HOST_KEYS: &[Algorithm] = &[
     },
 ];
 
+const ALLOWED_HOST_SIGNATURES: &[&str] = &[
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "rsa-sha2-512",
+    "rsa-sha2-256",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+    "ssh-ed25519-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+    "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+    "sk-ssh-ed25519-cert-v01@openssh.com",
+    "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+];
+
+fn signature_algorithm(blob: &[u8]) -> Result<&str, String> {
+    let len_bytes: [u8; 4] = blob
+        .get(..4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| "SSH host verification failed: truncated host key signature".to_string())?;
+    let len = u32::from_be_bytes(len_bytes) as usize;
+    let alg_bytes = blob
+        .get(4..)
+        .and_then(|rest| rest.get(..len))
+        .ok_or_else(|| "SSH host verification failed: truncated host key signature".to_string())?;
+    let alg = std::str::from_utf8(alg_bytes).map_err(|_| {
+        "SSH host verification failed: invalid host key signature algorithm".to_string()
+    })?;
+    if alg.is_empty() || !alg.is_ascii() {
+        return Err(
+            "SSH host verification failed: invalid host key signature algorithm".to_string(),
+        );
+    }
+    Ok(alg)
+}
+
+pub(crate) fn verify_host_signature_blob(blob: &[u8]) -> Result<(), String> {
+    let alg = signature_algorithm(blob)?;
+    if !ALLOWED_HOST_SIGNATURES.contains(&alg) {
+        return Err(format!(
+            "SSH host verification failed: weak or unsupported host key signature algorithm '{alg}'"
+        ));
+    }
+    Ok(())
+}
+
+pub fn verify_kex_host_signature<H: client::Handler>(
+    session: &client::Handle<H>,
+) -> Result<(), String> {
+    let Some(binding) = session.agent_session_binding() else {
+        return Err("SSH host verification failed: missing KEX session binding".to_string());
+    };
+    verify_host_signature_blob(binding.signature())
+}
+
 pub(crate) fn preferred_algorithms() -> Preferred {
     let preferred = Preferred {
         key: Cow::Borrowed(HOST_KEYS),
@@ -356,5 +413,69 @@ MGjD/OemBugGqGikbZeJr1QbyLeNXU5QcmKwtoZMvA==";
             .cipher
             .iter()
             .all(|name| offered.contains(name)));
+    }
+
+    fn wire_signature(alg: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut blob = Vec::with_capacity(8 + alg.len() + payload.len());
+        blob.extend_from_slice(&(alg.len() as u32).to_be_bytes());
+        blob.extend_from_slice(alg);
+        blob.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        blob.extend_from_slice(payload);
+        blob
+    }
+
+    #[test]
+    fn host_signature_blob_parser_rejects_sha1_and_truncated_blobs() {
+        for alg in [
+            "rsa-sha2-256",
+            "rsa-sha2-512",
+            "ssh-ed25519",
+            "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp384",
+            "ecdsa-sha2-nistp521",
+            "sk-ssh-ed25519@openssh.com",
+            "sk-ecdsa-sha2-nistp256@openssh.com",
+        ] {
+            assert_eq!(
+                verify_host_signature_blob(&wire_signature(alg.as_bytes(), b"sig")),
+                Ok(()),
+                "{alg}"
+            );
+        }
+
+        for rejected in ["ssh-rsa", "ssh-rsa-cert-v01@openssh.com", "ssh-dss", ""] {
+            let err = verify_host_signature_blob(&wire_signature(rejected.as_bytes(), b"sig"))
+                .unwrap_err();
+            assert!(err.starts_with("SSH host verification failed:"), "{err}");
+        }
+
+        for truncated in [
+            &b""[..],
+            &b"\x00\x00"[..],
+            &b"\x00\x00\x00\x07ssh-rs"[..],
+            &b"\xff\xff\xff\xffabc"[..],
+            &b"\x00\x00\x00\x02\xff\xfe"[..],
+        ] {
+            let err = verify_host_signature_blob(truncated).unwrap_err();
+            assert!(err.starts_with("SSH host verification failed:"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn kex_host_signature_verification_accepts_rsa_sha2_session() {
+        let host = test_key("OPENSSH PRIVATE KEY", RSA_OPENSSH);
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let nobody = OnlyKey(host.public_key().clone());
+        let config = Arc::new(server::Config {
+            keys: vec![host],
+            ..Default::default()
+        });
+        tokio::spawn(async move { server::run_stream(config, far, nobody).await?.await });
+        let config = Arc::new(client::Config {
+            preferred: preferred_algorithms(),
+            ..Default::default()
+        });
+        let session = client::connect_stream(config, near, RsaHost).await.unwrap();
+        assert_eq!(verify_kex_host_signature(&session), Ok(()));
     }
 }

@@ -27,18 +27,41 @@ pub struct RoutingDecision {
 
 // Each rule on its own, so that a broken one does not switch off all others
 pub(crate) fn parse_rules(rules: &Value) -> Vec<TaskRoutingRule> {
-    let rules = rules.as_array().into_iter().flatten().enumerate();
-    rules
+    let mut parsed: Vec<TaskRoutingRule> = rules
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
         .filter_map(|(index, rule)| {
             let mut rule = TaskRoutingRule::deserialize(rule)
                 .inspect_err(|e| tracing::debug!("Skipping task routing rule {}: {e}", index + 1))
                 .ok()?;
-            if rule.id.is_empty() {
-                rule.id = format!("rule-{}", index + 1);
+            let trimmed = rule.id.trim();
+            if trimmed.len() != rule.id.len() {
+                rule.id = trimmed.to_string();
             }
             Some(rule)
         })
-        .collect()
+        .collect();
+    let mut used: std::collections::HashSet<String> = parsed
+        .iter()
+        .filter(|rule| !rule.id.is_empty())
+        .map(|rule| rule.id.clone())
+        .collect();
+    let mut next = 1usize;
+    for rule in &mut parsed {
+        if rule.id.is_empty() {
+            let id = loop {
+                let candidate = format!("rule-{next}");
+                next += 1;
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+            };
+            rule.id = id;
+        }
+    }
+    parsed
 }
 
 pub fn resolve_routing(
@@ -250,6 +273,20 @@ mod tests {
         assert_eq!(song.dir, "/Music");
         assert_eq!(song.tag, None);
         assert!(parse_rules(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn parse_rules_trims_ids_and_avoids_fallback_collisions() {
+        let saved = serde_json::json!([
+            { "pattern": "*.mkv", "dir": "/Movies" },
+            { "id": "  rule-1  ", "pattern": "*.mp3", "dir": "/Music" },
+            { "id": "   ", "pattern": "*.zip", "dir": "/Archives" },
+            { "id": "rule-2", "pattern": "*.iso", "dir": "/Images" },
+            { "pattern": "*.pdf", "dir": "/Docs" },
+        ]);
+        let rules = parse_rules(&saved);
+        let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["rule-3", "rule-1", "rule-4", "rule-2", "rule-5"]);
     }
 
     #[test]

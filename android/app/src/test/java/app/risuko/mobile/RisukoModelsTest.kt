@@ -9,7 +9,9 @@ import app.risuko.mobile.bridge.hasFilesToCheck
 import app.risuko.mobile.bridge.optCleanString
 import app.risuko.mobile.bridge.optNullableString
 import app.risuko.mobile.ui.screens.selectAxisLabels
+import app.risuko.mobile.ui.screens.shareCardTitle
 import app.risuko.mobile.ui.screens.startSkeleton
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -485,5 +487,183 @@ class RisukoModelsTest {
         )
         assertEquals(idle.withoutLiveTaskData(), busy.withoutLiveTaskData())
         assertNotEquals(idle.withoutLiveTaskData(), busy.copy(locale = "zh-CN").withoutLiveTaskData())
+    }
+
+    @Test
+    fun reconcileStagedSharesPrunesFinishedSharesAndKeepsLiveOnes() = runBlocking {
+        val staging = Files.createTempDirectory("share-reconcile").toFile()
+        RisukoViewModel.resetStagedSharesForTest()
+        try {
+            val liveFile = File(staging, "live.bin").apply { writeText("live") }
+            val completeFile = File(staging, "done.bin").apply { writeText("done") }
+            val errorFile = File(staging, "err.bin").apply { writeText("err") }
+            val cancelledFile = File(staging, "cancel.bin").apply { writeText("cancel") }
+            val removedFile = File(staging, "gone.bin").apply { writeText("gone") }
+
+            listOf(
+                "s-live" to liveFile,
+                "s-done" to completeFile,
+                "s-err" to errorFile,
+                "s-cancel" to cancelledFile,
+                "s-gone" to removedFile,
+            ).forEach { (id, file) ->
+                RisukoViewModel.beginShareSend()
+                assertEquals(emptyList<File>(), RisukoViewModel.finishShareSend(id, "preparing", listOf(file)))
+            }
+
+            val transfers = listOf(
+                JSONObject().put("id", "s-live").put("status", "transferring"),
+                JSONObject().put("id", "s-done").put("status", "complete"),
+                JSONObject().put("id", "s-err").put("status", "error"),
+                JSONObject().put("id", "s-cancel").put("status", "cancelled"),
+            )
+            RisukoViewModel.reconcileStagedShares(transfers)
+
+            assertEquals(setOf(liveFile), RisukoViewModel.filesBeingShared())
+            assertTrue(liveFile.exists())
+            assertFalse(completeFile.exists())
+            assertFalse(errorFile.exists())
+            assertFalse(cancelledFile.exists())
+            assertFalse(removedFile.exists())
+        } finally {
+            RisukoViewModel.resetStagedSharesForTest()
+            staging.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cancelWhilePreparingDiscardsStagedFilesAndStaleSnapshotKeepsNewShare() = runBlocking {
+        val staging = Files.createTempDirectory("share-race").toFile()
+        RisukoViewModel.resetStagedSharesForTest()
+        try {
+            val racedFile = File(staging, "raced.bin").apply { writeText("raced") }
+            RisukoViewModel.beginShareSend()
+            RisukoViewModel.markShareCancelled("s-raced")
+            val toDelete = RisukoViewModel.finishShareSend("s-raced", "preparing", listOf(racedFile))
+            assertEquals(listOf(racedFile), toDelete)
+            assertEquals(emptySet<File>(), RisukoViewModel.filesBeingShared())
+            RisukoViewModel.deleteStagedFiles(toDelete)
+            assertFalse(racedFile.exists())
+
+            val staleGen = RisukoViewModel.currentShareSendGeneration()
+            val freshFile = File(staging, "fresh.bin").apply { writeText("fresh") }
+            RisukoViewModel.beginShareSend()
+            assertEquals(emptyList<File>(), RisukoViewModel.finishShareSend("s-fresh", "waiting", listOf(freshFile)))
+
+            RisukoViewModel.reconcileStagedShares(emptyList(), staleGen)
+            assertEquals(setOf(freshFile), RisukoViewModel.filesBeingShared())
+            assertTrue(freshFile.exists())
+
+            RisukoViewModel.reconcileStagedShares(emptyList(), RisukoViewModel.currentShareSendGeneration())
+            assertEquals(emptySet<File>(), RisukoViewModel.filesBeingShared())
+            assertFalse(freshFile.exists())
+        } finally {
+            RisukoViewModel.resetStagedSharesForTest()
+            staging.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun languageSwitchUpdatesRenderedOngoingNotificationAcrossStates() {
+        val en = RisukoUiState(
+            strings = mapOf(
+                "task.active" to "Downloading",
+                "task.waiting" to "Waiting",
+                "task.checking-files" to "Checking files",
+                "task.scheduled" to "Scheduled",
+            ),
+        )
+        val zh = RisukoUiState(
+            strings = mapOf(
+                "task.active" to "下载中",
+                "task.waiting" to "等待中",
+                "task.checking-files" to "正在检查文件",
+                "task.scheduled" to "已排程",
+            ),
+        )
+        val ar = RisukoUiState(
+            isRtl = true,
+            strings = mapOf("task.active" to "جارٍ التنزيل"),
+        )
+
+        val scheduledSnap = RisukoNotifications.SyncSnapshot(TaskCountsModel(scheduled = 2), -1.0, 0L, 0L)
+        val enScheduled = RisukoNotifications.renderOngoing(en, scheduledSnap)!!
+        val zhScheduled = RisukoNotifications.renderOngoing(zh, scheduledSnap)!!
+        assertEquals("Scheduled (2)", enScheduled.idleTitle)
+        assertEquals("已排程 (2)", zhScheduled.idleTitle)
+        assertNotEquals(
+            RisukoForegroundService.ongoingContent(en, enScheduled.progress, enScheduled.count, enScheduled.detail, enScheduled.idleTitle),
+            RisukoForegroundService.ongoingContent(zh, zhScheduled.progress, zhScheduled.count, zhScheduled.detail, zhScheduled.idleTitle),
+        )
+
+        val waitingSnap = RisukoNotifications.SyncSnapshot(TaskCountsModel(waiting = 1), -1.0, 0L, 0L)
+        val enWaiting = RisukoNotifications.renderOngoing(en, waitingSnap)!!
+        val zhWaiting = RisukoNotifications.renderOngoing(zh, waitingSnap)!!
+        assertEquals("Waiting", enWaiting.detail)
+        assertEquals("等待中", zhWaiting.detail)
+        assertNotEquals(
+            RisukoForegroundService.ongoingContent(en, enWaiting.progress, enWaiting.count, enWaiting.detail, enWaiting.idleTitle),
+            RisukoForegroundService.ongoingContent(zh, zhWaiting.progress, zhWaiting.count, zhWaiting.detail, zhWaiting.idleTitle),
+        )
+
+        val checkingSnap = RisukoNotifications.SyncSnapshot(TaskCountsModel(active = 1, checking = 1), 0.5, 0L, 0L)
+        assertEquals("正在检查文件", RisukoNotifications.renderOngoing(zh, checkingSnap)!!.detail)
+
+        val activeSnap = RisukoNotifications.SyncSnapshot(TaskCountsModel(active = 2), 0.4, 1024L, 512L)
+        val enActive = RisukoNotifications.renderOngoing(en, activeSnap)!!
+        val arActive = RisukoNotifications.renderOngoing(ar, activeSnap)!!
+        assertEquals("↓ 1.0 KB/s  ↑ 512 B/s", enActive.detail)
+        assertEquals("↓ \u20681.0 KB/s\u2069  ↑ \u2068512 B/s\u2069", arActive.detail)
+        assertNotEquals(
+            RisukoForegroundService.ongoingContent(en, enActive.progress, enActive.count, enActive.detail, enActive.idleTitle),
+            RisukoForegroundService.ongoingContent(ar, arActive.progress, arActive.count, arActive.detail, arActive.idleTitle),
+        )
+    }
+
+    @Test
+    fun deniedForegroundStartMarksServiceTimedOutUntilReset() {
+        RisukoForegroundService.resetTimeout()
+        assertFalse(RisukoForegroundService.isTimedOut())
+
+        assertFalse(
+            RisukoForegroundService.runForegroundStart(
+                start = { throw IllegalStateException("background start denied") },
+                onIllegalState = {},
+                onSecurity = {},
+            ),
+        )
+        assertTrue(RisukoForegroundService.isTimedOut())
+
+        RisukoForegroundService.resetTimeout()
+        assertFalse(RisukoForegroundService.isTimedOut())
+
+        assertFalse(
+            RisukoForegroundService.runForegroundStart(
+                start = { throw SecurityException("fgs permission denied") },
+                onIllegalState = {},
+                onSecurity = {},
+            ),
+        )
+        assertTrue(RisukoForegroundService.isTimedOut())
+
+        RisukoForegroundService.resetTimeout()
+        assertTrue(
+            RisukoForegroundService.runForegroundStart(
+                start = {},
+                onIllegalState = {},
+                onSecurity = {},
+            ),
+        )
+        assertFalse(RisukoForegroundService.isTimedOut())
+    }
+
+    @Test
+    fun shareCardTitleIsolatesCountSuffixInRightToLeftLocales() {
+        val ltr = RisukoUiState(isRtl = false)
+        val rtl = RisukoUiState(isRtl = true)
+        assertEquals("report.pdf", shareCardTitle(ltr, "report.pdf", 1))
+        assertEquals("report.pdf (+2)", shareCardTitle(ltr, "report.pdf", 3))
+        assertEquals("\u2068report.pdf\u2069", shareCardTitle(rtl, "report.pdf", 1))
+        assertEquals("\u2068report.pdf\u2069 \u2068(+2)\u2069", shareCardTitle(rtl, "report.pdf", 3))
     }
 }

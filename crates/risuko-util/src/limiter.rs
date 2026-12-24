@@ -180,13 +180,17 @@ impl Throttle {
         &self.task
     }
 
-    pub fn quantum(&self) -> usize {
-        match tightest(self.global.limit_bps(), self.task.limit_bps()) {
+    pub fn quantum_for(limit_bps: u64) -> usize {
+        match limit_bps {
             0 => usize::MAX,
             limit => usize::try_from(limit / 20)
                 .unwrap_or(usize::MAX)
                 .max(16 * 1024),
         }
+    }
+
+    pub fn quantum(&self) -> usize {
+        Self::quantum_for(tightest(self.global.limit_bps(), self.task.limit_bps()))
     }
 
     pub async fn acquire_sliced(&self, mut bytes: usize) {
@@ -472,6 +476,15 @@ mod tests {
             "{:?}",
             before.elapsed()
         );
+    }
+
+    #[test]
+    fn quantum_for_computes_from_explicit_limit() {
+        assert_eq!(Throttle::quantum_for(0), usize::MAX);
+        assert_eq!(Throttle::quantum_for(1), 16 * KIB);
+        assert_eq!(Throttle::quantum_for(10 * KIB as u64), 16 * KIB);
+        assert_eq!(Throttle::quantum_for(400 * KIB as u64), 20 * KIB);
+        assert_eq!(Throttle::quantum_for(1000 * KIB as u64), 50 * KIB);
     }
 
     #[test]

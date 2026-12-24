@@ -1,4 +1,4 @@
-use crate::engine::http::{copy_file_durable, sync_directory, MAX_FILENAME_BYTES, PART_SUFFIX};
+use crate::engine::http::{sync_directory, PART_SUFFIX};
 use crate::engine::util::is_cross_device_error;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -576,6 +576,11 @@ impl UploadSinkManager {
         drop(permit);
         self.cleanup_active(&job_id).await;
 
+        if cancel.is_cancelled() {
+            self.cancel_job_state(&job_id).await;
+            return;
+        }
+
         match result {
             Ok(_remote_url) => {
                 if let Err(e) = run_post_action(
@@ -592,11 +597,7 @@ impl UploadSinkManager {
                 self.touch_sink_used(&sink_record.id).await;
             }
             Err(e) => {
-                if cancel.is_cancelled() {
-                    self.cancel_job_state(&job_id).await;
-                } else {
-                    self.fail_job(&job_id, &e.message).await;
-                }
+                self.fail_job(&job_id, &e.message).await;
             }
         }
     }
@@ -711,67 +712,166 @@ fn move_destination(target: &Path, remote_relative: &str, path: &Path) -> Option
     Some(dst)
 }
 
-async fn free_destination(path: PathBuf) -> PathBuf {
-    if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
-        return path;
+const STAGE_SUFFIX_BYTES: usize = 1 + 16 + PART_SUFFIX.len();
+const MAX_STAGE_STEM_BYTES: usize = 255 - STAGE_SUFFIX_BYTES;
+
+fn reserve_destination(path: &Path) -> Result<PathBuf, String> {
+    let try_create = |candidate: &Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(candidate)
+    };
+    match try_create(path) {
+        Ok(_) => return Ok(path.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("reserve {}: {e}", path.display())),
     }
-    let stem = path
-        .file_stem()
-        .and_then(|v| v.to_str())
-        .unwrap_or("file")
-        .to_string();
-    let ext = path
-        .extension()
-        .and_then(|v| v.to_str())
-        .map(str::to_string);
+    let stem = path.file_stem().and_then(|v| v.to_str()).unwrap_or("file");
+    let ext = path.extension().and_then(|v| v.to_str());
     for index in 1..10_000u32 {
-        let name = match &ext {
+        let name = match ext {
             Some(ext) => format!("{stem} ({index}).{ext}"),
             None => format!("{stem} ({index})"),
         };
         let candidate = path.with_file_name(name);
-        if !tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
-            return candidate;
+        match try_create(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("reserve {}: {e}", candidate.display())),
         }
     }
-    path.with_file_name(format!(
-        "{stem}.{}",
-        risuko_util::format_uuid_v4_simple(rand::random())
+    for _ in 0..16 {
+        let candidate = path.with_file_name(format!(
+            "{stem}.{}",
+            risuko_util::format_uuid_v4_simple(rand::random())
+        ));
+        match try_create(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("reserve {}: {e}", candidate.display())),
+        }
+    }
+    Err(format!("reserve {}: too many collisions", path.display()))
+}
+
+fn create_staging_file(dst: &Path) -> Result<(PathBuf, std::fs::File), String> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("destination {} has no parent directory", dst.display()))?;
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    let base = risuko_util::truncate_filename(&name, MAX_STAGE_STEM_BYTES);
+    for _ in 0..16 {
+        let candidate = parent.join(format!(
+            "{base}.{:016x}{PART_SUFFIX}",
+            rand::random::<u64>()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to create staging file {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Failed to create staging file in {}: too many collisions",
+        parent.display()
     ))
+}
+
+fn remove_file_clearing_readonly(path: &Path) {
+    if std::fs::remove_file(path).is_err() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mode = meta.permissions().mode();
+                if mode & 0o200 == 0 {
+                    let _ = std::fs::set_permissions(
+                        path,
+                        std::fs::Permissions::from_mode(mode | 0o200),
+                    );
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(meta) = std::fs::metadata(path) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(path, perms);
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+}
+
+fn copy_to_other_drive_sync(path: &Path, dst: &Path) -> Result<(), String> {
+    let mut src =
+        std::fs::File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let src_perms = src.metadata().ok().map(|m| m.permissions());
+    let (part, mut stage) = create_staging_file(dst)?;
+    let staged = (|| -> Result<(), String> {
+        std::io::copy(&mut src, &mut stage).map_err(|e| {
+            format!(
+                "Failed to copy file {} -> {}: {e}",
+                path.display(),
+                part.display()
+            )
+        })?;
+        risuko_util::sync_data(&stage)
+            .map_err(|e| format!("Failed to sync {}: {e}", part.display()))?;
+        drop(stage);
+        if let Some(perms) = src_perms {
+            let _ = std::fs::set_permissions(&part, perms);
+        }
+        Ok(())
+    })();
+    if let Err(e) = staged {
+        remove_file_clearing_readonly(&part);
+        return Err(e);
+    }
+
+    let reserved = match reserve_destination(dst) {
+        Ok(reserved) => reserved,
+        Err(e) => {
+            remove_file_clearing_readonly(&part);
+            return Err(e);
+        }
+    };
+    if let Err(e) = std::fs::rename(&part, &reserved) {
+        let _ = std::fs::remove_file(&reserved);
+        remove_file_clearing_readonly(&part);
+        return Err(format!(
+            "rename {} -> {}: {e}",
+            part.display(),
+            reserved.display()
+        ));
+    }
+    // The original goes next, so the new name has to survive a power cut
+    if let Some(Err(e)) = reserved.parent().map(sync_directory) {
+        tracing::debug!("[upload] {e}");
+    }
+    Ok(())
 }
 
 // A copy that a quit cuts short must not look like the finished file
 async fn copy_to_other_drive(path: &Path, dst: PathBuf) -> Result<(), String> {
-    let name = dst.file_name().unwrap_or_default().to_string_lossy();
-    let name = risuko_util::truncate_filename(&name, MAX_FILENAME_BYTES);
-    let part = free_destination(dst.with_file_name(name + PART_SUFFIX)).await;
-    let copy = {
-        let (path, part) = (path.to_path_buf(), part.clone());
-        move || copy_file_durable(&path, &part, "file")
-    };
-    let mut moved = tokio::task::spawn_blocking(copy)
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || copy_to_other_drive_sync(&path, &dst))
         .await
-        .unwrap_or_else(|e| Err(e.to_string()));
-    if moved.is_ok() {
-        let dst = free_destination(dst).await;
-        let part = part.clone();
-        let rename = move || {
-            std::fs::rename(&part, &dst)
-                .map_err(|e| format!("rename {} -> {}: {e}", part.display(), dst.display()))?;
-            // The original goes next, so the new name has to survive a power cut
-            if let Some(Err(e)) = dst.parent().map(sync_directory) {
-                tracing::debug!("[upload] {e}");
-            }
-            Ok(())
-        };
-        moved = tokio::task::spawn_blocking(rename)
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-    }
-    if moved.is_err() {
-        let _ = tokio::fs::remove_file(&part).await;
-    }
-    moved
+        .unwrap_or_else(|e| Err(e.to_string()))
 }
 
 fn upload_retry_delay(attempt: u32) -> std::time::Duration {
@@ -804,13 +904,19 @@ async fn run_post_action(
                     .await
                     .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
             }
-            let dst = free_destination(dst).await;
-            if let Err(e) = tokio::fs::rename(path, &dst).await {
+            let reserved = tokio::task::spawn_blocking({
+                let dst = dst.clone();
+                move || reserve_destination(&dst)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            if let Err(e) = tokio::fs::rename(path, &reserved).await {
+                let _ = tokio::fs::remove_file(&reserved).await;
                 if !is_cross_device_error(&e) {
                     return Err(format!(
                         "rename {} -> {}: {e}",
                         path.display(),
-                        dst.display()
+                        reserved.display()
                     ));
                 }
                 copy_to_other_drive(path, dst).await?;
@@ -1654,6 +1760,7 @@ mod tests {
 
     enum Reply {
         Done,
+        DoneAfterCancel,
         Transient,
         Fatal,
         Hang,
@@ -1681,6 +1788,10 @@ mod tests {
                 let reply = self.script.lock().unwrap().pop_front();
                 match reply {
                     Some(Reply::Done) => Ok(format!("scripted://{}", file.remote_relative)),
+                    Some(Reply::DoneAfterCancel) => {
+                        ctl.cancel.cancel();
+                        Ok(format!("scripted://{}", file.remote_relative))
+                    }
                     Some(Reply::Transient) => Err(UploadError::transient("connection reset")),
                     Some(Reply::Fatal) => Err(UploadError::fatal("permission denied")),
                     Some(Reply::Hang) => {
@@ -1918,5 +2029,62 @@ mod tests {
             std::fs::read(h.local("moved/show/ep02.mkv")).unwrap(),
             b"payload"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_as_upload_finishes_skips_post_action_and_marks_cancelled() {
+        for action in [PostUploadAction::Trash, PostUploadAction::Move] {
+            let h = JobHarness::new(action, vec![Reply::DoneAfterCancel]).await;
+            let id = h.enqueue("ep01.mkv").await;
+            let job = h.finished(&id).await;
+            assert_eq!(job.status, JobStatus::Cancelled);
+            assert!(h.local("ep01.mkv").exists());
+            assert!(!h.local("moved/show/ep01.mkv").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_cross_drive_copies_to_same_name_keep_every_file() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("out");
+        std::fs::create_dir(&target).unwrap();
+
+        let count = 8usize;
+        let mut tasks = Vec::new();
+        for i in 0..count {
+            let src = dir.path().join(format!("src_{i}.txt"));
+            std::fs::write(&src, format!("payload-{i}")).unwrap();
+            let dst = target.join("shared.txt");
+            tasks.push(tokio::spawn(
+                async move { copy_to_other_drive(&src, dst).await },
+            ));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+
+        let mut contents = Vec::new();
+        for entry in std::fs::read_dir(&target).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            assert!(!name.ends_with(PART_SUFFIX), "leftover staging file {name}");
+            contents.push(std::fs::read_to_string(entry.path()).unwrap());
+        }
+        contents.sort();
+        let expected: Vec<String> = (0..count).map(|i| format!("payload-{i}")).collect();
+        assert_eq!(contents, expected);
+    }
+
+    #[test]
+    fn remove_file_clearing_readonly_deletes_readonly_file() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("readonly.part");
+        std::fs::write(&file, b"data").unwrap();
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms).unwrap();
+
+        remove_file_clearing_readonly(&file);
+        assert!(!file.exists());
     }
 }

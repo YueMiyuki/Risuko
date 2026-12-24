@@ -47,15 +47,23 @@ pub fn sync_all(file: &File) -> io::Result<()> {
     or_next_best(file, file.sync_all())
 }
 
-// Some macOS SMB shares refuse F_FULLFSYNC, which is what std uses, and some drives cannot flush at all
+// Some macOS shares refuse F_FULLFSYNC, which is what std uses, and some drives cannot flush at all
 fn or_next_best(file: &File, full: io::Result<()>) -> io::Result<()> {
     match full {
-        Err(e) if cannot_flush(&e) => match plain_fsync(file) {
+        Err(e) if refused_full_sync(&e) => match plain_fsync(file) {
             Err(e) if !cannot_flush(&e) => Err(e),
             _ => Ok(()),
         },
         other => other,
     }
+}
+
+fn refused_full_sync(error: &io::Error) -> bool {
+    #[cfg(target_vendor = "apple")]
+    if matches!(error.raw_os_error(), Some(libc::ENOTTY | libc::EINVAL)) {
+        return true;
+    }
+    cannot_flush(error)
 }
 
 fn cannot_flush(error: &io::Error) -> bool {
@@ -66,6 +74,10 @@ fn cannot_flush(error: &io::Error) -> bool {
         if matches!(code, Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)) {
             return true;
         }
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ENOTTY) {
+        return true;
     }
     error.kind() == io::ErrorKind::Unsupported
 }
@@ -165,8 +177,26 @@ mod tests {
     fn a_refused_full_sync_runs_a_plain_fsync() {
         let socket = std::os::unix::net::UnixStream::pair().unwrap().0;
         let socket = File::from(std::os::fd::OwnedFd::from(socket));
-        let refused = Err(io::Error::from_raw_os_error(libc::ENOTSUP));
-        let error = or_next_best(&socket, refused).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        for code in [libc::ENOTSUP, libc::ENOTTY, libc::EINVAL] {
+            let refused = Err(io::Error::from_raw_os_error(code));
+            let error = or_next_best(&socket, refused).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        }
+
+        let path = std::env::temp_dir().join(format!("risuko-fullfsync-{}", std::process::id()));
+        let file = File::create(&path).unwrap();
+        for code in [libc::ENOTSUP, libc::ENOTTY, libc::EINVAL] {
+            let refused = Err(io::Error::from_raw_os_error(code));
+            assert!(or_next_best(&file, refused).is_ok());
+        }
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cannot_flush_treats_enotty_as_unsupported_but_not_einval() {
+        assert!(cannot_flush(&io::Error::from_raw_os_error(libc::ENOTTY)));
+        assert!(!cannot_flush(&io::Error::from_raw_os_error(libc::EINVAL)));
     }
 }

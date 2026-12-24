@@ -1,8 +1,12 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
 use gpui_kit::base::LayoutDirection;
 use gpui_kit::{
-    point, px, size, AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, SharedString, Style, TextStyle,
-    Window,
+    point, px, size, AnyElement, AnyWindowHandle, App, AvailableSpace, Bounds, Element, ElementId,
+    GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, SharedString,
+    Style, TextStyle, Window,
 };
 
 const LEFT_TO_RIGHT_MARK: char = '\u{200E}';
@@ -14,6 +18,82 @@ const END_OF_VALUE: char = '\u{2069}';
 const EXACT: Pixels = px(0.01);
 // A box may be drawn a little narrower than it was measured
 const FORGIVING: Pixels = px(1.);
+const MAX_CACHED_PARAGRAPHS: usize = 256;
+
+type MeasuredLines = (Option<Pixels>, Vec<ShapedLine>);
+
+struct CachedParagraph {
+    window: AnyWindowHandle,
+    text: SharedString,
+    metrics: Metrics,
+    width: Option<Pixels>,
+    lines: Vec<ShapedLine>,
+}
+
+#[derive(Default)]
+struct ParagraphCache {
+    entries: VecDeque<CachedParagraph>,
+}
+
+impl ParagraphCache {
+    fn get(
+        &mut self,
+        window: AnyWindowHandle,
+        text: &SharedString,
+        metrics: &Metrics,
+        bounds: Bounds<Pixels>,
+    ) -> Option<Vec<ShapedLine>> {
+        let pos = self.entries.iter().rposition(|entry| {
+            entry.window == window
+                && entry.text == *text
+                && entry.metrics == *metrics
+                && lines_fit_bounds(entry.width, &entry.lines, metrics.line_height, bounds)
+        })?;
+        let entry = self.entries.remove(pos)?;
+        let lines = entry.lines.clone();
+        self.entries.push_back(entry);
+        Some(lines)
+    }
+
+    fn insert(&mut self, next: CachedParagraph) {
+        if let Some(pos) = self.entries.iter().position(|entry| {
+            entry.window == next.window
+                && entry.text == next.text
+                && entry.metrics == next.metrics
+                && entry.width == next.width
+        }) {
+            self.entries.remove(pos);
+        }
+        if self.entries.len() >= MAX_CACHED_PARAGRAPHS {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(next);
+    }
+}
+
+thread_local! {
+    static PARAGRAPH_CACHE: RefCell<ParagraphCache> = RefCell::new(ParagraphCache::default());
+}
+
+fn lines_fit_bounds(
+    measured_width: Option<Pixels>,
+    lines: &[ShapedLine],
+    line_height: Pixels,
+    bounds: Bounds<Pixels>,
+) -> bool {
+    if line_height * lines.len() as f32 > bounds.size.height + FORGIVING {
+        return false;
+    }
+    if measured_width == Some(bounds.size.width) {
+        return true;
+    }
+    let widest = lines
+        .iter()
+        .map(|line| line.width)
+        .fold(px(0.), Pixels::max);
+    widest <= bounds.size.width + EXACT
+        && (measured_width.is_none_or(|w| bounds.size.width <= w + EXACT) || lines.len() <= 1)
+}
 
 // gpui wraps right-to-left text from its end, so text that may need several lines is broken here
 pub fn paragraph(text: impl Into<SharedString>) -> Paragraph {
@@ -24,7 +104,10 @@ pub struct Paragraph(SharedString);
 
 pub enum Body {
     Plain(AnyElement),
-    RightToLeft(Metrics),
+    RightToLeft {
+        metrics: Metrics,
+        measured: Rc<RefCell<Option<MeasuredLines>>>,
+    },
 }
 
 #[derive(Clone, PartialEq)]
@@ -32,6 +115,7 @@ pub struct Metrics {
     style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
+    scale_bits: u32,
 }
 
 impl Metrics {
@@ -133,7 +217,10 @@ fn line_end(text: &str, fits: &impl Fn(&str) -> bool) -> usize {
     if end == text.len() {
         return end;
     }
-    let word = text[..end].rfind(' ').map(|at| at + 1);
+    let word = text[..end]
+        .rfind(' ')
+        .filter(|&at| !text[..at].trim().is_empty())
+        .map(|at| at + 1);
     let letter = text.chars().next().map_or(0, char::len_utf8);
     word.unwrap_or(end.max(letter))
 }
@@ -189,9 +276,11 @@ impl Element for Paragraph {
             style,
             font_size,
             line_height: window.pixel_snap(line_height),
+            scale_bits: window.scale_factor().to_bits(),
         };
-        let (text, measured) = (self.0.clone(), metrics.clone());
-        let key = (text.clone(), metrics.clone());
+        let measured_slot: Rc<RefCell<Option<MeasuredLines>>> = Rc::default();
+        let (text, measured, store) = (self.0.clone(), metrics.clone(), measured_slot.clone());
+        let key = (self.0.clone(), metrics.clone());
         let id = window.request_keyed_measured_layout(
             Style::default(),
             key,
@@ -204,14 +293,23 @@ impl Element for Paragraph {
                 let widest = lines
                     .iter()
                     .map(|line| line.width)
-                    .fold(px(0.), Pixels::max);
-                size(
+                    .fold(px(0.), Pixels::max)
+                    .ceil();
+                let measured_size = size(
                     width.map_or(widest, |width| widest.min(width)),
                     measured.line_height * lines.len() as f32,
-                )
+                );
+                *store.borrow_mut() = Some((width, lines));
+                measured_size
             },
         );
-        (id, Body::RightToLeft(metrics))
+        (
+            id,
+            Body::RightToLeft {
+                metrics,
+                measured: measured_slot,
+            },
+        )
     }
 
     fn prepaint(
@@ -228,13 +326,42 @@ impl Element for Paragraph {
                 plain.prepaint(window, cx);
                 Vec::new()
             }
-            Body::RightToLeft(metrics) => {
-                let width = Some(bounds.size.width);
-                let lines = metrics.lines(&self.0, width, EXACT, window);
-                if metrics.line_height * lines.len() as f32 <= bounds.size.height + FORGIVING {
+            Body::RightToLeft { metrics, measured } => {
+                let win = window.window_handle();
+                if let Some((measured_width, lines)) = measured.borrow_mut().take() {
+                    if lines_fit_bounds(measured_width, &lines, metrics.line_height, bounds) {
+                        PARAGRAPH_CACHE.with(|cache| {
+                            cache.borrow_mut().insert(CachedParagraph {
+                                window: win,
+                                text: self.0.clone(),
+                                metrics: metrics.clone(),
+                                width: measured_width,
+                                lines: lines.clone(),
+                            });
+                        });
+                        return lines;
+                    }
+                }
+                let cached = PARAGRAPH_CACHE
+                    .with(|cache| cache.borrow_mut().get(win, &self.0, metrics, bounds));
+                if let Some(lines) = cached {
                     return lines;
                 }
-                metrics.lines(&self.0, width, FORGIVING, window)
+                let width = Some(bounds.size.width);
+                let mut lines = metrics.lines(&self.0, width, EXACT, window);
+                if metrics.line_height * lines.len() as f32 > bounds.size.height + FORGIVING {
+                    lines = metrics.lines(&self.0, width, FORGIVING, window);
+                }
+                PARAGRAPH_CACHE.with(|cache| {
+                    cache.borrow_mut().insert(CachedParagraph {
+                        window: win,
+                        text: self.0.clone(),
+                        metrics: metrics.clone(),
+                        width,
+                        lines: lines.clone(),
+                    });
+                });
+                lines
             }
         }
     }
@@ -251,7 +378,7 @@ impl Element for Paragraph {
     ) {
         let height = match body {
             Body::Plain(plain) => return plain.paint(window, cx),
-            Body::RightToLeft(metrics) => metrics.line_height,
+            Body::RightToLeft { metrics, .. } => metrics.line_height,
         };
         let align = window.text_style().text_align;
         for (row, line) in lines.iter().enumerate() {
@@ -266,12 +393,17 @@ impl Element for Paragraph {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
-    use gpui_kit::{px, AppContext as _, Empty, TestAppContext, WindowOptions};
+    use gpui_kit::{
+        point, px, size, AppContext as _, Bounds, Element as _, Empty, SharedString,
+        TestAppContext, WindowOptions,
+    };
 
     use super::{
-        break_lines, reads_right_to_left, Metrics, EXACT, LEFT_TO_RIGHT_MARK, RIGHT_TO_LEFT_MARK,
+        break_lines, line_end, lines_fit_bounds, paragraph, reads_right_to_left, Body,
+        CachedParagraph, Metrics, ParagraphCache, EXACT, LEFT_TO_RIGHT_MARK, RIGHT_TO_LEFT_MARK,
     };
 
     #[test]
@@ -304,6 +436,7 @@ mod tests {
                 style: window.text_style(),
                 font_size: px(13.),
                 line_height: px(20.),
+                scale_bits: window.scale_factor().to_bits(),
             };
             for (text, mark) in [
                 ("The Message\n(الرسالة)", LEFT_TO_RIGHT_MARK),
@@ -365,5 +498,62 @@ mod tests {
             break_lines(name, first_line_of(2))[1],
             "\u{2067}طويل.mkv\u{2069}"
         );
+    }
+
+    #[test]
+    fn indented_overflowing_first_word_does_not_emit_a_blank_line() {
+        let at_most = |most: usize| move |line: &str| line.chars().count() <= most;
+        assert_eq!(line_end("  abcdefg", &at_most(4)), 4);
+        assert_eq!(line_end(" abcdef", &at_most(3)), 3);
+        assert_eq!(line_end("\t abcdefg", &at_most(4)), 4);
+        assert_eq!(break_lines("  abcdefg", at_most(4)), ["  ab", "cdef", "g"]);
+        assert_eq!(break_lines("  ab cd", at_most(6)), ["  ab", "cd"]);
+    }
+
+    #[gpui_kit::test]
+    fn prepaint_reuses_measured_lines_and_scale_factor_invalidates_cache(cx: &mut TestAppContext) {
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Empty))
+                .expect("open window")
+        });
+        cx.update_window(window, |_, window, cx| {
+            let text = SharedString::from("الرسالة طويلة");
+            let metrics = Metrics {
+                style: window.text_style(),
+                font_size: px(13.),
+                line_height: px(20.),
+                scale_bits: 1.0_f32.to_bits(),
+            };
+            let lines = metrics.lines(&text, Some(px(200.)), EXACT, window);
+            let bounds = Bounds::new(point(px(0.), px(0.)), size(px(200.), px(40.)));
+            assert!(lines_fit_bounds(Some(px(200.)), &lines, px(20.), bounds));
+
+            let mut elem = paragraph(text.clone());
+            let mut body = Body::RightToLeft {
+                metrics: metrics.clone(),
+                measured: Rc::new(RefCell::new(Some((Some(px(200.)), lines.clone())))),
+            };
+            let painted = elem.prepaint(None, None, bounds, &mut body, window, cx);
+            assert_eq!(painted.len(), lines.len());
+
+            let mut cache = ParagraphCache::default();
+            let handle = window.window_handle();
+            cache.insert(CachedParagraph {
+                window: handle,
+                text: text.clone(),
+                metrics: metrics.clone(),
+                width: Some(px(200.)),
+                lines,
+            });
+            assert!(cache.get(handle, &text, &metrics, bounds).is_some());
+
+            let scaled = Metrics {
+                scale_bits: 2.0_f32.to_bits(),
+                ..metrics
+            };
+            assert!(cache.get(handle, &text, &scaled, bounds).is_none());
+        })
+        .expect("window");
     }
 }

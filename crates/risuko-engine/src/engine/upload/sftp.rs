@@ -71,6 +71,18 @@ fn sftp_error(context: &str, error: &SftpError) -> UploadError {
     }
 }
 
+fn ssh_connect_error(e: russh::Error) -> UploadError {
+    let message = format!("SSH connect failed: {e}");
+    if matches!(
+        e,
+        russh::Error::UnknownKey | russh::Error::NoCommonAlgo { .. }
+    ) {
+        UploadError::fatal(message)
+    } else {
+        UploadError::transient(message)
+    }
+}
+
 pub struct SftpSink {
     cfg: SftpConfig,
 }
@@ -98,19 +110,23 @@ impl SftpSink {
             maximum_packet_size: 256 * 1024,
             nodelay: true,
             keepalive_interval: Some(Duration::from_secs(30)),
+            inactivity_timeout: Some(Duration::from_secs(60)),
             preferred: crate::engine::ssh_auth::preferred_algorithms(),
             ..Default::default()
         });
         let addr = format!("{}:{}", self.cfg.host, self.cfg.port);
         let handler = TofuHandler::new(addr.clone());
-        let mut session = client::connect(config, &addr, handler).await.map_err(|e| {
-            let message = format!("SSH connect failed: {e}");
-            if matches!(e, russh::Error::UnknownKey) {
-                UploadError::fatal(message)
-            } else {
-                UploadError::transient(message)
-            }
-        })?;
+        let mut session = client::connect(config, &addr, handler)
+            .await
+            .map_err(ssh_connect_error)?;
+        if let Err(e) = crate::engine::ssh_auth::verify_kex_host_signature(&session) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                session.disconnect(russh::Disconnect::HostKeyNotVerifiable, "", ""),
+            )
+            .await;
+            return Err(UploadError::fatal(e));
+        }
 
         let key = if self.cfg.private_key.is_empty() {
             None
@@ -640,5 +656,19 @@ mod tests {
             assert!((1..=SFTP_MAX_WRITE_AHEAD).contains(&ahead));
             assert!(ahead * chunk_len <= SFTP_MAX_IN_FLIGHT_BYTES);
         }
+    }
+
+    #[test]
+    fn ssh_connect_rejections_are_fatal_and_disconnects_are_transient() {
+        assert!(!ssh_connect_error(russh::Error::UnknownKey).retryable);
+        assert!(
+            !ssh_connect_error(russh::Error::NoCommonAlgo {
+                kind: russh::AlgorithmKind::Key,
+                ours: vec!["ssh-ed25519".into()],
+                theirs: vec!["ssh-rsa".into()],
+            })
+            .retryable
+        );
+        assert!(ssh_connect_error(russh::Error::Disconnect).retryable);
     }
 }

@@ -248,7 +248,8 @@ impl S3Sink {
 
         parts.sort_by_key(|(pn, _)| *pn);
 
-        self.complete_multipart(ctl, url, upload_id, &parts).await?;
+        self.complete_multipart(ctl, url, upload_id, &parts, total)
+            .await?;
         ctl.report(total, total);
         Ok(url.to_string())
     }
@@ -430,30 +431,81 @@ impl S3Sink {
         })
     }
 
+    async fn verify_completed_object(
+        &self,
+        ctl: &UploadControl,
+        url: &Url,
+        expected_size: u64,
+    ) -> Result<bool, UploadError> {
+        if ctl.cancel.is_cancelled() {
+            return Err(UploadError::fatal("cancelled"));
+        }
+        let now = chrono_now_utc();
+        let auth = self.sign_request("HEAD", url, "", UNSIGNED, &now.0, &now.1);
+        let req = self
+            .client
+            .request(risuko_http::Method::HEAD, url.as_str())
+            .header("host", self.canonical_host())
+            .header("x-amz-content-sha256", UNSIGNED)
+            .header("x-amz-date", now.0)
+            .header("authorization", auth)
+            .timeout(Duration::from_secs(30));
+
+        let resp = tokio::select! {
+            _ = ctl.cancel.cancelled() => return Err(UploadError::fatal("cancelled")),
+            r = req.send() => match r {
+                Ok(resp) => resp,
+                Err(_) => return Ok(false),
+            },
+        };
+        if resp.status() != risuko_http::StatusCode::OK {
+            return Ok(false);
+        }
+        let content_length = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        Ok(content_length == Some(expected_size))
+    }
+
     async fn complete_multipart(
         &self,
         ctl: &UploadControl,
         url: &Url,
         upload_id: &str,
         parts: &[(u32, String)],
+        expected_size: u64,
     ) -> Result<(), UploadError> {
         let mut attempt = 1;
         let mut earlier: Option<UploadError> = None;
         let mut accepted = false;
         loop {
-            let error = match self.complete_multipart_once(url, upload_id, parts).await {
-                Ok(()) => return Ok(()),
-                Err(error) => error,
+            if ctl.cancel.is_cancelled() {
+                return Err(UploadError::fatal("cancelled"));
+            }
+            let error = tokio::select! {
+                _ = ctl.cancel.cancelled() => return Err(UploadError::fatal("cancelled")),
+                res = self.complete_multipart_once(url, upload_id, parts) => match res {
+                    Ok(()) => return Ok(()),
+                    Err(error) => error,
+                },
             };
             // the upload is gone when an earlier request got through and only its answer was lost
             if error.message.contains("<Code>NoSuchUpload</Code>") {
-                return match accepted {
-                    true => Ok(()),
-                    false => Err(earlier.unwrap_or(error)),
-                };
+                if accepted
+                    && self
+                        .verify_completed_object(ctl, url, expected_size)
+                        .await?
+                {
+                    return Ok(());
+                }
+                return Err(earlier.unwrap_or(error));
             }
             accepted |= error.message.starts_with(ANSWER_CUT_OFF);
-            let Some(backoff) = retry_delay(attempt).filter(|_| error.retryable) else {
+            let Some(backoff) =
+                retry_delay(attempt).filter(|_| error.retryable && !ctl.cancel.is_cancelled())
+            else {
                 return Err(error);
             };
             tracing::warn!("S3 CompleteMultipart attempt {attempt} failed: {error}");
@@ -515,6 +567,13 @@ impl S3Sink {
         if resp_body.contains("<Error>") {
             return Err(UploadError::transient(format!(
                 "S3 CompleteMultipart error body: {resp_body}"
+            )));
+        }
+        if !resp_body.contains("</CompleteMultipartUploadResult>")
+            && !resp_body.contains("<CompleteMultipartUploadResult/>")
+        {
+            return Err(UploadError::transient(format!(
+                "{ANSWER_CUT_OFF}: incomplete body"
             )));
         }
         Ok(())
@@ -1265,8 +1324,9 @@ mod tests {
         assert_eq!(waits, [1, 2, 4, 8, 16]);
     }
 
-    async fn upload_with_complete_answers(
+    async fn upload_with_complete_and_head(
         answers: &'static [(&'static str, &'static str)],
+        head_reply: Option<&'static str>,
     ) -> (Result<String, UploadError>, Vec<String>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1293,6 +1353,14 @@ mod tests {
                     .unwrap();
                 let line = head.lines().next().unwrap();
                 let method = line.split(' ').next().unwrap().to_string();
+                seen.lock().push(method.clone());
+                if method == "HEAD" {
+                    let reply = head_reply.unwrap_or(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+                    );
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                    continue;
+                }
                 let (status, body) = if line.contains("uploads=") {
                     ("200 OK", "<UploadId>id</UploadId>")
                 } else if method == "PUT" {
@@ -1302,11 +1370,14 @@ mod tests {
                 } else {
                     ("204 No Content", "")
                 };
-                seen.lock().push(method);
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\nETag: \"e\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
+                let reply = if status.contains("Connection: close") {
+                    format!("HTTP/1.1 {status}\r\n\r\n{body}")
+                } else {
+                    format!(
+                        "HTTP/1.1 {status}\r\nETag: \"e\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
                 socket.write_all(reply.as_bytes()).await.unwrap();
             }
         });
@@ -1332,6 +1403,12 @@ mod tests {
         server.abort();
         let requests = requests.lock().clone();
         (result, requests)
+    }
+
+    async fn upload_with_complete_answers(
+        answers: &'static [(&'static str, &'static str)],
+    ) -> (Result<String, UploadError>, Vec<String>) {
+        upload_with_complete_and_head(answers, None).await
     }
 
     #[tokio::test]
@@ -1361,7 +1438,120 @@ mod tests {
         ])
         .await;
         result.unwrap();
+        assert_eq!(requests, ["POST", "PUT", "POST", "POST", "HEAD"]);
+    }
+
+    #[tokio::test]
+    async fn no_such_upload_after_cutoff_fails_unless_head_confirms_size() {
+        for head_reply in [
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
+        ] {
+            let (result, requests) = upload_with_complete_and_head(
+                &[
+                    ("200 OK\r\nTransfer-Encoding: chunked", "20\r\n<Com"),
+                    ("404 Not Found", "<Error><Code>NoSuchUpload</Code></Error>"),
+                ],
+                Some(head_reply),
+            )
+            .await;
+            let err = result.unwrap_err();
+            assert!(err.retryable, "{err}");
+            assert_eq!(requests, ["POST", "PUT", "POST", "POST", "HEAD", "DELETE"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_close_delimited_complete_body_is_treated_as_cut_off() {
+        let (result, requests) = upload_with_complete_answers(&[
+            ("200 OK\r\nConnection: close", "<CompleteMultipart"),
+            ("200 OK", "<CompleteMultipartUploadResult/>"),
+        ])
+        .await;
+        result.unwrap();
         assert_eq!(requests, ["POST", "PUT", "POST", "POST"]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_complete_multipart_returns_cancelled_immediately() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let complete_entered = Arc::new(tokio::sync::Notify::new());
+        let entered = complete_entered.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let entered = entered.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        let Ok(b) = socket.read_u8().await else {
+                            return;
+                        };
+                        head.push(b);
+                    }
+                    let head = String::from_utf8(head).unwrap();
+                    let body = head
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:").map(str::to_string))
+                        .map_or(0, |value| value.trim().parse().unwrap());
+                    let _ = tokio::io::copy(&mut (&mut socket).take(body), &mut tokio::io::sink())
+                        .await;
+                    let line = head.lines().next().unwrap();
+                    let method = line.split(' ').next().unwrap();
+                    if method == "POST" && !line.contains("uploads=") {
+                        entered.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    let reply = if line.contains("uploads=") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 23\r\nConnection: close\r\n\r\n<UploadId>id</UploadId>"
+                    } else if method == "DELETE" {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nETag: \"e\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let local_path = dir.path().join("payload.bin");
+        std::fs::write(&local_path, b"hello").unwrap();
+        let sink = S3Sink::new(cfg(&format!("http://127.0.0.1:{port}"), "bkt", "", true)).unwrap();
+        let (tx, _rx) = tokio::sync::watch::channel(super::super::sink::UploadProgress {
+            uploaded: 0,
+            total: 0,
+        });
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let ctl = UploadControl {
+            cancel: cancel.clone(),
+            progress: tx,
+        };
+        let file = UploadFile {
+            local_path,
+            remote_relative: "file.bin".into(),
+            size: 5,
+        };
+
+        let trigger = tokio::spawn(async move {
+            complete_entered.notified().await;
+            cancel.cancel();
+        });
+        let err = tokio::time::timeout(Duration::from_secs(5), sink.upload_multipart(&file, &ctl))
+            .await
+            .expect("complete_multipart must cancel promptly")
+            .unwrap_err();
+        trigger.await.unwrap();
+        server.abort();
+        assert!(!err.retryable, "{err}");
+        assert_eq!(err.message, "cancelled");
     }
 
     #[tokio::test]

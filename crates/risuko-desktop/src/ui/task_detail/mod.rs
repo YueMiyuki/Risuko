@@ -242,6 +242,10 @@ impl TaskDetailPanel {
         }
     }
 
+    fn should_drop_stale_detail(&self, superseded: bool, include_peers: bool) -> bool {
+        superseded && (self.model.is_some() || (!include_peers && self.tab == DetailTab::Peers))
+    }
+
     fn query_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_refresh = Some(self.refresh_seq);
         let gid = self.gid.clone();
@@ -263,8 +267,9 @@ impl TaskDetailPanel {
                 if superseded {
                     p.query_detail(w, cx);
                 }
+                let drop_stale = p.should_drop_stale_detail(superseded, include_peers);
                 match res {
-                    CoreOutcome::Ok(model) => {
+                    CoreOutcome::Ok(model) if !drop_stale => {
                         let dirty = p.selected_files != p.initial_files;
                         let count_changed = model.task.files.len() != p.last_file_count;
                         if p.model.is_none() || (!dirty && count_changed) {
@@ -289,7 +294,9 @@ impl TaskDetailPanel {
                         (p.on_close)(w, cx);
                         cx.notify();
                     }
-                    CoreOutcome::Err(_) | CoreOutcome::Cancelled => cx.notify(),
+                    CoreOutcome::Ok(_) | CoreOutcome::Err(_) | CoreOutcome::Cancelled => {
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -883,7 +890,7 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext};
     use serde_json::json;
 
-    use super::TaskDetailPanel;
+    use super::{DetailTab, TaskDetailPanel};
     use crate::ui::workspace_view::tests::{lock_engine, open_test_workspace};
 
     #[gpui_kit::test]
@@ -952,5 +959,108 @@ mod tests {
 
         settle(cx);
         assert!(seen.borrow().contains(&Some(second)), "no trailing query");
+    }
+
+    #[gpui_kit::test]
+    fn superseded_responses_do_not_overwrite_model_or_flash_empty_peers(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (dir, core, handle, _) = open_test_workspace(cx);
+        let options = json!({ "pause": "true", "dir": dir.path() });
+        let c = core.clone();
+        let gids = core
+            .runtime_handle()
+            .block_on(async move {
+                let uris = vec!["http://127.0.0.1:9/file.bin".into()];
+                c.add_uri(uris, None, Some(options)).await
+            })
+            .expect("add paused task");
+        let panel = cx
+            .update_window(handle, |_, window, cx| {
+                cx.new(|cx| {
+                    let dispatch = Rc::new(|_, _: &mut _, _: &mut _| {});
+                    let (core, gid) = (core.clone(), gids[0].clone());
+                    TaskDetailPanel::new(
+                        core,
+                        gid,
+                        None,
+                        dispatch,
+                        window,
+                        cx,
+                        |_, _| {},
+                        |_, _| {},
+                    )
+                })
+            })
+            .expect("open panel");
+        let settle = |cx: &mut TestAppContext| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if cx.update(|cx| panel.read(cx).pending_refresh.is_none()) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the detail refresh never finished");
+        };
+        settle(cx);
+
+        let snapshots = Rc::new(RefCell::new(Vec::new()));
+        let log = snapshots.clone();
+        let _watch = cx.update(|cx| {
+            cx.observe(&panel, move |panel, cx| {
+                let p = panel.read(cx);
+                log.borrow_mut().push((
+                    p.pending_refresh,
+                    p.model.as_ref().map(|m| m.task.name.clone()),
+                ));
+            })
+        });
+
+        let second = cx
+            .update_window(handle, |_, window, cx| {
+                panel.update(cx, |p, cx| {
+                    p.model.as_mut().expect("loaded").task.name = "sentinel".to_string();
+                    p.refresh(window, cx);
+                    p.refresh(window, cx);
+                    p.refresh_seq
+                })
+            })
+            .expect("supersede with model");
+        settle(cx);
+        let during_trailing = snapshots
+            .borrow()
+            .iter()
+            .find(|(pending, _)| *pending == Some(second))
+            .cloned();
+        assert_eq!(
+            during_trailing.and_then(|(_, name)| name).as_deref(),
+            Some("sentinel"),
+            "superseded query overwrote existing model"
+        );
+
+        snapshots.borrow_mut().clear();
+        let peers_second = cx
+            .update_window(handle, |_, window, cx| {
+                panel.update(cx, |p, cx| {
+                    p.model = None;
+                    p.tab = DetailTab::General;
+                    p.refresh(window, cx);
+                    p.tab = DetailTab::Peers;
+                    p.refresh(window, cx);
+                    p.refresh_seq
+                })
+            })
+            .expect("supersede peers switch");
+        settle(cx);
+        let during_peers_trailing = snapshots
+            .borrow()
+            .iter()
+            .find(|(pending, _)| *pending == Some(peers_second))
+            .cloned();
+        assert_eq!(
+            during_peers_trailing.and_then(|(_, name)| name),
+            None,
+            "non-peers superseded response flashed on peers tab"
+        );
     }
 }

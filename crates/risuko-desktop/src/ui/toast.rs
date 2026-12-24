@@ -452,14 +452,20 @@ pub fn open_url(url: &str, t: &I18n, window: &mut Window, cx: &mut App) {
 
 pub fn open_path(path: &str, task_name: &str, t: &I18n, window: &mut Window, cx: &mut App) {
     let p = Path::new(path);
-    if !p.is_absolute() || !p.exists() {
-        error(t.t("task.file-not-exist"), window, cx);
+    let missing = t.t("task.file-not-exist");
+    if !p.is_absolute() {
+        error(missing, window, cx);
         return;
     }
     let p = p.to_path_buf();
     let opening = t.t_args("task.opening-task-message", &[("taskName", task_name)]);
     open_off_thread(
-        move || os_services::open_path(&p),
+        move || {
+            if !p.exists() {
+                return Err(missing);
+            }
+            os_services::open_path(&p)
+        },
         move |window, cx| info(opening, window, cx),
         window,
         cx,
@@ -596,7 +602,7 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
     use risuko_core::i18n::I18n;
 
-    use super::{open_off_thread, open_url, reveal_folder, tell_if_slow, LastToast};
+    use super::{open_off_thread, open_path, open_url, reveal_folder, tell_if_slow, LastToast};
 
     #[gpui_kit::test]
     fn only_slow_work_says_what_it_is_doing(cx: &mut TestAppContext) {
@@ -700,5 +706,37 @@ mod tests {
         })
         .expect("reveal");
         assert_eq!(message(cx), t.t("task.file-not-exist"));
+
+        cx.update_window(window, |_, window, cx| {
+            open_url("file:///etc/passwd", &t, window, cx)
+        })
+        .expect("reset toast");
+        assert_eq!(message(cx), t.t("app.open-url-failed"));
+
+        cx.update_window(window, |_, window, cx| {
+            open_path("/risuko-missing/file", "file", &t, window, cx);
+            assert_eq!(
+                cx.global::<LastToast>().message.as_ref(),
+                t.t("app.open-url-failed"),
+                "existence check ran on the UI thread"
+            );
+        })
+        .expect("open missing absolute path");
+        assert_eq!(message(cx), t.t("task.file-not-exist"));
+
+        cx.update_window(window, |_, window, cx| {
+            open_url("file:///etc/passwd", &t, window, cx)
+        })
+        .expect("reset toast");
+        assert_eq!(message(cx), t.t("app.open-url-failed"));
+
+        cx.update_window(window, |_, window, cx| {
+            open_path("relative/file", "file", &t, window, cx);
+            assert_eq!(
+                cx.global::<LastToast>().message.as_ref(),
+                t.t("task.file-not-exist")
+            );
+        })
+        .expect("open relative path");
     }
 }

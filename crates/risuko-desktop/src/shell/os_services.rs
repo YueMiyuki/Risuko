@@ -824,10 +824,9 @@ mod linux_notifications {
     async fn notifier() -> zbus::Result<Notifier> {
         static NOTIFIER: tokio::sync::Mutex<Option<Notifier>> = tokio::sync::Mutex::const_new(None);
         let mut slot = NOTIFIER.lock().await;
-        // the listener only ends with its connection
-        let alive = slot
-            .take()
-            .filter(|n| n.listener.as_ref().is_some_and(|l| !l.is_finished()));
+        let alive = slot.take().filter(|n| {
+            !n.connection.is_closed() && n.listener.as_ref().is_none_or(|l| !l.is_finished())
+        });
         let notifier = match alive {
             Some(notifier) => notifier,
             None => connect().await?,

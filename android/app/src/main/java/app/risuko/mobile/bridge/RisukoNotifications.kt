@@ -14,12 +14,28 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 object RisukoNotifications {
+    internal data class SyncSnapshot(
+        val counts: TaskCountsModel,
+        val rawProgress: Double,
+        val downloadSpeed: Long,
+        val uploadSpeed: Long,
+    )
+
+    internal data class RenderedOngoing(
+        val progress: Int,
+        val count: Int,
+        val detail: String,
+        val idleTitle: String,
+    )
+
     private var job: Job? = null
     var texts = RisukoUiState()
     private val listChanges = Channel<Int>(Channel.CONFLATED)
     private var lastChange = 0
     private var startsReadFor = 0
-    private var idleCounts: TaskCountsModel? = null
+
+    @Volatile
+    private var lastSync: SyncSnapshot? = null
 
     fun start(context: Context) {
         if (job != null) return
@@ -28,13 +44,36 @@ object RisukoNotifications {
         job = CoroutineScope(Dispatchers.Main.immediate).launch {
             launch {
                 for (change in listChanges) {
-                    ScheduleAlarm.refresh(app)
-                    startsReadFor = change
-                    resync(app)
+                    handleListChange(change, { ScheduleAlarm.refresh(app) }) { resync(app) }
                 }
             }
             RisukoBridge.events.collect { ev -> handle(app, ev) }
         }
+    }
+
+    internal suspend fun handleListChange(
+        change: Int,
+        refresh: suspend () -> Boolean,
+        onRefreshed: () -> Unit,
+    ): Boolean {
+        if (!refresh()) return false
+        startsReadFor = change
+        onRefreshed()
+        return true
+    }
+
+    internal fun recordListChange(): Int {
+        lastChange += 1
+        return lastChange
+    }
+
+    internal fun isIdleWaitingForStartsRead(): Boolean = startsReadFor != lastChange
+
+    internal fun resetForTest() {
+        lastChange = 0
+        startsReadFor = 0
+        lastSync = null
+        texts = RisukoUiState()
     }
 
     suspend fun loadTexts() {
@@ -68,15 +107,42 @@ object RisukoNotifications {
     }
 
     fun resync(app: Context) {
-        val counts = idleCounts ?: return
-        sync(app, counts, -1.0, 0L, 0L)
+        val snap = lastSync
+        if (snap == null) {
+            RisukoForegroundService.refreshIfActive(app)
+            return
+        }
+        val active = snap.counts.active
+        val total = active + snap.counts.heldWaiting
+        val idle = total > 0 && active + snap.counts.soonWaiting == 0
+        if (idle && startsReadFor != lastChange) {
+            RisukoForegroundService.refreshIfActive(app)
+            return
+        }
+        sync(app, snap.counts, snap.rawProgress, snap.downloadSpeed, snap.uploadSpeed)
+    }
+
+    internal fun currentOngoing(): RenderedOngoing? = lastSync?.let { renderOngoing(texts, it) }
+
+    internal fun renderOngoing(texts: RisukoUiState, snap: SyncSnapshot): RenderedOngoing? {
+        val active = snap.counts.active
+        val total = active + snap.counts.heldWaiting
+        if (total <= 0) return null
+        val idle = active + snap.counts.soonWaiting == 0
+        val prog = if (snap.rawProgress < 0.0 || active <= 0) {
+            -1
+        } else {
+            (snap.rawProgress * 100.0).toInt().coerceIn(0, 100)
+        }
+        val idleTitle = if (idle) scheduledTitle(texts, total) else ""
+        val detail = detailText(texts, snap.counts, snap.downloadSpeed, snap.uploadSpeed)
+        return RenderedOngoing(prog, total, detail, idleTitle)
     }
 
     private fun handle(app: Context, ev: JSONObject) {
         when (ev.optCleanString("kind")) {
             "task-list-changed" -> {
-                lastChange += 1
-                listChanges.trySend(lastChange)
+                listChanges.trySend(recordListChange())
             }
             "download-activity-changed" -> KeepAwake.setBusy(app, ev.optBoolean("downloading"))
             "global-stat-updated" -> sync(
@@ -155,25 +221,23 @@ object RisukoNotifications {
         val active = counts.active
         val total = active + counts.heldWaiting
         val idle = total > 0 && active + counts.soonWaiting == 0
-        idleCounts = counts.takeIf { idle }
+        val snap = SyncSnapshot(counts, rawProgress, downloadSpeed, uploadSpeed)
+        lastSync = snap.takeIf { total > 0 }
         // The starts are being read again, and resync follows
         if (idle && startsReadFor != lastChange) return
         if (!needsService(counts, idle && ScheduleAlarm.covers(app))) {
             RisukoForegroundService.hide(app)
             return
         }
-        val prog = if (rawProgress < 0.0 || active <= 0) {
-            -1
-        } else {
-            (rawProgress * 100.0).toInt().coerceIn(0, 100)
-        }
-        val idleTitle = if (idle) scheduledTitle(total) else ""
-        val detail = detailText(texts, counts, downloadSpeed, uploadSpeed)
+        val rendered = renderOngoing(texts, snap) ?: return
         MainActivity.requestNotificationPermissionIfActive()
-        RisukoForegroundService.show(app, prog, total, detail, idleTitle)
+        RisukoForegroundService.show(app, rendered.progress, rendered.count, rendered.detail, rendered.idleTitle)
     }
 
-    fun scheduledTitle(count: Int): String = "${texts.t("task.scheduled", "Scheduled")} ($count)"
+    fun scheduledTitle(count: Int): String = scheduledTitle(texts, count)
+
+    internal fun scheduledTitle(texts: RisukoUiState, count: Int): String =
+        "${texts.t("task.scheduled", "Scheduled")} ($count)"
 
     // Waiting in a service uses up the six hours a day Android 15 allows, and none are left for the download
     internal fun needsService(counts: TaskCountsModel, alarmCovers: Boolean): Boolean =
