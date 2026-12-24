@@ -33,7 +33,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -55,6 +54,7 @@ import app.risuko.mobile.MainActivity
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.TaskItemModel
+import app.risuko.mobile.ui.ProgressBar
 import app.risuko.mobile.ui.TaskFlight
 import app.risuko.mobile.ui.TaskFlightEnd
 import app.risuko.mobile.ui.taskSurface
@@ -135,7 +135,7 @@ fun TasksScreen(
                     Column {
                         Text("Risuko", style = MaterialTheme.typography.titleLarge)
                         Text(
-                            "↓ ${RisukoViewModel.formatBytes(state.downloadSpeed)}/s  ↑ ${RisukoViewModel.formatBytes(state.uploadSpeed)}/s",
+                            "↓ ${state.speed(state.downloadSpeed)}  ↑ ${state.speed(state.uploadSpeed)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -269,7 +269,7 @@ fun TasksScreen(
                                 }
                                 Spacer(Modifier.width(Gap.Peer))
                                 Text(
-                                    task.name,
+                                    state.isolate(task.name),
                                     style = MaterialTheme.typography.titleSmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -277,7 +277,7 @@ fun TasksScreen(
                                 )
                             }
                             Spacer(Modifier.height(Gap.Peer))
-                            LinearProgressIndicator(
+                            ProgressBar(
                                 progress = { task.progress },
                                 modifier = Modifier.fillMaxWidth().height(6.dp),
                             )
@@ -310,9 +310,10 @@ fun TasksScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         if (checking) {
-                                            total
+                                            state.isolate(total)
                                         } else {
-                                            "${RisukoViewModel.formatBytes(task.completedLength)} / $total  •  $percent"
+                                            val sizes = "${RisukoViewModel.formatBytes(task.completedLength)} / $total"
+                                            "${state.isolate(sizes)}  •  $percent"
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -321,7 +322,7 @@ fun TasksScreen(
                                     )
                                     if (task.downloadSpeed > 0 || task.uploadSpeed > 0) {
                                         Text(
-                                            "↓ ${RisukoViewModel.formatBytes(task.downloadSpeed)}/s  ↑ ${RisukoViewModel.formatBytes(task.uploadSpeed)}/s",
+                                            "↓ ${state.speed(task.downloadSpeed)}  ↑ ${state.speed(task.uploadSpeed)}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary,
                                             maxLines = 1,
@@ -330,7 +331,7 @@ fun TasksScreen(
                                     }
                                     if (!task.errorMessage.isNullOrBlank()) {
                                         Text(
-                                            task.errorMessage,
+                                            state.isolate(task.errorMessage),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.error,
                                             maxLines = 1,

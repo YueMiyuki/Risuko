@@ -91,7 +91,7 @@ fun RisukoApp(
     LaunchedEffect(state.toastMessage) {
         val msg = state.toastMessage
         if (!msg.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(msg)
+            snackbarHostState.showSnackbar(state.isolate(msg))
             viewModel.clearToast()
         }
     }

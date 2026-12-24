@@ -903,7 +903,7 @@ fun SettingsScreen(
                                 Text(state.t("preferences.usenet-test", "Test"))
                             }
                             usenetTestResult?.let {
-                                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                Text(state.isolate(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                             }
                         }
                     }

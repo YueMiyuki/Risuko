@@ -14,6 +14,8 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 
@@ -94,10 +96,13 @@ fun RisukoTheme(
         else -> RisukoLightColors
     }
     val direction = if (isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+    val typography = MaterialTheme.typography
+    val fieldStyle = typography.bodyLarge.copy(textDirection = TextDirection.Content, textAlign = TextAlign.Right)
     CompositionLocalProvider(LocalLayoutDirection provides direction) {
         MaterialTheme(
             colorScheme = scheme,
             shapes = RisukoShapes,
+            typography = if (isRtl) typography.copy(bodyLarge = fieldStyle) else typography,
             content = content,
         )
     }

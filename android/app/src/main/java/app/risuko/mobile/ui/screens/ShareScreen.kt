@@ -74,6 +74,7 @@ import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.optCleanString
 import app.risuko.mobile.bridge.optNullableString
+import app.risuko.mobile.ui.ProgressBar
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
@@ -409,7 +410,7 @@ fun ShareScreen(
                                             verticalArrangement = Arrangement.spacedBy(Gap.Group),
                                         ) {
                                             Text(
-                                                text = "${sess.optCleanString("deviceCode")} · ${state.tArgs("share.n-files", "{{count}} files", "count" to filesArr.length())} · ${RisukoViewModel.formatBytes(totalBytes)}",
+                                                text = "${state.isolate(sess.optCleanString("deviceCode"))} · ${state.tArgs("share.n-files", "{{count}} files", "count" to filesArr.length())} · ${state.size(totalBytes)}",
                                                 style = MaterialTheme.typography.titleSmall,
                                                 fontWeight = FontWeight.SemiBold,
                                             )
@@ -417,7 +418,7 @@ fun ShareScreen(
                                                 val f = filesArr.optJSONObject(i) ?: continue
                                                 val fname = f.optNullableString("relPath") ?: f.optCleanString("name")
                                                 Text(
-                                                    text = "$fname (${RisukoViewModel.formatBytes(f.optLong("size", 0L))})",
+                                                    text = "${state.isolate(fname)} (${state.size(f.optLong("size", 0L))})",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
@@ -609,7 +610,7 @@ private fun ShareTransferCard(
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Gap.Bound)) {
                     Text(
-                        text = if (fileCount > 1) "$firstName (+${fileCount - 1})" else firstName,
+                        text = state.isolate(firstName) + if (fileCount > 1) " (+${fileCount - 1})" else "",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -659,7 +660,7 @@ private fun ShareTransferCard(
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     ) {
                         Text(
-                            text = code,
+                            text = state.isolate(code),
                             style = MaterialTheme.typography.headlineMedium,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
@@ -709,13 +710,12 @@ private fun ShareTransferCard(
                             strokeCap = StrokeCap.Round,
                         )
                     } else {
-                        LinearProgressIndicator(
+                        ProgressBar(
                             progress = { animatedProgress },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(6.dp)
                                 .clip(RoundedCornerShape(3.dp)),
-                            strokeCap = StrokeCap.Round,
                         )
                     }
                     Row(
@@ -745,7 +745,7 @@ private fun ShareTransferCard(
                             if (total > 0L) {
                                 val pct = (rawProgress * 100f).toInt()
                                 Text(
-                                    text = "$pct% · ${RisukoViewModel.formatBytes(transferred)} / ${RisukoViewModel.formatBytes(total)}",
+                                    text = "$pct% · ${state.sizeOf(transferred, total)}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -753,7 +753,7 @@ private fun ShareTransferCard(
                         }
                         if (speed > 0L && status == "transferring") {
                             Text(
-                                text = "${RisukoViewModel.formatBytes(speed)}/s",
+                                text = state.speed(speed),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.primary,
@@ -765,7 +765,7 @@ private fun ShareTransferCard(
 
             if (error != null) {
                 Text(
-                    text = error,
+                    text = state.isolate(error),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )

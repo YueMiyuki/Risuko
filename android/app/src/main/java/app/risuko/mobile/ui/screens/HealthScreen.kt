@@ -42,6 +42,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
@@ -224,7 +225,7 @@ fun HealthScreen(
                                             color = statusColor(st),
                                         )
                                         Text(
-                                            text = "${c.optString("id")}: ${c.optString("message")}",
+                                            text = state.isolate("${c.optString("id")}: ${c.optString("message")}"),
                                             style = MaterialTheme.typography.bodySmall,
                                             modifier = Modifier.weight(1f),
                                         )
@@ -310,7 +311,8 @@ fun HealthScreen(
                         val msg = entry.optCleanString("message", "")
                         Text(
                             text = "${if (ts.isNotBlank()) "$ts " else ""}[${lvl.uppercase()}] $msg",
-                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.fillMaxWidth(),
+                            style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
                             fontFamily = FontFamily.Monospace,
                             color = when (lvl.lowercase()) {
                                 "error" -> MaterialTheme.colorScheme.error

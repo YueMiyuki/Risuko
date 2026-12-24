@@ -207,7 +207,7 @@ fun AddTaskSheet(
                                                         if (arr != null) {
                                                             for (i in 0 until arr.length()) {
                                                                 val f = arr.optJSONObject(i) ?: continue
-                                                                add("${f.optCleanString("path")} (${RisukoViewModel.formatBytes(f.optLong("length"))})")
+                                                                add("${state.isolate(f.optCleanString("path"))} (${state.size(f.optLong("length"))})")
                                                             }
                                                         }
                                                     }
@@ -241,7 +241,7 @@ fun AddTaskSheet(
                                     Text(state.t("app.mobile.choose-metadata-files", "Choose .torrent / .nzb / .meta4 files"))
                                 }
                                 Text(
-                                    if (selectedFiles.isEmpty()) state.t("app.mobile.no-files-selected", "No files selected") else selectedFiles.joinToString("\n"),
+                                    if (selectedFiles.isEmpty()) state.t("app.mobile.no-files-selected", "No files selected") else selectedFiles.joinToString("\n") { state.isolate(it) },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -369,7 +369,7 @@ fun AddTaskSheet(
                 }
 
                 statusMsg?.let {
-                    Text(it, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+                    Text(state.isolate(it), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
                 }
             }
 

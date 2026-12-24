@@ -41,7 +41,7 @@ object RisukoNotifications {
         if (texts.strings.isNotEmpty()) return
         val cfg = RisukoBridge.call("get_config").getOrNull() as? JSONObject ?: return
         val bundle = readBundle() ?: return
-        texts = RisukoUiState(config = cfg, strings = stringsOf(bundle))
+        texts = RisukoUiState(config = cfg, isRtl = bundle.optBoolean("rtl", false), strings = stringsOf(bundle))
     }
 
     suspend fun readBundle(): JSONObject? = RisukoBridge.call(
@@ -142,7 +142,7 @@ object RisukoNotifications {
     ): String = when {
         counts.active <= 0 -> texts.t("task.waiting", "Waiting")
         counts.checking >= counts.active -> texts.t("task.checking-files", "Checking files")
-        else -> "↓ ${RisukoViewModel.formatBytes(downloadSpeed)}/s  ↑ ${RisukoViewModel.formatBytes(uploadSpeed)}/s"
+        else -> "↓ ${texts.speed(downloadSpeed)}  ↑ ${texts.speed(uploadSpeed)}"
     }
 
     fun sync(

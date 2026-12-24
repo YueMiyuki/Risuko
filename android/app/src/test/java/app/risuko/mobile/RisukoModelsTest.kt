@@ -355,6 +355,49 @@ class RisukoModelsTest {
     }
 
     @Test
+    fun aRightToLeftLineKeepsValuesAndNamesWhole() {
+        fun told(rtl: Boolean): List<String> {
+            val strings = mapOf(
+                "task.check-files-missing" to "نقص {{taskName}}: {{size}}",
+                "app.hint" to "Opens it.\nTwice.",
+                "share.copies" to "{{done}}/{{total}} نسخة",
+            )
+            val texts = RisukoUiState(isRtl = rtl, strings = strings)
+            val ev = JSONObject().put("name", "01 a.bin").put("missing", 2048L).put("paused", true)
+            return listOf(
+                RisukoViewModel.checkedFilesText(texts, ev),
+                RisukoNotifications.detailText(texts, TaskCountsModel(active = 1), 1024L, 0L),
+                texts.sizeOf(1024L, 2048L),
+                texts.t("app.hint"),
+                texts.tArgs("share.copies", "", "done" to 3, "total" to 5),
+                texts.isolate("a.bin\n\nb.bin"),
+            )
+        }
+        assertEquals(
+            listOf(
+                "نقص 01 a.bin: 2.0 KB",
+                "↓ 1.0 KB/s  ↑ 0 B/s",
+                "1.0 KB / 2.0 KB",
+                "Opens it.\nTwice.",
+                "3/5 نسخة",
+                "a.bin\n\nb.bin",
+            ),
+            told(rtl = false),
+        )
+        assertEquals(
+            listOf(
+                "نقص \u206801 a.bin\u2069: \u20682.0 KB\u2069",
+                "↓ \u20681.0 KB/s\u2069  ↑ \u20680 B/s\u2069",
+                "\u20681.0 KB / 2.0 KB\u2069",
+                "\u2066Opens it.\u2069\n\u2066Twice.\u2069",
+                "3/5 نسخة",
+                "\u2068a.bin\u2069\n\n\u2068b.bin\u2069",
+            ),
+            told(rtl = true),
+        )
+    }
+
+    @Test
     fun extractShareIdFromLinkHandlesDeepLinksAndPlainCodes() {
         assertEquals("abc-123", RisukoViewModel.extractShareIdFromLink("risuko://share/abc-123?foo=1"))
         assertEquals("XYZ999", RisukoViewModel.extractShareIdFromLink("RISUKO://SHARE/XYZ999"))

@@ -151,7 +151,7 @@ fun TaskDetailScreen(
             TopAppBar(
                 title = {
                     Text(
-                        name,
+                        state.isolate(name),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.fillMaxWidth().taskTitle(gid, flight),
@@ -212,7 +212,7 @@ fun TaskDetailScreen(
             val noticeText: @Composable () -> Unit = {
                 notice?.let {
                     Text(
-                        it,
+                        state.isolate(it),
                         color = if (noticeIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                         style = MaterialTheme.typography.labelMedium,
                     )
@@ -250,8 +250,8 @@ fun TaskDetailScreen(
                                 },
                             )
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(File(path).name.ifBlank { path }, style = MaterialTheme.typography.bodySmall)
-                                Text(RisukoViewModel.formatBytes(len), style = MaterialTheme.typography.labelSmall)
+                                Text(state.isolate(File(path).name.ifBlank { path }), style = MaterialTheme.typography.bodySmall)
+                                Text(state.size(len), style = MaterialTheme.typography.labelSmall)
                             }
                         }
                     }
@@ -296,14 +296,14 @@ fun TaskDetailScreen(
                             val ul = task.optString("uploadSpeed", "0").toLongOrNull() ?: 0L
                             val checked = task.verifiedLength
                             val activity = if (checked == null) {
-                                "↓ ${RisukoViewModel.formatBytes(dl)}/s ↑ ${RisukoViewModel.formatBytes(ul)}/s"
+                                "↓ ${state.speed(dl)} ↑ ${state.speed(ul)}"
                             } else {
                                 state.t("task.checking-files", "Checking files")
                             }
                             Text("${state.t("task.task-gid", "GID")}: $gid", style = MaterialTheme.typography.bodySmall)
-                            Text("${state.t("task.task-dir", "Save to")}: ${task.optString("dir")}", style = MaterialTheme.typography.bodySmall)
+                            Text("${state.t("task.task-dir", "Save to")}: ${state.isolate(task.optString("dir"))}", style = MaterialTheme.typography.bodySmall)
                             Text(
-                                "${RisukoViewModel.formatBytes(checked ?: done)} / ${RisukoViewModel.formatBytes(total)} • $activity",
+                                "${state.sizeOf(checked ?: done, total)} • $activity",
                                 style = MaterialTheme.typography.bodySmall,
                             )
 
@@ -373,7 +373,7 @@ fun TaskDetailScreen(
                                     val dl = p.optString("downloadSpeed", "0").toLongOrNull() ?: 0L
                                     val ul = p.optString("uploadSpeed", "0").toLongOrNull() ?: 0L
                                     Text(
-                                        "${p.optString("ip")}:${p.optString("port")}  ↓ ${RisukoViewModel.formatBytes(dl)}/s  ↑ ${RisukoViewModel.formatBytes(ul)}/s",
+                                        "${state.isolate("${p.optString("ip")}:${p.optString("port")}")}  ↓ ${state.speed(dl)}  ↑ ${state.speed(ul)}",
                                         style = MaterialTheme.typography.bodySmall,
                                     )
                                 }
@@ -421,7 +421,7 @@ fun TaskDetailScreen(
                                 for (i in 0 until tiers.length()) {
                                     val tier = tiers.optJSONArray(i) ?: continue
                                     for (j in 0 until tier.length()) {
-                                        Text(tier.optString(j), style = MaterialTheme.typography.bodySmall)
+                                        Text(state.isolate(tier.optString(j)), style = MaterialTheme.typography.bodySmall)
                                     }
                                 }
                             }

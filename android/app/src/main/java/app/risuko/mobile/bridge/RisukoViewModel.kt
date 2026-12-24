@@ -143,17 +143,37 @@ data class RisukoUiState(
         overallProgress = 0.0,
     )
 
-    fun t(key: String, fallback: String = key): String =
-        strings[key]?.takeIf { it.isNotBlank() } ?: fallback
+    fun t(key: String, fallback: String = key): String {
+        val text = strings[key]?.takeIf { it.isNotBlank() } ?: fallback
+        // An untranslated sentence keeps its full stop at the end only with these marks
+        val untranslated = isRtl && text.none { it in '\u0590'..'\u08FF' }
+        return if (untranslated) mark(text, '\u2066') else text
+    }
+
+    private fun mark(text: String, opening: Char): String =
+        text.lines().joinToString("\n") { if (it.isEmpty()) it else "$opening$it\u2069" }
 
     fun tArgs(key: String, fallback: String, vararg args: Pair<String, Any?>): String {
         var out = t(key, fallback)
         for ((name, value) in args) {
-            val v = value?.toString().orEmpty()
+            val v = isolate(value?.toString().orEmpty())
             out = out.replace("{{$name}}", v).replace("{{ $name }}", v)
         }
         return out
     }
+
+    // Right-to-left text turns "1.2 GB" around without the marks, and "3/5" with them
+    fun isolate(value: String): String {
+        val isNumber = value.all { it in '0'..'9' }
+        return if (isRtl && !isNumber) mark(value, '\u2068') else value
+    }
+
+    fun size(bytes: Long): String = isolate(RisukoViewModel.formatBytes(bytes))
+
+    fun speed(bytes: Long): String = isolate("${RisukoViewModel.formatBytes(bytes)}/s")
+
+    fun sizeOf(done: Long, total: Long): String =
+        isolate("${RisukoViewModel.formatBytes(done)} / ${RisukoViewModel.formatBytes(total)}")
 }
 
 class RisukoViewModel(application: Application) : AndroidViewModel(application) {
@@ -287,7 +307,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             (s.overallProgress * 100.0).toInt().coerceIn(0, 100)
         }
         val detail = if (s.downloadSpeed > 0L || s.uploadSpeed > 0L) {
-            "↓ ${formatBytes(s.downloadSpeed)}/s  ↑ ${formatBytes(s.uploadSpeed)}/s"
+            "↓ ${s.speed(s.downloadSpeed)}  ↑ ${s.speed(s.uploadSpeed)}"
         } else {
             ""
         }
@@ -375,7 +395,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 availableLocales = locs,
             )
         }
-        RisukoNotifications.texts = RisukoUiState(config = cfg, strings = map)
+        RisukoNotifications.texts = RisukoUiState(config = cfg, isRtl = bundle.optBoolean("rtl", false), strings = map)
     }
 
     fun acceptLegal() {
