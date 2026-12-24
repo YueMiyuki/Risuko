@@ -77,6 +77,7 @@ class RisukoForegroundService : Service() {
     try {
       promoteToForeground(notification)
       isRunningInForeground = true
+      KeepAwake.setServiceUp(applicationContext, true)
     } catch (e: IllegalStateException) {
       isRunningInForeground = false
       Log.w(TAG, "foreground service could not start", e)
@@ -94,6 +95,7 @@ class RisukoForegroundService : Service() {
   override fun onDestroy() {
     posted = null
     isRunningInForeground = false
+    KeepAwake.setServiceUp(applicationContext, false)
     super.onDestroy()
   }
 

@@ -30,6 +30,9 @@ const TASK_END_SAVE_GAP: Duration = Duration::from_millis(200);
 const PAUSE_NOTICE_COALESCE_MS: u64 = 400;
 const LIST_CHANGE_COALESCE: Duration = Duration::from_millis(50);
 const UPLOAD_LULL: Duration = Duration::from_secs(60);
+const PEER_WAIT: Duration = Duration::from_secs(15 * 60);
+const START_WAIT: Duration = Duration::from_secs(60);
+const IDLE_RECHECK: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -206,8 +209,8 @@ pub struct RuntimePolicies {
     on_stats_recorded: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     polling_active: AtomicBool,
     saw_active_task: AtomicBool,
-    last_active: AtomicBool,
-    last_downloading: AtomicBool,
+    busy: AtomicBool,
+    awake: Mutex<bool>,
     list_change_pending: AtomicBool,
 }
 
@@ -247,8 +250,8 @@ impl RuntimePolicies {
             on_stats_recorded: std::sync::OnceLock::new(),
             polling_active: AtomicBool::new(false),
             saw_active_task: AtomicBool::new(false),
-            last_active: AtomicBool::new(false),
-            last_downloading: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+            awake: Mutex::new(false),
             list_change_pending: AtomicBool::new(false),
         })
     }
@@ -261,7 +264,7 @@ impl RuntimePolicies {
         let _ = self.on_stats_recorded.set(hook);
     }
 
-    async fn has_pending_upload_jobs(&self) -> bool {
+    pub(crate) async fn has_pending_upload_jobs(&self) -> bool {
         match self.upload_sinks.get() {
             Some(sinks) => sinks.has_pending_jobs().await,
             None => false,
@@ -390,6 +393,7 @@ impl RuntimePolicies {
         if let Ok(mut started) = self.retry_started_gids.lock() {
             started.clear();
         }
+        self.sync_sleep_inhibit();
     }
 
     pub fn prevent_sleep_enabled(&self) -> bool {
@@ -404,12 +408,15 @@ impl RuntimePolicies {
             .unwrap_or(true)
     }
 
-    pub fn sync_sleep_inhibit_preference(&self) {
-        let desired = self.last_active.load(Ordering::Relaxed) && self.prevent_sleep_enabled();
-        if self.last_downloading.swap(desired, Ordering::Relaxed) != desired {
-            self.emit(CoreEvent::DownloadActivityChanged {
-                downloading: desired,
-            });
+    pub fn sync_sleep_inhibit(&self) {
+        // Held until the event is out, or an older state could be the last one told
+        let mut awake = self.awake.lock().unwrap_or_else(|e| e.into_inner());
+        // The timer of a retry stands still while the device sleeps
+        let busy = self.busy.load(Ordering::Relaxed) || self.pending_retries() > 0;
+        let downloading = busy && self.prevent_sleep_enabled();
+        if *awake != downloading {
+            *awake = downloading;
+            self.emit(CoreEvent::DownloadActivityChanged { downloading });
         }
     }
 
@@ -553,13 +560,12 @@ impl RuntimePolicies {
         let this = self.clone();
         let rt_handle = rt.clone();
         rt.spawn(async move {
-            let mut last_upload = None;
+            let mut traffic = Traffic::default();
+            let mut was_idle = false;
             loop {
                 let Some(mgr) = engine::get_manager().await else {
-                    this.last_active.store(false, Ordering::Relaxed);
-                    if this.last_downloading.swap(false, Ordering::Relaxed) {
-                        this.emit(CoreEvent::DownloadActivityChanged { downloading: false });
-                    }
+                    this.busy.store(false, Ordering::Relaxed);
+                    this.sync_sleep_inhibit();
                     this.polling_active.store(false, Ordering::SeqCst);
                     break;
                 };
@@ -612,13 +618,23 @@ impl RuntimePolicies {
                 if active_tasks.len() as u64 > num_checking {
                     this.saw_active_task.store(true, Ordering::Relaxed);
                 }
-                let transferring = is_transferring(&active_tasks, &mut last_upload, Instant::now())
-                    || (num_active > 0 && this.has_pending_upload_jobs().await);
-                this.last_active.store(transferring, Ordering::Relaxed);
-                let downloading = transferring && this.prevent_sleep_enabled();
-                if this.last_downloading.swap(downloading, Ordering::Relaxed) != downloading {
-                    this.emit(CoreEvent::DownloadActivityChanged { downloading });
+                let pending = num_waiting
+                    .saturating_sub(num_paused)
+                    .saturating_sub(num_scheduled);
+                let uploading = this.has_pending_upload_jobs().await;
+                let idle = num_active == 0 && pending == 0 && !uploading;
+                // A failed download is there a moment before its retry is counted
+                if idle && !std::mem::replace(&mut was_idle, true) {
+                    tokio::time::sleep(IDLE_RECHECK).await;
+                    continue;
                 }
+                was_idle = idle;
+                let on_phone = cfg!(target_os = "android");
+                let transferring =
+                    traffic.is_moving(&active_tasks, pending, Instant::now(), on_phone);
+                this.busy
+                    .store(transferring || uploading, Ordering::Relaxed);
+                this.sync_sleep_inhibit();
 
                 this.record_active_samples(&active_tasks).await;
                 this.evaluate_low_speed(&active_tasks, &mgr, &rt_handle)
@@ -640,9 +656,6 @@ impl RuntimePolicies {
                     progress,
                 });
 
-                let pending = num_waiting
-                    .saturating_sub(num_paused)
-                    .saturating_sub(num_scheduled);
                 if num_active == 0 && pending == 0 {
                     this.flush_stats().await;
                     let finished_everything =
@@ -650,6 +663,8 @@ impl RuntimePolicies {
                     if finished_everything && this.is_shutdown_enabled() {
                         this.maybe_trigger_shutdown_countdown(&rt_handle).await;
                     }
+                }
+                if idle {
                     this.polling_active.store(false, Ordering::SeqCst);
                     if let Some(mgr) = engine::get_manager().await {
                         let stat = mgr.get_global_stat().await;
@@ -657,7 +672,8 @@ impl RuntimePolicies {
                         let next_pending = parse_u64(stat.get("numWaiting"))
                             .saturating_sub(parse_u64(stat.get("numPaused")))
                             .saturating_sub(parse_u64(stat.get("numScheduled")));
-                        if (next_active > 0 || next_pending > 0)
+                        let uploading = this.has_pending_upload_jobs().await;
+                        if (next_active > 0 || next_pending > 0 || uploading)
                             && !this.polling_active.swap(true, Ordering::SeqCst)
                         {
                             continue;
@@ -925,6 +941,8 @@ impl RuntimePolicies {
                 rt.spawn(async move {
                     this.maybe_trigger_shutdown_countdown(&rt_handle).await;
                 });
+            } else {
+                self.ensure_active_sampler(rt);
             }
             return;
         }
@@ -1343,6 +1361,7 @@ impl RuntimePolicies {
         if let Ok(mut set) = self.retry_started_gids.lock() {
             set.remove(gid);
         }
+        self.sync_sleep_inhibit();
     }
 
     fn auto_retry_enabled(&self) -> bool {
@@ -1419,12 +1438,14 @@ impl RuntimePolicies {
                 if let Ok(mut handles) = this.retry_handles.lock() {
                     handles.remove(&gid_owned);
                 }
+                this.sync_sleep_inhibit();
                 this.emit(CoreEvent::TaskListChanged);
             }
         });
         if let Ok(mut handles) = self.retry_handles.lock() {
             handles.insert(gid.to_string(), handle);
         }
+        self.sync_sleep_inhibit();
         true
     }
 
@@ -1992,15 +2013,64 @@ pub(crate) fn is_checking_files(task: &Value) -> bool {
     task.get("verifiedLength").is_some()
 }
 
-fn is_transferring(tasks: &[Value], last_upload: &mut Option<Instant>, now: Instant) -> bool {
-    if tasks
-        .iter()
-        .any(|task| is_seeding(task) && parse_u64(task.get("uploadSpeed")) > 0)
-    {
-        *last_upload = Some(now);
+fn waits_for_peers(task: &Value) -> bool {
+    let kind = infer_task_kind(task);
+    matches!(
+        kind.as_str(),
+        "torrent" | "ed2k" | "adc" | "gnutella" | "g2"
+    ) && !is_checking_files(task)
+        && parse_u64(task.get("downloadSpeed")) == 0
+        && parse_u64(task.get("uploadSpeed")) == 0
+}
+
+#[derive(Default)]
+struct Traffic {
+    last_upload: Option<Instant>,
+    quiet_since: HashMap<String, Instant>,
+    held_up_since: Option<Instant>,
+}
+
+impl Traffic {
+    fn is_moving(&mut self, tasks: &[Value], waiting: u64, now: Instant, on_phone: bool) -> bool {
+        let (seeding, loading): (Vec<_>, Vec<_>) = tasks.iter().partition(|task| is_seeding(task));
+        if seeding.is_empty() {
+            self.last_upload = None;
+        } else if seeding
+            .iter()
+            .any(|task| parse_u64(task.get("uploadSpeed")) > 0)
+        {
+            self.last_upload = Some(now);
+        }
+        // A torrent nobody shares would keep a phone awake until its battery is empty
+        self.quiet_since = loading
+            .iter()
+            .filter(|task| on_phone && waits_for_peers(task))
+            .filter_map(|task| task["gid"].as_str())
+            .map(|gid| {
+                let since = self.quiet_since.get(gid).copied().unwrap_or(now);
+                (gid.to_string(), since)
+            })
+            .collect();
+        let given_up = self
+            .quiet_since
+            .values()
+            .filter(|since| now.duration_since(**since) >= PEER_WAIT)
+            .count();
+        let moving = loading.len() > given_up
+            || self
+                .last_upload
+                .is_some_and(|at| now.duration_since(at) < UPLOAD_LULL);
+        // A waiting download starts at once, unless downloads without peers take all the places
+        self.held_up_since = if moving || waiting == 0 {
+            None
+        } else {
+            self.held_up_since.or(Some(now))
+        };
+        moving
+            || self
+                .held_up_since
+                .is_some_and(|since| now.duration_since(since) < START_WAIT)
     }
-    tasks.iter().any(|task| !is_seeding(task))
-        || last_upload.is_some_and(|at| now.duration_since(at) < UPLOAD_LULL)
 }
 
 fn is_low_speed_eligible(task: &Value) -> bool {
@@ -2095,9 +2165,9 @@ mod tests {
     #[test]
     fn a_seeding_task_keeps_the_computer_awake_only_while_it_uploads() {
         let start = Instant::now();
-        let mut last_upload = None;
+        let mut traffic = Traffic::default();
         let mut check = |task: Value, secs| {
-            is_transferring(&[task], &mut last_upload, start + Duration::from_secs(secs))
+            traffic.is_moving(&[task], 0, start + Duration::from_secs(secs), false)
         };
         let idle = json!({ "seeder": "true", "uploadSpeed": "0" });
 
@@ -2107,6 +2177,59 @@ mod tests {
         assert!(check(json!({ "seeder": "true", "uploadSpeed": "9" }), 2));
         assert!(check(idle.clone(), 61));
         assert!(!check(idle, 62));
+
+        assert!(check(json!({ "seeder": "true", "uploadSpeed": "9" }), 70));
+        assert!(!traffic.is_moving(&[], 0, start + Duration::from_secs(71), false));
+    }
+
+    #[test]
+    fn a_phone_may_sleep_when_a_download_finds_no_peers() {
+        let start = Instant::now();
+        let torrent = |speed| json!({ "gid": "t", "kind": "torrent", "downloadSpeed": speed });
+        let check = |traffic: &mut Traffic, task: Value, minute: u64, on_phone| {
+            let now = start + Duration::from_secs(minute * 60);
+            traffic.is_moving(&[task], 0, now, on_phone)
+        };
+
+        let mut phone = Traffic::default();
+        assert!(check(&mut phone, torrent("0"), 0, true));
+        assert!(check(&mut phone, torrent("0"), 14, true));
+        assert!(!check(&mut phone, torrent("0"), 15, true));
+        assert!(check(&mut phone, torrent("9"), 16, true));
+        assert!(check(&mut phone, torrent("0"), 17, true));
+        assert!(check(&mut phone, torrent("0"), 31, true));
+        assert!(!check(&mut phone, torrent("0"), 32, true));
+        let checking = json!({ "gid": "t", "kind": "torrent", "verifiedLength": "0" });
+        assert!(check(&mut phone, checking, 60, true));
+
+        for (task, on_phone) in [
+            (json!({ "gid": "h", "kind": "http" }), true),
+            (torrent("0"), false),
+        ] {
+            let mut traffic = Traffic::default();
+            assert!(check(&mut traffic, task.clone(), 0, on_phone));
+            assert!(check(&mut traffic, task, 60, on_phone));
+        }
+    }
+
+    #[test]
+    fn a_waiting_download_counts_only_while_it_can_get_a_place() {
+        let start = Instant::now();
+        let stuck = [json!({ "gid": "e", "kind": "ed2k", "downloadSpeed": "0" })];
+        let minute = |minute: u64| start + Duration::from_secs(minute * 60);
+
+        let mut phone = Traffic::default();
+        assert!(phone.is_moving(&stuck, 1, minute(0), true));
+        assert!(phone.is_moving(&stuck, 1, minute(15), true));
+        assert!(!phone.is_moving(&stuck, 1, minute(16), true));
+        let running = [json!({ "gid": "h", "kind": "http" })];
+        assert!(phone.is_moving(&running, 1, minute(17), true));
+        assert!(phone.is_moving(&[], 1, minute(18), true));
+        assert!(!phone.is_moving(&[], 1, minute(19), true));
+
+        let mut computer = Traffic::default();
+        assert!(computer.is_moving(&stuck, 1, minute(0), false));
+        assert!(computer.is_moving(&stuck, 1, minute(60), false));
     }
 
     #[test]
@@ -2360,18 +2483,34 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_retry_that_finds_no_task_stops_counting() {
+        let _turn = crate::ENGINE_TESTS.lock().await;
         let (_tmp, policies) = make_policies(json!({ "auto-retry": true }));
         let mut events = policies.subscribe();
+        let mut next = async || {
+            let event = tokio::time::timeout(Duration::from_secs(60), events.recv()).await;
+            event.unwrap().unwrap()
+        };
+        let awake = |event| match event {
+            CoreEvent::DownloadActivityChanged { downloading } => Some(downloading),
+            _ => None,
+        };
         let rt = tokio::runtime::Handle::current();
         assert!(policies.maybe_schedule_auto_retry("gone", "503", "", &rt));
         assert_eq!(policies.pending_retries(), 1);
-        let event = tokio::time::timeout(Duration::from_secs(60), events.recv()).await;
-        assert!(matches!(event, Ok(Ok(CoreEvent::TaskListChanged))));
+        assert_eq!(awake(next().await), Some(true));
+        assert_eq!(awake(next().await), Some(false));
+        assert!(matches!(next().await, CoreEvent::TaskListChanged));
         assert_eq!(policies.pending_retries(), 0);
 
-        assert!(policies.maybe_schedule_auto_retry("purged", "503", "", &rt));
-        policies.clear_all_retries();
-        assert_eq!(policies.pending_retries(), 0);
+        let purge = RuntimePolicies::clear_all_retries;
+        let switch_off = RuntimePolicies::cancel_all_retries;
+        for end_all in [purge as fn(&RuntimePolicies), switch_off] {
+            assert!(policies.maybe_schedule_auto_retry("waiting", "503", "", &rt));
+            assert_eq!(awake(next().await), Some(true));
+            end_all(&policies);
+            assert_eq!(policies.pending_retries(), 0);
+            assert_eq!(awake(next().await), Some(false));
+        }
     }
 
     #[test]

@@ -519,7 +519,10 @@ impl RisukoCore {
             let pending = parse_u64(stat.get("numWaiting"))
                 .saturating_sub(parse_u64(stat.get("numPaused")))
                 .saturating_sub(parse_u64(stat.get("numScheduled")));
-            if parse_u64(stat.get("numActive")) > 0 || pending > 0 {
+            if parse_u64(stat.get("numActive")) > 0
+                || pending > 0
+                || self.policies.has_pending_upload_jobs().await
+            {
                 self.policies.ensure_active_sampler(&self.runtime_handle());
             }
             let missed = self.get_missed_schedules().await.unwrap_or_default();
@@ -945,7 +948,7 @@ impl RisukoCore {
             }
         }
         if user_updates.contains_key("prevent-sleep-while-downloading") {
-            self.policies.sync_sleep_inhibit_preference();
+            self.policies.sync_sleep_inhibit();
         }
         if user_updates.get("auto-retry").and_then(json_bool) == Some(false) {
             self.policies.cancel_all_retries();
@@ -5180,6 +5183,53 @@ mod tests {
         let counted = tokio::time::timeout(Duration::from_secs(5), counted).await;
         let _ = core.stop_engine().await;
         assert!(counted.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_cloud_upload_after_the_last_download_keeps_the_computer_awake() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", silent.local_addr().unwrap());
+        let sink = json!({
+            "id": "nas",
+            "label": "NAS",
+            "createdAt": 0,
+            "config": { "kind": "webdav", "endpoint": endpoint },
+        });
+        let sink = serde_json::from_value(sink).unwrap();
+        core.add_upload_sink(sink, None).await.unwrap();
+        let movie = tmp.path().join("movie.bin");
+        std::fs::write(&movie, b"done").unwrap();
+        let mut events = core.subscribe();
+        let mut awake = async || {
+            let changed = async {
+                loop {
+                    if let CoreEvent::DownloadActivityChanged { downloading } =
+                        events.recv().await.unwrap()
+                    {
+                        break downloading;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), changed).await
+        };
+
+        core.upload_sinks
+            .enqueue_for_file("g", movie, "movie.bin".into(), None, "http", None, true)
+            .await;
+        assert_eq!(awake().await, Ok(true));
+        core.stop_engine().await.unwrap();
+        assert_eq!(awake().await, Ok(false));
+        core.start_engine().await.unwrap();
+        assert_eq!(awake().await, Ok(true));
+        let jobs = core.list_upload_jobs().await;
+        core.cancel_upload_job(jobs[0]["id"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(awake().await, Ok(false));
+        let _ = core.stop_engine().await;
     }
 
     #[tokio::test]

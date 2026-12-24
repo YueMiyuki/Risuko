@@ -471,6 +471,20 @@ fun SettingsScreen(
                                 )
                             }
                             ToggleRow(
+                                label = state.t(
+                                    "preferences.prevent-sleep-while-downloading",
+                                    "Prevent system sleep while downloading",
+                                ),
+                                checked = cfg.optBoolean("prevent-sleep-while-downloading", true),
+                                hint = state.t(
+                                    "app.mobile.prevent-sleep-hint",
+                                    "Downloads go on while the screen is off. This uses more battery.",
+                                ),
+                                onCheckedChange = {
+                                    viewModel.savePreference(JSONObject().put("prevent-sleep-while-downloading", it))
+                                },
+                            )
+                            ToggleRow(
                                 label = state.t("preferences.task-completed-notify", "Notify after download is complete"),
                                 checked = cfg.optBoolean("task-notification", true),
                                 onCheckedChange = { viewModel.savePreference(JSONObject().put("task-notification", it)) },

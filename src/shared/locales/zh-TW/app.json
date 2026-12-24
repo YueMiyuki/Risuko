@@ -97,6 +97,7 @@
 		"exact-alarm-later": "暫時不要",
 		"exact-alarm-off": "排程下載可能無法準時開始，甚至錯過時間。可在設定中變更。",
 		"exact-alarm-open-failed": "無法開啟設定",
+		"prevent-sleep-hint": "螢幕關閉後繼續下載，會增加耗電。",
 		"speed-history-60s": "60 秒速度紀錄",
 		"piece-grid": "分塊進度",
 		"add-tracker-placeholder": "新增 Tracker 網址",

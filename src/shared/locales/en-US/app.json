@@ -97,6 +97,7 @@
 		"exact-alarm-later": "Not now",
 		"exact-alarm-off": "Scheduled downloads may start late or be missed. You can change this in Settings.",
 		"exact-alarm-open-failed": "Couldn't open the settings",
+		"prevent-sleep-hint": "Downloads go on while the screen is off. This uses more battery.",
 		"speed-history-60s": "60s speed history",
 		"piece-grid": "Pieces",
 		"add-tracker-placeholder": "Add tracker URL",

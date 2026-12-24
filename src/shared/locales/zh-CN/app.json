@@ -97,6 +97,7 @@
 		"exact-alarm-later": "暂不",
 		"exact-alarm-off": "计划下载可能无法准时开始，甚至错过时间。可在设置中更改。",
 		"exact-alarm-open-failed": "无法打开设置",
+		"prevent-sleep-hint": "屏幕关闭后继续下载，会增加耗电。",
 		"speed-history-60s": "60 秒速度记录",
 		"piece-grid": "分片进度",
 		"add-tracker-placeholder": "添加 Tracker 地址",

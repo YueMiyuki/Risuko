@@ -273,7 +273,7 @@ pub async fn dispatch_call(
                 });
             let platform = HealthPlatformContext {
                 autostart_enabled: None,
-                sleep_inhibit_active: false,
+                sleep_inhibit_active: opt_bool(&params, "sleepInhibitActive", false),
                 vault_enabled: false,
             };
             to_val(

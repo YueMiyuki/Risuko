@@ -386,7 +386,7 @@ const RAW_ENTRIES: &[RawEntry] = &[
         "preferences.prevent-sleep-while-downloading",
         PreferenceTab::Basic,
         "task",
-        Availability::Desktop,
+        Availability::All,
     ),
     entry(
         "preferences.shutdown-when-complete",

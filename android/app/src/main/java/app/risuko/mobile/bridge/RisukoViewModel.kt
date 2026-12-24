@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.risuko.mobile.KeepAwake
 import app.risuko.mobile.MainActivity
 import app.risuko.mobile.RisukoForegroundService
 import kotlinx.coroutines.Dispatchers
@@ -738,8 +739,8 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
 
     fun runHealthChecks(slowProbes: Boolean) {
         viewModelScope.launch {
-            val rep = RisukoBridge.call("run_health_checks", JSONObject().put("slowProbes", slowProbes))
-                .getOrNull() as? JSONObject
+            val params = JSONObject().put("slowProbes", slowProbes).put("sleepInhibitActive", KeepAwake.held)
+            val rep = RisukoBridge.call("run_health_checks", params).getOrNull() as? JSONObject
             _state.update { it.copy(healthReport = rep) }
         }
     }

@@ -1,6 +1,7 @@
 package app.risuko.mobile.bridge
 
 import android.content.Context
+import app.risuko.mobile.KeepAwake
 import app.risuko.mobile.MainActivity
 import app.risuko.mobile.RisukoForegroundService
 import app.risuko.mobile.ScheduleAlarm
@@ -77,6 +78,7 @@ object RisukoNotifications {
                 lastChange += 1
                 listChanges.trySend(lastChange)
             }
+            "download-activity-changed" -> KeepAwake.setBusy(app, ev.optBoolean("downloading"))
             "global-stat-updated" -> sync(
                 app,
                 countsOf(ev),
