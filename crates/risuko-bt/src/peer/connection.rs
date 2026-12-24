@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -1592,7 +1592,9 @@ async fn reader_task(
             }
         }
         buf.reserve(64 * 1024);
-        match reader.read_buf(&mut buf).await {
+        // Blocks are paid for after they arrive, so under a limit one read must stay small
+        let most = gate.get().map_or(usize::MAX, Throttle::quantum);
+        match reader.read_buf(&mut (&mut buf).limit(most)).await {
             Ok(0) => {
                 return "eof".into();
             }
@@ -1946,6 +1948,40 @@ mod tests {
                 .is_none(),
             "peer actor emitted more than one terminal event"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn under_a_limit_every_block_waits_until_the_ones_before_are_paid() {
+        use crate::limiter::RateLimiter;
+
+        let block = 16 * 1024;
+        let mut sent = BytesMut::new();
+        for begin in 0..16u32 {
+            let data = Bytes::from(vec![7u8; block]);
+            let piece = Message::Piece {
+                index: 0,
+                begin: begin * 16 * 1024,
+                data,
+            };
+            MessageEncoder::encode_into(&mut sent, &piece);
+        }
+        let (mut far, near) = tokio::io::duplex(sent.len());
+        far.write_all(&sent).await.unwrap();
+        let gate = Arc::new(RecvGate::default());
+        gate.set(Throttle::new(
+            Arc::new(RateLimiter::unlimited()),
+            Arc::new(RateLimiter::new(4 * block as u64)),
+        ));
+        let (tx, mut rx) = mpsc::channel(16);
+        let start = tokio::time::Instant::now();
+        tokio::spawn(async move { reader_task(Box::new(near), &EventOut::Own(tx), gate).await });
+        let credit = Duration::from_secs(1);
+        for before in 0..16 {
+            rx.recv().await.unwrap();
+            let waited = start.elapsed();
+            let cost = Duration::from_millis(250) * before;
+            assert!(waited + credit >= cost, "block {before} after {waited:?}");
+        }
     }
 
     #[tokio::test]
