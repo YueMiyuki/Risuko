@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
+use risuko_engine::engine::events::EngineEvent;
 use serde_json::{json, Value};
+use tokio::sync::broadcast::Receiver;
 
 use crate::output::{self, number, text, StatusLine};
 use crate::rpc_client::RpcClient;
@@ -21,7 +23,13 @@ const FIRST_POLL_WAIT: Duration = Duration::from_millis(20);
 const LONGEST_POLL_WAIT: Duration = Duration::from_millis(100);
 const PRINT_INTERVAL: Duration = Duration::from_secs(1);
 
-pub async fn watch_download(client: &RpcClient, gid: &str, json_output: bool) -> CliResult {
+// The news of an engine in this process arrives before the next poll is due
+pub async fn watch_download(
+    client: &RpcClient,
+    gid: &str,
+    json_output: bool,
+    mut news: Option<Receiver<EngineEvent>>,
+) -> CliResult {
     let start = Instant::now();
     let mut name: Option<String> = None;
     let mut wait = FIRST_POLL_WAIT;
@@ -75,7 +83,13 @@ pub async fn watch_download(client: &RpcClient, gid: &str, json_output: bool) ->
             _ => {}
         }
 
-        tokio::time::sleep(wait).await;
+        let told = async {
+            match &mut news {
+                Some(news) => drop(news.recv().await),
+                None => std::future::pending().await,
+            }
+        };
+        let _ = tokio::time::timeout(wait, told).await;
         wait = (wait * 2).min(LONGEST_POLL_WAIT);
     }
 }
@@ -170,7 +184,7 @@ mod tests {
         let port = serve_statuses(&["active", "complete"]).await;
         let client = RpcClient::new("127.0.0.1", port, None);
         let start = Instant::now();
-        watch_download(&client, "g", true).await.unwrap();
+        watch_download(&client, "g", true, None).await.unwrap();
         assert!(start.elapsed() < Duration::from_millis(800));
     }
 

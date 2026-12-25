@@ -41,6 +41,7 @@ pub async fn download(host: &EngineHost, args: DownloadArgs) -> CliResult {
         if let Some(engine) = &own {
             before = Some(gids(&engine.manager).await);
         }
+        let news = own.as_ref().map(|engine| engine.events.subscribe());
         let gid = add(&client, &args, &mut previous_doh).await?;
         if let Some(before) = &mut before {
             before.insert(gid.clone());
@@ -48,7 +49,7 @@ pub async fn download(host: &EngineHost, args: DownloadArgs) -> CliResult {
         if !args.json {
             note!("Download started (GID: {gid})");
         }
-        progress::watch_download(&client, &gid, args.json).await
+        progress::watch_download(&client, &gid, args.json, news).await
     };
     // A stop must still reach the engine below so that it saves its session
     let (result, stopped) = tokio::select! {
