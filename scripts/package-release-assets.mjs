@@ -1,344 +1,244 @@
 #!/usr/bin/env node
+import { createHash } from "node:crypto";
 import {
-	appendFileSync,
+	chmodSync,
 	copyFileSync,
+	createReadStream,
 	existsSync,
 	mkdirSync,
-	readFileSync,
-	statSync,
+	writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { resolveCargoTargetDir } from "./bundle-desktop.mjs";
-import { walkFiles } from "./walk-files.mjs";
+import { basename, dirname, join } from "node:path";
+import { pipeline } from "node:stream/promises";
+import {
+	cargoTargetDir,
+	ROOT,
+	walkFiles,
+	workspaceVersion,
+} from "./lib/repo.mjs";
+import { isMain, run } from "./lib/run.mjs";
 
-const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
-const ROOT = resolve(SCRIPT_DIR, "..");
-
-export { resolveCargoTargetDir };
-
-const PLATFORM_INFO = {
-	"darwin/arm64": { os: "darwin", arch: "arm64" },
-	"darwin/x64": { os: "darwin", arch: "x64" },
-	"linux/arm64": { os: "linux", arch: "arm64" },
-	"linux/x64": { os: "linux", arch: "x64" },
-	"win32/ia32": { os: "win32", arch: "ia32" },
-	"win32/x64": { os: "win32", arch: "x64" },
+export const TARGETS = {
+	"x86_64-apple-darwin": { os: "darwin", arch: "x64" },
+	"aarch64-apple-darwin": { os: "darwin", arch: "arm64" },
+	"x86_64-unknown-linux-gnu": { os: "linux", arch: "x64" },
+	"aarch64-unknown-linux-gnu": { os: "linux", arch: "arm64" },
+	"x86_64-pc-windows-msvc": { os: "win32", arch: "x64" },
+	"i686-pc-windows-msvc": { os: "win32", arch: "ia32" },
+	"armv7-linux-androideabi": { os: "android", arch: "arm", abi: "arm" },
+	"aarch64-linux-android": { os: "android", arch: "arm64", abi: "arm64" },
+	"i686-linux-android": { os: "android", arch: "x86", abi: "x86" },
+	"x86_64-linux-android": { os: "android", arch: "x64", abi: "x86_64" },
 };
 
-export function canonicalAssetName(version, os, arch, extension) {
-	return `Risuko_${version}_${os}_${arch}.${extension}`;
-}
-
-export function resolvePlatform(platform) {
-	const info = PLATFORM_INFO[platform];
-	if (!info) {
-		throw new Error(`Unsupported release platform: ${platform}`);
+function platformOf(target) {
+	const platform = TARGETS[target];
+	if (!platform) {
+		throw new Error(`Unsupported release target: ${target}`);
 	}
-	return info;
+	return platform;
 }
 
-function readVersion(root) {
-	const cargoToml = readFileSync(join(root, "crates", "Cargo.toml"), "utf8");
-	const match = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
-	if (!match) {
-		throw new Error("Could not read the app version from crates/Cargo.toml");
+function onlyFile(dir, suffix) {
+	const found = existsSync(dir)
+		? walkFiles(dir).filter((path) => path.endsWith(suffix))
+		: [];
+	if (found.length !== 1) {
+		throw new Error(
+			`Expected exactly one *${suffix} in ${dir}; found ${found.join(", ") || "none"}`,
+		);
 	}
-	return match[1];
+	return found[0];
 }
 
-export function resolveVersion({
-	version,
-	githubRef,
-	githubRefName,
-	root = ROOT,
-} = {}) {
-	if (version) {
-		return String(version).replace(/^v/i, "");
-	}
-	if (githubRef?.startsWith("refs/tags/")) {
-		if (!githubRefName) {
-			throw new Error(
-				"GITHUB_REF_NAME is required for tagged release packaging",
-			);
-		}
-		return githubRefName.replace(/^v/i, "");
-	}
-	return readVersion(root);
+async function writeChecksum(path) {
+	const hash = createHash("sha256");
+	await pipeline(createReadStream(path), hash);
+	writeFileSync(`${path}.sha256`, `${hash.digest("hex")}  ${basename(path)}\n`);
 }
 
-function listFiles(dir) {
-	if (!existsSync(dir)) {
-		throw new Error(`Missing bundle directory: ${dir}`);
-	}
-	return walkFiles(dir);
+function copyTo(source, dir, name) {
+	mkdirSync(dir, { recursive: true });
+	const destination = join(dir, name);
+	copyFileSync(source, destination);
+	return destination;
 }
 
-function findOne(dir, predicate, description) {
-	const matches = listFiles(dir).filter(predicate);
-	if (matches.length !== 1) {
-		const found = matches.length === 0 ? "none" : matches.join(", ");
-		throw new Error(`Expected exactly one ${description}; found ${found}`);
-	}
-	return matches[0];
-}
-
-function assertFile(path, description) {
-	if (!existsSync(path) || !statSync(path).isFile()) {
-		throw new Error(`Missing ${description}: ${path}`);
-	}
-	return path;
-}
-
-function copyAsset(source, outputDir, name) {
-	mkdirSync(outputDir, { recursive: true });
-	copyFileSync(source, join(outputDir, name));
-	return name;
-}
-
-function copySignature(source, outputDir, name) {
-	const signature = `${source}.sig`;
-	if (!existsSync(signature)) {
-		throw new Error(`Missing required signature: ${signature}`);
-	}
-	return copyAsset(signature, outputDir, `${name}.sig`);
-}
-
-function sourceFromSignature(signature, description) {
-	if (!signature.endsWith(".sig")) {
-		throw new Error(`Invalid ${description} signature path: ${signature}`);
-	}
-	return assertFile(signature.slice(0, -4), description);
-}
-
-function copyLinuxPackage(bundleDir, outputDir, version, arch, extension) {
-	const source = findOne(
-		join(bundleDir, extension),
-		(path) => path.endsWith(`.${extension}`),
-		`Linux ${extension.toUpperCase()} package`,
-	);
-	return copyAsset(
-		source,
-		outputDir,
-		canonicalAssetName(version, "linux", arch, extension),
-	);
-}
-
-export function packageReleaseAssets(options = {}) {
-	const root = resolve(options.root ?? ROOT);
-	const platform = options.platform ?? process.env.MATRIX_PLATFORM;
-	const target = options.target ?? process.env.MATRIX_TARGET;
-	const githubRef = options.githubRef ?? process.env.GITHUB_REF ?? "";
-	const githubRefName = options.githubRefName ?? process.env.GITHUB_REF_NAME;
-	const tagged =
-		options.tagged ??
-		(process.env.RELEASE_TAGGED === undefined
-			? githubRef.startsWith("refs/tags/")
-			: process.env.RELEASE_TAGGED === "true");
-	const { os, arch } = resolvePlatform(platform);
-	const version = resolveVersion({
-		version: options.version,
-		githubRef,
-		githubRefName,
-		root,
+function desktopAssets({ os, profileDir, isRelease }) {
+	const bundle = join(profileDir, "bundle");
+	const found = (dir, suffix, extension = suffix.slice(1)) => ({
+		source: onlyFile(join(bundle, dir), suffix),
+		extension,
 	});
-	if (!target) {
-		throw new Error("MATRIX_TARGET is required for release packaging");
-	}
-
-	const cargoTargetDir = resolveCargoTargetDir(root);
-	const profile = options.profile ?? process.env.CARGO_PROFILE ?? "release";
-	const bundleDir = resolve(
-		options.bundleDir ?? join(cargoTargetDir, target, profile, "bundle"),
-	);
-	const outputDir = resolve(options.outputDir ?? root);
-	mkdirSync(outputDir, { recursive: true });
-	const extraAssets = [];
-	const result = {
-		version,
-		os,
-		arch,
-		appAsset: "",
-		updaterSignature: "",
-		dmgAsset: "",
-		portableAsset: "",
-		extraAssets,
-		linuxPackages: [],
-	};
-
 	if (os === "darwin") {
-		const appAsset = canonicalAssetName(version, os, arch, "app.tar.gz");
-		if (tagged) {
-			const signature = findOne(
-				bundleDir,
-				(path) => path.endsWith(".app.tar.gz.sig"),
-				"macOS updater signature",
-			);
-			copyAsset(
-				sourceFromSignature(signature, "macOS updater"),
-				outputDir,
-				appAsset,
-			);
-			result.updaterSignature = copySignature(
-				signature.slice(0, -4),
-				outputDir,
-				appAsset,
-			);
+		return [
+			found("macos", ".app.tar.gz"),
+			...(isRelease ? [found("dmg", ".dmg")] : []),
+		];
+	}
+	if (os === "linux") {
+		return [found("appimage", ".AppImage")];
+	}
+	return [
+		found("nsis", "-setup.exe", "setup.exe"),
+		{ source: join(profileDir, "Risuko.exe"), extension: "portable.exe" },
+	];
+}
 
-			const dmg = findOne(
-				join(bundleDir, "dmg"),
-				(path) => path.endsWith(".dmg"),
-				"macOS DMG",
-			);
-			const dmgName = canonicalAssetName(version, os, arch, "dmg");
-			copyAsset(dmg, outputDir, dmgName);
-			result.dmgAsset = dmgName;
-			extraAssets.push(dmgName, `${dmgName}.sha256`);
-		} else {
-			const tarball = assertFile(
-				join(bundleDir, "macos", "Risuko.app.tar.gz"),
-				"macOS app tarball",
-			);
-			copyAsset(tarball, outputDir, appAsset);
+function cliArchive({ os, arch, profileDir, out, root }) {
+	const binary = join(profileDir, os === "win32" ? "risuko.exe" : "risuko");
+	const name = `risuko-cli-${os}-${arch}.${os === "win32" ? "zip" : "tar.gz"}`;
+	const archive = join(out, name);
+	mkdirSync(out, { recursive: true });
+	if (os === "win32") {
+		const quoted = [binary, join(root, "LICENSE")]
+			.map((path) => `'${path}'`)
+			.join(",");
+		run("pwsh", [
+			"-NoProfile",
+			"-Command",
+			`Compress-Archive -Path ${quoted} -DestinationPath '${archive}'`,
+		]);
+	} else {
+		chmodSync(binary, 0o755);
+		run(
+			"tar",
+			[
+				"czf",
+				archive,
+				"-C",
+				dirname(binary),
+				basename(binary),
+				"-C",
+				root,
+				"LICENSE",
+			],
+			{ env: { ...process.env, GZIP: "-9" } },
+		);
+	}
+	return { archive, binary };
+}
+
+function linuxCliPackages({ arch, binary, version, root }) {
+	copyTo(binary, join(root, "nfpm-staging"), "risuko-cli");
+	chmodSync(join(root, "nfpm-staging", "risuko-cli"), 0o755);
+	const packages = join(root, "dist", "linux-packages");
+	mkdirSync(packages, { recursive: true });
+	for (const packager of ["deb", "rpm"]) {
+		run(
+			"nfpm",
+			[
+				"package",
+				"--config",
+				"crates/risuko-cli/nfpm.yaml",
+				"--packager",
+				packager,
+				"--target",
+				`${packages}/`,
+			],
+			{
+				cwd: root,
+				env: {
+					...process.env,
+					VERSION: version,
+					NFPM_ARCH: arch === "arm64" ? "arm64" : "amd64",
+				},
+			},
+		);
+	}
+}
+
+export async function packageReleaseAssets({
+	kind,
+	target,
+	profile = "release",
+	isRelease = false,
+	isPreview = false,
+	root = ROOT,
+	targetDir = cargoTargetDir(root),
+}) {
+	const platform = platformOf(target);
+	const { os, arch, abi } = platform;
+	const version = workspaceVersion(root);
+	const profileDir = join(targetDir, target, profile);
+	const out = join(root, "dist", "release");
+	const named = (extension, label = arch) =>
+		`Risuko_${version}_${os}_${label}.${extension}`;
+	const assets = [];
+
+	if (kind === "desktop") {
+		for (const { source, extension } of desktopAssets({
+			os,
+			profileDir,
+			isRelease,
+		})) {
+			assets.push(copyTo(source, out, named(extension)));
 		}
-		result.appAsset = appAsset;
-	} else if (os === "linux") {
-		const appImageDir = join(bundleDir, "appimage");
-		if (!existsSync(appImageDir)) {
-			const tarball = findOne(
-				join(bundleDir, "linux"),
-				(path) => path.endsWith(".tar.gz"),
-				"Linux tarball",
-			);
-			result.appAsset = canonicalAssetName(version, os, arch, "tar.gz");
-			copyAsset(tarball, outputDir, result.appAsset);
-		} else {
-			const appImage = findOne(
-				appImageDir,
-				(path) => path.endsWith(".AppImage"),
-				"Linux AppImage",
-			);
-			result.appAsset = canonicalAssetName(version, os, arch, "AppImage");
-			if (tagged) {
-				const updaterSignature = findOne(
-					bundleDir,
-					(path) => path.endsWith(".AppImage.sig"),
-					"Linux updater signature",
+		if (os === "linux" && isRelease) {
+			for (const extension of ["deb", "rpm"]) {
+				copyTo(
+					onlyFile(join(profileDir, "bundle", extension), `.${extension}`),
+					join(root, "dist", "linux-packages"),
+					named(extension),
 				);
-				const updaterSource = sourceFromSignature(
-					updaterSignature,
-					"Linux updater",
-				);
-				copyAsset(updaterSource, outputDir, result.appAsset);
-				result.updaterSignature = copySignature(
-					updaterSource,
-					outputDir,
-					result.appAsset,
-				);
-				result.linuxPackages = [
-					copyLinuxPackage(bundleDir, outputDir, version, arch, "deb"),
-					copyLinuxPackage(bundleDir, outputDir, version, arch, "rpm"),
-				];
-			} else {
-				copyAsset(appImage, outputDir, result.appAsset);
 			}
 		}
+	} else if (kind === "cli") {
+		const { archive, binary } = cliArchive({
+			...platform,
+			profileDir,
+			out,
+			root,
+		});
+		assets.push(archive);
+		if (os === "linux" && isRelease) {
+			linuxCliPackages({ arch, binary, version, root });
+		}
+	} else if (kind === "apk") {
+		const apk = join(
+			root,
+			"android/app/build/outputs/apk",
+			abi,
+			"release",
+			`app-${abi}-release.apk`,
+		);
+		const suffix = isPreview ? "-preview" : "";
+		assets.push(copyTo(apk, out, named("apk", `${arch}${suffix}`)));
 	} else {
-		const nsisDir = join(bundleDir, "nsis");
-		const appAsset = canonicalAssetName(version, os, arch, "setup.exe");
-		if (tagged) {
-			const signature = findOne(
-				nsisDir,
-				(path) => path.endsWith("-setup.exe.sig"),
-				"Windows updater signature",
-			);
-			copyAsset(
-				sourceFromSignature(signature, "Windows updater"),
-				outputDir,
-				appAsset,
-			);
-			result.updaterSignature = copySignature(
-				signature.slice(0, -4),
-				outputDir,
-				appAsset,
-			);
-		} else {
-			const setup = findOne(
-				nsisDir,
-				(path) => path.endsWith("-setup.exe"),
-				"Windows setup executable",
-			);
-			copyAsset(setup, outputDir, appAsset);
-		}
-		result.appAsset = appAsset;
-
-		const portable = assertFile(
-			join(cargoTargetDir, target, profile, "Risuko.exe"),
-			"Windows portable executable",
-		);
-		result.portableAsset = canonicalAssetName(
-			version,
-			os,
-			arch,
-			"portable.exe",
-		);
-		copyAsset(portable, outputDir, result.portableAsset);
+		throw new Error(`Unknown asset kind: ${kind}`);
 	}
 
-	return result;
+	for (const asset of assets) {
+		await writeChecksum(asset);
+	}
+	return assets.map((asset) => basename(asset));
 }
 
-export function writeGithubEnvironment(
-	result,
-	envFile = process.env.GITHUB_ENV,
-) {
-	if (!envFile) {
-		return;
+function parseArgs([kind, target, ...rest]) {
+	if (!target) {
+		console.error(
+			"Usage: node scripts/package-release-assets.mjs <desktop|cli|apk> <rust-target> [--profile <name>] [--release] [--preview]",
+		);
+		process.exit(2);
 	}
-
-	const values = {
-		APP_ASSET: result.appAsset,
-		APP_PLATFORM_LABEL: `${result.os}-${result.arch}`,
-		UPDATER_SIG_FILE: result.updaterSignature,
-		DMG_ASSET: result.dmgAsset,
-		PORTABLE_ASSET: result.portableAsset,
-		EXTRA_APP_ASSETS: result.extraAssets.join("\n"),
-		LINUX_PACKAGE_ASSETS: result.linuxPackages.join("\n"),
-	};
-
-	for (const [key, value] of Object.entries(values)) {
-		if (value.includes("\n")) {
-			appendFileSync(
-				envFile,
-				`${key}<<RISUKO_RELEASE_ASSETS\n${value}\nRISUKO_RELEASE_ASSETS\n`,
-			);
+	const options = { kind, target };
+	for (let i = 0; i < rest.length; i += 1) {
+		if (rest[i] === "--profile" && rest[i + 1]) {
+			options.profile = rest[++i];
+		} else if (rest[i] === "--release") {
+			options.isRelease = true;
+		} else if (rest[i] === "--preview") {
+			options.isPreview = true;
 		} else {
-			appendFileSync(envFile, `${key}=${value}\n`);
+			throw new Error(`Unknown argument: ${rest[i]}`);
 		}
 	}
+	return options;
 }
 
-function run() {
-	const result = packageReleaseAssets();
-	writeGithubEnvironment(result);
-	console.log(
-		JSON.stringify(
-			{
-				appAsset: result.appAsset,
-				updaterSignature: result.updaterSignature,
-				portableAsset: result.portableAsset,
-				extraAssets: result.extraAssets,
-				linuxPackages: result.linuxPackages,
-			},
-			null,
-			2,
-		),
-	);
-}
-
-if (
-	process.argv[1] &&
-	import.meta.url === pathToFileURL(process.argv[1]).href
-) {
-	run();
+if (isMain(import.meta)) {
+	const options = parseArgs(process.argv.slice(2));
+	for (const name of await packageReleaseAssets(options)) {
+		console.log(`packaged: ${name}`);
+	}
 }

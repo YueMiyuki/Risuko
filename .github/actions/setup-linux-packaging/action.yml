@@ -1,0 +1,49 @@
+name: Setup Linux packaging tools
+description: Download the pinned nfpm and, for the desktop app, appimagetool
+
+inputs:
+  appimage:
+    description: Whether to install appimagetool too
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Download packaging tools
+      shell: bash
+      env:
+        APPIMAGE: ${{ inputs.appimage }}
+      run: |
+        set -euo pipefail
+        case "$RUNNER_ARCH" in
+          X64)
+            nfpm_asset=nfpm_2.48.0_Linux_x86_64.tar.gz
+            nfpm_sha256=6d7f9a28b2f397934403950fcbba83f598b08d02edbe79a0815b3b4897341750
+            appimage_arch=x86_64
+            appimage_sha256=46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1
+            ;;
+          ARM64)
+            nfpm_asset=nfpm_2.48.0_Linux_arm64.tar.gz
+            nfpm_sha256=a9a75213763783b7669719e505474c748c5ad7dc66591a195619deb50f85c2f4
+            appimage_arch=aarch64
+            appimage_sha256=04f45ea45b5aa07bb2b071aed9dbf7a5185d3953b11b47358c1311f11ea94a96
+            ;;
+          *)
+            echo "::error::No packaging tools for $RUNNER_ARCH"
+            exit 1
+            ;;
+        esac
+        tools_dir="$RUNNER_TEMP/release-tools"
+        mkdir -p "$tools_dir"
+        curl -fsSL -o "$RUNNER_TEMP/nfpm.tar.gz" \
+          "https://github.com/goreleaser/nfpm/releases/download/v2.48.0/$nfpm_asset"
+        echo "$nfpm_sha256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+        tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$tools_dir" nfpm
+        if [[ "$APPIMAGE" == "true" ]]; then
+          curl -fsSL -o "$tools_dir/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-${appimage_arch}.AppImage"
+          echo "$appimage_sha256  $tools_dir/appimagetool" | sha256sum -c -
+          chmod +x "$tools_dir/appimagetool"
+        fi
+        echo "$tools_dir" >> "$GITHUB_PATH"

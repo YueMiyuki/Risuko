@@ -1,10 +1,8 @@
 #!/usr/bin/env node
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, normalize, relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { walkFiles } from "./walk-files.mjs";
-
-const ROOT = resolve(import.meta.dirname, "..");
+import { ROOT, walkFiles } from "./lib/repo.mjs";
+import { isMain } from "./lib/run.mjs";
 
 const DOC_COMMENT_ALLOWLIST = new Set([
 	"crates/risuko-cli/src/args.rs",
@@ -322,6 +320,6 @@ function main() {
 	process.exitCode = 1;
 }
 
-if (import.meta.url === pathToFileURL(resolve(process.argv[1] ?? "")).href) {
+if (isMain(import.meta)) {
 	main();
 }
