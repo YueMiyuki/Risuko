@@ -176,8 +176,7 @@ impl TaskManager {
                     tracing::warn!("could not delete {}: {e}", path.display());
                 }
             }
-            let _ =
-                tokio::fs::remove_file(crate::engine::segmented::map_path_for(&path)).await;
+            let _ = tokio::fs::remove_file(crate::engine::segmented::map_path_for(&path)).await;
         }
     }
 }

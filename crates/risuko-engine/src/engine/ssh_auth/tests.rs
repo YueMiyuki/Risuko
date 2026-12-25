@@ -88,10 +88,7 @@ async fn an_rsa_key_signs_in_to_a_server_that_only_has_an_rsa_key() {
         ..Default::default()
     });
     let mut session = client::connect_stream(config, near, RsaHost).await.unwrap();
-    assert_eq!(
-        authenticate(&mut session, "me", Some(user), None).await,
-        Ok(true)
-    );
+    assert!(authenticate(&mut session, "me", Some(user), None).await);
 }
 
 struct SlowServer {

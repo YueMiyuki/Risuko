@@ -132,7 +132,7 @@ pub(crate) async fn authenticate<H: client::Handler>(
     user: &str,
     key: Option<PrivateKey>,
     password: Option<&str>,
-) -> Result<bool, String> {
+) -> bool {
     if let Some(key) = key {
         // Without a hash russh signs with SHA-1, and some servers take SHA-256 without saying so
         let hash_alg = if key.algorithm().is_rsa() {
@@ -150,7 +150,7 @@ pub(crate) async fn authenticate<H: client::Handler>(
         match session.authenticate_publickey(user, key_with_alg).await {
             Ok(auth) if auth.success() => {
                 tracing::info!("SSH key authentication successful");
-                return Ok(true);
+                return true;
             }
             Ok(_) => tracing::warn!("SSH key authentication rejected by server"),
             Err(e) => tracing::warn!("SSH key authentication error: {e}"),
@@ -161,13 +161,13 @@ pub(crate) async fn authenticate<H: client::Handler>(
         match session.authenticate_password(user, pass).await {
             Ok(auth) if auth.success() => {
                 tracing::info!("SSH password authentication successful");
-                return Ok(true);
+                return true;
             }
             Ok(_) => tracing::warn!("SSH password authentication rejected"),
             Err(e) => tracing::warn!("SSH password authentication error: {e}"),
         }
     }
-    Ok(false)
+    false
 }
 
 pub(crate) async fn load_private_key(
@@ -203,8 +203,10 @@ pub(crate) async fn load_private_key(
 pub(crate) enum LoginError {
     #[error("SSH connect failed: login timed out")]
     TimedOut,
+    #[error("SSH authentication failed: no valid credentials")]
+    Rejected,
     #[error("{0}")]
-    Refused(String),
+    NoChannel(String),
 }
 
 pub(crate) async fn open_sftp_channel<H: client::Handler>(
@@ -215,21 +217,17 @@ pub(crate) async fn open_sftp_channel<H: client::Handler>(
     limit: Option<Duration>,
 ) -> Result<russh::Channel<client::Msg>, LoginError> {
     let login = async {
-        if !authenticate(session, user, key, password)
-            .await
-            .map_err(LoginError::Refused)?
-        {
-            let refused = "SSH authentication failed: no valid credentials";
-            return Err(LoginError::Refused(refused.to_string()));
+        if !authenticate(session, user, key, password).await {
+            return Err(LoginError::Rejected);
         }
         let channel = session
             .channel_open_session()
             .await
-            .map_err(|e| LoginError::Refused(format!("SSH channel open failed: {e}")))?;
+            .map_err(|e| LoginError::NoChannel(format!("SSH channel open failed: {e}")))?;
         channel
             .request_subsystem(true, "sftp")
             .await
-            .map_err(|e| LoginError::Refused(format!("SFTP subsystem request failed: {e}")))?;
+            .map_err(|e| LoginError::NoChannel(format!("SFTP subsystem request failed: {e}")))?;
         Ok(channel)
     };
     match limit {

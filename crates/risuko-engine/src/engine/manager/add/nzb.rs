@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::task::UsenetTaskFile;
 use crate::engine::usenet::limits::{validate_limits_override_value, ArchiveLimits};
 use crate::engine::usenet::{self, Nzb};
 

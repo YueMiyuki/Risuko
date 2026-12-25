@@ -11,7 +11,9 @@ use super::sink::{Control, Source, UploadError, UPLOAD_CLEANUP_TIMEOUT, UPLOAD_S
 use crate::engine::ftp::sftp_wire::{
     Limits, OpenFlags, RawSftpSession, SftpError, StatusCode, LIMITS_EXT,
 };
-use crate::engine::ssh_auth::{open_sftp_channel, preferred_algorithms, verify_kex_host_signature};
+use crate::engine::ssh_auth::{
+    open_sftp_channel, preferred_algorithms, verify_kex_host_signature, LoginError,
+};
 use crate::engine::ssh_known_hosts::TofuHandler;
 
 const DEFAULT_WRITE_LEN: usize = 32 * 1024;
@@ -156,11 +158,10 @@ impl SftpSink {
             Some(CONNECT_TIMEOUT),
         )
         .await
-        .map_err(|e| {
-            if e.starts_with("SSH authentication failed") {
-                UploadError::fatal(e)
-            } else {
-                UploadError::transient(e)
+        .map_err(|e| match e {
+            LoginError::Rejected => UploadError::fatal(e.to_string()),
+            LoginError::TimedOut | LoginError::NoChannel(_) => {
+                UploadError::transient(e.to_string())
             }
         })?;
 

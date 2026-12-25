@@ -9,9 +9,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::*;
 use crate::engine::task::{UsenetTaskFile, UsenetTaskSegment};
 use crate::engine::usenet::credentials::NoCredentials;
+use crate::engine::usenet::par2::tests::{write_fixture, write_set_fixture};
 use crate::engine::usenet::sidecar::manifest_sha256;
 use crate::engine::usenet::testing::*;
-use crate::engine::usenet::par2::tests::{write_fixture, write_set_fixture};
 
 const DATA: &[u8] = b"ABCDEFGH";
 
