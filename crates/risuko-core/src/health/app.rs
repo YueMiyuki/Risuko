@@ -19,7 +19,7 @@ pub(super) fn general(
         engine_running(is_running),
         HealthCheck::ok("app-version", format!("Risuko {APP_VERSION}"))
             .with_details(json!({ "version": APP_VERSION })),
-        HealthCheck::ok("rpc-endpoint", format!("RPC bound to {host}:{port}"))
+        HealthCheck::ok("rpc-endpoint", format!("RPC listens on {host}:{port}"))
             .with_details(json!({ "host": host, "port": port })),
         rpc_secret(options, live, locale),
     ]
@@ -53,7 +53,7 @@ fn rpc_secret(
     if has_no_secret && !is_loopback_host(&options.rpc_host()) {
         return HealthCheck::warn(
             ID,
-            "RPC secret is empty and host is not loopback",
+            "RPC is open to the network without a secret",
             Some(HealthFix::open_pref("advanced")),
         );
     }
@@ -65,31 +65,34 @@ fn rpc_secret(
         let fix = Some(HealthFix::open_pref(ALLOW_ORIGIN_ALL_KEY));
         return HealthCheck::warn(ID, warning, fix);
     }
-    HealthCheck::ok(ID, "RPC interface protected (loopback-only or secret set)")
+    HealthCheck::ok(
+        ID,
+        "RPC is protected by a secret or open to this computer only",
+    )
 }
 
 pub(super) fn system(platform: &HealthPlatformContext, prevents_sleep: bool) -> Vec<HealthCheck> {
     let vault = if platform.vault_enabled {
-        "OS keychain active"
+        "Secrets are in the system keychain"
     } else {
-        "File fallback (OS keychain unavailable)"
+        "No system keychain, secrets are in a file"
     };
     let autostart = platform.autostart_enabled.map(|is_enabled| {
         if is_enabled {
-            HealthCheck::ok("autostart", "Launch at login enabled")
+            HealthCheck::ok("autostart", "Opens at login")
         } else {
-            HealthCheck::skipped("autostart", "Launch at login disabled")
+            HealthCheck::skipped("autostart", "Does not open at login")
         }
     });
     let sleep = match (prevents_sleep, platform.sleep_inhibit_active) {
-        (false, _) => {
-            HealthCheck::skipped("sleep-inhibit", "Sleep inhibit disabled in preferences")
-        }
-        (true, true) => HealthCheck::ok("sleep-inhibit", "Sleep inhibit active"),
-        (true, false) => HealthCheck::skipped(
+        (false, _) => HealthCheck::skipped(
             "sleep-inhibit",
-            "Sleep inhibit enabled (will activate during downloads)",
+            "Keeping the computer awake is off in settings",
         ),
+        (true, true) => HealthCheck::ok("sleep-inhibit", "Keeping the computer awake"),
+        (true, false) => {
+            HealthCheck::skipped("sleep-inhibit", "Keeps the computer awake during downloads")
+        }
     };
     [
         Some(HealthCheck::ok("vault", vault)),
@@ -114,7 +117,10 @@ pub(super) fn config(
             Some(HealthFix::open_pref("rpc-allow-any-dir")),
         )
     } else {
-        HealthCheck::ok("rpc-path-confinement", "RPC confined to download folders")
+        HealthCheck::ok(
+            "rpc-path-confinement",
+            "RPC clients can only save in the download folders",
+        )
     };
     vec![startup_drift(system, user, started_with), confinement]
 }
@@ -136,7 +142,7 @@ fn startup_drift(
         })
         .collect();
     if drifted.is_empty() {
-        return HealthCheck::ok(ID, "All startup-only keys match the running engine");
+        return HealthCheck::ok(ID, "The running engine uses the current settings");
     }
     let message = format!(
         "{} startup-only key(s) changed since the engine started — restart to apply",

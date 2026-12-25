@@ -159,7 +159,8 @@ impl Checks {
                         let found = report.categories.into_iter().flat_map(|c| c.checks);
                         section.answer.take(found.collect(), run);
                         section.answered_ms = report.generated_at_ms;
-                        let is_wrong = section.answer.status() != HealthStatus::Ok;
+                        let status = section.answer.status();
+                        let is_wrong = matches!(status, HealthStatus::Fail | HealthStatus::Warn);
                         section.is_open.get_or_insert(is_wrong);
                         checks.error = None;
                     }
@@ -208,24 +209,14 @@ impl Checks {
         if at == 0 {
             return None;
         }
-        let count = |status| -> usize {
-            let sections = self.sections.iter();
-            sections.map(|s| s.answer.count(status)).sum()
-        };
-        let mut parts: Vec<String> = [HealthStatus::Fail, HealthStatus::Warn]
-            .into_iter()
-            .filter_map(|status| {
-                let count = count(status);
-                (count > 0).then(|| format!("{count} {}", tr(status_label(status), cx)))
-            })
-            .collect();
-        if parts.is_empty() {
-            parts.push(tr(status_label(HealthStatus::Ok), cx));
-        }
         let at = format_local_datetime_with_secs(at);
         let at = at.split_once(' ').map_or(at.as_str(), |(_, time)| time);
-        parts.push(format!("{} {at}", tr("health.last-run", cx)));
-        Some(parts.join(" · "))
+        Some(format!("{} {at}", tr("health.last-run", cx)))
+    }
+
+    pub fn count(&self, status: HealthStatus) -> usize {
+        let sections = self.sections.iter();
+        sections.map(|s| s.answer.count(status)).sum()
     }
 
     // Statuses and messages only: the details of a check can name more than the screen shows
@@ -254,7 +245,6 @@ impl Checks {
             }));
         let run = Btn::new("health-full", tr("health.run-all", cx))
             .with_icon(IconName::RefreshCw)
-            .primary()
             .busy(is_running)
             .on_click(cx.listener(|checks, _, window, cx| {
                 checks.run_all(Run::Deep, window, cx);

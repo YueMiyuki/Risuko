@@ -66,7 +66,7 @@ fn log_file(path: &Path) -> HealthCheck {
     let size = std::fs::metadata(path).map_or(0, |m| m.len());
     let (errors, warnings) = count_levels(path).unwrap_or_default();
     let message = format!(
-        "{} — {} (errors: {errors}, warnings: {warnings})",
+        "{}: {}, errors: {errors}, warnings: {warnings}",
         path.file_name().unwrap_or_default().to_string_lossy(),
         bytes_to_size(size)
     );

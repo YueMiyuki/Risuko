@@ -38,11 +38,11 @@ fn port_forwarding(is_enabled: bool, bt: Option<&BtHealthSnapshot>) -> HealthChe
         return HealthCheck::skipped(ID, "UPnP / NAT-PMP port forwarding disabled");
     }
     let Some(bt) = bt else {
-        return HealthCheck::skipped(ID, "UPnP / NAT-PMP enabled (BT session not started yet)");
+        return HealthCheck::skipped(ID, "Port forwarding starts with the first torrent");
     };
     if bt.upnp_mappings + bt.natpmp_mappings > 0 {
         let message = format!(
-            "Port forwarding active — {} UPnP, {} NAT-PMP/PCP mapping(s) confirmed",
+            "The router forwards the port (UPnP: {}, NAT-PMP or PCP: {})",
             bt.upnp_mappings, bt.natpmp_mappings
         );
         return HealthCheck::ok(ID, message).with_details(json!({
@@ -52,11 +52,11 @@ fn port_forwarding(is_enabled: bool, bt: Option<&BtHealthSnapshot>) -> HealthChe
         }));
     }
     if bt.upnp_attempts == 0 || bt.natpmp_attempts == 0 {
-        return HealthCheck::skipped(ID, "UPnP / NAT-PMP negotiating with router…");
+        return HealthCheck::skipped(ID, "Asking the router to forward the port…");
     }
     HealthCheck::warn(
         ID,
-        "UPnP / NAT-PMP enabled but the router answered neither — it may not support them or has them disabled",
+        "The router answers neither UPnP nor NAT-PMP, or has them turned off",
         None,
     )
 }
@@ -65,11 +65,13 @@ fn local_discovery(is_enabled: bool, bt: Option<&BtHealthSnapshot>) -> HealthChe
     const ID: &str = "lsd";
     match (is_enabled, bt) {
         (false, _) => HealthCheck::skipped(ID, "Local Service Discovery disabled"),
-        (true, None) => HealthCheck::skipped(ID, "LSD enabled (BT session not started yet)"),
+        (true, None) => {
+            HealthCheck::skipped(ID, "Local Service Discovery starts with the first torrent")
+        }
         (true, Some(bt)) if bt.lsd_active => HealthCheck::ok(ID, "Local Service Discovery active"),
         (true, Some(_)) => HealthCheck::warn(
             ID,
-            "LSD enabled but listener failed to start (no multicast?)",
+            "Local Service Discovery could not start, multicast may be blocked",
             None,
         ),
     }
@@ -77,7 +79,7 @@ fn local_discovery(is_enabled: bool, bt: Option<&BtHealthSnapshot>) -> HealthChe
 
 fn session(bt: &BtHealthSnapshot) -> HealthCheck {
     let message = format!(
-        "BT listening on port {} — {} torrent(s) loaded",
+        "Listening on port {}, torrents loaded: {}",
         bt.listen_port, bt.torrents
     );
     HealthCheck::ok("bt-session", message).with_details(json!({
@@ -96,13 +98,13 @@ fn dht(bt: &BtHealthSnapshot) -> HealthCheck {
     } else if nodes == 0 && is_bootstrapping {
         HealthCheck::skipped(ID, "DHT bootstrapping…")
     } else if nodes == 0 {
-        let message = "DHT enabled but no nodes in routing table (UDP blocked?)";
+        let message = "DHT found no nodes, UDP may be blocked";
         HealthCheck::warn(ID, message, None)
     } else if nodes < DHT_SPARSE_NODES {
-        let message = format!("DHT routing table sparse: {nodes} node(s)");
+        let message = format!("DHT knows only a few nodes: {nodes}");
         HealthCheck::warn(ID, message, None)
     } else {
-        HealthCheck::ok(ID, format!("DHT healthy — {nodes} nodes in routing table"))
+        HealthCheck::ok(ID, format!("DHT knows {nodes} nodes"))
     };
     check.with_details(json!({
         "active": bt.dht_active,
@@ -119,7 +121,7 @@ fn tuning(options: &EngineOptions) -> HealthCheck {
     let max_peers = options.bt_max_peers_per_torrent();
     let max_outstanding = options.bt_max_outstanding_per_peer();
     let message = format!(
-        "Max peers/torrent: {}, max outstanding/peer: {}",
+        "Peers per torrent: {}, open requests per peer: {}",
         or_default(max_peers),
         or_default(max_outstanding),
     );

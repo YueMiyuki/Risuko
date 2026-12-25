@@ -134,8 +134,13 @@ impl Render for HealthPage {
             }
         };
         let tabs = self.tabs(cx);
-        let filters =
-            (self.tab == Tab::Logs).then(|| self.logs.update(cx, |logs, cx| logs.filters(cx)));
+        let beside = match self.tab {
+            Tab::Checks => self.checks.read(cx).summary(cx).into_any_element(),
+            Tab::Logs => {
+                let filters = self.logs.update(cx, |logs, cx| logs.filters(cx));
+                filters.into_any_element()
+            }
+        };
         v_flex()
             .size_full()
             .child(header)
@@ -150,7 +155,7 @@ impl Render for HealthPage {
                     .px(page_inset(window))
                     .pb(inset::WELL)
                     .child(div().flex_shrink_0().child(tabs))
-                    .when_some(filters, |bar, filters| bar.child(filters)),
+                    .child(beside),
             )
             .child(v_flex().flex_1().min_h_0().map(|body| match self.tab {
                 Tab::Checks => body.child(self.checks.clone()),

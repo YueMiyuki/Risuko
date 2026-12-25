@@ -18,9 +18,9 @@ pub(super) async fn checks(
     snapshot: &EngineSnapshot,
 ) -> Vec<HealthCheck> {
     let ipv6 = if options.bt_listen_v6() {
-        HealthCheck::ok("ipv6", "IPv6 listener enabled")
+        HealthCheck::ok("ipv6", "IPv6 is on")
     } else {
-        HealthCheck::skipped("ipv6", "IPv6 listener disabled")
+        HealthCheck::skipped("ipv6", "IPv6 is off")
     };
     let mut checks = vec![
         bt_listen_port(&options.bt_listen_ports(), snapshot.bt.as_ref()),
@@ -75,20 +75,20 @@ fn bt_listen_port(ports: &[u16], bt: Option<&BtHealthSnapshot>) -> HealthCheck {
     const ID: &str = "listen-port";
     let advanced = || Some(HealthFix::open_pref("advanced"));
     let Some(&first) = ports.first() else {
-        return HealthCheck::warn(ID, "BT listen port is not configured", advanced());
+        return HealthCheck::warn(ID, "BitTorrent port is not configured", advanced());
     };
     match bt.map(|bt| bt.listen_port).filter(|port| *port != 0) {
         Some(bound) if !ports.contains(&bound) => HealthCheck::warn(
             ID,
             format!(
-                "BT is listening on port {bound} because the configured ports were unavailable"
+                "BitTorrent is listening on port {bound} because the configured ports were unavailable"
             ),
             advanced(),
         ),
-        Some(bound) => HealthCheck::ok(ID, format!("BT listen port: {bound}")),
+        Some(bound) => HealthCheck::ok(ID, format!("BitTorrent port: {bound}")),
         None => HealthCheck::skipped(
             ID,
-            format!("BT listen port: {first} (BT session not started yet)"),
+            format!("BitTorrent port: {first} (opens with the first torrent)"),
         ),
     }
 }
@@ -97,12 +97,12 @@ fn dht_listen_port(configured: u64, bt: Option<&BtHealthSnapshot>) -> HealthChec
     const ID: &str = "dht-listen-port";
     let advanced = || Some(HealthFix::open_pref("advanced"));
     if !(1..=65535).contains(&configured) {
-        return HealthCheck::warn(ID, "DHT listen port is not configured", advanced());
+        return HealthCheck::warn(ID, "DHT port is not configured", advanced());
     }
     let Some(bt) = bt else {
         return HealthCheck::skipped(
             ID,
-            format!("DHT listen port: {configured} (BT session not started yet)"),
+            format!("DHT port: {configured} (opens with the first torrent)"),
         );
     };
     if !bt.dht_active {
@@ -110,7 +110,7 @@ fn dht_listen_port(configured: u64, bt: Option<&BtHealthSnapshot>) -> HealthChec
     }
     let check = match bt.dht_port {
         Some(bound) if u64::from(bound) == configured => {
-            HealthCheck::ok(ID, format!("DHT listen port: {bound}"))
+            HealthCheck::ok(ID, format!("DHT port: {bound}"))
         }
         Some(bound) => HealthCheck::warn(
             ID,
@@ -176,7 +176,7 @@ fn redacted(proxy: &str) -> String {
 async fn proxy_check(kind: ProxyKind, proxy: &str, bypass: &str, is_slow: bool) -> HealthCheck {
     let (id, label) = (kind.id(), kind.label());
     if proxy.is_empty() {
-        return HealthCheck::skipped(id, format!("No {label} proxy configured"));
+        return HealthCheck::skipped(id, format!("No {label} proxy"));
     }
     let shown = redacted(proxy);
     let check = match Proxy::all(proxy) {
@@ -187,7 +187,7 @@ async fn proxy_check(kind: ProxyKind, proxy: &str, bypass: &str, is_slow: bool) 
         ),
         Ok(route) if is_slow => probe(kind, route, &shown).await,
         Ok(_) if matches!(kind, ProxyKind::Http) => {
-            HealthCheck::ok(id, format!("HTTP proxy configured ({shown})"))
+            HealthCheck::ok(id, format!("HTTP proxy ({shown})"))
         }
         Ok(_) => HealthCheck::ok(
             id,

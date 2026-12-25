@@ -118,14 +118,14 @@ impl Answer {
             }
             Run::Quiet => {}
         }
+        checks.sort_by_key(|check| rank(check.status));
         self.checks = checks;
     }
 
     pub fn status(&self) -> HealthStatus {
-        let statuses = self.checks.iter().map(|check| check.status);
-        statuses
-            .max_by_key(|status| severity(*status))
-            .unwrap_or(HealthStatus::Ok)
+        self.checks
+            .first()
+            .map_or(HealthStatus::Ok, |check| check.status)
     }
 
     pub fn count(&self, status: HealthStatus) -> usize {
@@ -143,12 +143,12 @@ pub fn status_label(status: HealthStatus) -> &'static str {
     }
 }
 
-fn severity(status: HealthStatus) -> u8 {
+// Problems come first, the rest keeps its order
+pub fn rank(status: HealthStatus) -> u8 {
     match status {
-        HealthStatus::Ok => 0,
-        HealthStatus::Skipped => 1,
-        HealthStatus::Warn => 2,
-        HealthStatus::Fail => 3,
+        HealthStatus::Fail => 0,
+        HealthStatus::Warn => 1,
+        HealthStatus::Ok | HealthStatus::Skipped => 2,
     }
 }
 

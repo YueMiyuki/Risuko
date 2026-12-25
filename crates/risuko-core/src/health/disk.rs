@@ -53,7 +53,7 @@ fn remembered_dirs(user: &Map<String, Value>) -> Vec<String> {
 
 async fn download_dir(dir: String) -> HealthCheck {
     if dir.is_empty() {
-        let message = "Download directory is not configured";
+        let message = "No download folder is set";
         return HealthCheck::fail(DOWNLOAD_DIR, message, basic());
     }
     look(Path::new(&dir), FOLDER_LIMIT, probe_download_dir)
@@ -64,11 +64,11 @@ async fn download_dir(dir: String) -> HealthCheck {
 fn probe_download_dir(path: &Path) -> HealthCheck {
     let dir = path.to_string_lossy();
     let problem = if !path.exists() {
-        Some("Path does not exist")
+        Some("The download folder does not exist")
     } else if !path.is_dir() {
-        Some("Path is not a directory")
+        Some("The download folder is a file")
     } else if !is_writable(path) {
-        Some("Directory is not writable")
+        Some("The download folder cannot be written to")
     } else {
         None
     };
@@ -83,7 +83,7 @@ fn probe_download_dir(path: &Path) -> HealthCheck {
 
 fn space_check(dir: &str, space: Option<(u64, u64)>) -> HealthCheck {
     let Some((free, total)) = space else {
-        let message = format!("{dir} writable (free space unknown)");
+        let message = format!("Download folder: {dir}");
         return HealthCheck::ok(DOWNLOAD_DIR, message).with_details(json!({ "path": dir }));
     };
     let percent = if total > 0 {
@@ -91,17 +91,14 @@ fn space_check(dir: &str, space: Option<(u64, u64)>) -> HealthCheck {
     } else {
         100.0
     };
-    let message = format!(
-        "{dir} — {} free of {} ({percent:.1}%)",
-        bytes_to_size(free),
-        bytes_to_size(total)
-    );
+    let room = format!("{} free of {}", bytes_to_size(free), bytes_to_size(total));
+    let short = || format!("Low disk space: {room} in {dir}");
     let check = if free < GIB || percent < 5.0 {
-        HealthCheck::fail(DOWNLOAD_DIR, message, basic())
+        HealthCheck::fail(DOWNLOAD_DIR, short(), basic())
     } else if free < 5 * GIB || percent < 10.0 {
-        HealthCheck::warn(DOWNLOAD_DIR, message, None)
+        HealthCheck::warn(DOWNLOAD_DIR, short(), None)
     } else {
-        HealthCheck::ok(DOWNLOAD_DIR, message)
+        HealthCheck::ok(DOWNLOAD_DIR, format!("Download folder: {room}"))
     };
     check.with_details(json!({ "path": dir, "freeBytes": free, "totalBytes": total }))
 }

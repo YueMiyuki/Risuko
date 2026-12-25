@@ -3,15 +3,17 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, Context, Hsla, InteractiveElement as _, IntoElement,
+    div, px, AnyElement, App, Context, Div, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window,
 };
 use risuko_core::health::{HealthCheck, HealthStatus};
 
 use super::checks::{Checks, Section};
-use super::report::{status_label, Fix, Run};
-use crate::ui::kit::{fold_mark, icon, keep_activation_key, problem, Btn, Group, TextStyle as _};
+use super::report::{rank, status_label, Fix, Run};
+use crate::ui::kit::{
+    fold_mark, icon, keep_activation_key, problem, scroll_edge, Btn, Group, TextStyle as _,
+};
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{i18n, tr};
 use crate::ui::spacing::{gap, inset, page_inset};
@@ -32,6 +34,28 @@ fn mark(status: HealthStatus, side: f32, cx: &App) -> gpui_kit::component::Icon 
 }
 
 impl Checks {
+    pub fn summary(&self, cx: &App) -> Div {
+        let p = Palette::current(cx);
+        let problems = [HealthStatus::Fail, HealthStatus::Warn].into_iter();
+        let problems = problems.filter_map(|status| {
+            let count = self.count(status);
+            let text = format!("{count} {}", tr(status_label(status), cx));
+            (count > 0).then(|| {
+                h_flex()
+                    .flex_row_dir(cx)
+                    .gap(gap::BOUND)
+                    .child(mark(status, 14., cx))
+                    .child(text)
+            })
+        });
+        h_flex()
+            .flex_row_dir(cx)
+            .h(px(30.))
+            .gap(gap::GROUP)
+            .body(&p)
+            .children(problems)
+    }
+
     fn head(&self, index: usize, section: &Section, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::current(cx);
         let id = section.group.id();
@@ -158,14 +182,16 @@ impl Render for Checks {
             problem(text, cx)
         });
         let mut rows = Vec::new();
-        for (index, section) in self.sections.iter().enumerate() {
+        let mut sections: Vec<_> = self.sections.iter().enumerate().collect();
+        sections.sort_by_key(|(_, section)| rank(section.answer.status()));
+        for (index, section) in sections {
             rows.push(self.head(index, section, cx));
             if section.is_open == Some(true) {
                 let checks = section.answer.checks.iter();
                 rows.extend(checks.map(|check| self.line(check, cx)));
             }
         }
-        div()
+        let list = div()
             .id("health-view")
             .size_full()
             .overflow_y_scroll()
@@ -179,6 +205,11 @@ impl Render for Checks {
                     .when_some(error, |el, error| el.child(error))
                     .child(Group::new().children(rows)),
             )
-            .test_support()
+            .test_support();
+        div()
+            .relative()
+            .size_full()
+            .child(list)
+            .child(scroll_edge(&self.scroll, cx))
     }
 }

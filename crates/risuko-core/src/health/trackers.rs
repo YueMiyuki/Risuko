@@ -25,11 +25,11 @@ enum Answer {
 
 pub(super) async fn check(urls: &[String], options: &EngineOptions, is_slow: bool) -> HealthCheck {
     if urls.is_empty() {
-        return HealthCheck::skipped(ID, "No active BT torrents — tracker probe skipped");
+        return HealthCheck::skipped(ID, "No running torrents, so no trackers were asked");
     }
     if !is_slow {
         let message = format!(
-            "{} unique tracker(s) configured — enable deep probes to test reachability",
+            "Trackers in use: {}. Run all checks to ask them",
             urls.len()
         );
         return HealthCheck::skipped(ID, message).with_details(json!({ "trackers": urls.len() }));
@@ -37,7 +37,8 @@ pub(super) async fn check(urls: &[String], options: &EngineOptions, is_slow: boo
     let proxy = match options.p2p_proxy_connector() {
         Ok(proxy) => proxy,
         Err(e) => {
-            let message = format!("P2P proxy is misconfigured ({e}) — tracker probe skipped");
+            let message =
+                format!("The P2P proxy is not set up right ({e}), so no trackers were asked");
             return HealthCheck::skipped(ID, message);
         }
     };
@@ -97,8 +98,9 @@ fn summary(answers: &[Answer], known: usize) -> HealthCheck {
     let (ok, warn, fail) = (count(Answer::Ok), count(Answer::Warn), count(Answer::Fail));
     let skipped = count(Answer::NotAsked);
     let total = answers.len();
-    let message =
-        format!("Trackers: {ok} ok, {warn} warn, {fail} fail, {skipped} skipped (of {total})");
+    let message = format!(
+        "Trackers: {ok} of {total} answer, {warn} refuse, {fail} fail, {skipped} not asked"
+    );
     let check = if fail > 0 && ok == 0 {
         HealthCheck::fail(ID, message, None)
     } else if fail > 0 || warn > 0 {

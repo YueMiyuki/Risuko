@@ -30,8 +30,7 @@ fn color_of(level: Level, p: &Palette) -> Hsla {
     match level {
         Level::Error => p.danger,
         Level::Warn => p.warning,
-        Level::Info => p.primary,
-        Level::Trace | Level::Debug | Level::Unknown => p.text_3,
+        Level::Trace | Level::Debug | Level::Info | Level::Unknown => p.text_3,
     }
 }
 
