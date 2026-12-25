@@ -55,10 +55,11 @@ fn peer_queue_normalization_deduplicates_by_precedence_and_rebuilds_known_set() 
             (retry, now + Duration::from_secs(4)),
         ]),
         backlog: VecDeque::from([retry, cold, active_b]),
+        ..Default::default()
     };
-    let mut known_addrs = HashSet::from([test_peer(19_999)]);
+    queues.known = HashSet::from([test_peer(19_999)]);
 
-    normalize_peer_queues(&mut queues, &active, &mut known_addrs);
+    normalize_peer_queues(&mut queues, &active);
 
     assert_eq!(queues.priority, VecDeque::from([priority_a, priority_b]));
     assert_eq!(
@@ -79,7 +80,7 @@ fn peer_queue_normalization_deduplicates_by_precedence_and_rebuilds_known_set() 
     );
     assert_eq!(queues.backlog, VecDeque::from([cold]));
     active.extend([priority_a, priority_b, useful, retry, cold]);
-    assert_eq!(known_addrs, active);
+    assert_eq!(queues.known, active);
 }
 
 #[test]
@@ -91,14 +92,13 @@ fn peer_queue_normalization_caps_combined_unique_candidates() {
         ..Default::default()
     };
     let active = HashSet::from([test_peer(10_001)]);
-    let mut known_addrs = HashSet::new();
 
-    normalize_peer_queues(&mut queues, &active, &mut known_addrs);
+    normalize_peer_queues(&mut queues, &active);
 
     let queued = queues.len();
     assert_eq!(queued, MAX_PEER_BACKLOG);
-    assert_eq!(known_addrs.len(), MAX_PEER_BACKLOG + active.len());
-    assert!(active.is_subset(&known_addrs));
+    assert_eq!(queues.known.len(), MAX_PEER_BACKLOG + active.len());
+    assert!(active.is_subset(&queues.known));
 }
 
 #[test]
@@ -113,15 +113,10 @@ fn holepunch_promotion_moves_delayed_candidate_to_priority_front() {
         backlog: VecDeque::from([cold]),
         dial_retries: VecDeque::from([(target, now + Duration::from_secs(30))]),
         useful_redials: VecDeque::from([(target, now + Duration::from_secs(10))]),
+        ..Default::default()
     };
-    let mut known_addrs = HashSet::new();
 
-    assert!(promote_holepunch_candidate(
-        target,
-        &active,
-        &mut queues,
-        &mut known_addrs,
-    ));
+    assert!(promote_holepunch_candidate(target, &active, &mut queues,));
 
     assert_eq!(queues.priority, VecDeque::from([target, existing_priority]));
     assert!(!queues.backlog.contains(&target));
@@ -138,7 +133,7 @@ fn holepunch_promotion_moves_delayed_candidate_to_priority_front() {
         .chain(queues.dial_retries.iter().map(|(addr, _)| *addr))
         .chain(queues.useful_redials.iter().map(|(addr, _)| *addr))
         .collect::<HashSet<_>>();
-    assert_eq!(known_addrs, expected);
+    assert_eq!(queues.known, expected);
 }
 
 #[test]
@@ -151,15 +146,10 @@ fn holepunch_promotion_does_not_redial_active_or_pending_target() {
         backlog: VecDeque::from([target, test_peer(12_004)]),
         dial_retries: VecDeque::from([(target, now + Duration::from_secs(30))]),
         useful_redials: VecDeque::from([(target, now + Duration::from_secs(10))]),
+        ..Default::default()
     };
-    let mut known_addrs = HashSet::new();
 
-    assert!(!promote_holepunch_candidate(
-        target,
-        &active,
-        &mut queues,
-        &mut known_addrs,
-    ));
+    assert!(!promote_holepunch_candidate(target, &active, &mut queues,));
 
     assert!(!queues.priority.contains(&target));
     assert!(!queues.backlog.contains(&target));
@@ -176,7 +166,7 @@ fn holepunch_promotion_does_not_redial_active_or_pending_target() {
         .chain(queues.dial_retries.iter().map(|(addr, _)| *addr))
         .chain(queues.useful_redials.iter().map(|(addr, _)| *addr))
         .collect::<HashSet<_>>();
-    assert_eq!(known_addrs, expected);
+    assert_eq!(queues.known, expected);
 }
 
 #[test]
@@ -226,16 +216,9 @@ fn obfuscated_trackers_form_the_leading_tiers() {
 fn an_inbound_peer_whose_address_is_only_queued_is_adopted() {
     let addr = SocketAddr::from(([198, 51, 100, 60], 6881));
     let mut queues = PeerQueues::default();
-    let mut known_addrs = HashSet::new();
     let blocklist = RwLock::new(BlockList::default());
-    assert!(enqueue_peer_candidate(
-        addr,
-        false,
-        &mut queues,
-        &mut known_addrs,
-        &blocklist
-    ));
-    assert!(known_addrs.contains(&addr));
+    assert!(enqueue_peer_candidate(addr, false, &mut queues, &blocklist));
+    assert!(queues.known.contains(&addr));
 
     let (tx, _rx) = mpsc::channel(1);
     let mut peers = HashMap::new();
@@ -244,6 +227,7 @@ fn an_inbound_peer_whose_address_is_only_queued_is_adopted() {
         Peer::connected(
             SocketAddr::from(([198, 51, 100, 61], 6881)),
             tx.clone(),
+            test_piece_lane(),
             1,
             1,
             1,
@@ -256,7 +240,17 @@ fn an_inbound_peer_whose_address_is_only_queued_is_adopted() {
 
     peers.insert(
         2u32,
-        Peer::connected(addr, tx.clone(), 1, 1, 1, false, false, None),
+        Peer::connected(
+            addr,
+            tx.clone(),
+            test_piece_lane(),
+            1,
+            1,
+            1,
+            false,
+            false,
+            None,
+        ),
     );
     assert!(inbound_addr_taken(addr, &peers));
 
@@ -264,6 +258,7 @@ fn an_inbound_peer_whose_address_is_only_queued_is_adopted() {
     let mut listening = Peer::connected(
         SocketAddr::from(([198, 51, 100, 60], 50_000)),
         tx,
+        test_piece_lane(),
         1,
         1,
         1,
@@ -276,38 +271,11 @@ fn an_inbound_peer_whose_address_is_only_queued_is_adopted() {
     assert!(inbound_addr_taken(addr, &peers));
 }
 
-#[test]
-fn peer_registry_carries_the_route_the_connection_was_dialed_on() {
-    let (torrent_id, pid) = (7_002, 0);
-    let addr: SocketAddr = "127.0.0.1:6881".parse().unwrap();
-    let scope = Arc::new(());
-    let (tx, _rx) = mpsc::channel(1);
-    peer_registry::put_with_lane(
-        torrent_id,
-        pid,
-        &scope,
-        peer_registry::PeerLane {
-            tx,
-            piece_tx: None,
-            addr,
-            io_abort: None,
-            route: Route::Proxied,
-        },
-    );
-    let lane = peer_registry::take_with_lane(torrent_id, pid, &scope).unwrap();
-    assert_eq!(lane.route, Route::Proxied);
-
-    let (tx, _rx) = mpsc::channel(1);
-    peer_registry::put(torrent_id, pid, &scope, tx, addr, None);
-    let lane = peer_registry::take_with_lane(torrent_id, pid, &scope).unwrap();
-    assert_eq!(lane.route, Route::Direct);
-}
-
 #[tokio::test]
 async fn adopted_peers_keep_their_connection_route_for_yourip_votes() {
-    let (lengths, _) = two_file_layout();
-    let mut piece_tracker = PieceTracker::new(lengths);
-    let mut peers = HashMap::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut actor = test_actor(files_torrent(&[b"abcd"], 16), tmp.path()).await;
+    actor.cfg.max_peers = 20;
     let external = ExternalIp::new();
     let seen = IpAddr::from([93, 184, 216, 34]);
     let hs = ExtHandshake::decode(
@@ -316,44 +284,32 @@ async fn adopted_peers_keep_their_connection_route_for_yourip_votes() {
             .encode(),
     )
     .unwrap();
-    let io = tokio::spawn(std::future::pending::<()>());
     let mut keep_alive = Vec::new();
     for pid in 1..=13u32 {
-        let route = if pid <= 10 {
-            Route::Proxied
-        } else {
-            Route::Direct
-        };
+        actor.disco.proxy = (pid <= 10).then(|| {
+            risuko_http::ProxyConnector::from_proxy(
+                risuko_http::Proxy::all("socks5://127.0.0.1:1").unwrap(),
+            )
+        });
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
-        let (bind_tx, bind_rx) = oneshot::channel();
-        let (event_tx, event_rx) = mpsc::channel(1);
-        keep_alive.push((cmd_rx, bind_rx, event_rx));
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            adopt_inbound_peer(
-                pid,
-                SocketAddr::from(([23, pid as u8, 0, 9], 6881)),
-                cmd_tx,
-                None,
-                bind_tx,
-                event_tx,
-                &mut peers,
-                &lengths,
-                &mut piece_tracker,
-                1,
-                4,
-                [0; 8],
-                Some(Id20([7; 20])),
-                io.abort_handle(),
-                Id20([9; 20]),
-                PeerLink::default(),
-                None,
-                route,
-            ),
-        )
-        .await
-        .unwrap();
-        vote_yourip(&external, peers[&pid].addr.ip(), &hs, peers[&pid].route);
+        let (piece_tx, piece_rx) = mpsc::channel(1);
+        let (bind, bind_rx) = oneshot::channel();
+        keep_alive.push((cmd_rx, piece_rx, bind_rx));
+        let io = tokio::spawn(std::future::pending::<()>());
+        actor.on_inbound(InboundPeer {
+            addr: SocketAddr::from(([23, pid as u8, 0, 9], 6881)),
+            cmd_tx,
+            piece_tx,
+            bind,
+            reserved: [0; 8],
+            peer_id: Id20([pid as u8 + 20; 20]),
+            io_abort: io.abort_handle(),
+            encrypted: false,
+            utp: false,
+        });
+        io.abort();
+        let peer = &actor.swarm.peers[&pid];
+        vote_yourip(&external, peer.addr.ip(), &hs, peer.route);
         if pid == 10 {
             assert_eq!(external.addresses(), Default::default());
         }
@@ -362,7 +318,6 @@ async fn adopted_peers_keep_their_connection_route_for_yourip_votes() {
         external.external_v4(),
         Some("93.184.216.34".parse().unwrap())
     );
-    io.abort();
 }
 
 #[test]
@@ -380,14 +335,12 @@ fn tracker_batches_dial_by_priority_without_overtaking_older_batches_or_useful_p
     assert_eq!(newer, pool[..10]);
 
     let mut queues = PeerQueues::default();
-    let mut known_addrs = HashSet::new();
     let blocklist = RwLock::new(BlockList::default());
     let mut queue = |addr, priority| {
         assert!(enqueue_peer_candidate(
             addr,
             priority,
             &mut queues,
-            &mut known_addrs,
             &blocklist,
         ));
     };
@@ -413,22 +366,21 @@ fn priority_peer_displaces_lowest_priority_cold_candidate_when_full() {
         ..Default::default()
     };
     let evicted = *queues.backlog.back().expect("full backlog");
-    let mut known_addrs = queues.backlog.iter().copied().collect::<HashSet<_>>();
+    queues.known = queues.backlog.iter().copied().collect();
     let priority = test_peer(45_000);
 
     assert!(enqueue_peer_candidate(
         priority,
         true,
         &mut queues,
-        &mut known_addrs,
         &RwLock::new(BlockList::default()),
     ));
 
     assert_eq!(queues.priority, VecDeque::from([priority]));
     assert_eq!(queues.backlog.len(), MAX_PEER_BACKLOG - 1);
-    assert!(known_addrs.contains(&priority));
-    assert!(!known_addrs.contains(&evicted));
-    assert_eq!(known_addrs.len(), MAX_PEER_BACKLOG);
+    assert!(queues.known.contains(&priority));
+    assert!(!queues.known.contains(&evicted));
+    assert_eq!(queues.known.len(), MAX_PEER_BACKLOG);
 }
 
 #[test]
@@ -440,70 +392,6 @@ fn dial_slots_count_pending_handshakes_against_peer_cap() {
     assert!(!dial_slot_available(0, 36, 100, 36, true));
 }
 
-#[test]
-fn peer_registry_scope_prevents_cross_session_take() {
-    let torrent_id = 7;
-    let pid = 3;
-    let addr: SocketAddr = "127.0.0.1:6881".parse().unwrap();
-    let scope_a = Arc::new(());
-    let scope_b = Arc::new(());
-    let (tx, _rx) = mpsc::channel(1);
-
-    peer_registry::put(torrent_id, pid, &scope_a, tx, addr, None);
-
-    assert!(peer_registry::take(torrent_id, pid, &scope_b).is_none());
-    assert!(peer_registry::take(torrent_id, pid, &scope_a).is_some());
-}
-
-#[test]
-fn peer_registry_sessions_with_equal_ids_do_not_clobber_each_other() {
-    let (torrent_id, pid) = (7_001, 0);
-    let scope_a = Arc::new(());
-    let scope_b = Arc::new(());
-    let addr_a: SocketAddr = "127.0.0.1:6001".parse().unwrap();
-    let addr_b: SocketAddr = "127.0.0.1:6002".parse().unwrap();
-    let (tx_a, _rx_a) = mpsc::channel(1);
-    let (tx_b, _rx_b) = mpsc::channel(1);
-
-    peer_registry::put(torrent_id, pid, &scope_a, tx_a, addr_a, None);
-    peer_registry::put(torrent_id, pid, &scope_b, tx_b, addr_b, None);
-
-    assert_eq!(
-        peer_registry::take(torrent_id, pid, &scope_a).map(|(_, addr, _)| addr),
-        Some(addr_a)
-    );
-    assert_eq!(
-        peer_registry::take(torrent_id, pid, &scope_b).map(|(_, addr, _)| addr),
-        Some(addr_b)
-    );
-}
-
-#[test]
-fn peer_registry_drain_scope_is_isolated_by_torrent_and_generation() {
-    let torrent_a = 91_001;
-    let torrent_b = 91_002;
-    let scope_a = Arc::new(());
-    let scope_b = Arc::new(());
-    let addr_a = test_peer(51_001);
-    let addr_b = test_peer(51_002);
-    let addr_other_torrent = test_peer(51_003);
-    let (tx_a, _rx_a) = mpsc::channel(1);
-    let (tx_b, _rx_b) = mpsc::channel(1);
-    let (tx_other, _rx_other) = mpsc::channel(1);
-
-    peer_registry::put(torrent_a, 1, &scope_a, tx_a, addr_a, None);
-    peer_registry::put(torrent_a, 2, &scope_b, tx_b, addr_b, None);
-    peer_registry::put(torrent_b, 1, &scope_a, tx_other, addr_other_torrent, None);
-
-    let drained = peer_registry::drain_scope(torrent_a, &scope_a);
-    assert_eq!(drained.len(), 1);
-    assert_eq!(drained[0].0, 1);
-    assert_eq!(drained[0].2, addr_a);
-    assert!(peer_registry::take(torrent_a, 1, &scope_a).is_none());
-    assert!(peer_registry::take(torrent_a, 2, &scope_b).is_some());
-    assert!(peer_registry::take(torrent_b, 1, &scope_a).is_some());
-}
-
 fn localhost_blocklist() -> RwLock<BlockList> {
     let mut list = BlockList::default();
     list.replace(&["127.0.0.1".into()]);
@@ -511,59 +399,27 @@ fn localhost_blocklist() -> RwLock<BlockList> {
 }
 
 struct BlocklistFixture {
-    peers: HashMap<u32, Peer>,
-    pending_dials: HashMap<u32, SocketAddr>,
-    outbound_aborts: HashMap<u32, AbortHandle>,
-    known_addrs: HashSet<SocketAddr>,
-    queues: PeerQueues,
-    useful_peers: HashMap<SocketAddr, usize>,
-    pex_source: HashMap<SocketAddr, u32>,
-    holepunch: HolepunchState,
-    piece_tracker: PieceTracker,
-    chunk_tracker: ChunkTracker,
-    piece_assemblies: HashMap<u32, PieceAssembly>,
-    lengths: Lengths,
-    registry_scope: Arc<()>,
+    swarm: Swarm,
+    dial: Dialer,
+    pieces: Pieces,
 }
 
 impl BlocklistFixture {
-    fn new(peers: HashMap<u32, Peer>, known_addrs: HashSet<SocketAddr>) -> Self {
-        let (lengths, _) = two_file_layout();
+    fn new(peers: HashMap<u32, Peer>, known: HashSet<SocketAddr>) -> Self {
+        let (lengths, layout) = two_file_layout();
+        let mut swarm = Swarm::new(HolepunchState::default());
+        swarm.peers = peers;
+        let mut dial = test_dialer();
+        dial.queues.known = known;
         Self {
-            peers,
-            pending_dials: HashMap::new(),
-            outbound_aborts: HashMap::new(),
-            known_addrs,
-            queues: PeerQueues::default(),
-            useful_peers: HashMap::new(),
-            pex_source: HashMap::new(),
-            holepunch: HolepunchState::default(),
-            piece_tracker: PieceTracker::new(lengths),
-            chunk_tracker: ChunkTracker::new(lengths),
-            piece_assemblies: HashMap::new(),
-            lengths,
-            registry_scope: Arc::new(()),
+            swarm,
+            dial,
+            pieces: Pieces::new(lengths, &layout, None, None),
         }
     }
 
     fn apply(&mut self, blocklist: &RwLock<BlockList>) -> (u32, u32) {
-        apply_blocklist_to_torrent(
-            blocklist,
-            &mut self.peers,
-            &mut self.pending_dials,
-            &mut self.outbound_aborts,
-            &mut self.known_addrs,
-            &mut self.queues,
-            &mut self.useful_peers,
-            &mut self.pex_source,
-            &mut self.holepunch,
-            &mut self.piece_tracker,
-            &mut self.chunk_tracker,
-            &mut self.piece_assemblies,
-            &self.lengths,
-            42,
-            &self.registry_scope,
-        )
+        apply_blocklist_to_torrent(blocklist, &mut self.swarm, &mut self.dial, &mut self.pieces)
     }
 }
 
@@ -575,12 +431,11 @@ async fn apply_blocklist_cancels_peers_when_command_channel_is_full() {
     let pending_addr: SocketAddr = "127.0.0.1:6882".parse().unwrap();
     let (tx, _rx) = mpsc::channel(1);
     tx.try_send(PeerCommand::Send(Message::KeepAlive)).unwrap();
-    let extra = tx.clone();
 
     let mut peers = HashMap::new();
     peers.insert(
         1,
-        Peer::connected(live_addr, tx, 1, 1, 1, true, false, None),
+        Peer::connected(live_addr, tx, test_piece_lane(), 1, 1, 1, true, false, None),
     );
 
     let (pending_tx, _pending_rx) = mpsc::channel(1);
@@ -593,45 +448,27 @@ async fn apply_blocklist_cancels_peers_when_command_channel_is_full() {
     });
 
     let mut state = BlocklistFixture::new(peers, HashSet::from([live_addr, pending_addr]));
-    state.pending_dials.insert(2, pending_addr);
-    peer_registry::put(
-        42,
+    state.dial.pending.insert(2, pending_addr);
+    state.dial.offer_lane(
         2,
-        &state.registry_scope,
-        pending_tx,
-        pending_addr,
-        Some(pending_io.abort_handle()),
+        PeerLane {
+            tx: pending_tx,
+            piece_tx: test_piece_lane(),
+            addr: pending_addr,
+            io_abort: Some(pending_io.abort_handle()),
+            route: Route::Direct,
+        },
     );
-
-    let mut outbound_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-    state.outbound_aborts.insert(
-        1,
-        outbound_tasks.spawn(async move {
-            extra.closed().await;
-        }),
-    );
-    state
-        .outbound_aborts
-        .insert(2, outbound_tasks.spawn(std::future::pending::<()>()));
 
     let (disconnected, removed) = state.apply(&blocklist);
 
     assert_eq!(disconnected, 1);
     assert_eq!(removed, 1);
-    assert!(state.peers.is_empty());
-    assert!(state.pending_dials.is_empty());
-    assert!(!state.known_addrs.contains(&live_addr));
-    assert!(!state.known_addrs.contains(&pending_addr));
-    assert!(state.outbound_aborts.is_empty());
-    assert!(peer_registry::take(42, 2, &state.registry_scope).is_none());
-
-    for _ in 0..2 {
-        let joined = tokio::time::timeout(Duration::from_secs(1), outbound_tasks.join_next())
-            .await
-            .expect("blocklist abort should finish the outbound task");
-        let result = joined.expect("joinset should still have a task");
-        assert!(result.is_ok() || result.unwrap_err().is_cancelled());
-    }
+    assert!(state.swarm.peers.is_empty());
+    assert!(state.dial.pending.is_empty());
+    assert!(!state.dial.queues.known.contains(&live_addr));
+    assert!(!state.dial.queues.known.contains(&pending_addr));
+    assert!(state.dial.take_lane(2).is_none());
 
     let pending_io = tokio::time::timeout(Duration::from_secs(1), pending_io)
         .await
@@ -648,7 +485,17 @@ async fn apply_blocklist_aborts_inbound_peer_when_command_channel_is_full() {
     tx.try_send(PeerCommand::Send(Message::KeepAlive)).unwrap();
     let extra = tx.clone();
 
-    let mut peer = Peer::connected(live_addr, tx, 1, 1, 1, false, false, None);
+    let mut peer = Peer::connected(
+        live_addr,
+        tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        false,
+        false,
+        None,
+    );
     let io_task = tokio::spawn(async move {
         extra.closed().await;
     });
@@ -659,9 +506,8 @@ async fn apply_blocklist_aborts_inbound_peer_when_command_channel_is_full() {
 
     assert_eq!(disconnected, 1);
     assert_eq!(removed, 0);
-    assert!(state.peers.is_empty());
-    assert!(!state.known_addrs.contains(&live_addr));
-    assert!(state.outbound_aborts.is_empty());
+    assert!(state.swarm.peers.is_empty());
+    assert!(!state.dial.queues.known.contains(&live_addr));
 
     let joined = tokio::time::timeout(Duration::from_secs(1), io_task)
         .await
@@ -670,46 +516,29 @@ async fn apply_blocklist_aborts_inbound_peer_when_command_channel_is_full() {
 }
 
 #[tokio::test]
-async fn handshake_rejection_aborts_outbound_task_when_command_channel_is_full() {
+async fn a_connection_that_is_not_adopted_is_aborted_with_its_lane() {
     let (tx, _rx) = mpsc::channel(1);
     tx.try_send(PeerCommand::Send(Message::KeepAlive)).unwrap();
-    let io_extra = tx.clone();
-    let outbound_extra = tx.clone();
-
-    let io_task = tokio::spawn(async move {
-        io_extra.closed().await;
-    });
-    let mut outbound_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-    let mut outbound_aborts = HashMap::new();
-    outbound_aborts.insert(
+    let io_task = tokio::spawn(std::future::pending::<()>());
+    let mut dial = test_dialer();
+    dial.pending.insert(1, test_peer(6881));
+    dial.offer_lane(
         1,
-        outbound_tasks.spawn(async move {
-            outbound_extra.closed().await;
-        }),
-    );
-    let registry_scope = Arc::new(());
-
-    reject_handshook_peer(
-        1,
-        &tx,
-        Some(io_task.abort_handle()),
-        &mut outbound_aborts,
-        42,
-        &registry_scope,
+        PeerLane {
+            tx,
+            piece_tx: test_piece_lane(),
+            addr: test_peer(6881),
+            io_abort: Some(io_task.abort_handle()),
+            route: Route::Direct,
+        },
     );
 
-    assert!(outbound_aborts.is_empty());
+    dial.cancel(1);
 
     let joined = tokio::time::timeout(Duration::from_secs(1), io_task)
         .await
-        .expect("handshake rejection should finish the peer I/O task");
-    assert!(joined.is_ok() || joined.unwrap_err().is_cancelled());
-
-    let outbound = tokio::time::timeout(Duration::from_secs(1), outbound_tasks.join_next())
-        .await
-        .expect("handshake rejection should finish the outbound task")
-        .expect("joinset should still have a task");
-    assert!(outbound.is_ok() || outbound.unwrap_err().is_cancelled());
+        .expect("cancelling should finish the peer I/O task");
+    assert!(joined.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]
@@ -720,7 +549,17 @@ async fn pause_aborts_inbound_peer_when_command_channel_is_full() {
     tx.try_send(PeerCommand::Send(Message::KeepAlive)).unwrap();
     let extra = tx.clone();
 
-    let mut peer = Peer::connected(live_addr, tx, 1, 1, 1, false, false, None);
+    let mut peer = Peer::connected(
+        live_addr,
+        tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        false,
+        false,
+        None,
+    );
     peer.listen_addr = Some(listen_addr);
     let io_task = tokio::spawn(async move {
         extra.closed().await;
@@ -730,6 +569,7 @@ async fn pause_aborts_inbound_peer_when_command_channel_is_full() {
     let silent = Peer::connected(
         "127.0.0.1:50124".parse().unwrap(),
         silent_tx,
+        test_piece_lane(),
         1,
         1,
         1,
@@ -741,24 +581,12 @@ async fn pause_aborts_inbound_peer_when_command_channel_is_full() {
     let mut peers = HashMap::new();
     peers.insert(1, peer);
     peers.insert(2, silent);
-    let mut useful_peers = HashMap::new();
-    let (lengths, _) = two_file_layout();
-    let mut piece_tracker = PieceTracker::new(lengths);
-    let mut chunk_tracker = ChunkTracker::new(lengths);
-    let mut piece_assemblies = HashMap::new();
+    let mut state = BlocklistFixture::new(peers, HashSet::new());
 
-    let paused_candidates = pause_teardown_live_peers(
-        &mut peers,
-        &mut useful_peers,
-        &mut piece_tracker,
-        &mut chunk_tracker,
-        &mut piece_assemblies,
-        &lengths,
-        1,
-        1,
-    );
+    let paused_candidates =
+        pause_teardown_live_peers(&mut state.swarm, &mut state.dial, &mut state.pieces, (1, 1));
 
-    assert!(peers.is_empty());
+    assert!(state.swarm.peers.is_empty());
     assert_eq!(paused_candidates, vec![listen_addr]);
 
     let joined = tokio::time::timeout(Duration::from_secs(1), io_task)
@@ -1120,6 +948,19 @@ fn retries_are_queued_in_due_order() {
 }
 
 #[test]
+fn an_address_with_no_room_to_retry_can_be_queued_again() {
+    let mut queues = PeerQueues::default();
+    for port in 0..MAX_DIAL_RETRIES as u16 {
+        schedule_peer_retry(test_peer(10_000 + port), false, 0, &mut queues);
+    }
+    let addr = test_peer(9_000);
+    queues.known.insert(addr);
+    schedule_peer_retry(addr, false, 0, &mut queues);
+    assert!(!queues.known.contains(&addr));
+    assert_eq!(queues.dial_retries.len(), MAX_DIAL_RETRIES);
+}
+
+#[test]
 fn a_download_with_no_peers_redials_its_useful_ones_sooner() {
     for failures in 1..STARVED_FAILURE_LIMIT {
         assert_eq!(retry_failures(true, true, failures), 1);
@@ -1164,7 +1005,17 @@ fn dial_failures_and_useful_peers_stay_bounded() {
 fn duplicate_peer_ids_keep_the_link_the_lower_id_initiated() {
     let mk = |outbound: bool, id: Id20| {
         let (tx, _rx) = mpsc::channel(4);
-        Peer::connected(test_peer(53_200), tx, 1, 4, 8, outbound, true, Some(id))
+        Peer::connected(
+            test_peer(53_200),
+            tx,
+            test_piece_lane(),
+            1,
+            4,
+            8,
+            outbound,
+            true,
+            Some(id),
+        )
     };
     let low = Id20::new([1; 20]);
     let high = Id20::new([9; 20]);
@@ -1228,4 +1079,14 @@ fn public_peer_policy_accepts_all_sources() {
     ] {
         assert!(peer_source_allowed(false, source, addr, &auth));
     }
+}
+
+#[test]
+fn an_address_forgotten_on_a_tracker_tier_change_can_be_queued_again() {
+    let blocklist = RwLock::new(BlockList::default());
+    let mut queues = PeerQueues::default();
+    let addr = SocketAddr::from(([93, 184, 216, 34], 6881));
+    assert!(enqueue_peer_candidate(addr, false, &mut queues, &blocklist));
+    queues.forget_waiting();
+    assert!(enqueue_peer_candidate(addr, false, &mut queues, &blocklist));
 }

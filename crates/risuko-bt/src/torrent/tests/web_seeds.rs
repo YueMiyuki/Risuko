@@ -52,7 +52,7 @@ async fn failed_webseed_result_keeps_peer_progress_on_the_piece() {
     let mut corruption = CorruptionTracker::new(Some(1));
     let blocklist = RwLock::new(BlockList::default());
 
-    process_verify_result(
+    verify_piece(
         failed(true),
         &lengths,
         &mut pieces,
@@ -63,14 +63,13 @@ async fn failed_webseed_result_keeps_peer_progress_on_the_piece() {
         &mut assemblies,
         &mut corruption,
         &blocklist,
-        false,
     )
     .await;
     assert!(assemblies.contains_key(&0));
     assert_eq!(chunks.contested_pieces().collect::<Vec<_>>(), vec![0]);
     assert!(!chunks.has_missing(piece));
 
-    process_verify_result(
+    verify_piece(
         failed(false),
         &lengths,
         &mut pieces,
@@ -81,7 +80,6 @@ async fn failed_webseed_result_keeps_peer_progress_on_the_piece() {
         &mut assemblies,
         &mut corruption,
         &blocklist,
-        false,
     )
     .await;
     assert!(!assemblies.contains_key(&0));
@@ -91,7 +89,7 @@ async fn failed_webseed_result_keeps_peer_progress_on_the_piece() {
 
 #[test]
 fn webseed_scheduler_groups_bounded_contiguous_piece_jobs() {
-    let jobs = contiguous_webseed_batches(&[0, 1, 2, 3, 5, 6, 9], 3);
+    let jobs = contiguous_webseed_batches([0, 1, 2, 3, 5, 6, 9], 3, usize::MAX);
     assert_eq!(jobs, vec![vec![0, 1, 2], vec![3], vec![5, 6], vec![9]]);
 }
 

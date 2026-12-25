@@ -31,6 +31,11 @@ fn request_timeout_grows_only_under_a_download_cap() {
     assert!(request_timeout_for(1, 10_000) <= REQUEST_TIMEOUT + Duration::from_secs(120));
 }
 
+// A lane nobody reads, for peers no block is served to
+pub(super) fn test_piece_lane() -> mpsc::Sender<Message> {
+    mpsc::channel(1).0
+}
+
 pub(super) fn test_peer(port: u16) -> SocketAddr {
     SocketAddr::from(([203, 0, 113, 1], port))
 }
@@ -39,7 +44,6 @@ pub(super) struct HolepunchFixture {
     pub(super) peers: HashMap<u32, Peer>,
     pub(super) pending_dials: HashMap<u32, SocketAddr>,
     pub(super) queues: PeerQueues,
-    pub(super) known_addrs: HashSet<SocketAddr>,
     pub(super) holepunch: HolepunchState,
     pub(super) blocklist: RwLock<BlockList>,
     pub(super) now: Instant,
@@ -51,7 +55,6 @@ impl HolepunchFixture {
             peers: HashMap::new(),
             pending_dials: HashMap::new(),
             queues: PeerQueues::default(),
-            known_addrs: HashSet::new(),
             holepunch: HolepunchState::new(true, 6881, Some(6881)),
             blocklist: RwLock::new(BlockList::default()),
             now: Instant::now(),
@@ -70,7 +73,6 @@ impl HolepunchFixture {
             &self.peers,
             &self.pending_dials,
             &mut self.queues,
-            &mut self.known_addrs,
             &mut self.holepunch,
             budget,
             self.now,
@@ -167,7 +169,17 @@ pub(super) fn driven_peer(
     let mut piece_tracker = PieceTracker::new(lengths);
     let chunk_tracker = ChunkTracker::new(lengths);
     let (tx, rx) = mpsc::channel(64);
-    let mut peer = Peer::connected(test_peer(52_100), tx, 1, 4, 8, true, true, None);
+    let mut peer = Peer::connected(
+        test_peer(52_100),
+        tx,
+        test_piece_lane(),
+        1,
+        4,
+        8,
+        true,
+        true,
+        None,
+    );
     peer.am_interested = true;
     peer.peer_choking = false;
     peer.bitfield = vec![0xff];
@@ -189,7 +201,17 @@ pub(super) fn sent_requests(rx: &mut mpsc::Receiver<PeerCommand>) -> Vec<(u32, u
 
 pub(super) fn choke_peer(interested: bool, choking: bool) -> (Peer, mpsc::Receiver<PeerCommand>) {
     let (tx, rx) = mpsc::channel(64);
-    let mut peer = Peer::connected(test_peer(52_200), tx, 1, 4, 8, true, true, None);
+    let mut peer = Peer::connected(
+        test_peer(52_200),
+        tx,
+        test_piece_lane(),
+        1,
+        4,
+        8,
+        true,
+        true,
+        None,
+    );
     peer.peer_interested = interested;
     peer.am_choking = choking;
     (peer, rx)
@@ -290,4 +312,162 @@ pub(super) async fn add_flat(
         crate::session::AddTorrentResponse::Added(id, handle) => (id, handle),
         crate::session::AddTorrentResponse::AlreadyManaged(..) => panic!("expected Added"),
     }
+}
+
+// The actor's piece state is one value; these lend it the parts a test holds apart
+#[expect(clippy::too_many_arguments, reason = "mirrors what a test sets up")]
+pub(super) async fn verify_piece(
+    result: VerifyResult,
+    lengths: &Lengths,
+    tracker: &mut PieceTracker,
+    chunks: &mut ChunkTracker,
+    peers: &mut HashMap<u32, Peer>,
+    storage: &Arc<FilesystemStorage>,
+    stats: &Arc<Mutex<TorrentStats>>,
+    assemblies: &mut HashMap<u32, PieceAssembly>,
+    corruption: &mut CorruptionTracker,
+    blocklist: &RwLock<BlockList>,
+) -> Option<String> {
+    let mut pieces = Pieces::new(*lengths, storage.layout(), None, None);
+    std::mem::swap(&mut pieces.tracker, tracker);
+    std::mem::swap(&mut pieces.chunks, chunks);
+    std::mem::swap(&mut pieces.assemblies, assemblies);
+    std::mem::swap(&mut pieces.corruption, corruption);
+    let error = process_verify_result(result, &mut pieces, peers, storage, stats, blocklist).await;
+    std::mem::swap(&mut pieces.tracker, tracker);
+    std::mem::swap(&mut pieces.chunks, chunks);
+    std::mem::swap(&mut pieces.assemblies, assemblies);
+    std::mem::swap(&mut pieces.corruption, corruption);
+    error
+}
+
+pub(super) fn test_dialer() -> Dialer {
+    let (events, _) = mpsc::channel(8);
+    let ext: crate::peer::ExtHandshakeBuilder = Arc::new(|_| Vec::new().into());
+    Dialer::new(
+        DialSetup {
+            info_hash: Id20([9; 20]),
+            our_peer_id: Id20([1; 20]),
+            encryption: crate::peer::EncryptionPolicy::Prefer,
+            advertise_v2: false,
+            advertise_dht: false,
+            ext_handshake_builder: ext,
+            utp: None,
+            recv_throttle: Throttle::unlimited(),
+            events,
+        },
+        crate::conn_budget::ConnBudget::new(64),
+    )
+}
+
+pub(super) async fn test_actor(meta: TorrentMeta, root: &std::path::Path) -> Actor {
+    let meta = Arc::new(meta);
+    let init = TorrentInit {
+        lengths: Lengths::new(meta.info.total_length(), meta.info.piece_length).unwrap(),
+        verifier: PieceVerifier::from_meta(&meta).unwrap(),
+        meta,
+        root_dir: root.to_path_buf(),
+        only_files: None,
+        known_files: Default::default(),
+        allow_existing_files: true,
+        initial_owned_files: Vec::new(),
+        keep_files: false,
+        max_outstanding_per_peer: Some(16),
+        max_peers: Some(8),
+        hash_fail_ban_strikes: None,
+        encryption: crate::peer::EncryptionPolicy::Prefer,
+        advertise_v2: false,
+        create_subfolder: false,
+        utp: None,
+        limits: TorrentLimits {
+            down: Throttle::unlimited(),
+            up: Throttle::unlimited(),
+        },
+        dht: None,
+        p2p_proxy: None,
+        p2p_proxy_is_task_override: false,
+        tracker_source_addr: None,
+        blocklist: Default::default(),
+        conn_budget: crate::conn_budget::ConnBudget::new(64),
+        finished_signal: None,
+        previous_removal: None,
+    };
+    let stats = TorrentStats::initial(
+        init.lengths.total_length(),
+        init.lengths.total_length(),
+        vec![init.lengths.total_length()],
+    );
+    let our_ext = OurExtHandshake {
+        listen_port: 6881,
+        metadata_size: 0,
+        private: false,
+        holepunch: false,
+        prefers_encryption: false,
+    };
+    let shared = Shared {
+        stats: Arc::new(Mutex::new(stats)),
+        owned_files: Default::default(),
+        upload_read_failures: Default::default(),
+        advertise_v2: Default::default(),
+        upload_only: Default::default(),
+        our_ext,
+        ext_handshake_builder: Arc::new(|_| Vec::new().into()),
+    };
+    Actor::new(1, init, Id20([1; 20]), 6881, shared).await
+}
+
+pub(super) fn drive_peer(
+    pid: u32,
+    peers: &mut HashMap<u32, Peer>,
+    piece_tracker: &mut PieceTracker,
+    chunk_tracker: &mut ChunkTracker,
+    webseed_inflight: &HashSet<u32>,
+) {
+    let mut load = RequestLoad::measure(peers);
+    drive_peer_with(
+        pid,
+        peers,
+        piece_tracker,
+        chunk_tracker,
+        webseed_inflight,
+        &mut load,
+    );
+}
+
+pub(super) fn spawn_tracker_pollers(
+    tx: mpsc::Sender<PeerEnvelope>,
+    trackers: Vec<String>,
+    info_hashes: Vec<Id20>,
+    peer_id: Id20,
+    port: u16,
+    stats: Arc<Mutex<TorrentStats>>,
+    proxy: Option<risuko_http::ProxyConnector>,
+) -> TrackerPollers {
+    let tiers = if trackers.is_empty() {
+        Vec::new()
+    } else {
+        vec![trackers]
+    };
+    let key = info_hashes
+        .first()
+        .map(|h| u32::from_be_bytes(h.0[..4].try_into().unwrap()))
+        .unwrap_or_default();
+    spawn_tracker_tier_pollers(
+        TrackerCtx {
+            tx,
+            peer_id,
+            key,
+            port,
+            stats,
+            proxy,
+            lifecycle: Arc::new(Mutex::new(TrackerLifecycle::default())),
+            tier_change_tx: None,
+            source_addr: None,
+            generation: GenerationToken::new(),
+            obfuscated_tiers: 0,
+            ranker_for: PeerRanker::observed,
+        },
+        tiers,
+        &info_hashes,
+    )
 }

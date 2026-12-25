@@ -43,17 +43,19 @@ async fn dials_back_a_utp_stranger_turned_away_while_paused(private: bool) -> bo
     let (bind, _bind_rx) = oneshot::channel();
     handle
         .cmd_tx()
-        .send(TorrentCommand::AddInboundPeer {
-            addr: stranger.local_addr().unwrap(),
-            cmd_tx,
-            piece_tx,
-            bind,
-            reserved: [0; 8],
-            peer_id: Id20::new([9; 20]),
-            io_abort: tokio::spawn(async {}).abort_handle(),
-            encrypted: false,
-            utp: true,
-        })
+        .send(TorrentCommand::AddInboundPeer(
+            crate::torrent::InboundPeer {
+                addr: stranger.local_addr().unwrap(),
+                cmd_tx,
+                piece_tx,
+                bind,
+                reserved: [0; 8],
+                peer_id: Id20::new([9; 20]),
+                io_abort: tokio::spawn(async {}).abort_handle(),
+                encrypted: false,
+                utp: true,
+            },
+        ))
         .await
         .unwrap();
     session.unpause(&handle).await.unwrap();
@@ -646,24 +648,19 @@ async fn deselect_the_missing_file(
     if failing_flush {
         crate::storage::FAIL_SYNC_UNDER.lock().push(dir.clone());
     }
-    let (only_files, applied, flushed) = select_files(
-        &storage,
-        Some(vec![0]),
-        &lengths,
-        &mut pieces,
-        &mut ChunkTracker::new(lengths),
-        &mut HashMap::new(),
-        &stats,
-        false,
-        false,
-    )
-    .await;
+    let mut state = Pieces::new(lengths, storage.layout(), None, None);
+    state.tracker = pieces;
+    let Selected {
+        only_files,
+        applied,
+        flush_error,
+    } = select_files(&storage, Some(vec![0]), &mut state, &stats, false).await;
     crate::storage::FAIL_SYNC_UNDER
         .lock()
         .retain(|listed| *listed != dir);
     assert_eq!(only_files, Some(vec![0]));
     assert!(applied.is_ok());
-    (tmp, storage, stats, flushed)
+    (tmp, storage, stats, flush_error)
 }
 
 #[tokio::test]
@@ -798,17 +795,19 @@ async fn fake_leecher(
     let (bind, bound) = oneshot::channel();
     handle
         .cmd_tx()
-        .send(TorrentCommand::AddInboundPeer {
-            addr: SocketAddr::from(([127, 0, 0, n], 40_000)),
-            cmd_tx,
-            piece_tx,
-            bind,
-            reserved: [0; 8],
-            peer_id: Id20::new([n; 20]),
-            io_abort: tokio::spawn(async {}).abort_handle(),
-            encrypted: false,
-            utp: false,
-        })
+        .send(TorrentCommand::AddInboundPeer(
+            crate::torrent::InboundPeer {
+                addr: SocketAddr::from(([127, 0, 0, n], 40_000)),
+                cmd_tx,
+                piece_tx,
+                bind,
+                reserved: [0; 8],
+                peer_id: Id20::new([n; 20]),
+                io_abort: tokio::spawn(async {}).abort_handle(),
+                encrypted: false,
+                utp: false,
+            },
+        ))
         .await
         .unwrap();
     (bound.await.unwrap(), cmd_rx, piece_rx)

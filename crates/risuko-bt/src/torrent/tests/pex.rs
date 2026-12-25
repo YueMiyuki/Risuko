@@ -5,7 +5,17 @@ fn holepunch_rendezvous_reaches_inbound_peer_by_listen_addr() {
     let mut fx = HolepunchFixture::new();
     let target_listen = test_peer(14_011);
     let (target_tx, mut target_rx) = mpsc::channel(4);
-    let mut target = Peer::connected(test_peer(51_000), target_tx, 1, 1, 1, false, false, None);
+    let mut target = Peer::connected(
+        test_peer(51_000),
+        target_tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        false,
+        false,
+        None,
+    );
     target.listen_addr = Some(target_listen);
     target.their_ut_holepunch_id = Some(9);
     fx.peers.insert(1, target);
@@ -63,7 +73,17 @@ fn holepunch_messages_from_peers_without_the_extension_are_ignored() {
     let mut fx = HolepunchFixture::new();
     let (target_tx, mut target_rx) = mpsc::channel(4);
     let target_addr = test_peer(14_221);
-    let mut target = Peer::connected(target_addr, target_tx, 1, 1, 1, true, false, None);
+    let mut target = Peer::connected(
+        target_addr,
+        target_tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        false,
+        None,
+    );
     target.their_ut_holepunch_id = Some(9);
     fx.peers.insert(1, target);
     let (cmd, mut rx) = mpsc::channel(4);
@@ -290,7 +310,17 @@ fn pex_bookkeeping_waits_for_a_delivered_message() {
     let neighbour_addr = SocketAddr::from(([198, 51, 100, 30], 6881));
     let gone_addr = SocketAddr::from(([198, 51, 100, 31], 6881));
     let (tx, mut rx) = mpsc::channel(1);
-    let mut recipient = Peer::connected(test_peer(14_300), tx, 1, 1, 1, true, false, None);
+    let mut recipient = Peer::connected(
+        test_peer(14_300),
+        tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        false,
+        None,
+    );
     recipient.their_ut_pex_id = Some(4);
     recipient.pex_sent.insert(gone_addr);
     recipient
@@ -298,7 +328,17 @@ fn pex_bookkeeping_waits_for_a_delivered_message() {
         .try_send(PeerCommand::Send(Message::KeepAlive))
         .unwrap();
     let (other_tx, _other_rx) = mpsc::channel(1);
-    let neighbour = Peer::connected(neighbour_addr, other_tx, 1, 1, 1, true, false, None);
+    let neighbour = Peer::connected(
+        neighbour_addr,
+        other_tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        false,
+        None,
+    );
     let mut peers = HashMap::from([(1u32, recipient), (2u32, neighbour)]);
 
     send_pex_updates(&mut peers, 8);
@@ -329,11 +369,20 @@ fn pex_advertises_mapped_listen_addresses_as_plain_ipv4() {
     let mapped: SocketAddr = "[::ffff:198.51.100.44]:6881".parse().unwrap();
     let plain = SocketAddr::from(([198, 51, 100, 44], 6881));
     let (recipient_tx, mut rx) = mpsc::channel(4);
-    let mut recipient =
-        Peer::connected(test_peer(14_315), recipient_tx, 1, 1, 1, true, false, None);
+    let mut recipient = Peer::connected(
+        test_peer(14_315),
+        recipient_tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        false,
+        None,
+    );
     recipient.their_ut_pex_id = Some(4);
     let (tx, _rx) = mpsc::channel(1);
-    let mut neighbour = Peer::connected(mapped, tx, 1, 1, 1, false, false, None);
+    let mut neighbour = Peer::connected(mapped, tx, test_piece_lane(), 1, 1, 1, false, false, None);
     neighbour.listen_addr = Some(mapped);
     let mut peers = HashMap::from([(1u32, recipient), (2u32, neighbour)]);
 
@@ -355,12 +404,23 @@ fn pex_withholds_local_contacts_from_public_recipients() {
     let lan_addr = SocketAddr::from(([192, 168, 1, 5], 6881));
     let public_addr = SocketAddr::from(([198, 51, 100, 40], 6881));
     let (public_tx, mut public_rx) = mpsc::channel(4);
-    let mut public = Peer::connected(test_peer(14_310), public_tx, 1, 1, 1, true, false, None);
+    let mut public = Peer::connected(
+        test_peer(14_310),
+        public_tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        false,
+        None,
+    );
     public.their_ut_pex_id = Some(4);
     let (lan_tx, mut lan_rx) = mpsc::channel(4);
     let mut lan = Peer::connected(
         SocketAddr::from(([192, 168, 1, 9], 6881)),
         lan_tx,
+        test_piece_lane(),
         1,
         1,
         1,
@@ -370,9 +430,29 @@ fn pex_withholds_local_contacts_from_public_recipients() {
     );
     lan.their_ut_pex_id = Some(4);
     let (a_tx, _a_rx) = mpsc::channel(1);
-    let lan_peer = Peer::connected(lan_addr, a_tx, 1, 1, 1, true, false, None);
+    let lan_peer = Peer::connected(
+        lan_addr,
+        a_tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        false,
+        None,
+    );
     let (b_tx, _b_rx) = mpsc::channel(1);
-    let public_peer = Peer::connected(public_addr, b_tx, 1, 1, 1, true, false, None);
+    let public_peer = Peer::connected(
+        public_addr,
+        b_tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        false,
+        None,
+    );
     let mut peers = HashMap::from([(1u32, public), (2, lan), (3, lan_peer), (4, public_peer)]);
 
     send_pex_updates(&mut peers, 8);
@@ -443,32 +523,17 @@ fn holepunch_rendezvous_naming_the_relay_returns_no_self() {
 #[test]
 fn pex_candidates_leave_backlog_room_for_other_sources() {
     let mut queues = PeerQueues::default();
-    let mut known_addrs = HashSet::new();
     let blocklist = RwLock::new(BlockList::default());
 
     for n in 0..MAX_PEER_BACKLOG as u32 + 100 {
         let addr = SocketAddr::from(([198, 51, 100, (n % 250) as u8 + 1], 10_000 + n as u16));
-        queue_sourced_candidate(
-            addr,
-            PeerSource::Pex,
-            false,
-            &mut queues,
-            &mut known_addrs,
-            &blocklist,
-        );
+        queue_sourced_candidate(addr, PeerSource::Pex, false, &mut queues, &blocklist);
     }
     assert_eq!(queues.backlog.len(), MAX_PEX_BACKLOG);
 
     let tracker = SocketAddr::from(([192, 0, 2, 77], 6881));
     let mut queue = |addr, source, known_useful| {
-        queue_sourced_candidate(
-            addr,
-            source,
-            known_useful,
-            &mut queues,
-            &mut known_addrs,
-            &blocklist,
-        )
+        queue_sourced_candidate(addr, source, known_useful, &mut queues, &blocklist)
     };
     let late_pex = SocketAddr::from(([192, 0, 2, 78], 6881));
     assert!(!queue(late_pex, PeerSource::Pex, false));

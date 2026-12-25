@@ -35,7 +35,7 @@ async fn a_completed_x_file_is_executable_before_the_torrent_reports_finished() 
     let mut assemblies = HashMap::new();
     let mut corruption = CorruptionTracker::new(None);
 
-    process_verify_result(
+    verify_piece(
         VerifyResult {
             piece_index: 0,
             write_error: None,
@@ -55,7 +55,6 @@ async fn a_completed_x_file_is_executable_before_the_torrent_reports_finished() 
         &mut assemblies,
         &mut corruption,
         &RwLock::new(BlockList::default()),
-        false,
     )
     .await;
 
@@ -223,7 +222,7 @@ async fn a_peer_rests_from_a_failing_piece_longer_than_once_and_through_an_uncho
     let mut corruption = CorruptionTracker::new(None);
     let ip = peers[&1].addr.ip();
     for _ in 0..4 {
-        process_verify_result(
+        verify_piece(
             piece_result(false, &[ip], None, Vec::new()),
             &lengths,
             &mut pieces,
@@ -234,7 +233,6 @@ async fn a_peer_rests_from_a_failing_piece_longer_than_once_and_through_an_uncho
             &mut HashMap::new(),
             &mut corruption,
             &RwLock::new(BlockList::default()),
-            false,
         )
         .await;
     }

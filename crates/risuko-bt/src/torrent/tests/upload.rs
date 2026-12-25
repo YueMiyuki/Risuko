@@ -15,7 +15,17 @@ fn upload_peer(fast: bool) -> (Peer, PieceTracker, Lengths, mpsc::Receiver<PeerC
     let mut piece_tracker = PieceTracker::new(lengths);
     piece_tracker.set_local(lengths.validate_piece(0).unwrap(), true);
     let (tx, rx) = mpsc::channel(8192);
-    let mut peer = Peer::connected(test_peer(52_200), tx, 1, 4, 8, true, fast, None);
+    let mut peer = Peer::connected(
+        test_peer(52_200),
+        tx,
+        test_piece_lane(),
+        1,
+        4,
+        8,
+        true,
+        fast,
+        None,
+    );
     peer.am_choking = false;
     (peer, piece_tracker, lengths, rx)
 }
@@ -201,10 +211,22 @@ fn canceled_allowed_fast_request_gives_its_budget_back() {
 }
 
 #[tokio::test]
-async fn owed_rejects_survive_a_full_channel() {
+async fn choke_rejects_survive_a_full_channel() {
     let (tx, mut rx) = mpsc::channel(1);
     tx.try_send(PeerCommand::Disconnect).unwrap();
-    send_owed_reject(&tx, 3, 0, 16384);
+    let peer = Peer::connected(
+        test_peer(6881),
+        tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        false,
+        true,
+        None,
+    );
+    peer.pending_uploads.lock().insert((3, 0, 16384));
+    drop_choked_uploads(&peer);
     assert!(matches!(rx.recv().await, Some(PeerCommand::Disconnect)));
     assert!(matches!(
         rx.recv().await,
@@ -260,7 +282,7 @@ fn upload_job(
     UploadJob {
         pending: pending.clone(),
         storage: storage.clone(),
-        lane: UploadLane::Piece(tx.clone()),
+        lane: tx.clone(),
         stats: stats.clone(),
         upload_tick: Arc::new(AtomicU64::new(0)),
         read_failures: Arc::new(AtomicU32::new(0)),
@@ -318,7 +340,7 @@ async fn tiny_piece_messages_are_charged_for_their_framing() {
             serve_upload(UploadJob {
                 pending: pending.clone(),
                 storage: storage.clone(),
-                lane: UploadLane::Piece(tx.clone()),
+                lane: tx.clone(),
                 stats: stats.clone(),
                 upload_tick: Arc::new(AtomicU64::new(0)),
                 read_failures: Arc::new(AtomicU32::new(0)),
@@ -472,7 +494,7 @@ async fn cancelled_uploads_keep_their_slot_while_the_parked_job_lives() {
     piece_tracker.set_local(lengths.validate_piece(0).unwrap(), true);
     let (cmd_tx, _cmd_rx) = mpsc::channel(8192);
     let addr = "127.0.0.1:52400".parse().unwrap();
-    let mut peer = Peer::connected(addr, cmd_tx, 1, 4, 8, true, true, None);
+    let mut peer = Peer::connected(addr, cmd_tx, test_piece_lane(), 1, 4, 8, true, true, None);
     peer.am_choking = false;
     let stats = Arc::new(Mutex::new(TorrentStats::initial(piece as u64, 0, vec![])));
     let (piece_tx, piece_rx) = mpsc::channel(1);
@@ -487,7 +509,7 @@ async fn cancelled_uploads_keep_their_slot_while_the_parked_job_lives() {
             tokio::spawn(serve_upload(UploadJob {
                 pending: Arc::clone(&peer.pending_uploads),
                 storage: storage.clone(),
-                lane: UploadLane::Piece(piece_tx.clone()),
+                lane: piece_tx.clone(),
                 stats: stats.clone(),
                 upload_tick: Arc::new(AtomicU64::new(0)),
                 read_failures: Arc::new(AtomicU32::new(0)),
@@ -791,7 +813,7 @@ async fn serve_upload_stops_immediately_on_closed_lane_and_limits_slice_debt() {
     let job = UploadJob {
         pending: pending.clone(),
         storage: storage.clone(),
-        lane: UploadLane::Piece(tx),
+        lane: tx,
         stats: stats.clone(),
         upload_tick: Arc::new(AtomicU64::new(0)),
         read_failures: Arc::new(AtomicU32::new(0)),
@@ -841,7 +863,7 @@ async fn serve_upload_canceled_mid_multislice_credits_only_acquired_slices() {
     let job = UploadJob {
         pending: pending.clone(),
         storage: storage.clone(),
-        lane: UploadLane::Piece(tx),
+        lane: tx,
         stats: stats.clone(),
         upload_tick: Arc::new(AtomicU64::new(0)),
         read_failures: Arc::new(AtomicU32::new(0)),

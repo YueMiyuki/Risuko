@@ -156,7 +156,7 @@ async fn only_a_failed_piece_makes_the_picker_rewalk_its_dead_prefix() {
             verify_ok,
             ..Default::default()
         };
-        process_verify_result(
+        verify_piece(
             result,
             &lengths,
             &mut pieces,
@@ -167,7 +167,6 @@ async fn only_a_failed_piece_makes_the_picker_rewalk_its_dead_prefix() {
             &mut assemblies,
             &mut corruption,
             &blocklist,
-            false,
         )
         .await;
         assert_eq!(pieces.dead_prefix(), dead_prefix);
@@ -202,11 +201,31 @@ async fn verified_piece_withdraws_interest_from_a_choking_peer_with_nothing_left
         vec![2 * piece_length as u64],
     )));
     let (tx, mut rx) = mpsc::channel(8);
-    let mut holder = Peer::connected(test_peer(52_301), tx, 1, 4, 8, true, true, None);
+    let mut holder = Peer::connected(
+        test_peer(52_301),
+        tx,
+        test_piece_lane(),
+        1,
+        4,
+        8,
+        true,
+        true,
+        None,
+    );
     holder.am_interested = true;
     holder.bitfield = vec![0b0100_0000];
     let (tx, mut other_rx) = mpsc::channel(8);
-    let mut bystander = Peer::connected(test_peer(52_302), tx, 1, 4, 8, true, true, None);
+    let mut bystander = Peer::connected(
+        test_peer(52_302),
+        tx,
+        test_piece_lane(),
+        1,
+        4,
+        8,
+        true,
+        true,
+        None,
+    );
     bystander.am_interested = true;
     bystander.bitfield = vec![0b1000_0000];
     pieces.add_peer_bitfield(&holder.bitfield);
@@ -215,7 +234,7 @@ async fn verified_piece_withdraws_interest_from_a_choking_peer_with_nothing_left
     let mut assemblies = HashMap::new();
     let mut corruption = CorruptionTracker::new(None);
 
-    process_verify_result(
+    verify_piece(
         VerifyResult {
             piece_index: 1,
             write_error: None,
@@ -235,7 +254,6 @@ async fn verified_piece_withdraws_interest_from_a_choking_peer_with_nothing_left
         &mut assemblies,
         &mut corruption,
         &RwLock::new(BlockList::default()),
-        false,
     )
     .await;
 
@@ -389,7 +407,17 @@ fn a_skipped_request_is_repeated_to_the_same_peer_only_without_another_source() 
     drive_peer(1, &mut peers, &mut pt, &mut ct, &HashSet::new());
     let asked = sent_requests(&mut rx);
     let (tx, _rx) = mpsc::channel(64);
-    let mut second = Peer::connected(test_peer(52_101), tx, 1, 4, 8, true, true, None);
+    let mut second = Peer::connected(
+        test_peer(52_101),
+        tx,
+        test_piece_lane(),
+        1,
+        4,
+        8,
+        true,
+        true,
+        None,
+    );
     second.bitfield = vec![0xff];
     second.peer_choking = false;
     peers.insert(2, second);
@@ -462,7 +490,17 @@ fn interest_stays_while_the_needed_piece_is_in_flight_elsewhere() {
 #[tokio::test]
 async fn haves_that_miss_a_full_queue_are_flushed_later() {
     let (tx, mut rx) = mpsc::channel(1);
-    let mut peer = Peer::connected(test_peer(53_300), tx, 1, 4, 8, true, true, None);
+    let mut peer = Peer::connected(
+        test_peer(53_300),
+        tx,
+        test_piece_lane(),
+        1,
+        4,
+        8,
+        true,
+        true,
+        None,
+    );
     peer.bitfield = vec![0b0100_0000];
     let mut peers = HashMap::new();
     peers.insert(1, peer);
@@ -494,63 +532,22 @@ async fn late_block_filling_last_missing_chunk_marks_piece_in_flight() {
     let chunk = crate::core::CHUNK_SIZE as usize;
     let payload = vec![5u8; 2 * chunk];
     let meta = files_torrent(&[&payload], 2 * chunk);
-    let lengths = Lengths::new(meta.info.total_length(), meta.info.piece_length).unwrap();
     let tmp = tempfile::tempdir().unwrap();
-    let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
-    let stats = Arc::new(Mutex::new(TorrentStats::initial(
-        lengths.total_length(),
-        lengths.total_length(),
-        vec![lengths.total_length()],
-    )));
-    let verifier = PieceVerifier::from_meta(&meta).unwrap();
-    let registry_scope = Arc::new(());
-    let upload_tick = Arc::new(AtomicU64::new(0));
-    let upload_read_failures = Arc::new(AtomicU32::new(0));
-    let (peer_src_tx, _peer_src_rx) = mpsc::channel(8);
-    let generation = GenerationToken::new();
-    let upload_limiter = Throttle::unlimited();
-    let leaf_pool = LeafHashPool::new(1, upload_limiter.clone());
-    let blocklist = RwLock::new(BlockList::default());
-    let ctx = TorrentCtx {
-        torrent_id: 1,
-        info_hash: meta.info_hash,
-        private_torrent: false,
-        our_peer_id: Id20([1; 20]),
-        registry_scope: &registry_scope,
-        lengths: &lengths,
-        storage: &storage,
-        stats: &stats,
-        upload_tick: &upload_tick,
-        upload_read_failures: &upload_read_failures,
-        peer_src_tx: &peer_src_tx,
-        generation: &generation,
-        verifier: &verifier,
-        failed_copies: None,
-        info_bytes: &meta.info_bytes,
-        hash_tables: None,
-        leaf_pool: &leaf_pool,
-        pipeline_floor: 4,
-        pipeline_cap: 16,
-        max_peers: 8,
-        upload_limiter: &upload_limiter,
-        blocklist: &blocklist,
-        listen_port: 6881,
-    };
-
-    let mut piece_tracker = PieceTracker::new(lengths);
-    let mut chunk_tracker = ChunkTracker::new(lengths);
+    let mut actor = test_actor(meta, tmp.path()).await;
+    let lengths = actor.pieces.lengths;
     let p0 = lengths.validate_piece(0).unwrap();
-    let r0 = chunk_tracker.next_chunk(p0, 1).unwrap();
-    let _r1 = chunk_tracker.next_chunk(p0, 2).unwrap();
-    chunk_tracker.reject_chunk(p0, r0.info.chunk_index, 1);
-    assert!(chunk_tracker.has_missing(p0));
-    assert_eq!(piece_tracker.requestable_remaining(), 1);
+    let r0 = actor.pieces.chunks.next_chunk(p0, 1).unwrap();
+    let _r1 = actor.pieces.chunks.next_chunk(p0, 2).unwrap();
+    actor.pieces.chunks.reject_chunk(p0, r0.info.chunk_index, 1);
+    assert!(actor.pieces.chunks.has_missing(p0));
+    assert_eq!(actor.pieces.tracker.requestable_remaining(), 1);
 
     let (cmd_tx1, _cmd_rx1) = mpsc::channel(8);
     let (cmd_tx2, _cmd_rx2) = mpsc::channel(8);
     let mut peer1 = Peer::connected(
         "127.0.0.1:41001".parse().unwrap(),
         cmd_tx1,
+        test_piece_lane(),
         1,
         4,
         16,
@@ -564,6 +561,7 @@ async fn late_block_filling_last_missing_chunk_marks_piece_in_flight() {
     let peer2 = Peer::connected(
         "127.0.0.1:41002".parse().unwrap(),
         cmd_tx2,
+        test_piece_lane(),
         1,
         4,
         16,
@@ -571,56 +569,20 @@ async fn late_block_filling_last_missing_chunk_marks_piece_in_flight() {
         true,
         None,
     );
-    let mut peers = HashMap::from([(1, peer1), (2, peer2)]);
-    let mut piece_assemblies = HashMap::new();
-    let mut bytes_this_tick = (0, 0);
-    let mut write_tasks = DiskQueue::new(1024 * 1024);
-    let mut pending_dials = HashMap::new();
-    let mut outbound_aborts = HashMap::new();
-    let mut known_addrs = HashSet::new();
-    let mut queues = PeerQueues::default();
-    let mut useful_peers = HashMap::new();
-    let mut dial_failures = HashMap::new();
-    let mut pex_source = HashMap::new();
-    let mut holepunch = HolepunchState::new(false, 6881, None);
-    let mut ip_budgets = IpBudgets::default();
-    let mut choke_dirty = false;
+    actor.swarm.peers.extend([(1, peer1), (2, peer2)]);
 
-    let kick = process_peer_event(
-        &ctx,
+    let kick = actor.on_peer_event(
         1,
         PeerEvent::Message(Message::Piece {
             index: 0,
             begin: r0.info.offset,
             data: Bytes::from(vec![5u8; chunk]),
         }),
-        false,
-        SwarmRefs {
-            peers: &mut peers,
-            piece_tracker: &mut piece_tracker,
-            chunk_tracker: &mut chunk_tracker,
-            piece_assemblies: &mut piece_assemblies,
-            bytes_this_tick: &mut bytes_this_tick,
-            write_tasks: &mut write_tasks,
-            pending_dials: &mut pending_dials,
-            outbound_aborts: &mut outbound_aborts,
-            known_addrs: &mut known_addrs,
-            queues: &mut queues,
-            useful_peers: &mut useful_peers,
-            dial_failures: &mut dial_failures,
-            pex_source: &mut pex_source,
-            holepunch: &mut holepunch,
-            ip_budgets: &mut ip_budgets,
-            choke_dirty: &mut choke_dirty,
-        },
-        None,
-        &HashSet::new(),
-        Route::Direct,
-    )
-    .await;
+        &mut false,
+    );
     assert!(kick);
-    assert!(!chunk_tracker.has_missing(p0));
-    assert_eq!(piece_tracker.requestable_remaining(), 0);
+    assert!(!actor.pieces.chunks.has_missing(p0));
+    assert_eq!(actor.pieces.tracker.requestable_remaining(), 0);
 }
 
 #[tokio::test]
@@ -628,61 +590,20 @@ async fn unwanted_piece_block_cleans_up_without_assembly_and_rest_stays_gated_on
     let chunk = crate::core::CHUNK_SIZE as usize;
     let payload = vec![6u8; 4 * chunk];
     let meta = files_torrent(&[&payload], 2 * chunk);
-    let lengths = Lengths::new(meta.info.total_length(), meta.info.piece_length).unwrap();
     let tmp = tempfile::tempdir().unwrap();
-    let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
-    let stats = Arc::new(Mutex::new(TorrentStats::initial(
-        lengths.total_length(),
-        lengths.total_length(),
-        vec![lengths.total_length()],
-    )));
-    let verifier = PieceVerifier::from_meta(&meta).unwrap();
-    let registry_scope = Arc::new(());
-    let upload_tick = Arc::new(AtomicU64::new(0));
-    let upload_read_failures = Arc::new(AtomicU32::new(0));
-    let (peer_src_tx, _peer_src_rx) = mpsc::channel(8);
-    let generation = GenerationToken::new();
-    let upload_limiter = Throttle::unlimited();
-    let leaf_pool = LeafHashPool::new(1, upload_limiter.clone());
-    let blocklist = RwLock::new(BlockList::default());
-    let ctx = TorrentCtx {
-        torrent_id: 1,
-        info_hash: meta.info_hash,
-        private_torrent: false,
-        our_peer_id: Id20([2; 20]),
-        registry_scope: &registry_scope,
-        lengths: &lengths,
-        storage: &storage,
-        stats: &stats,
-        upload_tick: &upload_tick,
-        upload_read_failures: &upload_read_failures,
-        peer_src_tx: &peer_src_tx,
-        generation: &generation,
-        verifier: &verifier,
-        failed_copies: None,
-        info_bytes: &meta.info_bytes,
-        hash_tables: None,
-        leaf_pool: &leaf_pool,
-        pipeline_floor: 4,
-        pipeline_cap: 16,
-        max_peers: 8,
-        upload_limiter: &upload_limiter,
-        blocklist: &blocklist,
-        listen_port: 6881,
-    };
-
-    let mut piece_tracker = PieceTracker::new(lengths);
-    let mut chunk_tracker = ChunkTracker::new(lengths);
+    let mut actor = test_actor(meta, tmp.path()).await;
+    let lengths = actor.pieces.lengths;
     let p0 = lengths.validate_piece(0).unwrap();
     let p1 = lengths.validate_piece(1).unwrap();
-    let r0 = chunk_tracker.next_chunk(p0, 1).unwrap();
-    let r1 = chunk_tracker.next_chunk(p1, 1).unwrap();
-    piece_tracker.set_wanted(vec![false, true]);
+    let r0 = actor.pieces.chunks.next_chunk(p0, 1).unwrap();
+    let r1 = actor.pieces.chunks.next_chunk(p1, 1).unwrap();
+    actor.pieces.tracker.set_wanted(vec![false, true]);
 
     let (cmd_tx, _cmd_rx) = mpsc::channel(8);
     let mut peer = Peer::connected(
         "127.0.0.1:41010".parse().unwrap(),
         cmd_tx,
+        test_piece_lane(),
         1,
         4,
         16,
@@ -694,130 +615,50 @@ async fn unwanted_piece_block_cleans_up_without_assembly_and_rest_stays_gated_on
     peer.canceled_requests
         .insert((1, r1.info.offset, r1.info.size));
     peer.rest_failed_piece(1, Duration::from_secs(60));
-    let mut peers = HashMap::from([(1, peer)]);
-    let mut piece_assemblies = HashMap::new();
-    let mut bytes_this_tick = (0, 0);
-    let mut write_tasks = DiskQueue::new(1024 * 1024);
-    let mut pending_dials = HashMap::new();
-    let mut outbound_aborts = HashMap::new();
-    let mut known_addrs = HashSet::new();
-    let mut queues = PeerQueues::default();
-    let mut useful_peers = HashMap::new();
-    let mut dial_failures = HashMap::new();
-    let mut pex_source = HashMap::new();
-    let mut holepunch = HolepunchState::new(false, 6881, None);
-    let mut ip_budgets = IpBudgets::default();
-    let mut choke_dirty = false;
+    actor.swarm.peers.extend([(1, peer)]);
 
-    let kick = process_peer_event(
-        &ctx,
+    let kick = actor.on_peer_event(
         1,
         PeerEvent::Message(Message::Piece {
             index: 0,
             begin: r0.info.offset,
             data: Bytes::from(vec![6u8; chunk]),
         }),
-        false,
-        SwarmRefs {
-            peers: &mut peers,
-            piece_tracker: &mut piece_tracker,
-            chunk_tracker: &mut chunk_tracker,
-            piece_assemblies: &mut piece_assemblies,
-            bytes_this_tick: &mut bytes_this_tick,
-            write_tasks: &mut write_tasks,
-            pending_dials: &mut pending_dials,
-            outbound_aborts: &mut outbound_aborts,
-            known_addrs: &mut known_addrs,
-            queues: &mut queues,
-            useful_peers: &mut useful_peers,
-            dial_failures: &mut dial_failures,
-            pex_source: &mut pex_source,
-            holepunch: &mut holepunch,
-            ip_budgets: &mut ip_budgets,
-            choke_dirty: &mut choke_dirty,
-        },
-        None,
-        &HashSet::new(),
-        Route::Direct,
-    )
-    .await;
+        &mut false,
+    );
     assert!(kick);
-    assert!(!piece_assemblies.contains_key(&0));
-    assert!(!chunk_tracker.is_tracked(0));
-    assert!(!chunk_tracker.has_live_requests(0));
+    assert!(!actor.pieces.assemblies.contains_key(&0));
+    assert!(!actor.pieces.chunks.is_tracked(0));
+    assert!(!actor.pieces.chunks.has_live_requests(0));
 
-    let kick_late_rest = process_peer_event(
-        &ctx,
+    let kick_late_rest = actor.on_peer_event(
         1,
         PeerEvent::Message(Message::Piece {
             index: 1,
             begin: r1.info.offset,
             data: Bytes::from(vec![6u8; chunk]),
         }),
-        false,
-        SwarmRefs {
-            peers: &mut peers,
-            piece_tracker: &mut piece_tracker,
-            chunk_tracker: &mut chunk_tracker,
-            piece_assemblies: &mut piece_assemblies,
-            bytes_this_tick: &mut bytes_this_tick,
-            write_tasks: &mut write_tasks,
-            pending_dials: &mut pending_dials,
-            outbound_aborts: &mut outbound_aborts,
-            known_addrs: &mut known_addrs,
-            queues: &mut queues,
-            useful_peers: &mut useful_peers,
-            dial_failures: &mut dial_failures,
-            pex_source: &mut pex_source,
-            holepunch: &mut holepunch,
-            ip_budgets: &mut ip_budgets,
-            choke_dirty: &mut choke_dirty,
-        },
-        None,
-        &HashSet::new(),
-        Route::Direct,
-    )
-    .await;
+        &mut false,
+    );
     assert!(kick_late_rest);
-    assert!(!piece_assemblies.contains_key(&1));
+    assert!(!actor.pieces.assemblies.contains_key(&1));
 
-    peers
+    actor
+        .swarm
+        .peers
         .get_mut(&1)
         .unwrap()
         .outstanding
         .insert(1, r1.info.offset, r1.info.size);
-    let kick_on_time_rest = process_peer_event(
-        &ctx,
+    let kick_on_time_rest = actor.on_peer_event(
         1,
         PeerEvent::Message(Message::Piece {
             index: 1,
             begin: r1.info.offset,
             data: Bytes::from(vec![6u8; chunk]),
         }),
-        false,
-        SwarmRefs {
-            peers: &mut peers,
-            piece_tracker: &mut piece_tracker,
-            chunk_tracker: &mut chunk_tracker,
-            piece_assemblies: &mut piece_assemblies,
-            bytes_this_tick: &mut bytes_this_tick,
-            write_tasks: &mut write_tasks,
-            pending_dials: &mut pending_dials,
-            outbound_aborts: &mut outbound_aborts,
-            known_addrs: &mut known_addrs,
-            queues: &mut queues,
-            useful_peers: &mut useful_peers,
-            dial_failures: &mut dial_failures,
-            pex_source: &mut pex_source,
-            holepunch: &mut holepunch,
-            ip_budgets: &mut ip_budgets,
-            choke_dirty: &mut choke_dirty,
-        },
-        None,
-        &HashSet::new(),
-        Route::Direct,
-    )
-    .await;
+        &mut false,
+    );
     assert!(kick_on_time_rest);
-    assert!(piece_assemblies.contains_key(&1));
+    assert!(actor.pieces.assemblies.contains_key(&1));
 }

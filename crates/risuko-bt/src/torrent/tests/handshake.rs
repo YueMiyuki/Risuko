@@ -3,7 +3,17 @@ use super::*;
 #[test]
 fn the_extended_handshake_records_how_the_peer_sees_us() {
     let (tx, _rx) = mpsc::channel(1);
-    let mut peer = Peer::connected(test_peer(52_401), tx, 1, 1, 1, true, true, None);
+    let mut peer = Peer::connected(
+        test_peer(52_401),
+        tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        true,
+        None,
+    );
     let seen = IpAddr::from([203, 0, 113, 9]);
     let with_ip = ExtHandshake::decode(
         &ExtHandshake::new_outgoing(2, 3, None)
@@ -118,7 +128,17 @@ fn fast_initial_availability_covers_empty_full_and_partial_swarms() {
 #[test]
 fn fast_peer_rejects_duplicate_initial_availability() {
     let (cmd_tx, _cmd_rx) = mpsc::channel(1);
-    let mut peer = Peer::connected(test_peer(52_001), cmd_tx, 1, 1, 1, true, true, None);
+    let mut peer = Peer::connected(
+        test_peer(52_001),
+        cmd_tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        true,
+        None,
+    );
     assert!(accept_initial_availability(
         &mut peer,
         InitialAvailability::Bitfield
@@ -133,7 +153,17 @@ fn fast_peer_rejects_duplicate_initial_availability() {
 fn bitfield_of_the_wrong_size_is_rejected_without_using_up_a_slot() {
     for fast in [true, false] {
         let (cmd_tx, _cmd_rx) = mpsc::channel(1);
-        let mut peer = Peer::connected(test_peer(52_002), cmd_tx, 2, 1, 1, true, fast, None);
+        let mut peer = Peer::connected(
+            test_peer(52_002),
+            cmd_tx,
+            test_piece_lane(),
+            2,
+            1,
+            1,
+            true,
+            fast,
+            None,
+        );
         assert!(!accept_bitfield(&mut peer, 1));
         assert!(!accept_bitfield(&mut peer, 3));
         assert!(!accept_bitfield(&mut peer, 0));
@@ -147,7 +177,17 @@ fn bitfield_of_the_wrong_size_is_rejected_without_using_up_a_slot() {
 #[test]
 fn fast_peer_may_send_only_one_bitfield() {
     let (cmd_tx, _cmd_rx) = mpsc::channel(1);
-    let mut peer = Peer::connected(test_peer(52_003), cmd_tx, 2, 1, 1, true, true, None);
+    let mut peer = Peer::connected(
+        test_peer(52_003),
+        cmd_tx,
+        test_piece_lane(),
+        2,
+        1,
+        1,
+        true,
+        true,
+        None,
+    );
     assert!(accept_bitfield(&mut peer, 2));
     assert!(!accept_bitfield(&mut peer, 2));
 }
@@ -155,7 +195,17 @@ fn fast_peer_may_send_only_one_bitfield() {
 #[test]
 fn peer_without_fast_may_repeat_a_bitfield_only_a_few_times() {
     let (cmd_tx, _cmd_rx) = mpsc::channel(1);
-    let mut peer = Peer::connected(test_peer(52_004), cmd_tx, 2, 1, 1, true, false, None);
+    let mut peer = Peer::connected(
+        test_peer(52_004),
+        cmd_tx,
+        test_piece_lane(),
+        2,
+        1,
+        1,
+        true,
+        false,
+        None,
+    );
     for _ in 0..MAX_BITFIELD_MESSAGES {
         assert!(accept_bitfield(&mut peer, 2));
     }
@@ -235,7 +285,17 @@ fn ext_handshake_from(entries: Vec<(&str, i64)>, flags: Vec<(&str, i64)>) -> Ext
 #[test]
 fn follow_up_extended_handshake_only_changes_what_it_mentions() {
     let (tx, _rx) = mpsc::channel(1);
-    let mut peer = Peer::connected(test_peer(52_400), tx, 1, 1, 1, true, true, None);
+    let mut peer = Peer::connected(
+        test_peer(52_400),
+        tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        true,
+        None,
+    );
     let full = ext_handshake_from(
         vec![("ut_pex", 4), ("ut_metadata", 2), ("ut_holepunch", 7)],
         vec![("e", 1)],

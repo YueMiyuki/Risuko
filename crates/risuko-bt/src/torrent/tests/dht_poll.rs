@@ -298,15 +298,13 @@ fn enqueue_skips_blocked_peer() {
     let mut list = BlockList::default();
     list.replace(&[test_peer(6881).ip().to_string()]);
     let mut queues = PeerQueues::default();
-    let mut known_addrs = HashSet::new();
     assert!(!enqueue_peer_candidate(
         test_peer(6881),
         false,
         &mut queues,
-        &mut known_addrs,
         &RwLock::new(list),
     ));
     assert!(queues.priority.is_empty());
     assert!(queues.backlog.is_empty());
-    assert!(known_addrs.is_empty());
+    assert!(queues.known.is_empty());
 }

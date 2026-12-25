@@ -162,3 +162,38 @@ pub(super) fn fill_choke_slots(
         }
     }
 }
+
+#[derive(Default)]
+pub(super) struct Choker {
+    last_eval: Option<Instant>,
+    last_rotate: Option<Instant>,
+    pub(super) optimistic: Option<u32>,
+    pub(super) dirty: bool,
+}
+
+impl Choker {
+    pub(super) fn tick(&mut self, peers: &mut HashMap<u32, Peer>, seeding: bool, now: Instant) {
+        let due = |last: &mut Option<Instant>, every: Duration| {
+            now.duration_since(*last.get_or_insert(now)) >= every
+        };
+        let full = due(&mut self.last_eval, CHOKE_EVAL_INTERVAL);
+        let rotate = due(&mut self.last_rotate, OPTIMISTIC_ROTATE_INTERVAL);
+        if !self.dirty && !full {
+            return;
+        }
+        self.dirty = false;
+        let lost = self
+            .optimistic
+            .is_some_and(|pid| !peers.get(&pid).is_some_and(|p| p.peer_interested));
+        if lost || (full && rotate) {
+            self.last_rotate = Some(now);
+            self.optimistic = choose_optimistic(peers, self.optimistic);
+        }
+        if full {
+            self.last_eval = Some(now);
+            run_choke_eval(peers, seeding, self.optimistic, true);
+        } else {
+            fill_choke_slots(peers, seeding, self.optimistic);
+        }
+    }
+}

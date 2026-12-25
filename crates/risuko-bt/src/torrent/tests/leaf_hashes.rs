@@ -207,6 +207,7 @@ async fn a_peer_can_queue_a_whole_window_of_leaf_hash_requests_behind_a_busy_poo
     let peer = Peer::connected(
         "127.0.0.1:6881".parse().unwrap(),
         cmd_tx,
+        test_piece_lane(),
         1,
         8,
         8,

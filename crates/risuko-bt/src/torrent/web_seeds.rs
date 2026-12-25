@@ -21,7 +21,7 @@ pub(super) struct WebSeedContext {
 }
 
 impl WebSeedContext {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "each argument is separate state")]
     pub(super) fn new(
         client: risuko_http::Client,
         bases: Vec<String>,
@@ -430,30 +430,15 @@ pub(super) fn schedule_webseed_workers(
     }
     let per_job = webseed_pieces_per_job(ctx.lengths.piece_length());
     let slots = WEBSEED_MAX_WORKERS.saturating_sub(tasks.len());
-    let mut batches: Vec<Vec<u32>> = Vec::with_capacity(slots);
-    let mut current: Vec<u32> = Vec::with_capacity(per_job);
-    for piece in piece_tracker.missing_pieces_iter() {
-        let index = piece.get();
-        if inflight.contains(&index)
-            || chunk_tracker.has_live_requests(index)
-            || !ctx.pieces_servable(&[index])
-        {
-            continue;
-        }
-        let contiguous = current
-            .last()
-            .is_some_and(|&prev| index == prev.saturating_add(1));
-        if !current.is_empty() && (!contiguous || current.len() >= per_job) {
-            batches.push(std::mem::take(&mut current));
-            if batches.len() >= slots {
-                break;
-            }
-        }
-        current.push(index);
-    }
-    if !current.is_empty() && batches.len() < slots {
-        batches.push(current);
-    }
+    let wanted = piece_tracker
+        .missing_pieces_iter()
+        .map(|piece| piece.get())
+        .filter(|&index| {
+            !inflight.contains(&index)
+                && !chunk_tracker.has_live_requests(index)
+                && ctx.pieces_servable(&[index])
+        });
+    let batches = contiguous_webseed_batches(wanted, per_job, slots);
     for batch in batches {
         if tasks.len() >= WEBSEED_MAX_WORKERS {
             break;
@@ -480,20 +465,26 @@ fn webseed_pieces_per_job(piece_length: u32) -> usize {
         .clamp(1, WEBSEED_MAX_PIECES_PER_JOB)
 }
 
-#[cfg(test)]
-pub(super) fn contiguous_webseed_batches(candidates: &[u32], max_pieces: usize) -> Vec<Vec<u32>> {
+pub(super) fn contiguous_webseed_batches(
+    candidates: impl IntoIterator<Item = u32>,
+    max_pieces: usize,
+    max_batches: usize,
+) -> Vec<Vec<u32>> {
     let mut batches = Vec::new();
-    let mut batch = Vec::new();
-    for &piece in candidates {
+    let mut batch: Vec<u32> = Vec::new();
+    for piece in candidates {
         let adjacent = batch
             .last()
-            .is_some_and(|previous: &u32| piece == previous.saturating_add(1));
-        if !batch.is_empty() && (!adjacent || batch.len() == max_pieces.max(1)) {
+            .is_some_and(|previous| piece == previous.saturating_add(1));
+        if !batch.is_empty() && (!adjacent || batch.len() >= max_pieces) {
             batches.push(std::mem::take(&mut batch));
+            if batches.len() >= max_batches {
+                return batches;
+            }
         }
         batch.push(piece);
     }
-    if !batch.is_empty() {
+    if !batch.is_empty() && batches.len() < max_batches {
         batches.push(batch);
     }
     batches

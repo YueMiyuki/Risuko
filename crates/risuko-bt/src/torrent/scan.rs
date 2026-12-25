@@ -63,7 +63,7 @@ fn zero_sha1(len: usize) -> Id20 {
     Id20(hash.finalize().into())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each argument is separate state")]
 pub(super) async fn scan_existing_pieces(
     budget: &'static Semaphore,
     verifier: &PieceVerifier,

@@ -10,18 +10,6 @@ pub(super) fn rest_piece(rests: &mut HashMap<u32, Instant>, index: u32, rest: Du
     }
 }
 
-pub(super) fn release_webseed_inflight(
-    inflight: &mut HashSet<u32>,
-    piece_tracker: &mut PieceTracker,
-    lengths: &Lengths,
-) {
-    for idx in inflight.drain() {
-        if let Ok(vpi) = lengths.validate_piece(idx) {
-            piece_tracker.clear_in_flight(vpi);
-        }
-    }
-}
-
 pub(super) type ChunkDigest = (Option<IpAddr>, [u8; 20]);
 
 pub(super) const MAX_FAILED_COPIES: usize = 128;
@@ -294,27 +282,23 @@ impl DiskQueue {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn process_verify_result(
     vr: VerifyResult,
-    lengths: &Lengths,
-    piece_tracker: &mut PieceTracker,
-    chunk_tracker: &mut ChunkTracker,
+    pieces: &mut Pieces,
     peers: &mut HashMap<u32, Peer>,
     storage: &Arc<FilesystemStorage>,
     stats: &Arc<Mutex<TorrentStats>>,
-    piece_assemblies: &mut HashMap<u32, PieceAssembly>,
-    corruption: &mut CorruptionTracker,
     blocklist: &RwLock<BlockList>,
-    halted: bool,
 ) -> Option<String> {
+    let lengths = pieces.lengths;
+    let halted = pieces.disk.halted.is_some();
     let Ok(vpi) = lengths.validate_piece(vr.piece_index) else {
         return None;
     };
     if vr.write_error.is_some() || !vr.verify_ok {
-        piece_tracker.clear_in_flight(vpi);
+        pieces.tracker.clear_in_flight(vpi);
     }
-    let ban = corruption.record_result(&vr);
+    let ban = pieces.corruption.record_result(&vr);
     if !ban.is_empty() {
         ban_peers(&ban, blocklist, peers);
         tracing::warn!(
@@ -326,62 +310,59 @@ pub(super) async fn process_verify_result(
     if vr.from_webseed && (vr.write_error.is_some() || !vr.verify_ok) {
         return None;
     }
-    piece_assemblies.remove(&vr.piece_index);
+    pieces.assemblies.remove(&vr.piece_index);
     if vr.write_error.is_some() {
         tracing::warn!(
             "piece {} disk write failed; will re-request",
             vr.piece_index
         );
         cancel_piece_outstanding(peers, vr.piece_index);
-        chunk_tracker.reset_piece(vpi);
+        pieces.chunks.reset_piece(vpi);
         reinterest_holders(peers, vr.piece_index);
         return None;
     }
-    if vr.verify_ok {
-        let became_local = mark_verified_piece_local(piece_tracker, vpi);
-        chunk_tracker.forget_piece(vpi);
-        cancel_piece_outstanding(peers, vr.piece_index);
-        broadcast_have(peers, vr.piece_index);
-        for peer in peers.values_mut() {
-            peer.remote_allowed_fast.remove(&vr.piece_index);
-            peer.suggested_pieces.remove(&vr.piece_index);
-        }
-        if became_local {
-            let complete = piece_tracker.is_complete();
-            for peer in peers.values_mut() {
-                if complete || (peer.am_interested && bitfield_has(&peer.bitfield, vr.piece_index))
-                {
-                    refresh_interest(peer, piece_tracker);
-                }
-            }
-        }
-        let completed_files = {
-            let mut s = stats.lock();
-            let completed = if became_local {
-                add_piece_progress(&mut s, lengths, storage.layout(), vpi)
-            } else {
-                Vec::new()
-            };
-            s.left_bytes = piece_tracker.bytes_left();
-            s.owned_files = storage.owned_file_indices();
-            completed
-        };
-        storage.files_completed(&completed_files).await;
-        finish_if_complete(storage, stats, piece_tracker.is_complete(), halted).await
-    } else {
+    if !vr.verify_ok {
         tracing::debug!("piece {} verify failed", vr.piece_index);
         cancel_piece_outstanding(peers, vr.piece_index);
-        chunk_tracker.reset_piece(vpi);
+        pieces.chunks.reset_piece(vpi);
         reinterest_holders(peers, vr.piece_index);
-        let resting = corruption.peers_to_rest(&vr);
-        let rest = corruption.rest_for(vr.piece_index);
+        let resting = pieces.corruption.peers_to_rest(&vr);
+        let rest = pieces.corruption.rest_for(vr.piece_index);
         for peer in peers.values_mut() {
             if resting.contains(&peer.addr.ip()) {
                 peer.rest_failed_piece(vr.piece_index, rest);
             }
         }
-        None
+        return None;
     }
+    let became_local = mark_verified_piece_local(&mut pieces.tracker, vpi);
+    pieces.chunks.forget_piece(vpi);
+    cancel_piece_outstanding(peers, vr.piece_index);
+    broadcast_have(peers, vr.piece_index);
+    for peer in peers.values_mut() {
+        peer.remote_allowed_fast.remove(&vr.piece_index);
+        peer.suggested_pieces.remove(&vr.piece_index);
+    }
+    if became_local {
+        let complete = pieces.tracker.is_complete();
+        for peer in peers.values_mut() {
+            if complete || (peer.am_interested && bitfield_has(&peer.bitfield, vr.piece_index)) {
+                refresh_interest(peer, &pieces.tracker);
+            }
+        }
+    }
+    let completed_files = {
+        let mut s = stats.lock();
+        let completed = if became_local {
+            add_piece_progress(&mut s, &lengths, storage.layout(), vpi)
+        } else {
+            Vec::new()
+        };
+        s.left_bytes = pieces.tracker.bytes_left();
+        completed
+    };
+    storage.files_completed(&completed_files).await;
+    finish_if_complete(storage, stats, pieces.tracker.is_complete(), halted).await
 }
 
 pub(super) async fn finish_if_complete(
@@ -416,14 +397,6 @@ pub(super) async fn finish_if_complete(
 pub(super) fn note_failed_flush(storage: &FilesystemStorage, stats: &Mutex<TorrentStats>) {
     if !stats.lock().flush_failed && storage.flush_has_failed() {
         stats.lock().flush_failed = true;
-    }
-}
-
-pub(super) fn sync_owned_files(storage: &FilesystemStorage, stats: &Mutex<TorrentStats>) {
-    let owned = storage.owned_file_indices();
-    let mut s = stats.lock();
-    if s.owned_files != owned {
-        s.owned_files = owned;
     }
 }
 

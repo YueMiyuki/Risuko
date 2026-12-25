@@ -42,40 +42,65 @@ use super::wire::extended::{
 };
 use super::wire::{Message, MessageEncoder};
 
+pub use handle::{spawn, InboundPeer, ManagedTorrent, MetadataSlot, TorrentCommand, TorrentInit};
 pub use stats::{
     AggregatedLiveStats, FileScan, LiveStats, PeerSnapshot, Snapshot, SpeedSample, TorrentStats,
 };
 
 mod actor;
+mod check;
 mod choke;
+mod commands;
 mod dht_poll;
+mod dial;
+mod discovery;
+mod events;
 mod files;
+mod handle;
 mod handshake;
 mod holepunch;
 mod leaf_hashes;
-mod peer_events;
-mod peer_registry;
+mod messages;
+mod outstanding;
+mod peer_state;
 mod peers;
 mod pex;
+mod pieces;
+mod pipeline;
+mod progress;
+mod queues;
 mod requests;
 mod scan;
+mod tick;
+mod tracker_poll;
+mod tracker_state;
 mod trackers;
 mod upload;
 mod verify;
 mod web_seeds;
 
 use actor::*;
+use check::*;
 use choke::*;
 use dht_poll::*;
+use dial::*;
+use discovery::*;
 use files::*;
 use handshake::*;
 use holepunch::*;
 use leaf_hashes::*;
-use peer_events::*;
+use outstanding::*;
+use peer_state::*;
 use peers::*;
 use pex::*;
+use pieces::*;
+use pipeline::*;
+use queues::*;
 use requests::*;
 use scan::*;
+use tick::*;
+use tracker_poll::*;
+use tracker_state::*;
 use trackers::*;
 use upload::*;
 use verify::*;
@@ -183,36 +208,16 @@ const WEBSEED_MAX_RANGE_BYTES: u64 = super::webseed::DEFAULT_MAX_RANGE_BYTES;
 const WEBSEED_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBSEED_RETRY_BASE: Duration = Duration::from_secs(5);
 const WEBSEED_RETRY_MAX: Duration = Duration::from_secs(600);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(90);
 const MAX_QUEUED_DISK_BYTES: u64 = 64 * 1024 * 1024;
 const RESUME_RECORD_LIMIT: Duration = Duration::from_secs(2);
-
-pub struct TorrentInit {
-    pub meta: Arc<TorrentMeta>,
-    pub lengths: Lengths,
-    pub root_dir: PathBuf,
-    pub only_files: Option<Vec<usize>>,
-    pub known_files: KnownFiles,
-    pub allow_existing_files: bool,
-    pub initial_owned_files: Vec<usize>,
-    pub keep_files: bool,
-    pub max_outstanding_per_peer: Option<usize>,
-    pub max_peers: Option<usize>,
-    pub hash_fail_ban_strikes: Option<u8>,
-    pub encryption: super::peer::EncryptionPolicy,
-    pub advertise_v2: bool,
-    pub verifier: PieceVerifier,
-    pub create_subfolder: bool,
-    pub utp: Option<Arc<UtpSocket>>,
-    pub limits: TorrentLimits,
-    pub dht: Option<Arc<super::dht::Dht>>,
-    pub p2p_proxy: Option<risuko_http::ProxyConnector>,
-    pub p2p_proxy_is_task_override: bool,
-    pub tracker_source_addr: Option<SocketAddr>,
-    pub blocklist: Arc<RwLock<BlockList>>,
-    pub conn_budget: Arc<super::conn_budget::ConnBudget>,
-    pub finished_signal: Option<Arc<tokio::sync::Notify>>,
-    pub previous_removal: Option<watch::Receiver<()>>,
-}
+const REJECT_SNUB_THRESHOLD: u32 = 8;
+const MAX_CHOKE_REJECTED: usize = 512;
+const REJECT_RETRY_BACKOFF: Duration = Duration::from_secs(20);
+const MAX_PENDING_UPLOAD_BYTES: u64 = 8 * 1024 * 1024;
+const UPLOAD_REQQ: u32 = (MAX_PENDING_UPLOAD_BYTES / (16 * 1024)) as u32;
+const MAX_PENDING_UPLOAD_REQUESTS: usize = UPLOAD_REQQ as usize;
+const MAX_REQUEST_LEN: u32 = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerSource {
@@ -263,484 +268,17 @@ struct PeerEnvelope {
     mse_first: bool,
 }
 
-#[derive(Debug)]
-pub enum TorrentCommand {
-    AddPeer(PeerCandidate),
-    AddInboundPeer {
-        addr: SocketAddr,
-        cmd_tx: mpsc::Sender<PeerCommand>,
-        piece_tx: mpsc::Sender<Message>,
-        bind: oneshot::Sender<PeerEventSink>,
-        reserved: [u8; 8],
-        peer_id: Id20,
-        io_abort: AbortHandle,
-        encrypted: bool,
-        utp: bool,
-    },
-    AddTrackers {
-        urls: Vec<String>,
-        ack: oneshot::Sender<usize>,
-    },
-    SetOnlyFiles {
-        files: Option<Vec<usize>>,
-        ack: oneshot::Sender<Result<(), String>>,
-    },
-    Pause(oneshot::Sender<()>),
-    PauseIfHalted(oneshot::Sender<()>),
-    Unpause(oneshot::Sender<()>),
-    ReconfigureP2p {
-        proxy: Option<risuko_http::ProxyConnector>,
-        replace_proxy: bool,
-        dht: Option<Arc<super::dht::Dht>>,
-        ack: oneshot::Sender<()>,
-    },
-    ApplyBlocklist {
-        ack: oneshot::Sender<(u32, u32)>,
-    },
-    FileStamps(oneshot::Sender<Option<Vec<super::create::FileStamp>>>),
-    Pieces(oneshot::Sender<Vec<u8>>),
-    Stop {
-        record: bool,
-        ack: oneshot::Sender<Option<ResumeRecord>>,
-    },
-    Remove(oneshot::Sender<()>, watch::Sender<()>),
-}
-
 enum Ending {
     Dropped,
     Stopped {
         record: bool,
         ack: oneshot::Sender<Option<ResumeRecord>>,
     },
-    Removed(oneshot::Sender<()>),
+    Removed {
+        ack: oneshot::Sender<()>,
+        done: Option<watch::Sender<()>>,
+    },
 }
-
-pub struct MetadataSlot(Option<Arc<TorrentMeta>>);
-
-impl MetadataSlot {
-    pub fn new(meta: Option<Arc<TorrentMeta>>) -> Self {
-        Self(meta)
-    }
-
-    pub fn load(&self) -> &Option<Arc<TorrentMeta>> {
-        &self.0
-    }
-
-    pub fn load_full(&self) -> Option<Arc<TorrentMeta>> {
-        self.0.clone()
-    }
-}
-
-pub struct ManagedTorrent {
-    pub id: usize,
-    pub info_hash: Id20,
-    pub name: Option<String>,
-    pub metadata: MetadataSlot,
-    pub create_subfolder: bool,
-    pub root_dir: PathBuf,
-    pub advertise_v2: Arc<AtomicBool>,
-    pub ext_handshake_builder: crate::peer::ExtHandshakeBuilder,
-    pub p2p_proxy_is_task_override: bool,
-    pub(crate) cmd_tx: mpsc::Sender<TorrentCommand>,
-    pub(crate) stats: Arc<Mutex<TorrentStats>>,
-    pub(crate) owned_files: Arc<Mutex<Vec<bool>>>,
-    #[cfg(test)]
-    pub(crate) upload_read_failures: Arc<AtomicU32>,
-    pub(crate) limits: TorrentLimits,
-}
-
-impl ManagedTorrent {
-    pub fn info_hash(&self) -> Id20 {
-        self.info_hash
-    }
-    pub fn set_download_limit(&self, bps: u64) {
-        self.limits.down.task().set_limit(bps);
-    }
-    pub fn set_upload_limit(&self, bps: u64) {
-        self.limits.up.task().set_limit(bps);
-    }
-    pub fn info_hash_v2(&self) -> Option<crate::core::hash::Id32> {
-        self.metadata.load().as_ref().and_then(|m| m.info_hash_v2)
-    }
-    pub fn meta_version(&self) -> Option<&'static str> {
-        self.metadata
-            .load()
-            .as_ref()
-            .map(|m| m.meta_version.as_str())
-    }
-    pub fn name(&self) -> Option<String> {
-        self.name.clone()
-    }
-    pub fn stats(&self) -> TorrentStats {
-        let mut stats = self.stats.lock().clone();
-        stats.owned_files = owned_file_indices_from(&self.owned_files);
-        stats
-    }
-    pub fn with_metadata<T>(&self, f: impl FnOnce(&TorrentMeta) -> T) -> Result<T, &'static str> {
-        match self.metadata.load().as_ref() {
-            Some(m) => Ok(f(m.as_ref())),
-            None => Err("metadata not yet available"),
-        }
-    }
-    pub(crate) fn cmd_tx(&self) -> mpsc::Sender<TorrentCommand> {
-        self.cmd_tx.clone()
-    }
-
-    pub async fn set_only_files(&self, files: Option<Vec<usize>>) -> Result<(), String> {
-        let (ack, done) = oneshot::channel();
-        self.cmd_tx
-            .send(TorrentCommand::SetOnlyFiles { files, ack })
-            .await
-            .map_err(|e| e.to_string())?;
-        done.await.map_err(|e| e.to_string())?
-    }
-
-    pub async fn complete_file_stamps(&self) -> Option<Vec<super::create::FileStamp>> {
-        let (ack, reply) = oneshot::channel();
-        self.cmd_tx
-            .send(TorrentCommand::FileStamps(ack))
-            .await
-            .ok()?;
-        reply.await.ok().flatten()
-    }
-
-    pub async fn pieces(&self) -> Option<Vec<u8>> {
-        let (ack, reply) = oneshot::channel();
-        self.cmd_tx.send(TorrentCommand::Pieces(ack)).await.ok()?;
-        reply.await.ok()
-    }
-}
-
-pub async fn spawn(
-    id: usize,
-    init: TorrentInit,
-    our_peer_id: Id20,
-    listen_port: u16,
-) -> std::io::Result<Arc<ManagedTorrent>> {
-    let info_hash = init.meta.info_hash;
-    let name = Some(init.meta.info.name.clone());
-    let (cmd_tx, cmd_rx) = mpsc::channel::<TorrentCommand>(64);
-    let file_lens: Vec<u64> = init.meta.info.iter_file_details().map(|f| f.len).collect();
-    let owned_files = Arc::new(Mutex::new(initial_owned_flags(
-        &init.initial_owned_files,
-        file_lens.len(),
-    )));
-    let wanted = wanted_pieces(
-        &FileSet::from_meta(&init.meta.info, &init.root_dir),
-        &init.lengths,
-        init.only_files.as_deref(),
-    );
-    let left_bytes = PieceTracker::bytes_of(&init.lengths, |i| wanted[i]);
-    let mut initial = TorrentStats::initial(init.lengths.total_length(), left_bytes, file_lens);
-    initial.owned_files = owned_file_indices_from(&owned_files);
-    initial.finished_signal = init.finished_signal.clone();
-    let stats = Arc::new(Mutex::new(initial));
-    let metadata_swap = MetadataSlot::new(Some(Arc::clone(&init.meta)));
-    let upload_only_flag = Arc::new(AtomicBool::new(false));
-    let ext_handshake_builder: crate::peer::ExtHandshakeBuilder = {
-        let ext = OurExtHandshake {
-            listen_port,
-            metadata_size: init.meta.info_bytes.len() as u64,
-            private: init.meta.info.private,
-            holepunch: holepunch_supported(init.meta.info.private, init.utp.as_ref(), listen_port),
-            prefers_encryption: init.encryption != super::peer::EncryptionPolicy::PlaintextOnly,
-        };
-        let upload_only_flag = Arc::clone(&upload_only_flag);
-        std::sync::Arc::new(move |peer_ip: std::net::IpAddr| {
-            let hs = ext.build(
-                peer_ip,
-                upload_only_flag.load(Ordering::Relaxed).then_some(true),
-            );
-            MessageEncoder::encode(&Message::Extended {
-                ext_id: EXT_HANDSHAKE_ID,
-                payload: hs.encode(),
-            })
-        })
-    };
-    let advertise_v2_flag = Arc::new(AtomicBool::new(init.advertise_v2));
-    let upload_read_failures = Arc::new(AtomicU32::new(0));
-    let handle = Arc::new(ManagedTorrent {
-        id,
-        info_hash,
-        name,
-        metadata: metadata_swap,
-        create_subfolder: init.create_subfolder,
-        root_dir: init.root_dir.clone(),
-        advertise_v2: Arc::clone(&advertise_v2_flag),
-        ext_handshake_builder,
-        p2p_proxy_is_task_override: init.p2p_proxy_is_task_override,
-        cmd_tx,
-        stats: stats.clone(),
-        owned_files: Arc::clone(&owned_files),
-        #[cfg(test)]
-        upload_read_failures: Arc::clone(&upload_read_failures),
-        limits: init.limits.clone(),
-    });
-    tokio::spawn(torrent_loop(
-        id,
-        init,
-        our_peer_id,
-        listen_port,
-        cmd_rx,
-        stats,
-        owned_files,
-        upload_read_failures,
-        advertise_v2_flag,
-        upload_only_flag,
-        handle.ext_handshake_builder.clone(),
-    ));
-    Ok(handle)
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct PeerLink {
-    encrypted: bool,
-    utp: bool,
-}
-
-struct Peer {
-    addr: SocketAddr,
-    cmd_tx: mpsc::Sender<PeerCommand>,
-    piece_tx: Option<mpsc::Sender<Message>>,
-    bitfield: Vec<u8>,
-    am_choking: bool,
-    am_interested: bool,
-    peer_choking: bool,
-    peer_interested: bool,
-    outstanding: OutstandingRequests,
-    max_outstanding: usize,
-    delivered_window: u32,
-    window_start: Instant,
-    delivered_since_growth: usize,
-    slow_start: bool,
-    slow_start_rate: f32,
-    connected_at: Instant,
-    optimistic_tried: bool,
-
-    snubbing: bool,
-    last_recv: Instant,
-    last_block: Option<Instant>,
-    slow: bool,
-    snub_since: Option<Instant>,
-    consecutive_rejects: u32,
-    reqq_cap: Option<usize>,
-    their_ut_metadata_id: Option<u8>,
-    their_ut_holepunch_id: Option<u8>,
-    downloaded_window: u64,
-    uploaded_window: Arc<AtomicU64>,
-    down_ewma: u64,
-    up_ewma: u64,
-    downloaded_total: u64,
-    uploaded_total: Arc<AtomicU64>,
-    last_snap_downloaded: u64,
-    last_snap_uploaded: u64,
-    dl_speed: u64,
-    up_speed: u64,
-    peer_id: Option<Id20>,
-    client: Option<String>,
-    optimistic_unchoke: bool,
-    their_ut_pex_id: Option<u8>,
-    pex_sent: HashSet<SocketAddr>,
-    their_yourip: Option<IpAddr>,
-    route: Route,
-    listen_addr: Option<SocketAddr>,
-    link: PeerLink,
-    prefers_encryption: bool,
-    upload_only: bool,
-    ext_seen: bool,
-    pending_haves: Vec<u32>,
-    outbound: bool,
-    supports_fast: bool,
-    initial_availability: Option<InitialAvailability>,
-    bitfield_messages: u8,
-    suggested_pieces: HashSet<u32>,
-    remote_allowed_fast: HashSet<u32>,
-    choke_rejected: HashSet<(u32, u32)>,
-    reject_backoff: HashMap<u32, Instant>,
-    failed_rest: HashMap<u32, Instant>,
-    sent_allowed_fast: HashSet<u32>,
-    fast_served: HashMap<u32, u64>,
-    leaf_slots: Arc<Semaphore>,
-    pending_uploads: Arc<Mutex<PendingUploads>>,
-    canceled_requests: CanceledRequests,
-    last_piece: Option<u32>,
-    io_abort: Option<AbortHandle>,
-    dht_port_seen: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InitialAvailability {
-    Bitfield,
-    HaveAll,
-    HaveNone,
-}
-
-impl Peer {
-    fn has_addr(&self, addr: SocketAddr) -> bool {
-        self.addr == addr || self.listen_addr == Some(addr)
-    }
-
-    fn pex_flags(&self, total_pieces: usize) -> u8 {
-        let mut flags = 0;
-        if self.link.encrypted || self.prefers_encryption {
-            flags |= pex_flag::ENCRYPTION;
-        }
-        if self.upload_only || peer_bitfield_is_full(&self.bitfield, total_pieces) {
-            flags |= pex_flag::SEED;
-        }
-        if self.link.utp {
-            flags |= pex_flag::UTP;
-        }
-        if self.their_ut_holepunch_id.is_some() {
-            flags |= pex_flag::HOLEPUNCH;
-        }
-        if self.outbound {
-            flags |= pex_flag::REACHABLE;
-        }
-        flags
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn connected(
-        addr: SocketAddr,
-        cmd_tx: mpsc::Sender<PeerCommand>,
-        bitfield_bytes: usize,
-        max_outstanding: usize,
-        pipeline_cap: usize,
-        outbound: bool,
-        supports_fast: bool,
-        peer_id: Option<Id20>,
-    ) -> Self {
-        let connected_at = Instant::now();
-        Self {
-            addr,
-            cmd_tx,
-            piece_tx: None,
-            bitfield: vec![0u8; bitfield_bytes],
-            am_choking: true,
-            am_interested: false,
-            peer_choking: true,
-            peer_interested: false,
-            outstanding: OutstandingRequests::default(),
-            max_outstanding,
-            delivered_window: 0,
-            window_start: Instant::now(),
-            delivered_since_growth: 0,
-            slow_start: max_outstanding < pipeline_cap,
-            slow_start_rate: 0.0,
-            connected_at,
-            optimistic_tried: false,
-            snubbing: false,
-            last_recv: Instant::now(),
-            last_block: None,
-            slow: false,
-            snub_since: None,
-            consecutive_rejects: 0,
-            reqq_cap: None,
-            their_ut_metadata_id: None,
-            their_ut_holepunch_id: None,
-            downloaded_window: 0,
-            uploaded_window: Arc::new(AtomicU64::new(0)),
-            down_ewma: 0,
-            up_ewma: 0,
-            downloaded_total: 0,
-            uploaded_total: Arc::new(AtomicU64::new(0)),
-            last_snap_downloaded: 0,
-            last_snap_uploaded: 0,
-            dl_speed: 0,
-            up_speed: 0,
-            peer_id,
-            client: None,
-            optimistic_unchoke: false,
-            their_ut_pex_id: None,
-            pex_sent: HashSet::new(),
-            their_yourip: None,
-            route: Route::Direct,
-            listen_addr: outbound.then_some(addr),
-            link: PeerLink::default(),
-            prefers_encryption: false,
-            upload_only: false,
-            ext_seen: false,
-            pending_haves: Vec::new(),
-            outbound,
-            supports_fast,
-            initial_availability: None,
-            bitfield_messages: 0,
-            suggested_pieces: HashSet::new(),
-            remote_allowed_fast: HashSet::new(),
-            choke_rejected: HashSet::new(),
-            reject_backoff: HashMap::new(),
-            failed_rest: HashMap::new(),
-            sent_allowed_fast: HashSet::new(),
-            fast_served: HashMap::new(),
-            leaf_slots: Arc::new(Semaphore::new(MAX_PEER_QUEUED_LEAF_JOBS)),
-            pending_uploads: Arc::new(Mutex::new(PendingUploads::default())),
-            canceled_requests: CanceledRequests::default(),
-            last_piece: None,
-            io_abort: None,
-            dht_port_seen: false,
-        }
-    }
-}
-
-impl Peer {
-    fn shrink_window(&mut self, floor: usize, cap: usize) {
-        let peer_cap = self.reqq_cap.unwrap_or(cap).min(cap);
-        self.max_outstanding = shrink_pipeline(self.max_outstanding, floor.min(peer_cap));
-        self.delivered_since_growth = 0;
-        self.slow_start = false;
-    }
-
-    fn back_off_piece(&mut self, index: u32) {
-        rest_piece(&mut self.reject_backoff, index, REJECT_RETRY_BACKOFF);
-    }
-
-    // Apart from the rejects, which an unchoke forgets
-    fn rest_failed_piece(&mut self, index: u32, rest: Duration) {
-        rest_piece(&mut self.failed_rest, index, rest);
-    }
-
-    fn rests_from(&self, index: u32, now: Instant) -> bool {
-        [&self.reject_backoff, &self.failed_rest]
-            .iter()
-            .any(|rests| rests.get(&index).is_some_and(|&until| now < until))
-    }
-
-    fn delivers(&self, now: Instant, timeout: Duration) -> bool {
-        self.last_block
-            .is_some_and(|at| now.saturating_duration_since(at) < timeout)
-    }
-
-    fn mark_snubbed(&mut self) {
-        let now = Instant::now();
-        self.snubbing = true;
-        self.snub_since = Some(now);
-        self.delivered_window = 0;
-        self.window_start = now;
-    }
-
-    fn unchoked(&mut self) {
-        if self.peer_choking {
-            self.window_start = Instant::now();
-            self.delivered_window = 0;
-            self.delivered_since_growth = 0;
-            if self.slow_start {
-                self.slow_start_rate = 0.0;
-            }
-        }
-        self.peer_choking = false;
-        self.choke_rejected.clear();
-        self.reject_backoff.clear();
-    }
-}
-
-const REJECT_SNUB_THRESHOLD: u32 = 8;
-const MAX_CHOKE_REJECTED: usize = 512;
-const REJECT_RETRY_BACKOFF: Duration = Duration::from_secs(20);
-const MAX_PENDING_UPLOAD_BYTES: u64 = 8 * 1024 * 1024;
-const UPLOAD_REQQ: u32 = (MAX_PENDING_UPLOAD_BYTES / (16 * 1024)) as u32;
-const MAX_PENDING_UPLOAD_REQUESTS: usize = UPLOAD_REQQ as usize;
-const MAX_REQUEST_LEN: u32 = 128 * 1024;
 
 #[derive(Default)]
 struct VerifyResult {
@@ -767,38 +305,6 @@ impl ChunkSource {
             Self::Padding => None,
         }
     }
-}
-
-struct PieceAssembly {
-    buf: Vec<u8>,
-    sources: Vec<Option<ChunkSource>>,
-    completed: bool,
-}
-
-struct TorrentCtx<'a> {
-    torrent_id: usize,
-    info_hash: Id20,
-    private_torrent: bool,
-    our_peer_id: Id20,
-    registry_scope: &'a Arc<()>,
-    lengths: &'a Lengths,
-    storage: &'a Arc<FilesystemStorage>,
-    stats: &'a Arc<Mutex<TorrentStats>>,
-    upload_tick: &'a Arc<AtomicU64>,
-    upload_read_failures: &'a Arc<AtomicU32>,
-    peer_src_tx: &'a mpsc::Sender<PeerEnvelope>,
-    generation: &'a GenerationToken,
-    verifier: &'a PieceVerifier,
-    failed_copies: Option<&'a SharedFailedCopies>,
-    info_bytes: &'a [u8],
-    hash_tables: Option<&'a Arc<Vec<MerkleProofTable>>>,
-    leaf_pool: &'a LeafHashPool,
-    pipeline_floor: usize,
-    pipeline_cap: usize,
-    max_peers: usize,
-    upload_limiter: &'a Throttle,
-    blocklist: &'a RwLock<BlockList>,
-    listen_port: u16,
 }
 
 #[cfg(test)]

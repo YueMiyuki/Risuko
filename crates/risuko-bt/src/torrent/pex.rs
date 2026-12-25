@@ -114,7 +114,7 @@ impl IpBudgets {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each argument is separate state")]
 pub(super) fn ingest_pex(
     pid: u32,
     source_ip: IpAddr,
@@ -164,12 +164,11 @@ pub(super) fn queue_sourced_candidate(
     source: PeerSource,
     known_useful: bool,
     queues: &mut PeerQueues,
-    known_addrs: &mut HashSet<SocketAddr>,
     blocklist: &RwLock<BlockList>,
 ) -> bool {
     let queued = queues.len();
     candidate_fits_source_cap(source, known_useful, queued)
-        && enqueue_peer_candidate(addr, known_useful, queues, known_addrs, blocklist)
+        && enqueue_peer_candidate(addr, known_useful, queues, blocklist)
 }
 
 pub(super) fn admit_pex_contacts(

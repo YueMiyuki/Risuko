@@ -174,7 +174,7 @@ fn send_fast_reject(peer: &Peer, index: u32, begin: u32, length: u32) {
 pub(super) struct UploadJob {
     pub(super) pending: Arc<Mutex<PendingUploads>>,
     pub(super) storage: Arc<FilesystemStorage>,
-    pub(super) lane: UploadLane,
+    pub(super) lane: mpsc::Sender<Message>,
     pub(super) stats: Arc<Mutex<TorrentStats>>,
     pub(super) upload_tick: Arc<AtomicU64>,
     pub(super) read_failures: Arc<AtomicU32>,
@@ -319,76 +319,6 @@ pub(super) async fn serve_upload(job: UploadJob) {
     stats.lock().uploaded_bytes += upload_len;
 }
 
-pub(super) enum UploadLane {
-    Piece(mpsc::Sender<Message>),
-    Control(mpsc::Sender<PeerCommand>),
-}
-
-enum UploadSlot {
-    Piece(mpsc::OwnedPermit<Message>),
-    Control(mpsc::OwnedPermit<PeerCommand>),
-}
-
-impl UploadLane {
-    pub(super) fn new(
-        cmd_tx: &mpsc::Sender<PeerCommand>,
-        piece_tx: Option<&mpsc::Sender<Message>>,
-    ) -> Self {
-        match piece_tx {
-            Some(tx) => Self::Piece(tx.clone()),
-            None => Self::Control(cmd_tx.clone()),
-        }
-    }
-
-    fn is_closed(&self) -> bool {
-        match self {
-            Self::Piece(tx) => tx.is_closed(),
-            Self::Control(tx) => tx.is_closed(),
-        }
-    }
-
-    async fn closed(&self) {
-        match self {
-            Self::Piece(tx) => tx.closed().await,
-            Self::Control(tx) => tx.closed().await,
-        }
-    }
-
-    async fn reserve(&self) -> Result<UploadSlot, ()> {
-        match self {
-            Self::Piece(tx) => tx
-                .clone()
-                .reserve_owned()
-                .await
-                .map(UploadSlot::Piece)
-                .map_err(|_| ()),
-            Self::Control(tx) => tx
-                .clone()
-                .reserve_owned()
-                .await
-                .map(UploadSlot::Control)
-                .map_err(|_| ()),
-        }
-    }
-}
-
-impl UploadSlot {
-    fn send(self, msg: Message) {
-        match self {
-            Self::Piece(permit) => {
-                permit.send(msg);
-            }
-            Self::Control(permit) => {
-                permit.send(PeerCommand::Send(msg));
-            }
-        }
-    }
-}
-
-fn send_reliably(cmd_tx: &mpsc::Sender<PeerCommand>, cmd: PeerCommand) {
-    send_reliably_holding(cmd_tx, cmd, || Some(()));
-}
-
 fn send_reliably_holding<G: Send + 'static>(
     cmd_tx: &mpsc::Sender<PeerCommand>,
     cmd: PeerCommand,
@@ -412,23 +342,9 @@ fn send_reliably_holding<G: Send + 'static>(
     true
 }
 
-pub(super) fn send_owed_reject(
-    cmd_tx: &mpsc::Sender<PeerCommand>,
-    index: u32,
-    begin: u32,
-    length: u32,
-) {
-    send_reliably(
-        cmd_tx,
-        PeerCommand::Send(Message::RejectRequest {
-            index,
-            begin,
-            length,
-        }),
-    );
-}
-
+// Rejects go through the same bounded queue as cancels, so a full writer cannot pile up tasks
 pub(super) fn drop_choked_uploads(peer: &Peer) {
+    let mut rejected = Vec::new();
     peer.pending_uploads
         .lock()
         .retain(|&(index, begin, length)| {
@@ -438,9 +354,15 @@ pub(super) fn drop_choked_uploads(peer: &Peer) {
             if peer.sent_allowed_fast.contains(&index) {
                 return true;
             }
-            send_owed_reject(&peer.cmd_tx, index, begin, length);
+            rejected.push((index, begin, length));
             false
         });
+    for (index, begin, length) in rejected {
+        if !send_cancel_reject(&peer.pending_uploads, &peer.cmd_tx, index, begin, length) {
+            abort_peer_io(peer.io_abort.as_ref(), &peer.cmd_tx);
+            return;
+        }
+    }
 }
 
 pub(super) const MAX_QUEUED_BULK_REPLIES: usize = 16;

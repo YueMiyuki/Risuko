@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Clone, Copy)]
 pub(super) struct OurExtHandshake {
     pub(super) listen_port: u16,
     pub(super) metadata_size: u64,

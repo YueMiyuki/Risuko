@@ -58,7 +58,17 @@ async fn files_whose_part_file_data_cannot_move_stay_unselected() {
 #[test]
 fn pex_flags_describe_the_connection() {
     let (tx, _rx) = mpsc::channel(1);
-    let mut peer = Peer::connected(test_peer(14_020), tx, 1, 1, 1, true, false, None);
+    let mut peer = Peer::connected(
+        test_peer(14_020),
+        tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        false,
+        None,
+    );
     assert_eq!(peer.pex_flags(8), pex_flag::REACHABLE);
     peer.link = PeerLink {
         encrypted: true,
@@ -75,7 +85,17 @@ fn pex_flags_describe_the_connection() {
             | pex_flag::REACHABLE
     );
     let (tx, _rx) = mpsc::channel(1);
-    let mut inbound = Peer::connected(test_peer(14_021), tx, 1, 1, 1, false, false, None);
+    let mut inbound = Peer::connected(
+        test_peer(14_021),
+        tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        false,
+        false,
+        None,
+    );
     inbound.prefers_encryption = true;
     inbound.upload_only = true;
     assert_eq!(inbound.pex_flags(8), pex_flag::ENCRYPTION | pex_flag::SEED);

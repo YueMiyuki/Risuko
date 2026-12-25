@@ -41,7 +41,7 @@ fn holepunch_connect_skips_blocked_target() {
     );
 
     assert_eq!(fx.queued(), 0);
-    assert!(fx.known_addrs.is_empty());
+    assert!(fx.queues.known.is_empty());
     assert!(fx.holepunch.targets.is_empty());
 }
 
@@ -90,7 +90,7 @@ fn holepunch_connect_flood_from_one_peer_is_rate_limited() {
         .map(|i| SocketAddr::from(([203, 0, 113, 2], 10_000 + i as u16)))
         .collect();
     let preloaded = fx.queues.backlog.iter().copied().collect::<HashSet<_>>();
-    fx.known_addrs = preloaded.clone();
+    fx.queues.known = preloaded.clone();
     let (cmd, _rx) = mpsc::channel(1);
     let sender = hp_sender(1, test_peer(14_200), &cmd);
     let mut budget = holepunch_budget(fx.now);
@@ -154,8 +154,10 @@ fn reconnecting_does_not_refill_the_holepunch_connect_budget() {
         };
 
     let (tx, _peer_rx) = mpsc::channel(1);
-    fx.peers
-        .insert(1, Peer::connected(source, tx, 1, 1, 1, false, false, None));
+    fx.peers.insert(
+        1,
+        Peer::connected(source, tx, test_piece_lane(), 1, 1, 1, false, false, None),
+    );
     connect_all(&mut fx, &mut budgets, 1, source.ip(), 20);
     assert_eq!(fx.queues.priority.len(), HOLEPUNCH_CONNECT_BURST as usize);
 
@@ -168,7 +170,7 @@ fn reconnecting_does_not_refill_the_holepunch_connect_budget() {
         let (tx, _peer_rx) = mpsc::channel(1);
         fx.peers.insert(
             pid,
-            Peer::connected(source, tx, 1, 1, 1, false, false, None),
+            Peer::connected(source, tx, test_piece_lane(), 1, 1, 1, false, false, None),
         );
         let ip = if pid % 2 == 0 { source.ip() } else { mapped };
         connect_all(&mut fx, &mut budgets, pid, ip, 20);
@@ -302,7 +304,7 @@ fn answered_rendezvous_connect_skips_the_budget_exactly_once() {
     assert_eq!(fx.queues.priority, VecDeque::from([target]));
 
     fx.queues.priority.clear();
-    fx.known_addrs.clear();
+    fx.queues.known.clear();
     fx.handle(connect_msg(target), &relay, &mut exhausted);
     assert_eq!(fx.queued(), 0);
 }
@@ -487,7 +489,17 @@ fn holepunch_rendezvous_does_not_relay_a_peer_to_itself_by_listen_addr() {
     let observed = SocketAddr::from(([198, 51, 100, 7], 50_000));
     let listen = SocketAddr::from(([198, 51, 100, 7], 6881));
     let (cmd, mut rx) = mpsc::channel(4);
-    let mut initiator = Peer::connected(observed, cmd.clone(), 1, 1, 1, false, false, None);
+    let mut initiator = Peer::connected(
+        observed,
+        cmd.clone(),
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        false,
+        false,
+        None,
+    );
     initiator.listen_addr = Some(listen);
     initiator.their_ut_holepunch_id = Some(7);
     fx.peers.insert(2, initiator);
@@ -514,7 +526,17 @@ fn holepunch_introduces_utp_initiators_by_their_observed_endpoint() {
     let listen = SocketAddr::from(([198, 51, 100, 7], 6881));
     let target_addr = SocketAddr::from(([198, 51, 100, 8], 6881));
     let (cmd, _rx) = mpsc::channel(4);
-    let mut initiator = Peer::connected(observed, cmd.clone(), 1, 1, 1, false, false, None);
+    let mut initiator = Peer::connected(
+        observed,
+        cmd.clone(),
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        false,
+        false,
+        None,
+    );
     initiator.listen_addr = Some(listen);
     initiator.their_ut_holepunch_id = Some(7);
     assert_eq!(holepunch_endpoint(&initiator), listen);
@@ -522,7 +544,17 @@ fn holepunch_introduces_utp_initiators_by_their_observed_endpoint() {
     assert_eq!(holepunch_endpoint(&initiator), observed);
 
     let (target_tx, mut target_rx) = mpsc::channel(4);
-    let mut target = Peer::connected(target_addr, target_tx, 1, 1, 1, true, false, None);
+    let mut target = Peer::connected(
+        target_addr,
+        target_tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        false,
+        None,
+    );
     target.their_ut_holepunch_id = Some(9);
     fx.peers.insert(1, target);
     let mut budget = holepunch_budget(fx.now);
@@ -547,7 +579,17 @@ fn relayed_target(
     let observed = SocketAddr::from(([198, 51, 100, 8], 50_000));
     let listen = SocketAddr::from(([198, 51, 100, 8], 6881));
     let (target_tx, target_rx) = mpsc::channel(4);
-    let mut target = Peer::connected(observed, target_tx, 1, 1, 1, false, false, None);
+    let mut target = Peer::connected(
+        observed,
+        target_tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        false,
+        false,
+        None,
+    );
     target.listen_addr = Some(listen);
     target.link.utp = utp;
     target.their_ut_holepunch_id = Some(9);
@@ -638,16 +680,26 @@ fn an_inbound_peer_adopted_from_a_queued_punch_target_leaves_every_queue() {
     let (peer_tx, _peer_rx) = mpsc::channel(4);
     fx.peers.insert(
         5,
-        Peer::connected(target, peer_tx, 1, 1, 1, false, false, None),
+        Peer::connected(
+            target,
+            peer_tx,
+            test_piece_lane(),
+            1,
+            1,
+            1,
+            false,
+            false,
+            None,
+        ),
     );
     fx.queues.dial_retries.push_back((target, fx.now));
     fx.queues.useful_redials.push_back((target, fx.now));
     fx.queues.backlog.push_back(target);
-    fx.known_addrs.insert(target);
+    fx.queues.known.insert(target);
     fx.queues.remove(target);
 
     assert_eq!(fx.queued(), 0);
-    assert!(fx.known_addrs.contains(&target));
+    assert!(fx.queues.known.contains(&target));
     assert!(inbound_addr_taken(target, &fx.peers));
 }
 
@@ -775,7 +827,17 @@ fn holepunch_recognises_our_own_v6_utp_port_as_ours() {
 fn disabled_holepunch_never_initiates() {
     let target = SocketAddr::from(([198, 51, 100, 50], 6881));
     let (relay_tx, mut relay_rx) = mpsc::channel(4);
-    let mut relay = Peer::connected(test_peer(14_320), relay_tx, 1, 1, 1, true, false, None);
+    let mut relay = Peer::connected(
+        test_peer(14_320),
+        relay_tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        false,
+        None,
+    );
     relay.their_ut_holepunch_id = Some(9);
     let peers = HashMap::from([(1u32, relay)]);
     let pex_source = HashMap::from([(target, 1u32)]);
@@ -791,7 +853,17 @@ fn disabled_holepunch_never_initiates() {
 fn an_unanswered_rendezvous_is_retried_after_the_short_expiry() {
     let target = SocketAddr::from(([198, 51, 100, 51], 6881));
     let (relay_tx, mut relay_rx) = mpsc::channel(8);
-    let mut relay = Peer::connected(test_peer(14_330), relay_tx, 1, 1, 1, true, false, None);
+    let mut relay = Peer::connected(
+        test_peer(14_330),
+        relay_tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        false,
+        None,
+    );
     relay.their_ut_holepunch_id = Some(9);
     let peers = HashMap::from([(1u32, relay)]);
     let pex_source = HashMap::from([(target, 1u32)]);
@@ -838,7 +910,17 @@ fn an_unanswered_rendezvous_is_retried_after_the_short_expiry() {
 fn a_failed_rendezvous_is_retried_at_every_scheduled_dial_retry() {
     let target = SocketAddr::from(([198, 51, 100, 52], 6881));
     let (relay_tx, mut relay_rx) = mpsc::channel(8);
-    let mut relay = Peer::connected(test_peer(14_340), relay_tx, 1, 1, 1, true, false, None);
+    let mut relay = Peer::connected(
+        test_peer(14_340),
+        relay_tx,
+        test_piece_lane(),
+        1,
+        1,
+        1,
+        true,
+        false,
+        None,
+    );
     relay.their_ut_holepunch_id = Some(9);
     let peers = HashMap::from([(1u32, relay)]);
     let pex_source = HashMap::from([(target, 1u32)]);
@@ -911,25 +993,27 @@ fn holepunch_tables_expire_and_never_exceed_their_cap() {
 fn holepunch_relay(fx: &mut HolepunchFixture, addr: SocketAddr) {
     let (cmd, rx) = mpsc::channel(4);
     std::mem::forget(rx);
-    let mut relay = Peer::connected(addr, cmd, 1, 1, 1, false, false, None);
+    let mut relay = Peer::connected(addr, cmd, test_piece_lane(), 1, 1, 1, false, false, None);
     relay.their_ut_holepunch_id = Some(7);
     fx.peers.insert(2, relay);
 }
 
 fn dispatch_connect(fx: &mut HolepunchFixture, budgets: &mut IpBudgets, target: SocketAddr) {
     let payload = build_holepunch(holepunch_type::CONNECT, target, 0);
+    let mut swarm = Swarm::new(std::mem::take(&mut fx.holepunch));
+    swarm.peers = std::mem::take(&mut fx.peers);
+    swarm.ip_budgets = std::mem::take(budgets);
     dispatch_holepunch(
         2,
         &payload,
-        &fx.peers,
+        &mut swarm,
         &fx.pending_dials,
         &mut fx.queues,
-        &mut fx.known_addrs,
-        &mut fx.holepunch,
-        budgets,
-        fx.now,
         &fx.blocklist,
     );
+    fx.peers = std::mem::take(&mut swarm.peers);
+    fx.holepunch = swarm.holepunch;
+    *budgets = swarm.ip_budgets;
 }
 
 #[test]
@@ -997,21 +1081,16 @@ fn holepunch_promotion_preserves_cap_and_evicts_cold_tail() {
         backlog: (0..MAX_PEER_BACKLOG - 3)
             .map(|i| test_peer(20_000 + i as u16))
             .collect::<VecDeque<_>>(),
+        ..Default::default()
     };
     let evicted = *queues.backlog.back().expect("full combined queue");
     let target = test_peer(45_001);
     let active = HashSet::from([test_peer(13_004)]);
-    let mut known_addrs = HashSet::new();
 
-    assert!(promote_holepunch_candidate(
-        target,
-        &active,
-        &mut queues,
-        &mut known_addrs,
-    ));
+    assert!(promote_holepunch_candidate(target, &active, &mut queues,));
 
     assert_eq!(queues.priority.front(), Some(&target));
-    assert!(!known_addrs.contains(&evicted));
+    assert!(!queues.known.contains(&evicted));
     let queued = queues.len();
     assert_eq!(queued, MAX_PEER_BACKLOG);
     let expected = active
@@ -1022,5 +1101,5 @@ fn holepunch_promotion_preserves_cap_and_evicts_cold_tail() {
         .chain(queues.dial_retries.iter().map(|(addr, _)| *addr))
         .chain(queues.useful_redials.iter().map(|(addr, _)| *addr))
         .collect::<HashSet<_>>();
-    assert_eq!(known_addrs, expected);
+    assert_eq!(queues.known, expected);
 }

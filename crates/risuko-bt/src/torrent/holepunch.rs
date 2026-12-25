@@ -177,14 +177,13 @@ pub(super) struct HolepunchSender<'a> {
     pub(super) cmd: &'a mpsc::Sender<PeerCommand>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each argument is separate state")]
 pub(super) fn handle_holepunch(
     hp: HolepunchMsg,
     from: &HolepunchSender,
     peers: &HashMap<u32, Peer>,
     pending_dials: &HashMap<u32, SocketAddr>,
     queues: &mut PeerQueues,
-    known_addrs: &mut HashSet<SocketAddr>,
     holepunch: &mut HolepunchState,
     budget: &mut TokenBucket,
     now: Instant,
@@ -214,7 +213,7 @@ pub(super) fn handle_holepunch(
                 .flatten()
                 .chain(pending_dials.values().copied())
                 .collect::<HashSet<_>>();
-            if promote_holepunch_candidate(target, &active_addrs, queues, known_addrs) {
+            if promote_holepunch_candidate(target, &active_addrs, queues) {
                 holepunch.note_target(target, now);
             }
         }
@@ -271,28 +270,24 @@ pub(super) fn handle_holepunch(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_holepunch(
     pid: u32,
     payload: &[u8],
-    peers: &HashMap<u32, Peer>,
+    swarm: &mut Swarm,
     pending_dials: &HashMap<u32, SocketAddr>,
     queues: &mut PeerQueues,
-    known_addrs: &mut HashSet<SocketAddr>,
-    holepunch: &mut HolepunchState,
-    ip_budgets: &mut IpBudgets,
-    now: Instant,
     blocklist: &RwLock<BlockList>,
 ) {
-    if !holepunch.enabled {
+    if !swarm.holepunch.enabled {
         return;
     }
-    let Some(peer) = peers.get(&pid) else {
+    let Some(peer) = swarm.peers.get(&pid) else {
         return;
     };
     let Some(hp) = parse_holepunch(payload) else {
         return;
     };
+    let now = Instant::now();
     let sender = HolepunchSender {
         pid,
         addr: holepunch_endpoint(peer),
@@ -301,15 +296,14 @@ pub(super) fn dispatch_holepunch(
         elected: ExternalIp::shared().addresses(),
         cmd: &peer.cmd_tx,
     };
-    let budget = &mut ip_budgets.entry(peer.addr.ip(), now).connect;
+    let budget = &mut swarm.ip_budgets.entry(peer.addr.ip(), now).connect;
     handle_holepunch(
         hp,
         &sender,
-        peers,
+        &swarm.peers,
         pending_dials,
         queues,
-        known_addrs,
-        holepunch,
+        &mut swarm.holepunch,
         budget,
         now,
         blocklist,
@@ -328,9 +322,8 @@ pub(super) fn promote_holepunch_candidate(
     addr: SocketAddr,
     active_addrs: &HashSet<SocketAddr>,
     queues: &mut PeerQueues,
-    known_addrs: &mut HashSet<SocketAddr>,
 ) -> bool {
-    normalize_peer_queues(queues, active_addrs, known_addrs);
+    normalize_peer_queues(queues, active_addrs);
     if !crate::magnet::is_dialable_peer_addr(addr) || active_addrs.contains(&addr) {
         return false;
     }
@@ -343,7 +336,7 @@ pub(super) fn promote_holepunch_candidate(
     }
 
     queues.priority.push_front(addr);
-    normalize_peer_queues(queues, active_addrs, known_addrs);
+    normalize_peer_queues(queues, active_addrs);
     true
 }
 

@@ -128,66 +128,7 @@ fn verified_file_lengths(layout: &FileSet, lengths: &Lengths, pieces: &[u8]) -> 
     layout.files().iter().map(verified).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn restart_verification(
-    verifier: &PieceVerifier,
-    storage: &Arc<FilesystemStorage>,
-    lengths: Lengths,
-    only_files: Option<&[usize]>,
-    stats: &Arc<Mutex<TorrentStats>>,
-    piece_tracker: &mut PieceTracker,
-    chunk_tracker: &mut ChunkTracker,
-    piece_assemblies: &mut HashMap<u32, PieceAssembly>,
-    scan_task: &mut Option<tokio::task::JoinHandle<Prepared>>,
-    scan_rx: &mut Option<mpsc::Receiver<Vec<u32>>>,
-    hold: watch::Receiver<bool>,
-    selection: &Arc<Mutex<Option<HashSet<usize>>>>,
-) {
-    if let Some(task) = scan_task.take() {
-        task.abort();
-        let _ = task.await;
-        storage.stop_preparing().await;
-    }
-    *piece_tracker = PieceTracker::new(lengths).with_order_salt(rand::rng().random::<u64>());
-    piece_tracker.set_wanted(wanted_pieces(storage.layout(), &lengths, only_files));
-    *chunk_tracker = ChunkTracker::new(lengths).with_padding(storage.layout().padding_ranges());
-    piece_assemblies.clear();
-    {
-        let mut s = stats.lock();
-        s.file_progress = Arc::new(vec![0; storage.layout().files().len()]);
-        s.progress_bytes = 0;
-        s.left_bytes = piece_tracker.bytes_left();
-        s.file_scan = FileScan::Pending;
-        s.finished = false;
-    }
-    storage.watch_files();
-    let (tx, rx) = mpsc::channel::<Vec<u32>>(16);
-    *scan_rx = Some(rx);
-    let verifier = verifier.clone();
-    let storage = Arc::clone(storage);
-    let selection = Arc::clone(selection);
-    let stats = Arc::clone(stats);
-    *scan_task = Some(tokio::spawn(async move {
-        let open = tx.clone();
-        let scan_hold = hold.clone();
-        scan_existing_pieces(
-            &SCAN_BUDGET,
-            &verifier,
-            &storage,
-            &lengths,
-            &[],
-            scan_hold,
-            &stats,
-            tx,
-        )
-        .await;
-        let prepared = prepare_files(&storage, &selection, false, hold).await;
-        drop(open);
-        prepared
-    }));
-}
-
-type Prepared = (Option<HashSet<usize>>, Result<(), StorageError>);
+pub(super) type Prepared = (Option<HashSet<usize>>, Result<(), StorageError>);
 
 pub(super) async fn prepare_files(
     storage: &FilesystemStorage,
@@ -209,34 +150,45 @@ pub(super) async fn prepare_files(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct Selected {
+    pub(super) only_files: Option<Vec<usize>>,
+    pub(super) applied: Result<(), String>,
+    pub(super) flush_error: Option<String>,
+}
+
 pub(super) async fn select_files(
     storage: &FilesystemStorage,
     files: Option<Vec<usize>>,
-    lengths: &Lengths,
-    piece_tracker: &mut PieceTracker,
-    chunk_tracker: &mut ChunkTracker,
-    piece_assemblies: &mut HashMap<u32, PieceAssembly>,
+    pieces: &mut Pieces,
     stats: &Mutex<TorrentStats>,
     scanning: bool,
-    halted: bool,
-) -> (Option<Vec<usize>>, Result<(), String>, Option<String>) {
+) -> Selected {
     let (only_files, applied, promoted) = apply_storage_selection(storage, files).await;
-    piece_tracker.set_wanted(wanted_pieces(
+    pieces.tracker.set_wanted(wanted_pieces(
         storage.layout(),
-        lengths,
+        &pieces.lengths,
         only_files.as_deref(),
     ));
-    drop_unwanted_partial_pieces(piece_tracker, chunk_tracker, piece_assemblies, lengths);
-    stats.lock().left_bytes = piece_tracker.bytes_left();
-    sync_owned_files(storage, stats);
-    if scanning {
-        return (only_files, applied, None);
+    drop_unwanted_partial_pieces(
+        &pieces.tracker,
+        &mut pieces.chunks,
+        &mut pieces.assemblies,
+        &pieces.lengths,
+    );
+    stats.lock().left_bytes = pieces.tracker.bytes_left();
+    let flush_error = if scanning {
+        None
+    } else {
+        let file_progress = Arc::clone(&stats.lock().file_progress);
+        storage
+            .settle_promoted_files(&promoted, &file_progress)
+            .await;
+        let halted = pieces.disk.halted.is_some();
+        finish_if_complete(storage, stats, pieces.tracker.is_complete(), halted).await
+    };
+    Selected {
+        only_files,
+        applied,
+        flush_error,
     }
-    let file_progress = Arc::clone(&stats.lock().file_progress);
-    storage
-        .settle_promoted_files(&promoted, &file_progress)
-        .await;
-    let error = finish_if_complete(storage, stats, piece_tracker.is_complete(), halted).await;
-    (only_files, applied, error)
 }

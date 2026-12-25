@@ -123,7 +123,17 @@ fn interest_events_only_fill_free_slots() {
 #[test]
 fn unchoke_restarts_the_rate_window_only_after_a_choke() {
     let (tx, _rx) = mpsc::channel(8);
-    let mut peer = Peer::connected(test_peer(52_201), tx, 1, 200, 500, true, true, None);
+    let mut peer = Peer::connected(
+        test_peer(52_201),
+        tx,
+        test_piece_lane(),
+        1,
+        200,
+        500,
+        true,
+        true,
+        None,
+    );
     peer.slow_start = false;
     peer.delivered_window = 3;
     peer.window_start = Instant::now() - Duration::from_secs(30);
