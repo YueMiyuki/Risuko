@@ -51,10 +51,11 @@ const CHART_PAD_TOP: f32 = 8.0;
 const AXIS_FONT_SIZE: f32 = 10.5;
 const AXIS_LINE_HEIGHT: f32 = 14.0;
 
-const PROTOCOL_COLORS: [(&str, u32, u32); 8] = [
+const PROTOCOL_COLORS: [(&str, u32, u32); 9] = [
     ("http", 0x619eff, 0x619eff),
     ("torrent", 0xf47230, 0xe76624),
     ("ed2k", 0x00b894, 0x00a888),
+    ("slsk", 0x3b82f6, 0x60a5fa),
     ("usenet", 0xf2a600, 0xd28e05),
     ("media", 0xee7fac, 0xe24d8b),
     ("ftp", 0x008a17, 0x0aac23),
@@ -1993,6 +1994,7 @@ fn protocol_label(proto: &str, t: &I18n) -> String {
         "usenet" => "Usenet".to_string(),
         "ftp" => "FTP".to_string(),
         "ed2k" => "ED2K".to_string(),
+        "slsk" => "Soulseek".to_string(),
         "m3u8" => "M3U8".to_string(),
         "media" => t.t("stats.protocol-media"),
         "adc" => "ADC".to_string(),

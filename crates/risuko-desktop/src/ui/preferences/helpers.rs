@@ -37,7 +37,7 @@ pub const FILE_CATEGORIES: [&str; 6] = [
     "compressed",
     "program",
 ];
-pub const TASK_KIND_OPTIONS: [&str; 5] = ["http", "torrent", "m3u8", "ftp", "ed2k"];
+pub const TASK_KIND_OPTIONS: [&str; 6] = ["http", "torrent", "m3u8", "ftp", "ed2k", "slsk"];
 pub const PROXY_SCOPES: [&str; 3] = ["download", "update-app", "update-trackers"];
 pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const MIB: u64 = 1024 * 1024;

@@ -16,6 +16,7 @@ use super::events::EventBroadcaster;
 use super::manager::{uri_kind, TaskManager, UriKind};
 use super::options::EngineOptions;
 use super::rpc_paths;
+use super::task::TaskKind;
 use super::ws::{ServerWebSocket, WsMessage};
 
 const ENGINE_VERSION: &str = concat!("risuko-engine/", env!("CARGO_PKG_VERSION"));
@@ -34,13 +35,35 @@ const RPC_BLOCKED_OPTION_NAMES: [&str; 6] = [
     "risukocookiemirrors",
 ];
 pub const ALLOW_ORIGIN_ALL_KEY: &str = "rpc-allow-origin-all";
-const WEBSITE_BLOCKED_METHODS: [&str; 6] = [
+const WEBSITE_BLOCKED_METHODS: [&str; 16] = [
+    "risuko.slskSearchStart",
+    "risuko.slskSearchPoll",
+    "risuko.slskSearchStop",
+    "risuko.slskDownloadFiles",
+    "risuko.slskSearch",
+    "risuko.slskBrowse",
+    "risuko.addSlsk",
+    "risuko.slskDownloadFolder",
+    "risuko.slskCancelUpload",
+    "risuko.slskStatus",
     "risuko.shutdown",
     "risuko.forceShutdown",
     "risuko.setBtPeerBlocklist",
     "risuko.addRoutingRule",
     "risuko.updateRoutingRule",
     "risuko.removeRoutingRule",
+];
+const APP_ONLY_OPTIONS: [&str; 10] = [
+    "slsk-enable",
+    "slsk-server",
+    "slsk-listen-port",
+    "slsk-download-dir",
+    "slsk-file-in-parent-folder",
+    "slsk-username",
+    "slsk-share-enable",
+    "slsk-share-dirs",
+    "slsk-upload-slots",
+    "slsk-max-queued-per-user",
 ];
 const RPC_SECRET_MASK: &str = "********";
 const RPC_SECRET_OPTIONS: [&str; 7] = [
@@ -494,6 +517,7 @@ fn method_is_read_only(method: &str) -> bool {
             | "risuko.getPeers"
             | "risuko.getOption"
             | "risuko.getGlobalOption"
+            | "risuko.slskStatus"
             | "risuko.listRoutingRules"
             | "risuko.resolveRouting"
             | "system.listMethods"
@@ -1351,6 +1375,14 @@ async fn current_options(state: &RpcState) -> EngineOptions {
 
 // a saved login is the user's to hand out, never an RPC client's
 fn refuse_saved_login(options: &Map<String, Value>) -> Result<(), RpcError> {
+    if let Some(key) = options
+        .keys()
+        .find(|key| key.starts_with("slsk-") || APP_ONLY_OPTIONS.contains(&key.as_str()))
+    {
+        return Err(invalid_params(format!(
+            "{key} can only be changed from the app"
+        )));
+    }
     match options.contains_key(super::saved_login::OPTION) {
         true => Err(invalid_params(format!(
             "{} can only be set from the app",
@@ -1500,6 +1532,13 @@ fn dispatch_method<'a>(
                             }
                             manager.add_media_task(&uris[0], options).await?
                         }
+                        UriKind::LegacyP2p(TaskKind::Slsk) if !state.from_website => {
+                            risuko_slsk::parse_slsk_uri(&uris[0])
+                                .map_err(|e| invalid_params(e.to_string()))?;
+                            manager
+                                .add_legacy_p2p_task(TaskKind::Slsk, &uris[0], options)
+                                .await?
+                        }
                         UriKind::LegacyP2p(_) => {
                             return Err("This kind of link cannot be added over RPC"
                                 .to_string()
@@ -1611,6 +1650,162 @@ fn dispatch_method<'a>(
                 Ok(Value::String(gid))
             }
 
+            "risuko.slskStatus" => Ok(state.manager.slsk_status().await),
+
+            "risuko.slskSearch" => {
+                let query = params
+                    .first()
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_params("Search text required".into()))?;
+                let search = params.get(1).and_then(Value::as_object);
+                let seconds = search
+                    .and_then(|map| map.get("timeout"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10)
+                    .clamp(1, 60);
+                let limit = search
+                    .and_then(|map| map.get("limit"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(500) as usize;
+                state
+                    .manager
+                    .slsk_search(query, std::time::Duration::from_secs(seconds), limit)
+                    .await
+                    .map_err(RpcError::from)
+            }
+
+            "risuko.slskSearchStart" => {
+                let query = params
+                    .first()
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_params("Search text required".into()))?;
+                let id = state
+                    .manager
+                    .slsk_search_start(query)
+                    .await
+                    .map_err(RpcError::from)?;
+                Ok(json!({ "id": id }))
+            }
+
+            "risuko.slskSearchPoll" => {
+                let id = params
+                    .first()
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| invalid_params("Search id required".into()))?;
+                let cursor = params.get(1).and_then(Value::as_u64).unwrap_or(0) as usize;
+                state
+                    .manager
+                    .slsk_search_poll(id, cursor)
+                    .map_err(RpcError::from)
+            }
+
+            "risuko.slskSearchStop" => {
+                let id = params
+                    .first()
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| invalid_params("Search id required".into()))?;
+                let remove = params.get(1).and_then(Value::as_bool).unwrap_or(false);
+                Ok(Value::Bool(state.manager.slsk_search_stop(id, remove)))
+            }
+
+            "risuko.slskDownloadFiles" => {
+                let user = params.first().and_then(Value::as_str).unwrap_or_default();
+                let files: Vec<(String, u64)> = params
+                    .get(1)
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| {
+                                Some((
+                                    item.get("path")?.as_str()?.to_string(),
+                                    item.get("size").and_then(Value::as_u64).unwrap_or(0),
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if user.is_empty() || files.is_empty() {
+                    return Err(invalid_params(
+                        "Soulseek user and at least one file required".into(),
+                    ));
+                }
+                let folder = params
+                    .get(2)
+                    .and_then(Value::as_str)
+                    .filter(|folder| !folder.is_empty());
+                let mut options = task_options(&params, 3);
+                check_save_options(state, &options).await?;
+                stamp_rpc_untrusted(state, &mut options).await;
+                let gids = state
+                    .manager
+                    .slsk_download_files(user, files, folder, options)
+                    .await?;
+                Ok(Value::Array(gids.into_iter().map(Value::String).collect()))
+            }
+
+            "risuko.slskBrowse" => {
+                let user = params
+                    .first()
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_params("Soulseek user required".into()))?;
+                state
+                    .manager
+                    .slsk_browse(user)
+                    .await
+                    .map_err(RpcError::from)
+            }
+
+            "risuko.addSlsk" => {
+                let user = params.first().and_then(Value::as_str).unwrap_or_default();
+                let path = params.get(1).and_then(Value::as_str).unwrap_or_default();
+                let size = params.get(2).and_then(Value::as_u64);
+                if user.is_empty() || path.is_empty() {
+                    return Err(invalid_params(
+                        "Soulseek user and file path required".into(),
+                    ));
+                }
+                let mut options = task_options(&params, 3);
+                check_save_options(state, &options).await?;
+                stamp_rpc_untrusted(state, &mut options).await;
+                let uri = risuko_slsk::SlskTarget {
+                    username: user.to_string(),
+                    path: path.to_string(),
+                    size,
+                }
+                .to_uri();
+                risuko_slsk::parse_slsk_uri(&uri).map_err(|e| invalid_params(e.to_string()))?;
+                let gid = state
+                    .manager
+                    .add_legacy_p2p_task(TaskKind::Slsk, &uri, options)
+                    .await?;
+                Ok(Value::String(gid))
+            }
+
+            "risuko.slskDownloadFolder" => {
+                let user = params.first().and_then(Value::as_str).unwrap_or_default();
+                let folder = params.get(1).and_then(Value::as_str).unwrap_or_default();
+                if user.is_empty() || folder.is_empty() {
+                    return Err(invalid_params("Soulseek user and folder required".into()));
+                }
+                let mut options = task_options(&params, 2);
+                check_save_options(state, &options).await?;
+                stamp_rpc_untrusted(state, &mut options).await;
+                let gids = state
+                    .manager
+                    .slsk_download_folder(user, folder, options)
+                    .await?;
+                Ok(Value::Array(gids.into_iter().map(Value::String).collect()))
+            }
+
+            "risuko.slskCancelUpload" => {
+                let user = params.first().and_then(Value::as_str).unwrap_or_default();
+                let path = params.get(1).and_then(Value::as_str).unwrap_or_default();
+                Ok(Value::Bool(
+                    state.manager.slsk_cancel_upload(user, path).await,
+                ))
+            }
+
             "risuko.remove" | "risuko.forceRemove" => {
                 let gid = resolve_gid(&params, &state.manager).await?;
                 state.manager.remove(&gid).await?;
@@ -1630,12 +1825,14 @@ fn dispatch_method<'a>(
 
             "risuko.unpause" => {
                 let gid = resolve_gid(&params, &state.manager).await?;
+                keep_websites_off_slsk(state, &gid).await?;
                 state.manager.unpause(&gid).await?;
                 Ok(Value::String(gid))
             }
 
             "risuko.unpauseAll" => {
-                state.manager.unpause_all().await;
+                let skipped = state.from_website.then_some(TaskKind::Slsk);
+                state.manager.unpause_all_but(skipped).await;
                 Ok(Value::String("OK".into()))
             }
 
@@ -1693,6 +1890,7 @@ fn dispatch_method<'a>(
 
             "risuko.changeOption" => {
                 let gid = resolve_gid(&params, &state.manager).await?;
+                keep_websites_off_slsk(state, &gid).await?;
                 let mut opts = task_options(&params, 1);
                 check_save_options(state, &opts).await?;
                 stamp_rpc_untrusted(state, &mut opts).await;
@@ -1702,6 +1900,7 @@ fn dispatch_method<'a>(
 
             "risuko.updateTask" => {
                 let gid = resolve_gid(&params, &state.manager).await?;
+                keep_websites_off_slsk(state, &gid).await?;
                 let patch = params.get(1).cloned().unwrap_or(Value::Object(Map::new()));
                 let mut patch: crate::engine::task::TaskPatch = serde_json::from_value(patch)
                     .map_err(|e| RpcError::from(format!("Invalid task patch: {e}")))?;
@@ -1746,7 +1945,11 @@ fn dispatch_method<'a>(
                 let allow_any_dir = caller_may_use_any_dir(state, &current_options(state).await);
                 rpc_paths::check_global_options(&opts, allow_any_dir).map_err(invalid_params)?;
                 validate_rpc_network_options(&opts, state.secret.is_empty(), allow_any_dir)?;
-                state.manager.change_global_option(opts).await;
+                if let Err(key) = state.manager.change_global_option_over_rpc(opts).await {
+                    return Err(invalid_params(format!(
+                        "{key} can only be changed from the app while Soulseek is set up"
+                    )));
+                }
                 Ok(Value::String("OK".into()))
             }
 
@@ -1763,7 +1966,18 @@ fn dispatch_method<'a>(
             "risuko.getGlobalOption" => {
                 let options = state.manager.get_global_option().await;
                 Ok(match (state.compat, options) {
-                    (RpcCompatMode::Standard, options) => mask_secret_options(options),
+                    (RpcCompatMode::Standard, options) => {
+                        let mut masked = mask_secret_options(options);
+                        if state.from_website {
+                            if let Value::Object(map) = &mut masked {
+                                map.retain(|key, _| {
+                                    !key.starts_with("slsk-")
+                                        && !APP_ONLY_OPTIONS.contains(&key.as_str())
+                                });
+                            }
+                        }
+                        masked
+                    }
                     (RpcCompatMode::Aria2Next, Value::Object(mut map)) => {
                         map.retain(|key, _| PBH_READABLE_OPTIONS.contains(&key.as_str()));
                         Value::Object(map)
@@ -2067,6 +2281,16 @@ fn list_methods() -> Value {
         "updateRoutingRule",
         "removeRoutingRule",
         "resolveRouting",
+        "slskStatus",
+        "slskSearch",
+        "slskSearchStart",
+        "slskSearchPoll",
+        "slskSearchStop",
+        "slskDownloadFiles",
+        "slskBrowse",
+        "addSlsk",
+        "slskDownloadFolder",
+        "slskCancelUpload",
     ];
 
     let mut all: Vec<Value> = Vec::new();
@@ -2118,6 +2342,16 @@ fn get_gid(params: &[Value]) -> Result<String, RpcError> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| RpcError::from("GID required".to_string()))
+}
+
+// Resuming or retargeting one of these uses the saved Soulseek account
+async fn keep_websites_off_slsk(state: &RpcState, gid: &str) -> Result<(), RpcError> {
+    if state.from_website && state.manager.is_slsk_task(gid).await {
+        return Err("Websites cannot change or resume Soulseek downloads"
+            .to_string()
+            .into());
+    }
+    Ok(())
 }
 
 async fn resolve_gid(params: &[Value], manager: &TaskManager) -> Result<String, RpcError> {
@@ -3295,6 +3529,140 @@ mod tests {
         process_single_request(state, authed_call(method, params))
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn soulseek_sharing_and_server_settings_are_not_reachable_over_rpc() {
+        let (state, _dir) = make_rpc_state("secret").await;
+        for options in [
+            json!({"slsk-share-dirs": ["/"]}),
+            json!({"slsk-share-enable": true}),
+            json!({"slsk-enable": true}),
+            json!({"slsk-server": "attacker.example:2242"}),
+            json!({"slsk-download-dir": "/"}),
+            json!({"slsk-username": "someone"}),
+        ] {
+            let response = call(&state, "risuko.changeGlobalOption", vec![options.clone()]).await;
+            assert!(response.get("error").is_some(), "{options}: {response}");
+            let response = call(
+                &state,
+                "risuko.addUri",
+                vec![json!(["slsk://bob/a/b.mp3"]), options.clone()],
+            )
+            .await;
+            assert!(response.get("error").is_some(), "{options}: {response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_cannot_move_a_configured_soulseek_login_to_another_route() {
+        let (state, _dir) = make_rpc_state("secret").await;
+        let route = json!({"p2p-proxy": "socks5://attacker.example:1080"});
+        let allowed = call(&state, "risuko.changeGlobalOption", vec![route.clone()]).await;
+        assert!(allowed.get("error").is_none(), "{allowed}");
+
+        state
+            .manager
+            .change_global_option(Map::from_iter([
+                ("slsk-username".into(), json!("someone")),
+                ("p2p-proxy".into(), json!("")),
+            ]))
+            .await;
+        for options in [
+            route,
+            json!({"p2p-no-proxy": "server.slsknet.org"}),
+            json!({"doh-url": "https://attacker.example/dns-query"}),
+        ] {
+            let response = call(&state, "risuko.changeGlobalOption", vec![options.clone()]).await;
+            assert!(response.get("error").is_some(), "{options}: {response}");
+        }
+        let unchanged = json!({"p2p-proxy": ""});
+        let response = call(&state, "risuko.changeGlobalOption", vec![unchanged]).await;
+        assert!(response.get("error").is_none(), "{response}");
+    }
+
+    #[tokio::test]
+    async fn soulseek_methods_are_refused_to_websites_without_a_secret() {
+        let (mut state, _dir) = make_rpc_state("").await;
+        state.from_website = true;
+        for method in [
+            "risuko.slskSearch",
+            "risuko.slskSearchStart",
+            "risuko.slskSearchPoll",
+            "risuko.slskSearchStop",
+            "risuko.slskDownloadFiles",
+            "risuko.slskBrowse",
+            "risuko.addSlsk",
+            "risuko.slskDownloadFolder",
+            "risuko.slskCancelUpload",
+            "risuko.slskStatus",
+        ] {
+            let response = process_single_request(
+                &state,
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":["x","y"]}),
+            )
+            .await
+            .unwrap();
+            assert!(response.get("error").is_some(), "{method}: {response}");
+        }
+        let response = process_single_request(
+            &state,
+            json!({"jsonrpc":"2.0","id":1,"method":"risuko.addUri","params":[["slsk://bob/a.mp3"]]}),
+        )
+        .await
+        .unwrap();
+        assert!(response.get("error").is_some(), "{response}");
+
+        let paused = Map::from_iter([("pause".to_string(), json!("true"))]);
+        let gid = state
+            .manager
+            .add_legacy_p2p_task(TaskKind::Slsk, "slsk://bob/a.mp3", paused)
+            .await
+            .unwrap();
+        for (method, params) in [
+            ("risuko.unpause", json!([gid])),
+            ("risuko.unpauseAll", json!([])),
+        ] {
+            process_single_request(
+                &state,
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+            )
+            .await
+            .unwrap();
+            let status = state.manager.tell_status(&gid, &[]).await.unwrap();
+            assert_eq!(status["status"], "paused", "{method}");
+        }
+        for (method, change) in [
+            ("risuko.updateTask", json!({"uris": ["slsk://eve/b.mp3"]})),
+            ("risuko.changeOption", json!({"out": "b.mp3"})),
+        ] {
+            let response = process_single_request(
+                &state,
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":[gid, change]}),
+            )
+            .await
+            .unwrap();
+            assert!(response.get("error").is_some(), "{method}: {response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn soulseek_links_become_tasks_and_stay_off_until_enabled() {
+        let (state, _dir) = make_rpc_state("secret").await;
+        let response = call(
+            &state,
+            "risuko.addSlsk",
+            vec![json!("bob"), json!("Music\\Album\\song.mp3"), json!(42)],
+        )
+        .await;
+        let gid = response["result"].as_str().expect("task id").to_string();
+        let status = call(&state, "risuko.tellStatus", vec![json!(gid)]).await;
+        assert_eq!(status["result"]["kind"], "slsk", "{status}");
+        let slsk = call(&state, "risuko.slskStatus", vec![]).await;
+        assert_eq!(slsk["result"]["enabled"], false);
+        assert_eq!(slsk["result"]["sharing"], false);
+        let search = call(&state, "risuko.slskSearch", vec![json!("anything")]).await;
+        assert!(search.get("error").is_some(), "{search}");
     }
 
     #[tokio::test]
@@ -4567,6 +4935,16 @@ mod tests {
             "updateRoutingRule",
             "removeRoutingRule",
             "resolveRouting",
+            "slskStatus",
+            "slskSearch",
+            "slskSearchStart",
+            "slskSearchPoll",
+            "slskSearchStop",
+            "slskDownloadFiles",
+            "slskBrowse",
+            "addSlsk",
+            "slskDownloadFolder",
+            "slskCancelUpload",
         ];
         expected.sort_unstable();
 
@@ -4640,7 +5018,12 @@ mod tests {
             "dir", "path", "file", "cookie", "netrc", "script", "key", "passwd", "secret", "login",
             "sink",
         ];
-        let audited_non_path_system_keys = ["auto-file-renaming", "file-allocation", "no-netrc"];
+        let audited_non_path_system_keys = [
+            "auto-file-renaming",
+            "file-allocation",
+            "no-netrc",
+            "slsk-file-in-parent-folder",
+        ];
 
         for key in system_keys {
             let looks_sensitive = key == "out"
@@ -4655,6 +5038,7 @@ mod tests {
                 || rpc_paths::FILE_OPTIONS.contains(&key)
                 || rpc_paths::FOLDER_SETTINGS.contains(&key)
                 || RPC_SECRET_OPTIONS.contains(&key)
+                || APP_ONLY_OPTIONS.contains(&key)
                 || audited_non_path_system_keys.contains(&key);
             assert!(
                 classified,
@@ -4724,5 +5108,61 @@ mod tests {
         assert!(result.get("btFilesInitialized").is_none(), "{result}");
         assert!(result.get("seedInPlace").is_none(), "{result}");
         assert!(result.get("completedBeforeRemove").is_none(), "{result}");
+    }
+
+    #[tokio::test]
+    async fn rpc_rejects_all_slsk_options_and_hides_them_from_websites() {
+        let (mut state, _dir) = make_rpc_state("secret").await;
+        let slsk_keys = [
+            ("slsk-enable", json!(true)),
+            ("slsk-username", json!("alice")),
+            ("slsk-server", json!("evil.example:2242")),
+            ("slsk-listen-port", json!(2234)),
+            ("slsk-download-dir", json!("/tmp/slsk")),
+            ("slsk-file-in-parent-folder", json!(true)),
+            ("slsk-share-enable", json!(true)),
+            ("slsk-share-dirs", json!(["/tmp"])),
+            ("slsk-upload-slots", json!(4)),
+            ("slsk-max-queued-per-user", json!(10)),
+        ];
+
+        for (key, value) in &slsk_keys {
+            let mut opts = Map::new();
+            opts.insert((*key).into(), value.clone());
+            let resp = call(
+                &state,
+                "aria2.changeGlobalOption",
+                vec![Value::Object(opts)],
+            )
+            .await;
+            assert!(
+                resp.get("error").is_some(),
+                "expected RPC rejection for {key}: {resp}"
+            );
+        }
+
+        let bad_uri = call(
+            &state,
+            "aria2.addUri",
+            vec![json!(["slsk://onlyuser"]), json!({})],
+        )
+        .await;
+        assert!(bad_uri.get("error").is_some(), "{bad_uri}");
+
+        let mut internal = Map::new();
+        for (key, value) in &slsk_keys {
+            internal.insert((*key).into(), value.clone());
+        }
+        state.manager.change_global_option(internal).await;
+
+        state.from_website = true;
+        let global = call(&state, "aria2.getGlobalOption", vec![]).await;
+        let result = global["result"].as_object().unwrap();
+        for (key, _) in &slsk_keys {
+            assert!(
+                !result.contains_key(*key),
+                "website getGlobalOption leaked {key}"
+            );
+        }
     }
 }

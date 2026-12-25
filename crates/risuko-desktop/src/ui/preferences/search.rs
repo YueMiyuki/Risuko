@@ -124,7 +124,8 @@ fn advanced_section_index(target: &str, show_auto_update: bool, show_protocols: 
         "preferences.cookies" => 15 + p,
         t if t.starts_with("preferences.saved-cookies") => 16 + p,
         "preferences.netrc" => 17 + p,
-        _ => 18 + p,
+        t if t.starts_with("preferences.slsk") => 18 + p,
+        _ => 19 + p,
     }
 }
 
@@ -276,7 +277,7 @@ mod tests {
         );
         assert_eq!(
             section_index_for_target(PreferenceTab::Advanced, "preferences.developer", true, true),
-            20
+            21
         );
         assert_eq!(
             section_index_for_target(
@@ -285,7 +286,7 @@ mod tests {
                 false,
                 false
             ),
-            18
+            19
         );
         assert_eq!(
             section_index_for_target(

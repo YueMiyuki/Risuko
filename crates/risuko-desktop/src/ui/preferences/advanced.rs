@@ -62,6 +62,7 @@ impl PreferencesView {
             self.render_adv_cookies(t, palette, cx),
             self.render_adv_saved_cookies(t, palette, cx),
             self.render_adv_netrc(t, palette, cx),
+            self.render_adv_soulseek(t, palette, cx),
             self.render_adv_developer(t, palette, cx),
         ]);
         sections

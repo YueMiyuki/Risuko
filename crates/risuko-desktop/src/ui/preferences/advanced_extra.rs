@@ -1,3 +1,4 @@
+use risuko_core::slsk_ops::PasswordStore;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -30,7 +31,7 @@ use super::helpers::{
     section_card, SectionHeaderSpec,
 };
 use super::state::{set_input_value, set_textarea_value, PrefModal};
-use super::PreferencesView;
+use super::{PreferencesView, SlskPasswordState};
 
 impl PreferencesView {
     pub(super) fn render_adv_ed2k(
@@ -92,6 +93,352 @@ impl PreferencesView {
             palette,
             cx,
         )
+    }
+
+    pub(super) fn render_adv_soulseek(
+        &self,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let body = v_flex()
+            .w_full()
+            .gap(gap::GROUP)
+            .child(self.draft_checkbox_row(
+                "cb-slsk-enable",
+                "slsk-enable",
+                t.t("preferences.slsk-enable"),
+                Some(t.t("preferences.slsk-enable-tips")),
+                palette,
+                cx,
+            ))
+            .child(self.render_slsk_account_fields(t, palette, cx))
+            .child(self.render_slsk_download_fields(t, palette, cx))
+            .child(self.render_slsk_share_fields(t, palette, cx));
+
+        section_card(
+            SectionHeaderSpec {
+                icon: IconName::Server,
+                title: t.t("preferences.slsk"),
+                subtitle: None,
+                highlighted: self.highlight_starts_with("preferences.slsk"),
+                action: None,
+            },
+            body,
+            palette,
+            cx,
+        )
+    }
+
+    fn render_slsk_account_fields(
+        &self,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let busy = self.slsk_password_state == SlskPasswordState::Busy;
+        let save_btn = UiBtn::new("slsk-password-save", t.t("preferences.slsk-password-save"))
+            .size(BtnSize::Sm)
+            .loading(busy)
+            .disabled(busy)
+            .on_click(cx.listener(|v, _, w, cx| v.save_slsk_password(w, cx)))
+            .render(palette, cx);
+        let forget_btn = UiBtn::new(
+            "slsk-password-forget",
+            t.t("preferences.slsk-password-forget"),
+        )
+        .size(BtnSize::Sm)
+        .disabled(busy)
+        .on_click(cx.listener(|v, _, w, cx| v.forget_slsk_password(w, cx)))
+        .render(palette, cx);
+        let badge = match self.slsk_password_state {
+            SlskPasswordState::Saved => Some(pill_badge(
+                t.t("preferences.slsk-password-status-saved"),
+                palette.success,
+                palette.success.opacity(0.14),
+            )),
+            SlskPasswordState::Unset => Some(pill_badge(
+                t.t("preferences.slsk-password-status-unset"),
+                palette.text_3,
+                palette.surface_2,
+            )),
+            SlskPasswordState::Unknown | SlskPasswordState::Busy => None,
+        };
+        v_flex()
+            .w_full()
+            .gap(gap::GROUP)
+            .child(
+                fields_row(cx)
+                    .child(field_column(
+                        t.t("preferences.slsk-username"),
+                        None,
+                        control_input(&self.adv_inputs.slsk_username, palette, cx)
+                            .into_any_element(),
+                        palette,
+                    ))
+                    .child(field_column(
+                        t.t("preferences.slsk-password"),
+                        Some(t.t("preferences.slsk-password-tips")),
+                        control_input(&self.adv_inputs.slsk_password, palette, cx)
+                            .mask_toggle()
+                            .into_any_element(),
+                        palette,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .items_center()
+                    .flex_wrap()
+                    .gap(gap::PEER)
+                    .child(save_btn)
+                    .child(forget_btn)
+                    .children(badge),
+            )
+            .child(field_column(
+                t.t("preferences.slsk-server"),
+                Some(t.t("preferences.slsk-server-tips")),
+                control_input(&self.adv_inputs.slsk_server, palette, cx).into_any_element(),
+                palette,
+            ))
+            .child(field_column(
+                t.t("preferences.slsk-listen-port"),
+                Some(t.t("preferences.slsk-listen-port-tips")),
+                narrow_control(
+                    px(160.),
+                    control_input(&self.adv_inputs.slsk_port, palette, cx),
+                    cx,
+                ),
+                palette,
+            ))
+    }
+
+    fn render_slsk_share_fields(
+        &self,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        v_flex()
+            .w_full()
+            .gap(gap::GROUP)
+            .child(self.draft_checkbox_row(
+                "cb-slsk-share",
+                "slsk-share-enable",
+                t.t("preferences.slsk-share-enable"),
+                Some(t.t("preferences.slsk-share-enable-tips")),
+                palette,
+                cx,
+            ))
+            .child(field_column(
+                t.t("preferences.slsk-share-dirs"),
+                Some(t.t("preferences.slsk-share-dirs-tips")),
+                control_textarea(&self.adv_inputs.slsk_share_dirs, palette).into_any_element(),
+                palette,
+            ))
+            .child(
+                fields_row(cx)
+                    .child(field_column(
+                        t.t("preferences.slsk-upload-slots"),
+                        Some(t.t("preferences.slsk-upload-slots-tips")),
+                        control_input(&self.adv_inputs.slsk_slots, palette, cx).into_any_element(),
+                        palette,
+                    ))
+                    .child(field_column(
+                        t.t("preferences.slsk-max-queued-per-user"),
+                        Some(t.t("preferences.slsk-max-queued-per-user-tips")),
+                        control_input(&self.adv_inputs.slsk_queue, palette, cx).into_any_element(),
+                        palette,
+                    )),
+            )
+    }
+
+    fn render_slsk_download_fields(
+        &self,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        v_flex()
+            .w_full()
+            .gap(gap::GROUP)
+            .child(field_column(
+                t.t("preferences.slsk-download-dir"),
+                Some(t.t("preferences.slsk-download-dir-tips")),
+                h_flex()
+                    .flex_row_dir(cx)
+                    .w_full()
+                    .gap(gap::PEER)
+                    .child(div().flex_1().min_w_0().child(control_input(
+                        &self.adv_inputs.slsk_dir,
+                        palette,
+                        cx,
+                    )))
+                    .child(
+                        UiBtn::new(
+                            "slsk-dir-browse",
+                            t.t("preferences.slsk-download-dir-browse"),
+                        )
+                        .size(BtnSize::Sm)
+                        .on_click(cx.listener(|v, _, w, cx| v.pick_slsk_dir(w, cx)))
+                        .render(palette, cx),
+                    )
+                    .into_any_element(),
+                palette,
+            ))
+            .child(self.draft_checkbox_row(
+                "cb-slsk-parent-folder",
+                "slsk-file-in-parent-folder",
+                t.t("preferences.slsk-file-in-parent-folder"),
+                Some(t.t("preferences.slsk-file-in-parent-folder-tips")),
+                palette,
+                cx,
+            ))
+    }
+
+    pub(super) fn refresh_slsk_password_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.slsk_password_state == SlskPasswordState::Busy {
+            return;
+        }
+        spawn_core_result(
+            &self.core,
+            |c| async move { Ok::<bool, String>(c.slsk_has_password_async().await) },
+            window,
+            cx,
+            |v, res, _, cx| {
+                if v.slsk_password_state == SlskPasswordState::Busy {
+                    return;
+                }
+                if let Ok(saved) = res {
+                    v.slsk_password_state = if saved {
+                        SlskPasswordState::Saved
+                    } else {
+                        SlskPasswordState::Unset
+                    };
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn pick_slsk_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = prompt_directory(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = match rx.await {
+                Ok(Ok(picked)) => Ok(picked.and_then(|paths| paths.into_iter().next())),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = this.update_in(cx, |v, w, cx| match picked {
+                Ok(Some(path)) => {
+                    set_input_value(&v.adv_inputs.slsk_dir, &path.to_string_lossy(), w, cx);
+                    toast::info(v.core.i18n().t("preferences.slsk-dir-picked"), w, cx);
+                }
+                Ok(None) => {}
+                Err(error) => toast::error(error, w, cx),
+            });
+        })
+        .detach();
+    }
+
+    // Anything typed while the keychain was busy is kept
+    pub(super) fn clear_slsk_password_if(
+        &mut self,
+        was: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.adv_inputs.slsk_password.read(cx).value() == was {
+            set_input_value(&self.adv_inputs.slsk_password, "", window, cx);
+        }
+    }
+
+    fn save_slsk_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slsk_password_state == SlskPasswordState::Busy {
+            return;
+        }
+        let password = self.adv_inputs.slsk_password.read(cx).value().to_string();
+        if password.is_empty() {
+            toast::warning(
+                self.core.i18n().t("preferences.slsk-password-empty"),
+                window,
+                cx,
+            );
+            return;
+        }
+        let prev = self.slsk_password_state;
+        self.slsk_password_state = SlskPasswordState::Busy;
+        cx.notify();
+        let typed = password.clone();
+        spawn_core_result(
+            &self.core,
+            move |c| async move { c.slsk_save_password(&password).await },
+            window,
+            cx,
+            move |v, res, w, cx| {
+                match res {
+                    Ok(store) => {
+                        v.slsk_password_state = SlskPasswordState::Saved;
+                        v.clear_slsk_password_if(&typed, w, cx);
+                        match store {
+                            PasswordStore::Keychain => toast::success(
+                                v.core.i18n().t("preferences.slsk-password-saved"),
+                                w,
+                                cx,
+                            ),
+                            PasswordStore::File => toast::warning(
+                                v.core.i18n().t("preferences.slsk-password-saved-file"),
+                                w,
+                                cx,
+                            ),
+                        }
+                    }
+                    Err(e) => {
+                        v.slsk_password_state = prev;
+                        toast::error(e, w, cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn forget_slsk_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slsk_password_state == SlskPasswordState::Busy {
+            return;
+        }
+        let prev = self.slsk_password_state;
+        self.slsk_password_state = SlskPasswordState::Busy;
+        cx.notify();
+        let typed = self.adv_inputs.slsk_password.read(cx).value().to_string();
+        spawn_core_result(
+            &self.core,
+            move |c| async move { c.slsk_forget_password().await },
+            window,
+            cx,
+            move |v, res, w, cx| {
+                match res {
+                    Ok(()) => {
+                        v.slsk_password_state = SlskPasswordState::Unset;
+                        v.clear_slsk_password_if(&typed, w, cx);
+                        toast::success(
+                            v.core.i18n().t("preferences.slsk-password-forgotten"),
+                            w,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        v.slsk_password_state = prev;
+                        toast::error(e, w, cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
     }
 
     pub(super) fn render_adv_ftp_sftp(

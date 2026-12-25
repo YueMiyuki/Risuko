@@ -8673,6 +8673,7 @@ dependencies = [
  "risuko-bt",
  "risuko-ed2k",
  "risuko-http",
+ "risuko-slsk",
  "risuko-util",
  "russh",
  "rust-par2",
@@ -8761,6 +8762,25 @@ dependencies = [
  "serde",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "risuko-slsk"
+version = "2.1.0"
+dependencies = [
+ "flate2",
+ "libc",
+ "md-5 0.11.0",
+ "percent-encoding",
+ "rand 0.10.4",
+ "risuko-http",
+ "risuko-util",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 

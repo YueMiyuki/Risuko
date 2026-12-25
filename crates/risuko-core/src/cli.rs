@@ -1,8 +1,13 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use risuko_cli::args::{DownloadArgs, PauseArgs, RemoveArgs, ResumeArgs, ServeArgs, StatusArgs};
 use risuko_cli::shared::{self, EngineHost};
+use risuko_engine::engine::slsk;
+
+use crate::slsk_ops::VaultSlskResolver;
+use crate::vault::VaultManager;
 
 const HEADLESS_LOG_FILTER: &str = "info";
 
@@ -84,6 +89,11 @@ pub enum Command {
 }
 
 pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
+    // Installed before any engine starts, which would otherwise read the password file only
+    slsk::set_credential_resolver(Some(Arc::new(VaultSlskResolver::new(
+        Arc::new(VaultManager::new()),
+        get_config_dir(),
+    ))));
     match command {
         Command::Download(args) => shared::download(&HOST, args).await,
         Command::Status(args) => shared::status(&HOST, args).await,

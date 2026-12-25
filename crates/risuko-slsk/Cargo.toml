@@ -1,0 +1,32 @@
+[package]
+name = "risuko-slsk"
+version.workspace = true
+description = "Soulseek client protocol used by Risuko"
+authors.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[lib]
+name = "risuko_slsk"
+
+[dependencies]
+tokio = { version = "1", features = ["sync", "time", "rt", "net", "macros", "io-util", "fs"] }
+thiserror = "2"
+tracing = "0.1"
+percent-encoding = "2"
+flate2 = "1.1"
+md-5 = "0.11"
+rand = "0.10"
+tokio-util = "0.7"
+risuko-http = { workspace = true }
+risuko-util = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["test-util", "rt-multi-thread"] }

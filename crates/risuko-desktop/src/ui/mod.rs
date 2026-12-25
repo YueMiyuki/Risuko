@@ -12,6 +12,8 @@ pub(crate) mod preferences_view;
 pub(crate) mod share_view;
 pub(crate) mod shared_element;
 pub(crate) mod sidebar;
+pub(crate) mod soulseek_model;
+pub(crate) mod soulseek_view;
 pub(crate) mod spacing;
 pub(crate) mod stats_view;
 pub(crate) mod task_detail;
@@ -61,6 +63,7 @@ pub type BoxUiActionArg<T> = Box<dyn Fn(T, &mut Window, &mut App)>;
 pub enum NavSection {
     Tasks,
     Share,
+    Soulseek,
     Stats,
     Health,
     Preferences,

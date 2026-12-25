@@ -7,7 +7,7 @@ Risuko is a cross-platform download manager built on a unified Rust architecture
 - `src/shared/` — JSON assets shared across desktop, Android, and maintenance scripts: `configKeys.json`, `syncCategories.json`, and 26 locales under `src/shared/locales/<tag>/*.json`.
 - `crates/` — Cargo workspace.
   - `risuko-engine` — download engine, task manager, JSON-RPC server.
-  - `risuko-bt` — BitTorrent. `risuko-ed2k` — eD2K and Kad. `risuko-http` — HTTP client. `risuko-util` — rate limiter and filename helpers.
+  - `risuko-bt` — BitTorrent. `risuko-ed2k` — eD2K and Kad. `risuko-slsk` — Soulseek. `risuko-http` — HTTP client. `risuko-util` — rate limiter and filename helpers.
   - `risuko-core` — shared non-UI application core (engine lifecycle, config/i18n/vault/logs/health/cloud sync/P2P share/parsers/runtime policies).
   - `risuko-desktop` — native GPUI (`gpui-kit`) desktop application and OS shell (tray, speedometer, clipboard watcher, protocol handlers, single instance, updater).
   - `risuko-mobile` — Android JNI `cdylib` exposing `risuko-core` to Kotlin.

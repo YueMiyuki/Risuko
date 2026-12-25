@@ -30,6 +30,7 @@ memchr = "2"
 hmac = "0.13"
 risuko-bt = { workspace = true }
 risuko-ed2k = { workspace = true }
+risuko-slsk = { workspace = true }
 risuko-util = { workspace = true }
 http = "1"
 http-body-util = "0.1"

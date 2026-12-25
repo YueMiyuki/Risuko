@@ -3,6 +3,7 @@ members = [
 	"risuko-engine",
 	"risuko-bt",
 	"risuko-ed2k",
+	"risuko-slsk",
 	"risuko-util",
 	"risuko-core",
 	"risuko-desktop",
@@ -24,6 +25,7 @@ rust-version = "1.95"
 risuko-engine = { path = "risuko-engine" }
 risuko-bt = { path = "risuko-bt" }
 risuko-ed2k = { path = "risuko-ed2k" }
+risuko-slsk = { path = "risuko-slsk" }
 risuko-util = { path = "risuko-util" }
 risuko-core = { path = "risuko-core" }
 risuko-desktop = { path = "risuko-desktop" }

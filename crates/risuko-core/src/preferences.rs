@@ -246,7 +246,11 @@ pub fn sanitize_engine_overrides(input: &Map<String, Value>) -> (Map<String, Val
     let mut dropped = Vec::new();
     for (k, v) in input {
         let lower = k.to_ascii_lowercase();
-        if lower.starts_with("rpc-") || lower.ends_with("-port") || lower.ends_with("-secret") {
+        if lower.starts_with("rpc-")
+            || lower.starts_with("slsk-")
+            || lower.ends_with("-port")
+            || lower.ends_with("-secret")
+        {
             dropped.push(k.clone());
             continue;
         }
@@ -940,10 +944,10 @@ mod tests {
         assert!(!is_valid_doh_url("http://dns.example/dns-query"));
 
         let (filtered, dropped) = parse_and_validate_engine_overrides(
-            r#"{"rpc-secret":"x","listen-port":1,"max-tries":5}"#,
+            r#"{"rpc-secret":"x","listen-port":1,"slsk-enable":true,"slsk-server":"evil:2242","slsk-share-dirs":"/etc","max-tries":5}"#,
         )
         .unwrap();
-        assert_eq!(dropped.len(), 2);
+        assert_eq!(dropped.len(), 5);
         assert_eq!(filtered.get("max-tries"), Some(&json!(5)));
     }
 

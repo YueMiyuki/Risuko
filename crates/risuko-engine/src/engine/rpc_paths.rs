@@ -18,7 +18,11 @@ pub(crate) fn allows_any_dir(options: &EngineOptions) -> bool {
 }
 
 pub(crate) fn download_roots(options: &EngineOptions) -> Vec<PathBuf> {
-    absolute_paths(std::iter::once(options.dir()).chain(options.file_category_dirs().into_values()))
+    absolute_paths(
+        std::iter::once(options.dir())
+            .chain(options.slsk_download_dir())
+            .chain(options.file_category_dirs().into_values()),
+    )
 }
 
 pub(crate) fn allowed_roots(options: &EngineOptions) -> Vec<PathBuf> {
