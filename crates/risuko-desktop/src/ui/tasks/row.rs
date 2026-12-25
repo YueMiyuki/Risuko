@@ -11,7 +11,7 @@ use risuko_core::i18n::{ltr_value, I18n};
 use risuko_core::tasks::{TaskError, TaskState, TaskView};
 use risuko_core::utils::format::{
     bytes_to_size, format_duration_localized, format_local_datetime, format_progress_percent,
-    format_speed_precision,
+    format_speed,
 };
 
 use super::acts::{self, name_of};
@@ -82,11 +82,14 @@ pub fn error_text(error: &TaskError, t: &I18n) -> Option<String> {
     Some(format!("{summary} {}", t.t(next)))
 }
 
+fn is_connecting(task: &TaskView) -> bool {
+    task.state == TaskState::Active && task.completed == 0 && task.download_speed == 0
+}
+
 pub fn speed_text(task: &TaskView) -> Option<String> {
-    let up = (task.upload_speed > 0)
-        .then(|| format!("↑ {}", format_speed_precision(task.upload_speed, 1)));
-    let down = matches!(task.state, TaskState::Active)
-        .then(|| format!("↓ {}", format_speed_precision(task.download_speed, 1)));
+    let up = (task.upload_speed > 0).then(|| format!("↑ {}", format_speed(task.upload_speed)));
+    let is_loading = task.state == TaskState::Active && !is_connecting(task);
+    let down = is_loading.then(|| format!("↓ {}", format_speed(task.download_speed)));
     let parts: Vec<String> = up.into_iter().chain(down).collect();
     (!parts.is_empty()).then(|| parts.join("  "))
 }
@@ -95,6 +98,7 @@ fn amount(task: &TaskView) -> Option<String> {
     let (done, total) = (task.completed, task.total);
     match (done, total) {
         (0, 0) => None,
+        (0, total) => Some(bytes_to_size(total)),
         (done, 0) => Some(bytes_to_size(done)),
         (done, total) if done >= total => Some(bytes_to_size(total)),
         (done, total) => Some(format!(
@@ -109,15 +113,13 @@ pub fn caption(task: &TaskView, t: &I18n) -> (String, bool) {
     if let Some(error) = task.error.as_ref().and_then(|error| error_text(error, t)) {
         return (error, true);
     }
-    let ltr = |text: &str| ltr_value(t.locale(), text);
     let mut parts = Vec::new();
     match task.state {
-        TaskState::Active => {
-            parts.push(ltr(&format_progress_percent(task.total, task.completed)));
-        }
+        TaskState::Active if is_connecting(task) => parts.push(t.t("share.status-connecting")),
+        TaskState::Active => parts.push(format_progress_percent(task.total, task.completed)),
         TaskState::Checking => {
             parts.push(t.t("task.checking-files"));
-            parts.push(ltr(&format_progress_percent(task.total, task.completed)));
+            parts.push(format_progress_percent(task.total, task.completed));
         }
         TaskState::Waiting => parts.push(t.t("task.waiting")),
         TaskState::Paused => parts.push(t.t("task.paused")),
@@ -125,10 +127,11 @@ pub fn caption(task: &TaskView, t: &I18n) -> (String, bool) {
         TaskState::Scheduled => {
             parts.push(format_local_datetime(task.start_at.unwrap_or_default()));
         }
-        TaskState::Complete | TaskState::Error | TaskState::Removed => {}
+        TaskState::Removed => parts.push(t.t("task.stopped")),
+        TaskState::Complete | TaskState::Error => {}
     }
     if task.state != TaskState::Checking {
-        parts.extend(amount(task).map(|amount| ltr(&amount)));
+        parts.extend(amount(task));
     }
     if let Some(left) = task.seconds_left() {
         parts.push(format_duration_localized(left, t));
@@ -140,11 +143,13 @@ pub fn caption(task: &TaskView, t: &I18n) -> (String, bool) {
     if let Some(warning) = &task.warning {
         parts.push(t.t(warning));
     }
-    (parts.join("  ·  "), false)
+    (t.line(parts), false)
 }
 
-fn is_unfinished(task: &TaskView) -> bool {
-    !task.state.is_stopped() && task.state != TaskState::Seeding && task.progress() < 1.
+fn has_meter(task: &TaskView) -> bool {
+    let is_unfinished = !task.state.is_stopped() && task.state != TaskState::Seeding;
+    let is_busy = matches!(task.state, TaskState::Active | TaskState::Checking);
+    is_unfinished && task.progress() < 1. && (is_busy || task.progress() > 0.)
 }
 
 fn tile(task: &TaskView, side: f32, cx: &App) -> impl IntoElement {
@@ -229,7 +234,7 @@ fn progress(task: &TaskView, cx: &App) -> Option<Meter> {
     let p = Palette::current(cx);
     let id = SharedString::from(format!("progress-{}", task.gid));
     let color = color_of(task.state, &p);
-    is_unfinished(task).then(|| Meter::new(id, task.progress() as f32, color, 3.))
+    has_meter(task).then(|| Meter::new(id, task.progress() as f32, color, 3.))
 }
 
 fn caption_line(task: &TaskView, cx: &App) -> Div {

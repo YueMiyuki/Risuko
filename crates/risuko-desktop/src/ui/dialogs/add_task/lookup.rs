@@ -142,9 +142,10 @@ impl AddTask {
         &mut self,
         id: u64,
         answer: Result<TorrentContent, String>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let has_choice = answer.as_ref().is_ok_and(|content| content.files.len() > 1);
         let lookup = match answer {
             Ok(content) => {
                 let chosen = content.files.iter().map(|file| file.index).collect();
@@ -166,6 +167,9 @@ impl AddTask {
         };
         if let Some(item) = self.item_mut(id) {
             item.lookup = lookup;
+        }
+        if has_choice && self.items.len() == 1 && self.open_item.is_none() {
+            self.show_item(id, window, cx);
         }
     }
 

@@ -10,7 +10,9 @@ use risuko_core::i18n::ltr_value;
 
 use super::{Busy, Cloudflare, Found, Way, TITLE};
 use crate::ui::kit::modal::{Dialog as _, Leave};
-use crate::ui::kit::{check, code_area, labelled, picker, Btn, Sheet, Tabs, TextStyle as _};
+use crate::ui::kit::{
+    check, code_area, labelled, picker, remark, Btn, Sheet, Tabs, TextStyle as _,
+};
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{i18n, tr};
 use crate::ui::spacing::{gap, inset};
@@ -53,10 +55,12 @@ impl Cloudflare {
         let cookies = self.preview.as_ref()?;
         let count = cookies.count.to_string();
         let count = i18n(cx).t_args("task.task-cloudflare-preview-title", &[("count", &count)]);
-        let (clearance, color) = if cookies.has_cf_clearance {
-            ("cf_clearance".to_string(), p.success)
+        let clearance = if cookies.has_cf_clearance {
+            let name = "cf_clearance".to_string();
+            remark(IconName::CircleCheck, p.success, name, cx)
         } else {
-            (tr("task.task-cloudflare-no-clearance-badge", cx), p.warning)
+            let missing = tr("task.task-cloudflare-no-clearance-badge", cx);
+            remark(IconName::TriangleAlert, p.warning, missing, cx)
         };
         let names = ltr_value(i18n(cx).locale(), &cookies.cookie_names.join(", "));
         Some(
@@ -68,7 +72,7 @@ impl Cloudflare {
                         .justify_between()
                         .gap(gap::PEER)
                         .child(div().note(&p).child(count))
-                        .child(div().note(&p).text_color(color).child(clearance)),
+                        .child(clearance),
                 )
                 .child(
                     div()

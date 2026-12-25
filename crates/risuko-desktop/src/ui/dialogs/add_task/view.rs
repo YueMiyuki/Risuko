@@ -197,7 +197,25 @@ impl AddTask {
         Some(v_flex().gap(gap::BOUND).child(one).children(refused))
     }
 
+    // Torrents and NZB files name themselves and bring their own connections
+    fn takes_name(&self, cx: &Context<Self>) -> bool {
+        let is_plain =
+            |source: &Source| matches!(source, Source::Link { uri, .. } if !is_magnet(uri));
+        let listed = self.items.iter().map(|item| &item.source);
+        let typed = self.typed.iter().map(|(source, _)| source);
+        let is_named = !self.name.read(cx).value().trim().is_empty();
+        is_named || !self.has_input() || listed.chain(typed).any(is_plain)
+    }
+
     fn place(&mut self, cx: &mut Context<Self>) -> Div {
+        let place = v_flex().gap(gap::GROUP).child(labelled(
+            tr("task.task-dir", cx),
+            self.folder.clone(),
+            cx,
+        ));
+        if !self.takes_name(cx) {
+            return place;
+        }
         let name = div()
             .id("add-out")
             .child(text_field(&self.name, cx))
@@ -206,10 +224,7 @@ impl AddTask {
         let connections = self
             .options
             .update(cx, |form, cx| form.field(Field::Connections, cx));
-        v_flex()
-            .gap(gap::GROUP)
-            .child(labelled(tr("task.task-dir", cx), self.folder.clone(), cx))
-            .child(pair(name, connections, cx))
+        place.child(pair(name, connections, cx))
     }
 
     fn script(&mut self, cx: &mut Context<Self>) -> Div {
@@ -298,10 +313,10 @@ impl AddTask {
     }
 
     fn footer(&self, sheet: Sheet, cx: &mut Context<Self>) -> Sheet {
-        let create = Btn::icon(
+        let create = Btn::text(
             "add-open-create-torrent",
             IconName::FilePlus,
-            tr("task.create-torrent", cx),
+            tr("task.create-torrent-menu", cx),
         )
         .disabled(self.is_busy)
         .on_click(cx.listener(|dialog, _, window, cx| {
@@ -314,7 +329,7 @@ impl AddTask {
         let label = if count > 1 {
             i18n(cx).t_args("task.batch-submit", &[("count", &count.to_string())])
         } else {
-            tr("app.add-task", cx)
+            tr("task.edit-mirror-add", cx)
         };
         let add = Btn::new("add-submit-btn", label)
             .primary()
@@ -348,8 +363,7 @@ impl Render for AddTask {
             .children(self.mirrored(cx))
             .child(self.place(cx))
             .child(h_flex().flex_row_dir(cx).child(toggle))
-            .children(advanced)
-            .test_support();
+            .children(advanced);
         let sheet = Sheet::new("add-task-dialog", tr("task.new-task", cx))
             .width(560.)
             .child(body);

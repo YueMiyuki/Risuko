@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 use risuko_core::i18n::ltr_value;
 use risuko_core::tasks::TaskDetail;
-use risuko_core::utils::format::format_speed_precision;
+use risuko_core::utils::format::format_speed;
 use risuko_engine::engine::task::PeerInfo;
 
 use super::DetailPanel;
@@ -54,9 +54,8 @@ fn peer(index: usize, peer: &PeerInfo, cx: &App) -> impl IntoElement {
     } else {
         format!("{}:{}", peer.ip, peer.port)
     };
-    let speed = |arrow: &str, speed: u64| {
-        (speed > 0).then(|| format!("{arrow} {}", format_speed_precision(speed, 1)))
-    };
+    let speed =
+        |arrow: &str, speed: u64| (speed > 0).then(|| format!("{arrow} {}", format_speed(speed)));
     let down = speed("↓", peer.download_speed);
     let speeds: Vec<String> = down
         .into_iter()

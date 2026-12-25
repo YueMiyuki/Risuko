@@ -16,7 +16,7 @@ use super::{patch, EditTask, Tab};
 use crate::ui::dialogs::task_options::{pair, Field, Seeding, Values};
 use crate::ui::kit::modal::{Dialog, Leave};
 use crate::ui::kit::{
-    code_area, labelled, problem, scrolling, text_field, Btn, Sheet, Tabs, TextStyle as _,
+    code_area, labelled, problem, remark, scrolling, text_field, Btn, Sheet, Tabs, TextStyle as _,
 };
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{core, i18n, tr};
@@ -32,8 +32,8 @@ fn note(text: String, cx: &Context<EditTask>) -> Div {
 }
 
 fn warning(text: String, cx: &Context<EditTask>) -> Div {
-    let p = Palette::current(cx);
-    div().body(&p).text_color(p.warning).child(paragraph(text))
+    let color = Palette::current(cx).warning;
+    remark(IconName::TriangleAlert, color, text, cx)
 }
 
 // Whether the running task is over a limit of the rule, which stops it on save
@@ -248,7 +248,7 @@ impl EditTask {
                 format!("{}: {share:.2}", t.t("task.task-ratio")),
                 format!("{}: {time}", t.t("task.seeding-for")),
             ];
-            note(line.join(" · "), cx)
+            note(t.line(line), cx)
         });
         v_flex()
             .gap(gap::GROUP)
@@ -306,10 +306,7 @@ impl Render for EditTask {
             .text_start(cx)
             .mt(gap::PEER - gap::SECTION)
             .child(title);
-        let body = scrolling("edit-task-body-scroll")
-            .h(px(height))
-            .child(page)
-            .test_support();
+        let body = scrolling("edit-task-body-scroll").h(px(height)).child(page);
 
         let patch = self.patch(cx);
         let is_running = matches!(self.facts.state, TaskState::Active | TaskState::Seeding);

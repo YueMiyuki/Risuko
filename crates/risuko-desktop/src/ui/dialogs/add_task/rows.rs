@@ -20,7 +20,7 @@ use crate::ui::shared::{i18n, tr};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, Palette};
 
-const FILES_HEIGHT: f32 = 200.;
+const MOST_LINES: usize = 6;
 
 fn id(name: &str, number: u64) -> SharedString {
     SharedString::from(format!("add-{name}-{number}"))
@@ -95,16 +95,13 @@ impl AddTask {
             .id(id("name", number))
             .child(text_field(&self.item_name, cx))
             .test_support();
-        let mut body = v_flex().gap(gap::GROUP).pt(gap::PEER).child(labelled(
-            tr("task.task-out", cx),
-            name,
-            cx,
-        ));
+        let mut body = v_flex().gap(gap::GROUP).pt(gap::PEER);
         if let Lookup::Files(files) = &item.lookup {
             // The tree has its own inset; its boxes line up with the fields
-            let tree = div().h(px(FILES_HEIGHT)).mx(-inset::WELL);
-            body = body.child(tree.child(files.clone()));
+            let height = files.read(cx).height(MOST_LINES);
+            body = body.child(div().h(height).mx(-inset::WELL).child(files.clone()));
         }
+        body = body.child(labelled(tr("task.task-out", cx), name, cx));
         if item.is_magnet() && matches!(item.lookup, Lookup::Off) {
             let resolve = Btn::new(id("resolve-magnet", number), tr("task.add-read-files", cx))
                 .small()
@@ -186,7 +183,7 @@ impl AddTask {
             .rounded(px(4.))
             .bg(p.surface_1)
             .text_size(sp(11.))
-            .text_color(if kind.is_some() { p.text_2 } else { p.warning })
+            .text_color(p.text_2)
             .child(kind.unwrap_or("?"));
         let details = Btn::icon(
             SharedString::from(format!("add-toggle-item-{index}")),

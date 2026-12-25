@@ -32,9 +32,18 @@ pub struct FolderField {
 
 impl EventEmitter<FolderChosen> for FolderField {}
 
+// The end of a path says more than its start
+fn show_end(line: &Entity<InputState>, cx: &mut App) {
+    line.update(cx, |line, cx| {
+        let end = line.value().len();
+        line.set_selected_range(end..end, cx);
+    });
+}
+
 impl FolderField {
     pub fn new(id: &'static str, path: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let line = cx.new(|cx| InputState::new(window, cx).default_value(path.to_string()));
+        show_end(&line, cx);
         let typed = cx.subscribe(&line, |field, _, event, cx| {
             if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                 field.told(cx);
@@ -61,6 +70,7 @@ impl FolderField {
     pub fn set(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.line
             .update(cx, |line, cx| line.set_value(path.to_string(), window, cx));
+        show_end(&self.line, cx);
         self.told(cx);
     }
 
@@ -222,6 +232,7 @@ impl Render for FolderField {
             .child(
                 browse
                     .height(30.)
+                    .last()
                     .on_click(cx.listener(|field, _, window, cx| field.browse(window, cx))),
             );
         let refused = (!self.is_usable(cx)).then(|| problem(tr("share.folder-not-full", cx), cx));

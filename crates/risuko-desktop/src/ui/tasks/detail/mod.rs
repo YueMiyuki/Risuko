@@ -6,16 +6,18 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    div, px, AnyElement, App, Context, DismissEvent, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, Size,
-    StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window,
+    div, px, AnyElement, App, ClickEvent, Context, DismissEvent, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    ScrollHandle, Size, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle,
+    Window,
 };
-use risuko_core::tasks::{DetailParts, TaskDetail, TaskView};
+use risuko_core::tasks::{DetailParts, TaskDetail, TaskState, TaskView};
 
-use super::acts::is_torrent;
+use super::acts::{is_torrent, toggle_label};
 use super::menu::task_menu;
-use super::row::{face, row_height};
-use crate::ui::kit::{menu_button, toast, Btn, Tabs};
+use super::row::{face, row_height, toggle_mark};
+use crate::shell::{Command, TaskAct};
+use crate::ui::kit::{menu_button, scroll_edge, toast, Btn, Tabs};
 use crate::ui::prefs::RowStyle;
 use crate::ui::shared::{i18n, AskCore as _, Turn};
 use crate::ui::spacing::{gap, inset};
@@ -218,21 +220,27 @@ impl DetailPanel {
             Tab::Peers => self.peer_list(cx).into_any_element(),
             Tab::Overview => {
                 let width = self.size.width.min(WIDEST) - inset::WELL * 2.;
-                self.scrolled(overview::overview(detail, f32::from(width), cx))
+                self.scrolled(overview::overview(detail, f32::from(width), cx), cx)
             }
-            Tab::Trackers => self.scrolled(people::trackers(detail, cx)),
+            Tab::Trackers => self.scrolled(people::trackers(detail, cx), cx),
         }
     }
 
-    fn scrolled(&self, content: impl IntoElement) -> AnyElement {
+    fn scrolled(&self, content: impl IntoElement, cx: &App) -> AnyElement {
         div()
-            .id("detail-body-scroll")
+            .relative()
             .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .px(inset::WELL)
-            .pb(inset::WELL)
-            .child(content)
+            .child(
+                div()
+                    .id("detail-body-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .px(inset::WELL)
+                    .pb(inset::WELL)
+                    .child(content),
+            )
+            .child(scroll_edge(&self.scroll, cx))
             .into_any_element()
     }
 
@@ -250,11 +258,69 @@ impl DetailPanel {
             .gap(gap::PEER)
             .child(face(&self.task, None, cx))
             .child(
+                // On the line of the list's own buttons
                 h_flex()
                     .flex_row_dir(cx)
+                    .self_start()
+                    .pt(px(12.))
                     .opacity(shown)
                     .child(menu_button(more, move |_, cx| task_menu(&menu, cx)))
                     .child(close),
+            )
+    }
+
+    fn actions(&self, cx: &App) -> impl IntoElement {
+        let t = i18n(cx);
+        let task = &self.task;
+        let send = |act: TaskAct| {
+            let gid = task.gid.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                Command::Task(act, gid.clone()).send(cx);
+            }
+        };
+        let (act, label, mark) = if task.state == TaskState::Complete {
+            (TaskAct::Open, "task.open", IconName::ExternalLink)
+        } else {
+            (
+                TaskAct::Toggle,
+                toggle_label(task.state),
+                toggle_mark(task.state),
+            )
+        };
+        let delete = if task.state.is_stopped() {
+            "task.remove-record"
+        } else {
+            "task.delete-task"
+        };
+        let copy = task.has_link.then(|| {
+            Btn::icon("detail-copy", IconName::Link, t.t("task.copy-link"))
+                .on_click(send(TaskAct::CopyLink))
+        });
+        h_flex()
+            .flex_row_dir(cx)
+            .flex_shrink_0()
+            .px(inset::WELL)
+            .gap(gap::BOUND)
+            .child(
+                Btn::new("detail-toggle", t.t(label))
+                    .with_icon(mark)
+                    .height(28.)
+                    .on_click(send(act)),
+            )
+            .child(
+                Btn::icon(
+                    "detail-folder",
+                    IconName::Folder,
+                    t.t("task.show-in-folder"),
+                )
+                .on_click(send(TaskAct::ShowInFolder)),
+            )
+            .children(copy)
+            .child(div().flex_1())
+            .child(
+                Btn::icon("detail-delete", IconName::Trash, t.t(delete))
+                    .danger()
+                    .on_click(send(TaskAct::Delete)),
             )
     }
 }
@@ -285,6 +351,7 @@ impl Render for DetailPanel {
                     .flex_shrink_0()
                     .opacity(shown)
                     .gap(gap::GROUP)
+                    .child(self.actions(cx))
                     .children(self.tab_row(cx))
                     .child(
                         div()

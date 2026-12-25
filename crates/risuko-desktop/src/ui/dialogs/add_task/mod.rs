@@ -22,7 +22,7 @@ use crate::ui::dialogs::task_options::{OptionsForm, Values};
 use crate::ui::folder::FolderField;
 use crate::ui::kit::modal::{self, Dialog, Leave};
 use crate::ui::kit::{toast, DateTimeField};
-use crate::ui::shared::{i18n, tr, AskCore as _};
+use crate::ui::shared::{tr, AskCore as _};
 use crate::ui::system::{self, Pick};
 
 const CLIPBOARD_LIMIT: usize = 4096;
@@ -271,7 +271,6 @@ impl AddTask {
             toast::warning(tr("task.new-task-file-required", cx), window, cx);
             return;
         }
-        let count = files.len().to_string();
         for (path, kind) in files {
             let is_listed = self.items.iter().any(
                 |item| matches!(&item.source, Source::File { path: listed, .. } if *listed == path),
@@ -280,12 +279,6 @@ impl AddTask {
                 self.push(Source::File { path, kind }, String::new());
             }
         }
-        let told = if count == "1" {
-            tr("task.download-file-detected", cx)
-        } else {
-            i18n(cx).t_args("task.download-file-detected-multi", &[("count", &count)])
-        };
-        toast::info(told, window, cx);
         self.start_lookups(window, cx);
         cx.notify();
     }

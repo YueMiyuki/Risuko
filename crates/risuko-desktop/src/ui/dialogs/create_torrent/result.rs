@@ -46,7 +46,7 @@ pub(super) fn view(result: &CreateTorrentResult, cx: &App) -> impl IntoElement {
     let t = i18n(cx);
     let mut summary = summary(result.file_count, result.total_length, cx);
     if result.gid.is_some() {
-        summary = format!("{summary} · {}", t.t("task.create-torrent-seeding"));
+        summary = t.line([summary, t.t("task.create-torrent-seeding")]);
     }
     let failed = result.seed_error.as_ref().map(|error| {
         let text = t.t_args("task.create-torrent-seed-failed", &[("error", error)]);

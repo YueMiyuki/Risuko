@@ -10,7 +10,7 @@ use gpui_kit::{
 use risuko_core::i18n::I18n;
 use risuko_core::tasks::{MirrorView, TaskDetail, TaskState, TaskView, TorrentInfo};
 use risuko_core::utils::format::{
-    bytes_to_size, format_duration_localized, format_local_datetime, format_speed_precision,
+    bytes_to_size, format_duration_localized, format_local_datetime, format_speed,
 };
 use risuko_engine::engine::task::{Ed2kKadTaskStatus, MirrorState};
 
@@ -29,11 +29,18 @@ const CELL_GAP: f32 = 3.;
 
 type Act = Box<dyn Fn(&mut Window, &mut App)>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Text,
+    Code,
+    Path,
+}
+
 struct Fact {
     id: &'static str,
     label: String,
     value: String,
-    is_code: bool,
+    look: Look,
     act: Option<Act>,
 }
 
@@ -43,14 +50,19 @@ impl Fact {
             id,
             label,
             value: value.into(),
-            is_code: false,
+            look: Look::Text,
             act: None,
         }
     }
 
     fn code(mut self) -> Self {
-        self.is_code = true;
+        self.look = Look::Code;
         self.copying("share.copied")
+    }
+
+    fn path(mut self) -> Self {
+        self.look = Look::Path;
+        self
     }
 
     fn copying(self, told: &'static str) -> Self {
@@ -66,6 +78,25 @@ impl Fact {
     fn draw(self, label_width: f32, cx: &App) -> impl IntoElement {
         let p = Palette::current(cx);
         let can_click = self.act.is_some();
+        let value = div()
+            .flex_1()
+            .min_w_0()
+            .text_color(p.text_1)
+            .font_features(tabular_nums())
+            .when(can_click, |el| el.hover(move |s| s.text_color(p.primary)));
+        let value = match self.look {
+            Look::Text => value.child(paragraph(self.value)),
+            Look::Code => value
+                .font_family(mono_font_family())
+                .text_size(sp(11.))
+                .child(paragraph(self.value)),
+            // The end of a path says the most
+            Look::Path => value
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis_start()
+                .child(self.value),
+        };
         h_flex()
             .id(self.id)
             .flex_row_dir(cx)
@@ -74,6 +105,7 @@ impl Fact {
             .gap(gap::GROUP)
             .py(px(5.))
             .text_size(sp(12.))
+            .line_height(sp(19.))
             .child(
                 div()
                     .flex_shrink_0()
@@ -81,18 +113,7 @@ impl Fact {
                     .text_color(p.text_3)
                     .child(paragraph(self.label)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(p.text_1)
-                    .font_features(tabular_nums())
-                    .when(self.is_code, |el| {
-                        el.font_family(mono_font_family()).text_size(sp(11.))
-                    })
-                    .when(can_click, |el| el.hover(move |s| s.text_color(p.primary)))
-                    .child(paragraph(self.value)),
-            )
+            .child(value)
             .when_some(self.act, |el, act| {
                 el.cursor_pointer()
                     .on_click(move |_, window, cx| act(window, cx))
@@ -131,13 +152,19 @@ fn speeds(detail: &TaskDetail, cx: &App) -> Option<impl IntoElement> {
         h_flex()
             .gap(gap::BOUND)
             .child(div().size(px(6.)).rounded_full().bg(*color))
-            .child(format!("{arrow} {}", format_speed_precision(*speed, 1)))
+            .child(format!("{arrow} {}", format_speed(*speed)))
     });
     let now: Vec<Div> = now.collect();
     let lines = lines.into_iter().map(|(values, color, ..)| Line {
         values: values.clone(),
         color,
     });
+    let scale = div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .note(&p)
+        .child(format_speed(peak));
     let ago = i18n(cx).t_args(
         "task.task-speed-time-ago",
         &[("seconds", &SECONDS.to_string())],
@@ -147,7 +174,9 @@ fn speeds(detail: &TaskDetail, cx: &App) -> Option<impl IntoElement> {
             .id("detail-speed")
             .w_full()
             .gap(gap::PEER)
+            .relative()
             .child(line_chart(lines.collect(), SECONDS, peak, 88., cx))
+            .child(scale)
             .child(
                 h_flex()
                     .note(&p)
@@ -207,12 +236,11 @@ fn pieces(percents: &[u8], width: f32, cx: &App) -> Option<impl IntoElement> {
 fn kad_text(kad: &Ed2kKadTaskStatus, t: &I18n) -> String {
     let count = |key: &str, count: u32| t.t_args(key, &[("count", &count.to_string())]);
     let state = t.t(&format!("task.ed2k-kad-state-{}", kad.state));
-    [
+    t.line([
         state,
         count("task.ed2k-kad-sources", kad.discovered_sources),
         count("task.ed2k-kad-nodes", kad.queried_nodes),
-    ]
-    .join(" · ")
+    ])
 }
 
 fn torrent_facts(torrent: &TorrentInfo, t: &I18n) -> Vec<Fact> {
@@ -282,12 +310,8 @@ fn progress_facts(task: &TaskView, t: &I18n) -> Vec<Fact> {
     }
     if task.shares {
         let ratio = task.uploaded as f64 / task.total.max(1) as f64;
-        let value = format!("{} · {ratio:.2}", bytes_to_size(task.uploaded));
-        let label = format!(
-            "{} · {}",
-            t.t("task.task-upload-length"),
-            t.t("task.task-ratio")
-        );
+        let value = t.line([bytes_to_size(task.uploaded), format!("{ratio:.2}")]);
+        let label = t.line([t.t("task.task-upload-length"), t.t("task.task-ratio")]);
         facts.push(Fact::new("detail-uploaded", label, value));
     }
     facts
@@ -302,12 +326,14 @@ fn place_facts(detail: &TaskDetail, t: &I18n) -> Vec<Fact> {
             system::reveal(&path, &folder, window, cx);
         };
         let fact = Fact::new("detail-reveal-dir", t.t("task.task-dir"), task.dir.clone());
-        facts.push(fact.on_click(show));
+        facts.push(fact.path().on_click(show));
     }
     if let Some(kad) = &detail.kad {
         let value = kad_text(kad, t);
         facts.push(Fact::new("detail-kad", t.t("task.ed2k-kad-status"), value));
     }
+    let protocol = t.t("stats.protocol");
+    facts.push(Fact::new("detail-protocol", protocol, task.protocol));
     facts.push(Fact::new("detail-gid", t.t("task.task-gid"), &task.gid).code());
     facts
 }
@@ -349,13 +375,13 @@ fn problem(task: &TaskView, t: &I18n, cx: &App) -> Option<impl IntoElement> {
 fn mirror(index: usize, mirror: &MirrorView, t: &I18n, cx: &App) -> impl IntoElement {
     let p = Palette::current(cx);
     let (state, color) = match mirror.state {
-        MirrorState::Active => (format_speed_precision(mirror.speed, 1), p.text_2),
+        MirrorState::Active => (format_speed(mirror.speed), p.text_2),
         MirrorState::Idle => (t.t("task.mirror-idle"), p.text_3),
         MirrorState::Failing => (t.t("task.mirror-failing"), p.danger),
     };
     let done = (mirror.completed > 0).then(|| bytes_to_size(mirror.completed));
     let count = (mirror.connections > 0).then(|| format!("× {}", mirror.connections));
-    let parts: Vec<String> = done.into_iter().chain([state]).chain(count).collect();
+    let facts = t.line(done.into_iter().chain([state]).chain(count));
     let uri = mirror.uri.clone();
     h_flex()
         .id(SharedString::from(format!("mirror-{index}")))
@@ -378,7 +404,7 @@ fn mirror(index: usize, mirror: &MirrorView, t: &I18n, cx: &App) -> impl IntoEle
                 .flex_shrink_0()
                 .note(&p)
                 .text_color(color)
-                .child(parts.join(" · ")),
+                .child(facts),
         )
         .on_click(move |_, window, cx| {
             system::copy(uri.clone(), "task.copy-link-success", window, cx);

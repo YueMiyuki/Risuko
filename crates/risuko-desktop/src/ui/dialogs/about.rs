@@ -5,7 +5,6 @@ use gpui_kit::{
     Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
     Window,
 };
-use risuko_core::i18n::ltr_value;
 use risuko_core::utils::format::current_year;
 
 use crate::shell::{os_services, update};
@@ -79,7 +78,7 @@ impl Render for About {
         let t = i18n(cx);
         let version = env!("CARGO_PKG_VERSION");
         let engine = format!("{} {}", t.t("about.engine-version"), self.engine);
-        let features = ltr_value(t.locale(), &self.features.join(" · "));
+        let features = t.line(&self.features);
         let info = format!("Risuko {version}\nEngine {}\n{PLATFORM}", self.engine);
         let facts = v_flex()
             .items_center()
@@ -124,7 +123,7 @@ impl Render for About {
         });
         let mut sheet = Sheet::new("about-dialog", "Risuko")
             .mark(img("logo.svg").size(px(56.)))
-            .text(format!("v{version} · {}", t.t("about.tagline")))
+            .text(t.line([format!("v{version}"), t.t("about.tagline")]))
             .width(440.)
             .child(facts)
             .child(links)

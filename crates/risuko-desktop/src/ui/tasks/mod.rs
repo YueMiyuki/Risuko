@@ -24,12 +24,13 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
     UniformListScrollHandle, Window,
 };
+use risuko_core::i18n::ltr_value;
 use risuko_core::tasks::{TaskFilter, TaskQuery, TaskSort, TaskState, TaskView};
-use risuko_core::utils::format::{bytes_to_size, format_progress_percent};
+use risuko_core::utils::format::bytes_to_size;
 use serde::{Deserialize, Serialize};
 
 use crate::shell::{Command, ListAct, TaskAct};
-use crate::ui::kit::{empty, menu_button, search_field, Btn, Header};
+use crate::ui::kit::{empty, menu_button, scroll_edge, search_field, Btn, Header};
 use crate::ui::shared::{core, i18n, prefs, tr};
 use crate::ui::spacing::{inset, page_inset};
 use crate::ui::theme::{list_ring, Palette};
@@ -453,10 +454,11 @@ impl TasksPage {
         } else {
             let is_open = !matches!(query.view, TaskFilter::Completed | TaskFilter::Stopped);
             (is_open && list.total > list.completed && feed.answers_query()).then(|| {
-                let part = format_progress_percent(list.total, list.completed);
-                format!("{part} / {}", bytes_to_size(list.total))
+                let (done, total) = (bytes_to_size(list.completed), bytes_to_size(list.total));
+                ltr_value(t.locale(), &format!("{done} / {total}"))
             })
         };
+        let is_empty = feed.is_loaded() && feed.tasks().is_empty();
         let tags = list.tags.clone();
         let can_clear = matches!(query.view, TaskFilter::Completed | TaskFilter::Stopped);
         let (resume, pause) = if count > 0 {
@@ -497,6 +499,7 @@ impl TasksPage {
                     IconName::Play,
                     label("task.resume-all-task", "task.resume-selected-tasks"),
                 )
+                .disabled(is_empty)
                 .on_click(act(resume)),
             )
             .child(
@@ -505,6 +508,7 @@ impl TasksPage {
                     IconName::Pause,
                     label("task.pause-all-task", "task.pause-selected-tasks"),
                 )
+                .disabled(is_empty)
                 .on_click(act(pause)),
             )
             .child(menu_button(
@@ -534,9 +538,7 @@ impl TasksPage {
             let text = tr("app.flyout-no-match", cx);
             return empty(IconName::SearchX, text, Some(clear), cx).into_any_element();
         }
-        let add = Btn::new("empty-add-task", tr("app.add-task", cx))
-            .on_click(|_, _, cx| Command::NewTask(None).send(cx));
-        empty(IconName::Inbox, tr("task.no-task", cx), Some(add), cx).into_any_element()
+        empty(IconName::Inbox, tr("task.no-task", cx), None, cx).into_any_element()
     }
 
     fn visible_rows(
@@ -611,7 +613,8 @@ impl TasksPage {
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(list);
+            .child(list)
+            .child(scroll_edge(&self.rows.0.borrow().base_handle, cx));
         gesture::follow_pointer(area, cx)
             .children(self.gesture.marks(self, window, cx))
             .into_any_element()

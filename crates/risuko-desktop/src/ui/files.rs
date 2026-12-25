@@ -9,7 +9,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, uniform_list, AnyElement, App, Context, EventEmitter, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, TestSupportExt as _, UniformListScrollHandle, Window,
 };
 use risuko_core::utils::format::bytes_to_size;
@@ -20,6 +20,7 @@ use super::spacing::{gap, inset};
 use super::theme::{sp, tabular_nums, Palette};
 
 const LINE_HEIGHT: f32 = 30.;
+const TOP_HEIGHT: f32 = 32.;
 const INDENT: f32 = 18.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -254,6 +255,10 @@ impl FilePicker {
         self.files.len()
     }
 
+    pub fn height(&self, most_lines: usize) -> Pixels {
+        px(TOP_HEIGHT + LINE_HEIGHT * self.lines.len().min(most_lines) as f32)
+    }
+
     pub fn chosen(&self) -> &BTreeSet<usize> {
         &self.chosen
     }
@@ -434,7 +439,7 @@ impl FilePicker {
         });
         h_flex()
             .flex_row_dir(cx)
-            .h(px(32.))
+            .h(px(TOP_HEIGHT))
             .flex_shrink_0()
             .px(inset::WELL)
             .gap(gap::PEER)
