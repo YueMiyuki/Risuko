@@ -18,7 +18,9 @@ impl RisukoCore {
     pub async fn list_tasks(&self, query: &TaskQuery) -> Result<TaskList, String> {
         let mgr = manager().await?;
         let list = |tasks: &[DownloadTask]| TaskList::new(tasks, &mgr.stat_of(tasks), query);
-        Ok(mgr.read_tasks(list).await)
+        let mut list = mgr.read_tasks(list).await;
+        list.retrying = self.policies.pending_retries();
+        Ok(list)
     }
 
     pub async fn task_detail(&self, gid: &str, parts: DetailParts) -> Result<TaskDetail, String> {
