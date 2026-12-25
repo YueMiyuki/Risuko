@@ -11,6 +11,7 @@ mod fetch;
 pub(crate) mod limits;
 mod nntp;
 mod nzb;
+pub(crate) mod par2;
 mod profile;
 mod providers;
 mod repair;

@@ -1,18 +1,3 @@
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Par2Outcome {
-    Verified,
-    Repaired,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Par2Report {
-    pub outcome: Par2Outcome,
-    pub recovered_bytes: u64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CleanupMode {
     KeepAll,

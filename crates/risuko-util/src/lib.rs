@@ -1,7 +1,6 @@
 mod aes_cbc;
 pub mod disk_space;
 mod filename;
-pub mod gf16;
 pub mod io;
 pub mod limiter;
 pub mod md4;

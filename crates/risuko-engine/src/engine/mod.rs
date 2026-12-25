@@ -35,7 +35,6 @@ pub mod torrent;
 pub(crate) mod torrent_paths;
 pub mod upload;
 pub mod usenet;
-pub(crate) mod usenet_par2;
 pub(crate) mod util;
 
 pub(crate) mod adc;
@@ -58,14 +57,6 @@ pub use usenet::{
     set_usenet_credential_resolver, usenet_credential_fallback_path, usenet_credential_resolver,
     FileUsenetCredentialResolver,
 };
-
-// The names usenet_par2 imports
-pub(crate) use usenet::cleanup as archive_pipeline;
-pub(crate) use usenet::limits as archive_safety;
-#[cfg(test)]
-pub(crate) mod usenet_pipeline {
-    pub(crate) use crc32fast::hash as crc32;
-}
 
 pub const USER_AGENT: &str = concat!("Risuko/", env!("CARGO_PKG_VERSION"));
 

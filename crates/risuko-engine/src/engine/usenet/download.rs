@@ -176,7 +176,7 @@ fn limits_for(
     metadata: &UsenetTaskData,
     options: &Map<String, Value>,
 ) -> Result<ArchiveLimits, String> {
-    let defaults = crate::engine::usenet_par2::platform_limits();
+    let defaults = ArchiveLimits::platform_defaults();
     let value =
         (metadata.options.archive_limits.as_ref()).or_else(|| options.get("usenet-archive-limits"));
     let Some(value) = value else {

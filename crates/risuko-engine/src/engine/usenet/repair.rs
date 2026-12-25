@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::download::{Session, UsenetDownloadError, UsenetEvent};
 use super::volumes::pick_recovery_volumes;
 use crate::engine::task::UsenetRepairFailure;
-use crate::engine::usenet_par2::{
+use crate::engine::usenet::par2::{
     verify_or_repair_with_cancel, Par2Error, Par2InputFile, Par2RepairRequest, Par2RepairResult,
     VerifyMemo,
 };
