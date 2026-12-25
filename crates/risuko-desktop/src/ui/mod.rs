@@ -123,6 +123,13 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_speed_limit_without_a_number_leads_to_its_field(cx: &mut TestAppContext) {
+        let mut stage = Stage::new(&json!({}), 1100., cx);
+        stage.click("toggle-max-speed");
+        stage.wait_for("pref-max-overall-download-limit");
+    }
+
+    #[gpui_kit::test]
     fn a_changed_setting_shows_at_once_and_is_saved(cx: &mut TestAppContext) {
         let mut stage = Stage::new(&json!({}), 1100., cx);
         stage.click("nav-preferences");

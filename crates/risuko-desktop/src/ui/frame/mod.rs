@@ -19,6 +19,7 @@ use gpui_kit::{
 use risuko_core::cloud_auth::LinkLoginOutcome;
 use risuko_core::policies::CoreEvent;
 use risuko_core::tasks::TaskFilter;
+use risuko_core::utils::speed_limit::EngineMode;
 use serde_json::json;
 
 use super::dialogs::add_task::{self, Seed};
@@ -32,7 +33,7 @@ use super::pages::share::SharePage;
 use super::pages::soulseek::SoulseekPage;
 use super::pages::stats::StatsPage;
 use super::settings::SettingsPage;
-use super::shared::{core, core_events, i18n, prefs, run_on_core, tr, AskCore as _};
+use super::shared::{core, core_events, i18n, prefs, run_on_core, speed_limit, tr, AskCore as _};
 use super::spacing::{gap, inset, page_inset};
 use super::tasks::{may_follow, SavedList, TasksPage};
 use super::theme::{self, tabular_nums, Palette};
@@ -260,7 +261,14 @@ impl Workspace {
             Command::ToggleSpeedLimit => cx.try_ask(
                 window,
                 |core| async move { core.toggle_engine_mode().await },
-                |_, _, _, cx| cx.notify(),
+                |_, mode, _, cx| {
+                    // Without a number there is nothing to limit yet
+                    if mode == EngineMode::Limit && speed_limit(cx).is_none() {
+                        let field = tr("preferences.transfer-speed-download", cx);
+                        Command::FindSetting(field).send(cx);
+                    }
+                    cx.notify();
+                },
             ),
             Command::ShowMain
             | Command::CloseMain
