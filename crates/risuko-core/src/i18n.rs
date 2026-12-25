@@ -271,29 +271,12 @@ impl I18n {
     }
 
     pub fn raw(&self, key: &str) -> Option<&str> {
-        if let Some(v) = self.primary.get(key).or_else(|| self.fallback.get(key)) {
-            return Some(v.as_str());
-        }
-        if let Some((area, rest)) = key.split_once(':') {
-            let normalized = format!("{area}.{rest}");
-            return self
-                .primary
-                .get(&normalized)
-                .or_else(|| self.fallback.get(&normalized))
-                .map(String::as_str);
-        }
-        None
+        let found = self.primary.get(key).or_else(|| self.fallback.get(key));
+        found.map(String::as_str)
     }
 
     pub fn fallback_raw(&self, key: &str) -> Option<&str> {
-        if let Some(v) = self.fallback.get(key) {
-            return Some(v.as_str());
-        }
-        if let Some((area, rest)) = key.split_once(':') {
-            let normalized = format!("{area}.{rest}");
-            return self.fallback.get(&normalized).map(String::as_str);
-        }
-        None
+        self.fallback.get(key).map(String::as_str)
     }
 
     pub fn t(&self, key: &str) -> String {
@@ -307,26 +290,14 @@ impl I18n {
             let is_number = value.bytes().all(|b| b.is_ascii_digit());
             let marked = (self.is_rtl() && !is_number).then(|| format!("\u{2068}{value}\u{2069}"));
             let value = marked.as_deref().unwrap_or(value);
-            let pattern_tight = format!("{{{{{name}}}}}");
-            let pattern_spaced = format!("{{{{ {name} }}}}");
-            if out.contains(&pattern_tight) {
-                out = out.replace(&pattern_tight, value);
-            }
-            if out.contains(&pattern_spaced) {
-                out = out.replace(&pattern_spaced, value);
-            }
+            out = out.replace(&format!("{{{{{name}}}}}"), value);
         }
         out
     }
 
     pub fn export_bundle(&self) -> HashMap<String, String> {
-        let mut out = HashMap::with_capacity(self.fallback.len());
-        for (k, v) in self.fallback.iter() {
-            out.insert(k.clone(), v.clone());
-        }
-        for (k, v) in self.primary.iter() {
-            out.insert(k.clone(), v.clone());
-        }
+        let mut out = (*self.fallback).clone();
+        out.extend(self.primary.iter().map(|(k, v)| (k.clone(), v.clone())));
         out
     }
 }
@@ -401,7 +372,6 @@ mod tests {
         let zh = I18n::new("zh-CN");
         assert_eq!(en.t("task.all"), "All");
         assert_eq!(en.t("app.yes"), "Yes");
-        assert_eq!(en.t("app:yes"), "Yes");
         assert_ne!(en.t("app.yes"), zh.t("app.yes"));
         let sample = en.t_args("task.download-complete-message", &[("taskName", "a.zip")]);
         assert!(sample.contains("a.zip"));

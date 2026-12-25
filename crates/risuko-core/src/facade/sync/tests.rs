@@ -1,4 +1,11 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+
+use super::auto::PUSH_DELAY;
 use super::*;
+use crate::cloud_sync::STATS_CATEGORY;
 use crate::paths::AppPaths;
 use crate::policies::Sample;
 
@@ -30,53 +37,6 @@ fn selected_sync_categories_defaults_empty_and_filters_invalid() {
     assert_eq!(core.selected_sync_categories(), vec!["appearance"]);
 }
 
-#[test]
-fn mark_dirty_keys_uses_unix_seconds_and_diffs_usenet_profiles() {
-    let mut prev = Map::new();
-    prev.insert(
-        USENET_PROFILES_KEY.into(),
-        json!([
-            {"id": "p1", "host": "a.example", "port": 563},
-            {"id": "p2", "host": "b.example", "port": 563},
-            {"id": "p3", "host": "c.example", "port": 563}
-        ]),
-    );
-    let mut updates = Map::new();
-    updates.insert(
-        USENET_PROFILES_KEY.into(),
-        json!([
-            {"id": "p1", "host": "a.example", "port": 563},
-            {"id": "p2", "host": "b2.example", "port": 563},
-            {"id": "p4", "host": "d.example", "port": 563}
-        ]),
-    );
-    let before = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    mark_dirty_keys(&mut updates, &prev, &Map::new());
-    let after = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
-    let ts = updates["cloud-sync-category-timestamps"]["usenet"]
-        .as_u64()
-        .unwrap();
-    assert!(ts >= before && ts <= after, "ts={ts} should be seconds");
-
-    let dirty: Vec<String> = updates["cloud-sync-dirty-keys"]["usenet"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().to_string())
-        .collect();
-    assert!(dirty.contains(&profile_dirty_key("p2")));
-    assert!(dirty.contains(&profile_dirty_key("p3")));
-    assert!(dirty.contains(&profile_dirty_key("p4")));
-    assert!(!dirty.contains(&profile_dirty_key("p1")));
-}
-
 #[tokio::test]
 async fn apply_synced_category_strips_blocked_keys_and_server_url_change_clears_auth() {
     let tmp = tempfile::tempdir().unwrap();
@@ -95,7 +55,7 @@ async fn apply_synced_category_strips_blocked_keys_and_server_url_change_clears_
     malicious.insert("rpc-secret".into(), json!("hacked"));
     malicious.insert("completion-script-command".into(), json!("/bin/sh"));
 
-    core.apply_synced_category("logs", &Map::new(), &malicious, None)
+    core.apply_synced_category("logs", &Map::new(), &malicious, None, 0)
         .await
         .unwrap();
 
@@ -198,7 +158,7 @@ async fn persist_category_sync_meta_preserves_concurrent_dirty_keys() {
     core.save_preference(json!({ "font-size": "large" }), false)
         .await
         .unwrap();
-    core.persist_category_sync_meta("appearance", Some(1_700_000_100), Some(4), &synced_dirty)
+    core.persist_category_sync_meta("appearance", Some(1_700_000_100), Some(4), &synced_dirty, 0)
         .unwrap();
 
     let cfg = core.get_config().unwrap();
@@ -444,7 +404,7 @@ async fn one_stats_flush_pushes_once() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(PUSH_DELAY_MS * 3)).await;
+    tokio::time::sleep(PUSH_DELAY * 3).await;
 
     assert_eq!(*seen.lock().unwrap(), ["PUT stats"]);
 }
@@ -502,7 +462,7 @@ async fn stats_over_the_server_limit_upload_their_newest_part_once() {
 
     // A large history waits before the next automatic upload
     core.mark_stats_changed_for_sync();
-    tokio::time::sleep(Duration::from_millis(PUSH_DELAY_MS * 3)).await;
+    tokio::time::sleep(PUSH_DELAY * 3).await;
     assert_eq!(seen.lock().unwrap().len(), 3);
 }
 
@@ -526,14 +486,14 @@ async fn a_failed_stats_upload_waits_as_long_as_a_finished_one() {
     while seen.lock().unwrap().is_empty() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(core.sync_http.stats_push_wait() > Duration::from_secs(30));
+    assert!(core.sync.server.stats_push_wait() > Duration::from_secs(30));
     core.mark_stats_changed_for_sync();
-    core.queue_auto_sync_category("appearance".to_string());
-    tokio::time::sleep(Duration::from_millis(PUSH_DELAY_MS * 3)).await;
+    core.queue_auto_sync(["appearance".to_string()]);
+    tokio::time::sleep(PUSH_DELAY * 3).await;
     assert_eq!(*seen.lock().unwrap(), ["PUT stats", "PUT appearance"]);
-    let pending = core.auto_sync_pending.lock().unwrap().clone();
-    assert_eq!(pending, BTreeSet::from([STATS_CATEGORY.to_string()]));
-    assert!(core.auto_sync_handle.lock().unwrap().is_some());
+    let queue = lock(&core.sync.queue);
+    assert_eq!(queue.pending, BTreeSet::from([STATS_CATEGORY.to_string()]));
+    assert!(queue.timer.is_some());
 }
 
 #[tokio::test]
@@ -558,7 +518,7 @@ async fn stats_that_cannot_be_shortened_enough_are_not_uploaded() {
     assert_eq!(*seen.lock().unwrap(), ["GET", "PUT appearance"]);
 
     core.mark_stats_changed_for_sync();
-    tokio::time::sleep(Duration::from_millis(PUSH_DELAY_MS * 3)).await;
+    tokio::time::sleep(PUSH_DELAY * 3).await;
     assert_eq!(seen.lock().unwrap().len(), 2);
     assert!(core.get_config().unwrap()["cloud-sync-last-at"]
         .as_u64()
@@ -589,8 +549,28 @@ async fn reset_sync_state_clears_stats_pacing() {
     })
     .await
     .unwrap();
-    assert!(core.sync_http.stats_push_wait() > Duration::ZERO);
+    assert!(core.sync.server.stats_push_wait() > Duration::ZERO);
 
     core.reset_sync_state();
-    assert_eq!(core.sync_http.stats_push_wait(), Duration::ZERO);
+    assert_eq!(core.sync.server.stats_push_wait(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn a_sync_under_way_cannot_undo_a_reset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let core =
+        RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false).unwrap();
+    let generation = core.sync.generation();
+    core.reset_sync_state();
+
+    let theirs = Map::from_iter([("theme".to_string(), json!("dark"))]);
+    let applied = core
+        .apply_synced_category("appearance", &Map::new(), &theirs, None, generation)
+        .await;
+
+    assert_eq!(applied, Err("Sync was reset".to_string()));
+    let kept = core.persist_category_sync_meta("appearance", Some(1), Some(1), &[], generation);
+    assert_eq!(kept, applied);
+    assert_eq!(core.record_last_sync(1, generation), applied);
+    assert_ne!(core.get_config().unwrap()["theme"], json!("dark"));
 }

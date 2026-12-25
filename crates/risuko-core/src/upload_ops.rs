@@ -1,148 +1,107 @@
 use std::sync::Arc;
 
 use risuko_engine::engine::upload::manager::same_sink_destination;
-use risuko_engine::engine::upload::{SinkConfig, UploadRule, UploadSinkManager, UploadSinkRecord};
-use serde_json::{json, Value};
+use risuko_engine::engine::upload::{SinkConfig, UploadSinkManager, UploadSinkRecord};
+use serde_json::{Map, Value};
 
 use crate::vault::VaultManager;
 
-fn extract_sink_secrets(config: &SinkConfig) -> Option<Value> {
-    let mut obj = serde_json::Map::new();
+// The secret fields of a destination, under the names they are stored by
+fn secret_fields(config: &mut SinkConfig) -> Vec<(&'static str, &mut String)> {
     match config {
-        SinkConfig::Webdav(c) => {
-            if !c.password.is_empty() {
-                obj.insert("password".into(), json!(c.password));
-            }
-        }
-        SinkConfig::S3(c) => {
-            if !c.secret_access_key.is_empty() {
-                obj.insert("secretAccessKey".into(), json!(c.secret_access_key));
-            }
-        }
-        SinkConfig::Sftp(c) => {
-            if !c.password.is_empty() {
-                obj.insert("password".into(), json!(c.password));
-            }
-            if !c.private_key.is_empty() {
-                obj.insert("privateKey".into(), json!(c.private_key));
-            }
-        }
-        SinkConfig::Ftp(c) => {
-            if !c.password.is_empty() {
-                obj.insert("password".into(), json!(c.password));
-            }
-        }
+        SinkConfig::Webdav(c) => vec![("password", &mut c.password)],
+        SinkConfig::S3(c) => vec![("secretAccessKey", &mut c.secret_access_key)],
+        SinkConfig::Sftp(c) => vec![
+            ("password", &mut c.password),
+            ("privateKey", &mut c.private_key),
+        ],
+        SinkConfig::Ftp(c) => vec![("password", &mut c.password)],
     }
-    if obj.is_empty() {
-        None
-    } else {
-        Some(Value::Object(obj))
-    }
+}
+
+fn extract_sink_secrets(config: &SinkConfig) -> Option<Value> {
+    let secrets: Map<String, Value> = secret_fields(&mut config.clone())
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| (name.to_string(), Value::String(std::mem::take(value))))
+        .collect();
+    (!secrets.is_empty()).then_some(Value::Object(secrets))
 }
 
 fn apply_sink_secrets(config: &mut SinkConfig, secrets: &Value) {
-    let Some(obj) = secrets.as_object() else {
-        return;
-    };
-    let s = |k: &str| obj.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    match config {
-        SinkConfig::Webdav(c) => {
-            if c.password.is_empty() {
-                let v = s("password");
-                if !v.is_empty() {
-                    c.password = v;
-                }
-            }
-        }
-        SinkConfig::S3(c) => {
-            if c.secret_access_key.is_empty() {
-                let v = s("secretAccessKey");
-                if !v.is_empty() {
-                    c.secret_access_key = v;
-                }
-            }
-        }
-        SinkConfig::Sftp(c) => {
-            if c.password.is_empty() {
-                let pw = s("password");
-                if !pw.is_empty() {
-                    c.password = pw;
-                }
-            }
-            if c.private_key.is_empty() {
-                let pk = s("privateKey");
-                if !pk.is_empty() {
-                    c.private_key = pk;
-                }
-            }
-        }
-        SinkConfig::Ftp(c) => {
-            if c.password.is_empty() {
-                let v = s("password");
-                if !v.is_empty() {
-                    c.password = v;
-                }
+    for (name, value) in secret_fields(config) {
+        if value.is_empty() {
+            if let Some(stored) = secrets.get(name).and_then(Value::as_str) {
+                stored.clone_into(value);
             }
         }
     }
 }
 
+// The keychain can block on a prompt, so it never runs on the async threads
+async fn with_vault<T: Send + 'static>(
+    vault: &Arc<VaultManager>,
+    op: impl FnOnce(&VaultManager) -> T + Send + 'static,
+) -> Option<T> {
+    let vault = vault.clone();
+    tokio::task::spawn_blocking(move || vault.enabled().then(|| op(&vault)))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn stored_secrets(
+    mgr: &UploadSinkManager,
+    vault: &Arc<VaultManager>,
+    id: &str,
+) -> Option<Value> {
+    if let Some(secrets) = mgr.get_sink_secret_fallback(id).await {
+        return Some(secrets);
+    }
+    let id = id.to_string();
+    with_vault(vault, move |vault| vault.get_sink(&id))
+        .await?
+        .ok()
+        .flatten()
+}
+
+// The keychain holds the secrets when it can, the destination file when it cannot
 async fn persist_sink_secrets(
     vault: &Arc<VaultManager>,
     mgr: &UploadSinkManager,
     id: &str,
     config: &SinkConfig,
 ) {
-    match extract_sink_secrets(config) {
-        Some(v) => {
-            let vault_clone = vault.clone();
-            let id_owned = id.to_string();
-            let v_clone = v.clone();
-            let saved_in_vault = tokio::task::spawn_blocking(move || {
-                vault_clone.enabled() && vault_clone.put_sink(&id_owned, &v_clone).is_ok()
-            })
-            .await
-            .unwrap_or(false);
-            if saved_in_vault {
-                if mgr.remove_sink_secret_fallback(id).await.is_err() {
-                    let _ = mgr.remove_sink_secret_fallback(id).await;
-                }
-                return;
-            }
-            let _ = mgr.put_sink_secret_fallback(id, &v).await;
-        }
-        None => {
-            let vault_clone = vault.clone();
-            let id_owned = id.to_string();
-            let _ = tokio::task::spawn_blocking(move || {
-                if vault_clone.enabled() {
-                    let _ = vault_clone.remove_sink(&id_owned);
-                }
-            })
-            .await;
+    let owned = id.to_string();
+    let Some(secrets) = extract_sink_secrets(config) else {
+        with_vault(vault, move |vault| vault.remove_sink(&owned)).await;
+        let _ = mgr.remove_sink_secret_fallback(id).await;
+        return;
+    };
+    let value = secrets.clone();
+    let saved = with_vault(vault, move |vault| vault.put_sink(&owned, &value)).await;
+    if matches!(saved, Some(Ok(()))) {
+        // A second try, as a failure here leaves the secret in a plain file
+        if mgr.remove_sink_secret_fallback(id).await.is_err() {
             let _ = mgr.remove_sink_secret_fallback(id).await;
         }
+    } else {
+        let _ = mgr.put_sink_secret_fallback(id, &secrets).await;
     }
 }
 
 pub async fn rehydrate_upload_sinks(mgr: &UploadSinkManager, vault: &Arc<VaultManager>) {
-    let sinks = mgr.list_sinks().await;
-    for mut record in sinks {
-        let mut secrets = mgr.get_sink_secret_fallback(&record.id).await;
-        if secrets.is_none() {
-            let vault_clone = vault.clone();
-            let id = record.id.clone();
-            if let Ok(Some(Ok(found))) = tokio::task::spawn_blocking(move || {
-                vault_clone.enabled().then(|| vault_clone.get_sink(&id))
-            })
-            .await
-            {
-                secrets = found;
+    for sink in mgr.list_sinks().await {
+        let Some(secrets) = stored_secrets(mgr, vault, &sink.id).await else {
+            continue;
+        };
+        // The keychain can take long, and the destination may have been edited since
+        let current = mgr.list_sinks().await.into_iter().find(|s| s.id == sink.id);
+        if let Some(mut current) = current {
+            if same_sink_destination(&sink.config, &current.config) {
+                apply_sink_secrets(&mut current.config, &secrets);
+                let _ = mgr.update_sink(current).await;
             }
-        }
-        if let Some(secrets) = secrets {
-            apply_sink_secrets(&mut record.config, &secrets);
-            let _ = mgr.update_sink(record).await;
         }
     }
 }
@@ -171,32 +130,19 @@ pub async fn update_sink(
     vault: &Arc<VaultManager>,
     mut record: UploadSinkRecord,
 ) -> Result<(), String> {
-    let saved = mgr
-        .list_sinks()
-        .await
-        .into_iter()
-        .find(|sink| sink.id == record.id);
-    if saved.is_some_and(|s| same_sink_destination(&s.config, &record.config)) {
-        if let Some(secrets) = mgr.get_sink_secret_fallback(&record.id).await {
+    let saved = mgr.list_sinks().await;
+    let keeps_destination = saved
+        .iter()
+        .any(|sink| sink.id == record.id && same_sink_destination(&sink.config, &record.config));
+    if keeps_destination {
+        if let Some(secrets) = stored_secrets(mgr, vault, &record.id).await {
             apply_sink_secrets(&mut record.config, &secrets);
-        } else {
-            let vault_clone = vault.clone();
-            let id_owned = record.id.clone();
-            if let Ok(Some(Ok(Some(secrets)))) = tokio::task::spawn_blocking(move || {
-                vault_clone
-                    .enabled()
-                    .then(|| vault_clone.get_sink(&id_owned))
-            })
-            .await
-            {
-                apply_sink_secrets(&mut record.config, &secrets);
-            }
         }
     }
     let id = record.id.clone();
-    let cfg = record.config.clone();
+    let config = record.config.clone();
     mgr.update_sink(record).await?;
-    persist_sink_secrets(vault, mgr, &id, &cfg).await;
+    persist_sink_secrets(vault, mgr, &id, &config).await;
     Ok(())
 }
 
@@ -206,15 +152,7 @@ pub async fn remove_sink(
     id: &str,
 ) -> Result<(), String> {
     mgr.remove_sink(id).await?;
-    let vault_clone = vault.clone();
-    let id_owned = id.to_string();
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = vault_clone.remove_sink(&id_owned);
-    })
-    .await;
+    let id = id.to_string();
+    with_vault(vault, move |vault| vault.remove_sink(&id)).await;
     Ok(())
-}
-
-pub async fn add_rule(mgr: &UploadSinkManager, rule: UploadRule) -> Result<UploadRule, String> {
-    mgr.add_rule(rule).await
 }

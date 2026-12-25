@@ -235,9 +235,9 @@ pub fn join_speed(amount: u64, unit: char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_keys::{is_system_key, is_user_key};
     use crate::i18n::I18n;
     use crate::settings::SECTIONS;
+    use risuko_engine::config::keys::scope_of;
 
     fn setting(key: &str) -> &'static Setting {
         Setting::find(key).expect(key)
@@ -253,7 +253,7 @@ mod tests {
                 setting.hint.is_empty() || i18n.raw(setting.hint).is_some(),
                 "hint of {key}"
             );
-            let is_known = is_user_key(key) || is_system_key(key);
+            let is_known = scope_of(key).is_some();
             assert!(
                 is_known || matches!(setting.kind, Kind::Own { .. }),
                 "{key}"

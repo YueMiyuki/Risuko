@@ -1,10 +1,10 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use risuko_cli::args::{DownloadArgs, PauseArgs, RemoveArgs, ResumeArgs, ServeArgs, StatusArgs};
 use risuko_cli::shared::{self, EngineHost};
 use risuko_engine::engine::slsk;
+use risuko_engine::standalone::gui_config_dir;
 
 use crate::slsk_ops::VaultSlskResolver;
 use crate::vault::VaultManager;
@@ -13,10 +13,6 @@ const HEADLESS_LOG_FILTER: &str = "info";
 
 fn init_headless_tracing() {
     init_tracing(HEADLESS_LOG_FILTER);
-}
-
-fn init_verbose_tracing() {
-    init_tracing("debug,risuko_engine=trace");
 }
 
 fn resolve_log_filter(
@@ -49,12 +45,8 @@ fn init_tracing(default_filter: &str) {
         .try_init();
 }
 
-fn get_config_dir() -> PathBuf {
-    risuko_engine::standalone::gui_config_dir()
-}
-
 const HOST: EngineHost = EngineHost {
-    config_dir: get_config_dir,
+    config_dir: gui_config_dir,
     require_download_dir: true,
     before_start: init_headless_tracing,
 };
@@ -67,7 +59,7 @@ pub struct Cli {
 }
 
 #[derive(Subcommand)]
-#[allow(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant, reason = "one value, parsed once at start")]
 pub enum Command {
     /// Download a file from a URL, magnet link, or torrent file
     Download(DownloadArgs),
@@ -92,7 +84,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
     // Installed before any engine starts, which would otherwise read the password file only
     slsk::set_credential_resolver(Some(Arc::new(VaultSlskResolver::new(
         Arc::new(VaultManager::new()),
-        get_config_dir(),
+        gui_config_dir(),
     ))));
     match command {
         Command::Download(args) => shared::download(&HOST, args).await,
@@ -102,7 +94,7 @@ pub async fn run(command: Command) -> Result<(), Box<dyn std::error::Error>> {
         Command::Remove(args) => shared::remove(&HOST, args).await,
         Command::Serve(args) => {
             if args.verbose {
-                init_verbose_tracing();
+                init_tracing("debug,risuko_engine=trace");
             }
             shared::serve(&HOST, args).await
         }

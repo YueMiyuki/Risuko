@@ -1,6 +1,5 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,9 +13,8 @@ use risuko_engine::traits::StorageBackend;
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
-use self::sync::clear_persisted_token_if_matches;
+use self::sync::{clear_persisted_token_if_matches, SyncState};
 use crate::cloud_auth::{CloudAuthClient, DEFAULT_SYNC_SERVER_URL};
-use crate::cloud_sync::CloudSyncHttp;
 use crate::i18n::I18n;
 use crate::logging;
 use crate::paths::AppPaths;
@@ -61,18 +59,11 @@ pub struct RisukoCore {
     pub torrent_create: Arc<TorrentCreator>,
     pub tracker_cache: Arc<TrackerCache>,
     pub auth: Arc<CloudAuthClient>,
-    pub sync_http: Arc<CloudSyncHttp>,
     pub share: Arc<ShareService>,
     pub policies: Arc<Policies>,
     i18n: Mutex<I18n>,
     pub last_clipboard_self_write: Mutex<Option<String>>,
-    sync_generation: AtomicU64,
-    sync_in_progress: AtomicBool,
-    auto_sync_pending: Mutex<BTreeSet<String>>,
-    auto_sync_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    auto_sync_attempt: AtomicU32,
-    scrubbed_revs: Mutex<HashMap<String, u64>>,
-    purged_retired: Mutex<HashSet<String>>,
+    sync: SyncState,
     engine_changes: tokio::sync::Mutex<()>,
     // An alarm can start the app with nobody there, and resuming waits for someone to open it
     resume_held: AtomicBool,
@@ -223,18 +214,11 @@ impl RisukoCore {
                 sync_token,
                 pending_login_path,
             )),
-            sync_http: Arc::new(CloudSyncHttp::new()),
             share: share.clone(),
             policies: policies.clone(),
             i18n: Mutex::new(I18n::new(&locale_pref)),
             last_clipboard_self_write: Mutex::new(None),
-            sync_generation: AtomicU64::new(0),
-            sync_in_progress: AtomicBool::new(false),
-            auto_sync_pending: Mutex::new(BTreeSet::new()),
-            auto_sync_handle: Mutex::new(None),
-            auto_sync_attempt: AtomicU32::new(0),
-            scrubbed_revs: Mutex::new(HashMap::new()),
-            purged_retired: Mutex::new(HashSet::new()),
+            sync: SyncState::default(),
             engine_changes: tokio::sync::Mutex::new(()),
             resume_held: AtomicBool::new(false),
         });

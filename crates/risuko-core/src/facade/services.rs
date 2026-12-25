@@ -265,7 +265,7 @@ impl RisukoCore {
     }
 
     pub async fn add_upload_rule(&self, rule: UploadRule) -> Result<UploadRule, String> {
-        upload_ops::add_rule(&self.upload_sinks, rule).await
+        self.upload_sinks.add_rule(rule).await
     }
 
     pub async fn update_upload_rule(&self, rule: UploadRule) -> Result<(), String> {
