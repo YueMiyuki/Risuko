@@ -222,6 +222,9 @@ data class Setting(
     val placeholder: String,
     val min: Long?,
     val max: Long?,
+    val random: IntRange? = null,
+    val canGenerate: Boolean = false,
+    val isFolder: Boolean = false,
 )
 
 data class SettingsSection(val tab: String, val tabLabel: String, val title: String, val settings: List<Setting>)
@@ -253,6 +256,32 @@ data class ShareFile(val name: String, val size: Long)
 data class ShareSession(val deviceCode: String, val files: List<ShareFile>, val json: JSONObject)
 
 class QrMatrix(val width: Int, val modules: BooleanArray)
+
+data class Palette(
+    val bg: Int,
+    val surface1: Int,
+    val surface2: Int,
+    // The only one with its own alpha, as 0xRRGGBBAA
+    val line: Int,
+    val text1: Int,
+    val text2: Int,
+    val text3: Int,
+    val accent: Int,
+    val onAccent: Int,
+    val danger: Int,
+    val onDanger: Int,
+    val success: Int,
+    val warning: Int,
+    val download: Int,
+    val upload: Int,
+)
+
+// The name is a text key, or itself where a scheme has a proper name
+data class SchemeChoice(val id: String, val name: String, val bg: Int, val accent: Int)
+
+data class ThemeSide(val selected: String, val colors: Palette, val choices: List<SchemeChoice>)
+
+data class Palettes(val light: ThemeSide, val dark: ThemeSide)
 
 data class ProtocolBytes(val protocol: String, val receivedBytes: Long)
 

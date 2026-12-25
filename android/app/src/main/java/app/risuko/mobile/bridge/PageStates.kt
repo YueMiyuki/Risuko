@@ -33,17 +33,16 @@ class SettingsState(private val scope: CoroutineScope) {
         .recoverCatching { error(Repository.texts.value.t(it.message.orEmpty())) }
         .onSuccess { Repository.reload() }
 
-    fun save(key: String, value: Any, onSaved: () -> Unit = {}) = save(JSONObject().put(key, value), onSaved)
-
-    fun save(patch: JSONObject, onSaved: () -> Unit = {}) {
+    fun save(key: String, value: Any) {
         scope.launch {
-            Api.savePreference(patch).orSay() ?: return@launch
+            Api.savePreference(JSONObject().put(key, value)).orSay() ?: return@launch
             Repository.reload()
-            onSaved()
         }
     }
 
     suspend fun syncTrackers(): Result<String> = Api.syncTrackers().onSuccess { Repository.reload() }
+
+    suspend fun soulseekPassword(password: String?) = Api.soulseekPassword(password)
 
     suspend fun testUsenetServer(host: String, port: Int, isTls: Boolean, username: String, password: String) =
         Api.testUsenetServer(host.trim(), port, isTls, username, password)
@@ -76,6 +75,8 @@ class ShareState(private val scope: CoroutineScope) {
         }
     }
 
+    suspend fun qrCode(content: String) = Api.qrCode(content)
+
     // A link names a share by its id, anything else is a device code
     suspend fun lookUp(input: String): Result<ShareSession> {
         val byId = shareIdFromLink(input)?.let { Api.shareResolveId(it) }
@@ -83,10 +84,7 @@ class ShareState(private val scope: CoroutineScope) {
     }
 
     suspend fun receive(session: ShareSession, destDir: String): Result<Unit> =
-        Api.shareStartReceive(session, destDir).onSuccess { refresh() }
-
-    suspend fun qrCode(content: String) = Api.qrCode(content)
-}
+        Api.shareStartReceive(session, destDir).onSuccess { refresh() }}
 
 fun shareIdFromLink(raw: String): String? {
     val trimmed = raw.trim()
@@ -135,9 +133,15 @@ class HealthState(private val scope: CoroutineScope) {
 
     private val reloads = MutableStateFlow(0)
 
+    private val checking_ = MutableStateFlow(false)
+    val isChecking = checking_.asStateFlow()
+
     fun run(slowProbes: Boolean) {
+        if (checking_.value) return
+        checking_.value = true
         scope.launch {
             Api.healthChecks(slowProbes, KeepAwake.held).onSuccess { report_.value = it }.orSay()
+            checking_.value = false
         }
     }
 

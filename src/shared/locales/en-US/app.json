@@ -150,15 +150,12 @@
 	"legal-save-failed": "Could not save your choice. Please try again.",
 	"mobile": {
 		"import-failed": "Couldn't open some of the files ({{count}})",
-		"tab-network": "Network",
-		"tab-system": "System",
 		"dynamic-color": "Material You dynamic color",
 		"storage-access": "Storage access",
 		"storage-access-granted": "All-files access already granted",
 		"usenet-test-provider": "Test NNTP provider",
 		"diagnostics-logs": "Diagnostics & logs",
 		"log-level": "Log level",
-		"engine-app": "Engine & app",
 		"engine-restarted": "Engine restarted",
 		"all-protocols": "All protocols",
 		"peak-speed": "Peak speed",
@@ -199,8 +196,14 @@
 		"copy-json": "Copy JSON",
 		"engine-running": "Engine running",
 		"website": "Website",
-		"folder-unmapped": "This folder has no path on the device. Choose another one.",
 		"no-app-handler": "No app available to open this item",
-		"invalid-path": "File or folder path is unavailable"
+		"invalid-path": "File or folder path is unavailable",
+		"unlimited": "Unlimited",
+		"show-secret": "Show",
+		"generate-secret": "Generate",
+		"folder-unmapped": "Android gives no path for this folder. Pick one in the internal storage",
+		"storage-access-required": "Allow access to all files, then try again",
+		"server-count": "{{count}} servers",
+		"save-to": "Save to"
 	}
 }

@@ -237,6 +237,9 @@ internal fun parseSettings(json: JSONArray) = json.objects { section ->
                 placeholder = setting.text("placeholder"),
                 min = if (setting.has("min")) setting.number("min") else null,
                 max = if (setting.has("max")) setting.number("max") else null,
+                random = setting.optJSONArray("random")?.let { it.getInt(0)..it.getInt(1) },
+                canGenerate = setting.optBoolean("can_generate"),
+                isFolder = setting.optBoolean("is_folder"),
             )
         },
     )
@@ -262,6 +265,37 @@ internal fun parseShareSession(json: JSONObject) = ShareSession(
     files = json.optJSONArray("files").objects { ShareFile(it.text("name"), it.number("size")) },
     json = json,
 )
+
+private fun parseThemeSide(json: JSONObject): ThemeSide {
+    val colors = json.getJSONObject("colors")
+    fun color(key: String) = colors.getLong(key).toInt()
+    return ThemeSide(
+        selected = json.text("selected"),
+        colors = Palette(
+            bg = color("bg"),
+            surface1 = color("surface1"),
+            surface2 = color("surface2"),
+            line = color("line"),
+            text1 = color("text1"),
+            text2 = color("text2"),
+            text3 = color("text3"),
+            accent = color("accent"),
+            onAccent = color("onAccent"),
+            danger = color("danger"),
+            onDanger = color("onDanger"),
+            success = color("success"),
+            warning = color("warning"),
+            download = color("download"),
+            upload = color("upload"),
+        ),
+        choices = json.optJSONArray("choices").objects {
+            SchemeChoice(it.text("id"), it.text("name"), it.count("bg"), it.count("accent"))
+        },
+    )
+}
+
+internal fun parsePalettes(json: JSONObject) =
+    Palettes(parseThemeSide(json.getJSONObject("light")), parseThemeSide(json.getJSONObject("dark")))
 
 internal fun parseQr(json: JSONObject): QrMatrix {
     val width = json.count("width")

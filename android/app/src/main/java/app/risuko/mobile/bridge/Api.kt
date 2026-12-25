@@ -39,7 +39,15 @@ object Api {
 
     suspend fun changeSetting(key: String, text: String) = run("change_setting", json("key" to key, "text" to text))
 
+    suspend fun qrCode(content: String) = obj("generate_qr", json("content" to content), ::parseQr)
+
     suspend fun toggleEngineMode() = text("toggle_engine_mode")
+
+    suspend fun palettes() = obj("palettes", parse = ::parsePalettes)
+
+    // Null forgets the saved one. Answers whether it went to a file for lack of a keychain
+    suspend fun soulseekPassword(password: String?) =
+        RisukoBridge.call("soulseek_password", json("password" to password)) { it == true }
 
     suspend fun syncTrackers() = text("sync_trackers")
 
@@ -192,8 +200,6 @@ object Api {
     suspend fun shareCancel(id: String) = run("share_cancel", json("id" to id))
 
     suspend fun shareRemove(id: String) = run("share_remove", json("id" to id))
-
-    suspend fun qrCode(content: String) = obj("generate_qr", json("content" to content), ::parseQr)
 
     suspend fun testUsenetServer(host: String, port: Int, isTls: Boolean, username: String, password: String) = run(
         "usenet_test_profile",

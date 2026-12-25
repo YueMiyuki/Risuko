@@ -13,11 +13,16 @@ use risuko_core::parsers::curl::parse_curl_command;
 use risuko_core::parsers::rename_pattern::build_outs;
 use risuko_core::preferences::TRACKER_SOURCE_OPTIONS;
 use risuko_core::share_service::{generate_qr_matrix, parse_share_input, ResolvedShareSession};
+use risuko_core::slsk_ops::PasswordStore;
 use risuko_core::stats_timeline::StatsPreset;
 use risuko_core::tasks::{DetailParts, TaskQuery};
+use risuko_core::theme::{
+    ActiveColorScheme, BuiltInColorScheme, DarkColorScheme, LightColorScheme, PaletteSeed,
+    SchemeName, SchemePolarity, CUSTOM_SCHEME_ID,
+};
 use risuko_core::RisukoCore;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[derive(Deserialize)]
 #[serde(
@@ -43,6 +48,14 @@ pub enum Call {
     ChangeSetting {
         key: String,
         text: String,
+    },
+    GenerateQr {
+        content: String,
+    },
+
+    Palettes,
+    SoulseekPassword {
+        password: Option<String>,
     },
     ToggleEngineMode,
     SyncTrackers {
@@ -188,10 +201,6 @@ pub enum Call {
     ShareRemove {
         id: String,
     },
-    GenerateQr {
-        content: String,
-    },
-
     UsenetTestProfile {
         profile: UsenetProviderProfile,
         #[serde(default)]
@@ -242,6 +251,62 @@ fn texts(core: &RisukoCore, system_locale: &str) -> Texts {
     }
 }
 
+fn seed(seed: PaletteSeed) -> Value {
+    json!({
+        "bg": seed.bg,
+        "surface1": seed.surface_1,
+        "surface2": seed.surface_2,
+        "line": seed.border_strong_rgba,
+        "text1": seed.text_1,
+        "text2": seed.text_2,
+        "text3": seed.text_3,
+        "accent": seed.primary,
+        "onAccent": seed.on_accent,
+        "danger": seed.danger,
+        "onDanger": seed.danger_fg,
+        "success": seed.success,
+        "warning": seed.warning,
+        "download": seed.chart_download,
+        "upload": seed.chart_upload,
+    })
+}
+
+fn choice(id: &str, name: SchemeName, scheme: ActiveColorScheme) -> Value {
+    let name = match name {
+        SchemeName::Proper(name) | SchemeName::Localized(name) => name,
+    };
+    let colors = scheme.seed();
+    json!({ "id": id, "name": name, "bg": colors.bg, "accent": colors.primary })
+}
+
+// The colours in use and the schemes to pick from, for light and for dark
+fn palettes(config: &Value) -> Value {
+    let side = |polarity: SchemePolarity, built_in: &[BuiltInColorScheme]| {
+        let mut choices: Vec<Value> = built_in
+            .iter()
+            .map(|scheme| choice(scheme.id(), scheme.name(), (*scheme).into()))
+            .collect();
+        let active = polarity.active_from_config(config);
+        if polarity.has_saved_custom(config) || matches!(active, ActiveColorScheme::Custom(_)) {
+            let custom = ActiveColorScheme::Custom(polarity.custom_from_config(config));
+            let name = SchemeName::Localized("preferences.color-scheme-custom");
+            choices.push(choice(CUSTOM_SCHEME_ID, name, custom));
+        }
+        let selected = match active {
+            ActiveColorScheme::Light(scheme) => scheme.id(),
+            ActiveColorScheme::Dark(scheme) => scheme.id(),
+            ActiveColorScheme::Custom(_) => CUSTOM_SCHEME_ID,
+        };
+        json!({ "selected": selected, "colors": seed(active.seed()), "choices": choices })
+    };
+    let light = LightColorScheme::ALL.map(BuiltInColorScheme::Light);
+    let dark = DarkColorScheme::ALL.map(BuiltInColorScheme::Dark);
+    json!({
+        "light": side(SchemePolarity::Light, &light),
+        "dark": side(SchemePolarity::Dark, &dark),
+    })
+}
+
 impl Call {
     pub async fn run(self, core: &Arc<RisukoCore>) -> Answer {
         match self {
@@ -253,6 +318,15 @@ impl Call {
             Self::Settings => answer(core.settings()?),
             Self::SearchSettings { query } => answer(core.search_settings(&query)),
             Self::ChangeSetting { key, text } => answer(core.change_setting(&key, &text).await?),
+            Self::GenerateQr { content } => answer(generate_qr_matrix(&content)?),
+            Self::Palettes => answer(palettes(&core.get_config()?)),
+            Self::SoulseekPassword { password } => match password {
+                Some(password) => {
+                    let store = core.slsk_save_password(&password).await?;
+                    answer(store == PasswordStore::File)
+                }
+                None => answer(core.slsk_forget_password().await?),
+            },
             Self::ToggleEngineMode => answer(core.toggle_engine_mode().await?),
             Self::SyncTrackers { urls } => {
                 let known = TRACKER_SOURCE_OPTIONS.iter().take(2);
@@ -365,7 +439,6 @@ impl Call {
                 core.share_remove(&id);
                 answer(())
             }
-            Self::GenerateQr { content } => answer(generate_qr_matrix(&content)?),
 
             Self::UsenetTestProfile {
                 profile,

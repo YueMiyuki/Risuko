@@ -1,23 +1,9 @@
 package app.risuko.mobile.ui.dialogs
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -27,14 +13,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import app.risuko.mobile.bridge.AccountState
 import app.risuko.mobile.bridge.Texts
-import app.risuko.mobile.bridge.orSay
-import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.BusyButton
+import app.risuko.mobile.ui.theme.Field
+import app.risuko.mobile.ui.theme.Problem
+import app.risuko.mobile.ui.theme.Sheet
+import app.risuko.mobile.ui.theme.rememberTick
 import kotlinx.coroutines.launch
+
+// Where an e-mail sign-in stands
+private enum class Step { Address, Code, LinkOnly }
+
+private enum class Busy { No, Sending, Verifying, Github, Leaving }
 
 @Composable
 fun LoginDialog(
@@ -44,218 +40,109 @@ fun LoginDialog(
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val tick = rememberTick()
     val signedIn by account.account.collectAsState()
     val openedLoggedOut = remember { !signedIn.isLoggedIn }
-    var email by remember { mutableStateOf("") }
-    var otpCode by remember { mutableStateOf("") }
-    var otpRequested by remember { mutableStateOf(false) }
-    var linkOnly by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
-    var githubBusy by remember { mutableStateOf(false) }
-    var statusMsg by remember { mutableStateOf<String?>(null) }
+    var email by rememberSaveable { mutableStateOf("") }
+    var code by rememberSaveable { mutableStateOf("") }
+    var step by rememberSaveable { mutableStateOf(Step.Address) }
+    var busy by remember { mutableStateOf(Busy.No) }
+    var problem by remember { mutableStateOf<String?>(null) }
 
+    // A sign-in link opened elsewhere closes the sheet too
     LaunchedEffect(signedIn.isLoggedIn) {
         if (openedLoggedOut && signedIn.isLoggedIn) onDismiss()
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(
-                if (signedIn.isLoggedIn) {
-                    texts.t("sync.cloud-sync", "Cloud Sync")
-                } else {
-                    texts.t("sync.login-title", "Log in to Risuko Sync")
-                },
-            )
-        },
-        text = {
-            Column(
+    fun <T> ask(doing: Busy, fallback: String, request: suspend () -> Result<T>, done: (T) -> Unit) {
+        busy = doing
+        problem = null
+        scope.launch {
+            request().onSuccess(done).onFailure { problem = it.message ?: texts.t(fallback) }
+            busy = Busy.No
+        }
+    }
+
+    fun send() {
+        if (email.isBlank() || busy != Busy.No) return
+        ask(Busy.Sending, "sync.login-otp-fail", { account.requestOtp(email) }) { isLinkOnly ->
+            step = if (isLinkOnly) Step.LinkOnly else Step.Code
+        }
+    }
+
+    fun verify() {
+        if (code.isBlank() || busy != Busy.No) return
+        ask(Busy.Verifying, "sync.login-verify-fail", { account.verifyOtp(email, code) }) {
+            tick()
+            onDismiss()
+        }
+    }
+
+    Sheet(texts.t(if (signedIn.isLoggedIn) "sync.cloud-sync" else "sync.login-title"), onDismiss) {
+        if (signedIn.isLoggedIn) {
+            Text(texts.tArgs("sync.login-logged-in-as", "sync.login-logged-in-as", "email" to signedIn.label.orEmpty()))
+            Problem(problem)
+            BusyButton(
+                texts.t("sync.logout"),
+                onClick = { ask(Busy.Leaving, "sync.logout", account::logout) { onDismiss() } },
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(Gap.Group),
-            ) {
-                if (signedIn.isLoggedIn) {
-                    Text(
-                        text = texts.tArgs(
-                            "sync.login-logged-in-as",
-                            "Logged in as {{email}}",
-                            "email" to signedIn.label.orEmpty(),
-                        ),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Button(
-                        enabled = !busy,
-                        onClick = {
-                            busy = true
-                            scope.launch {
-                                account.logout().orSay()
-                                busy = false
-                                onDismiss()
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        if (busy) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary,
-                            )
-                            Spacer(Modifier.width(Gap.Peer))
-                        }
-                        Text(texts.t("sync.logout", "Logout"))
-                    }
-                } else {
-                    AnimatedContent(
-                        targetState = otpRequested,
-                        transitionSpec = { fadeIn() togetherWith fadeOut() },
-                        label = "login-step",
-                    ) { inOtpStep ->
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(Gap.Group),
-                        ) {
-                            if (!inOtpStep) {
-                                OutlinedTextField(
-                                    value = email,
-                                    onValueChange = { email = it },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    singleLine = true,
-                                    label = { Text(texts.t("sync.login-email", "Email")) },
-                                )
-                                Button(
-                                    enabled = email.isNotBlank() && !busy,
-                                    onClick = {
-                                        busy = true
-                                        statusMsg = null
-                                        scope.launch {
-                                            val result = account.requestOtp(email)
-                                            busy = false
-                                            result.onSuccess {
-                                                linkOnly = it
-                                                otpRequested = true
-                                                statusMsg = if (linkOnly) {
-                                                    texts.t("sync.login-link-only", "A login link has been sent to your email")
-                                                } else {
-                                                    texts.t("sync.login-code-sent", "A login link and verification code have been sent to your email")
-                                                }
-                                            }.onFailure {
-                                                statusMsg = it.message ?: texts.t("sync.login-otp-fail", "Failed to send verification code")
-                                            }
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    if (busy) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp,
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                        )
-                                        Spacer(Modifier.width(Gap.Peer))
-                                    }
-                                    Text(texts.t("sync.login-send-code", "Send login link"))
-                                }
-
-                                HorizontalDivider()
-
-                                OutlinedButton(
-                                    enabled = !busy && !githubBusy,
-                                    onClick = {
-                                        githubBusy = true
-                                        statusMsg = null
-                                        scope.launch {
-                                            val url = account.githubUrl().getOrNull()
-                                            githubBusy = false
-                                            if (!url.isNullOrBlank()) {
-                                                onOpenExternalUrl(url)
-                                            } else {
-                                                statusMsg = texts.t("sync.login-github-fail", "GitHub login failed")
-                                            }
-                                        }
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    if (githubBusy) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp,
-                                        )
-                                        Spacer(Modifier.width(Gap.Peer))
-                                    }
-                                    Text(texts.t("sync.login-github", "Continue with GitHub"))
-                                }
-                            } else {
-                                if (!linkOnly) {
-                                    OutlinedTextField(
-                                        value = otpCode,
-                                        onValueChange = { otpCode = it },
-                                        modifier = Modifier.fillMaxWidth(),
-                                        singleLine = true,
-                                        label = { Text(texts.t("sync.login-verify-code", "Verification Code")) },
-                                    )
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
-                                ) {
-                                    OutlinedButton(
-                                        enabled = !busy,
-                                        onClick = {
-                                            otpRequested = false
-                                            linkOnly = false
-                                            statusMsg = null
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                    ) {
-                                        Text(texts.t("sync.login-back", "Back"))
-                                    }
-                                    if (!linkOnly) {
-                                        Button(
-                                            enabled = otpCode.isNotBlank() && !busy,
-                                            onClick = {
-                                                busy = true
-                                                statusMsg = null
-                                                scope.launch {
-                                                    val result = account.verifyOtp(email, otpCode)
-                                                    busy = false
-                                                    result.onSuccess { onDismiss() }.onFailure {
-                                                        statusMsg = it.message ?: texts.t("sync.login-verify-fail", "Invalid or expired verification code")
-                                                    }
-                                                }
-                                            },
-                                            modifier = Modifier.weight(1f),
-                                        ) {
-                                            if (busy) {
-                                                CircularProgressIndicator(
-                                                    modifier = Modifier.size(16.dp),
-                                                    strokeWidth = 2.dp,
-                                                    color = MaterialTheme.colorScheme.onPrimary,
-                                                )
-                                                Spacer(Modifier.width(Gap.Peer))
-                                            }
-                                            Text(texts.t("sync.login-verify", "Verify"))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    statusMsg?.let {
-                        Text(
-                            text = texts.isolate(it),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                }
+                isBusy = busy == Busy.Leaving,
+                isTonal = true,
+            )
+        } else if (step == Step.Address) {
+            Field(
+                email,
+                { email = it },
+                texts.t("sync.login-email"),
+                keyboard = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Send),
+                actions = KeyboardActions(onSend = { send() }),
+            )
+            Problem(problem)
+            BusyButton(
+                texts.t("sync.login-send-code"),
+                onClick = ::send,
+                modifier = Modifier.fillMaxWidth(),
+                isBusy = busy == Busy.Sending,
+                enabled = email.isNotBlank(),
+            )
+            BusyButton(
+                texts.t("sync.login-github"),
+                onClick = {
+                    ask(Busy.Github, "sync.login-github-fail", account::githubUrl) { onOpenExternalUrl(it) }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                isBusy = busy == Busy.Github,
+                isTonal = true,
+            )
+        } else {
+            Text(
+                texts.t(if (step == Step.LinkOnly) "sync.login-link-only" else "sync.login-code-sent"),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (step == Step.Code) {
+                Field(
+                    code,
+                    { code = it },
+                    texts.t("sync.login-verify-code"),
+                    keyboard = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                    actions = KeyboardActions(onDone = { verify() }),
+                )
+                Problem(problem)
+                BusyButton(
+                    texts.t("sync.login-verify"),
+                    onClick = ::verify,
+                    modifier = Modifier.fillMaxWidth(),
+                    isBusy = busy == Busy.Verifying,
+                    enabled = code.isNotBlank(),
+                )
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text(texts.t("window.close", "Close"))
-            }
-        },
-    )
+            TextButton(
+                onClick = {
+                    step = Step.Address
+                    code = ""
+                    problem = null
+                },
+            ) { Text(texts.t("sync.login-back")) }
+        }
+    }
 }

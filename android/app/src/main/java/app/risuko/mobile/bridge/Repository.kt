@@ -23,6 +23,9 @@ object Repository {
     private val texts_ = MutableStateFlow(Texts())
     val texts = texts_.asStateFlow()
 
+    private val palettes_ = MutableStateFlow<Palettes?>(null)
+    val palettes = palettes_.asStateFlow()
+
     private val stat_ = MutableStateFlow<StatUpdate?>(null)
     val stat = stat_.asStateFlow()
 
@@ -76,6 +79,7 @@ object Repository {
     }
 
     suspend fun reload() {
+        Api.palettes().onSuccess { palettes_.value = it }
         Api.config().onSuccess { config_.value = it }
         Api.texts().onSuccess {
             texts_.value = Texts(it.strings, it.isRtl, it.locale, it.languages)

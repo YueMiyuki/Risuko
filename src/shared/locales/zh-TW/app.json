@@ -150,15 +150,12 @@
 	"legal-save-failed": "無法儲存您的選擇，請重試。",
 	"mobile": {
 		"import-failed": "部分檔案無法開啟（{{count}} 個）",
-		"tab-network": "網路",
-		"tab-system": "系統",
 		"dynamic-color": "Material You 動態配色",
 		"storage-access": "儲存空間權限",
 		"storage-access-granted": "已授予所有檔案存取權限",
 		"usenet-test-provider": "測試 NNTP 伺服器",
 		"diagnostics-logs": "診斷與日誌",
 		"log-level": "日誌等級",
-		"engine-app": "引擎與應用程式",
 		"engine-restarted": "引擎已重新啟動",
 		"all-protocols": "全部協定",
 		"peak-speed": "峰值速度",
@@ -199,8 +196,14 @@
 		"copy-json": "複製 JSON",
 		"engine-running": "引擎執行中",
 		"website": "官方網站",
-		"folder-unmapped": "此資料夾在裝置上沒有可用路徑，請選擇其他資料夾。",
 		"no-app-handler": "沒有可開啟此項目的應用程式",
-		"invalid-path": "檔案或資料夾路徑無法使用"
+		"invalid-path": "檔案或資料夾路徑無法使用",
+		"unlimited": "不限",
+		"show-secret": "顯示",
+		"generate-secret": "產生",
+		"folder-unmapped": "Android 無法提供此資料夾的路徑，請選擇內部儲存空間中的資料夾",
+		"storage-access-required": "請先允許存取所有檔案，然後再試一次",
+		"server-count": "{{count}} 個伺服器",
+		"save-to": "儲存到"
 	}
 }
