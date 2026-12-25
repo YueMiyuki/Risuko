@@ -1,6 +1,7 @@
 package app.risuko.mobile.bridge
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
@@ -22,7 +23,13 @@ class TasksState(private val scope: CoroutineScope) {
     suspend fun watch() {
         combine(query_, Repository.changes) { query, _ -> query }
             .conflate()
-            .collect { query -> Api.listTasks(query).onSuccess { list_.value = it } }
+            .collect { query ->
+                Api.listTasks(query).onSuccess { answer ->
+                    list_.value = answer
+                    // What a filter or a removal took out of sight is not acted on
+                    selection_.update { picked -> picked.intersect(answer.tasks.mapTo(HashSet()) { it.gid }) }
+                }
+            }
     }
 
     fun setView(view: TaskFilter) = query_.update { it.copy(view = view) }
@@ -57,7 +64,7 @@ class TasksState(private val scope: CoroutineScope) {
             TaskState.Seeding -> act { Api.stopSeeding(task.gid) }
             TaskState.Active, TaskState.Checking, TaskState.Waiting -> act { Api.pauseTasks(gids) }
             TaskState.Scheduled -> act(startsWork = true) { Api.startTaskNow(task.gid) }
-            TaskState.Removed -> restart(task.gid)
+            TaskState.Error, TaskState.Removed -> restart(task.gid)
             else -> act(startsWork = true) { Api.resumeTasks(gids) }
         }
     }
@@ -134,20 +141,22 @@ class TasksState(private val scope: CoroutineScope) {
         dir: String,
         options: Map<String, String>,
         delayMinutes: Long?,
-    ): Result<Boolean> = runCatching {
-        val set = options.filterValues { it.isNotBlank() }.mapValues { it.value.trim() }
-        if (set.isNotEmpty()) Api.changeTaskOptions(task.gid, set).getOrThrow()
-        val newName = name.trim().takeIf { it.isNotEmpty() && it != task.name }
-        val newDir = dir.trim().takeIf { it.isNotEmpty() && it != task.dir }
-        if (newName != null || newDir != null) {
-            Api.updateTask(task.gid, out = newName, dir = newDir).getOrThrow()
-        }
-        val delay = delayMinutes?.takeIf { it > 0 }
-        if (delay != null) {
-            Api.scheduleTask(task.gid, System.currentTimeMillis() / 1000 + delay * 60).getOrThrow()
-        }
-        delay != null
-    }.also { Repository.changed() }
+    ): Result<Boolean> = scope.async {
+        runCatching {
+            val set = options.filterValues { it.isNotBlank() }.mapValues { it.value.trim() }
+            if (set.isNotEmpty()) Api.changeTaskOptions(task.gid, set).getOrThrow()
+            val newName = name.trim().takeIf { it.isNotEmpty() && it != task.name }
+            val newDir = dir.trim().takeIf { it.isNotEmpty() && it != task.dir }
+            if (newName != null || newDir != null) {
+                Api.updateTask(task.gid, out = newName, dir = newDir).getOrThrow()
+            }
+            val delay = delayMinutes?.takeIf { it > 0 }
+            if (delay != null) {
+                Api.scheduleTask(task.gid, System.currentTimeMillis() / 1000 + delay * 60).getOrThrow()
+            }
+            delay != null
+        }.also { Repository.changed() }
+    }.await()
 }
 
 class DetailState(private val gid: String) {
@@ -173,44 +182,67 @@ class DetailState(private val gid: String) {
     suspend fun selectFiles(indexes: Set<Int>) =
         Api.changeTaskOptions(gid, mapOf("select-file" to indexes.sorted().joinToString(","))).refreshing()
 
-    suspend fun changeOptions(options: Map<String, String>) =
-        Api.changeTaskOptions(gid, options.filterValues { it.isNotBlank() }.mapValues { it.value.trim() })
-            .refreshing()
-
     suspend fun addTracker(url: String) =
         Api.updateTask(gid, trackers = listOf(url.trim())).refreshing()
 }
 
-class AddState {
+// What a sheet started is finished even when the sheet is swiped away
+class AddState(private val scope: CoroutineScope) {
     suspend fun resolveMagnet(link: String) = Api.resolveMagnet(link)
 
     suspend fun parseCurlCommand(raw: String) = Api.parseCurlCommand(raw)
 
+    suspend fun countLinks(raw: String): Int = Api.parseLinks(raw).getOrNull()?.size ?: 0
+
     suspend fun addLinks(raw: String, isMirrors: Boolean, renamePattern: String, options: AddOptions): Result<Unit> =
-        runCatching {
+        scope.async { submitLinks(raw, isMirrors, renamePattern, options) }.await()
+
+    private suspend fun submitLinks(raw: String, isMirrors: Boolean, renamePattern: String, options: AddOptions) =
+        runCatching<Unit> {
             val links = Api.parseLinks(raw).getOrThrow()
             check(links.isNotEmpty()) {
                 Repository.texts.value.t("task.new-task-uris-required", "Please enter at least one valid resource url")
             }
             val uris = links.map { it.uri }
             if (isMirrors) {
-                Api.addMirrors(uris, options).getOrThrow()
+                Api.addMirrors(uris, options.withCurl(links.firstNotNullOfOrNull { it.curl })).getOrThrow()
             } else {
                 val names = if (renamePattern.isNotBlank()) {
                     Api.renameOuts(uris.size, renamePattern.trim()).getOrThrow()
                 } else {
                     links.map { it.out }.takeIf { outs -> outs.any { it.isNotBlank() } }.orEmpty()
                 }
-                Api.addLinks(uris, names, options).getOrThrow()
+                if (links.all { it.curl == null }) {
+                    Api.addLinks(uris, names, options).getOrThrow()
+                } else {
+                    // Each command has headers of its own
+                    val results = links.mapIndexed { index, link ->
+                        val name = listOfNotNull(names.getOrNull(index))
+                        Api.addLinks(listOf(link.uri), name, options.withCurl(link.curl))
+                    }
+                    val refusals = results.mapNotNull { it.exceptionOrNull() }
+                    if (refusals.size == results.size) throw refusals.first()
+                    // Another try would add the others twice, so the sheet closes and the refusal is said
+                    refusals.firstOrNull()?.let { Repository.say(it.message.orEmpty()) }
+                }
             }
             added()
         }
 
-    suspend fun addFiles(paths: List<String>, options: AddOptions): Result<Unit> = runCatching {
-        val files = Api.addFiles(paths, options).getOrThrow()
-        if (files.any { it.gid != null }) added()
-        val errors = files.mapNotNull { it.error }
-        check(errors.isEmpty()) { errors.joinToString("\n") }
+    suspend fun addFiles(paths: List<String>, options: AddOptions): Result<List<AddedFile>> = scope.async {
+        Api.addFiles(paths, options).onSuccess { files -> if (files.any { it.gid != null }) added() }
+    }.await()
+
+    private fun AddOptions.withCurl(curl: CurlCommand?) = if (curl == null) {
+        this
+    } else {
+        copy(
+            userAgent = curl.userAgent.ifBlank { userAgent },
+            referer = curl.referer.ifBlank { referer },
+            cookie = curl.cookie.ifBlank { cookie },
+            authorization = curl.authorization.ifBlank { authorization },
+            proxy = curl.proxy.ifBlank { proxy },
+        )
     }
 
     private suspend fun added() {

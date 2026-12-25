@@ -16,9 +16,10 @@ import app.risuko.mobile.bridge.parseEvent
 import app.risuko.mobile.bridge.parseTaskList
 import app.risuko.mobile.bridge.renderOngoing
 import app.risuko.mobile.bridge.shareIdFromLink
+import app.risuko.mobile.ui.screens.changedOptions
 import app.risuko.mobile.ui.screens.selectAxisLabels
 import app.risuko.mobile.ui.screens.shareCardTitle
-import app.risuko.mobile.ui.screens.startSkeleton
+import app.risuko.mobile.ui.tasks.startSkeleton
 import java.util.GregorianCalendar
 import java.util.Locale
 import org.json.JSONObject
@@ -314,5 +315,16 @@ class RisukoModelsTest {
         assertEquals("report.pdf (+2)", shareCardTitle(ltr, "report.pdf", 3))
         assertEquals("\u2068report.pdf\u2069", shareCardTitle(rtl, "report.pdf", 1))
         assertEquals("\u2068report.pdf\u2069 \u2068(+2)\u2069", shareCardTitle(rtl, "report.pdf", 3))
+    }
+
+    @Test
+    fun editingSendsOnlyWhatChangedAndAnEmptiedLimitAsNone() {
+        val options = mapOf("max-download-limit" to "500K", "max-upload-limit" to "0", "split" to "16")
+
+        assertEquals(emptyMap<String, String>(), changedOptions(options, mapOf("max-upload-limit" to "", "split" to "16")))
+        assertEquals(
+            mapOf("max-download-limit" to "0"),
+            changedOptions(options, mapOf("max-download-limit" to " ", "split" to "")),
+        )
     }
 }

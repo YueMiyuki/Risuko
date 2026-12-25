@@ -164,9 +164,13 @@ data class AddOptions(
     val userAgent: String = "",
     val referer: String = "",
     val cookie: String = "",
+    val authorization: String = "",
+    val proxy: String = "",
+    // Indexes of a magnet's files to fetch, empty for all
+    val selectFile: String = "",
 )
 
-data class ParsedLink(val uri: String, val out: String)
+data class ParsedLink(val uri: String, val out: String, val curl: CurlCommand? = null)
 
 data class CurlCommand(
     val uri: String,
@@ -174,6 +178,8 @@ data class CurlCommand(
     val userAgent: String,
     val referer: String,
     val cookie: String,
+    val authorization: String = "",
+    val proxy: String = "",
 )
 
 data class AddedFile(val path: String, val gid: String?, val error: String?)

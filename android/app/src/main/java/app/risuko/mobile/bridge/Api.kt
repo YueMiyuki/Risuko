@@ -70,7 +70,12 @@ object Api {
         add("split", options.split)
         add("user-agent", options.userAgent)
         add("referer", options.referer)
-        if (options.cookie.isNotBlank()) put("header", JSONArray(listOf("Cookie: ${options.cookie.trim()}")))
+        add("all-proxy", options.proxy)
+        add("select-file", options.selectFile)
+        val headers = listOf("Cookie" to options.cookie, "Authorization" to options.authorization)
+            .filter { it.second.isNotBlank() }
+            .map { (name, value) -> "$name: ${value.trim()}" }
+        if (headers.isNotEmpty()) put("header", JSONArray(headers))
     }
 
     suspend fun addLinks(links: List<String>, names: List<String>, options: AddOptions) = run(

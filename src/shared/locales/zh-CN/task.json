@@ -380,5 +380,7 @@
 	"create-torrent-magnet": "磁力链接",
 	"create-torrent-copied": "已复制磁力链接",
 	"create-torrent-another": "再制作一个",
-	"create-torrent-done": "完成"
+	"create-torrent-done": "完成",
+	"task-cloudflare-persist": "为此域名保存 Cookie",
+	"task-cloudflare-rejected": "Cloudflare 拒绝了这些 Cookie。请重新完成验证并粘贴新的 Cookie。"
 }

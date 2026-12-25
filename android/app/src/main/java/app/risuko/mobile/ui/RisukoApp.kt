@@ -150,6 +150,7 @@ fun RisukoApp(
                     viewModel = viewModel,
                     flight = flight,
                     snackbarHostState = snackbarHostState,
+                    onEditTask = { editTask = it },
                     onBack = { detailGid = null },
                 )
             } else {
@@ -296,6 +297,7 @@ fun RisukoApp(
             task = task,
             texts = texts,
             tasks = viewModel.tasks,
+            onPickDirectory = onPickDirectory,
             onDismiss = { editTask = null },
             onSaved = { scheduled ->
                 editTask = null

@@ -193,11 +193,14 @@
 		"speed-history-60s": "60 秒速度紀錄",
 		"piece-grid": "分塊進度",
 		"add-tracker-placeholder": "新增 Tracker 網址",
-		"camera-permission-required": "掃描分享 QR Code 需要相機權限。",
+		"camera-permission-required": "掃描 QR 碼需要相機權限。",
 		"grant-camera-permission": "授予相機權限",
 		"quick-check": "快速檢查",
 		"copy-json": "複製 JSON",
 		"engine-running": "引擎執行中",
-		"website": "官方網站"
+		"website": "官方網站",
+		"folder-unmapped": "此資料夾在裝置上沒有可用路徑，請選擇其他資料夾。",
+		"no-app-handler": "沒有可開啟此項目的應用程式",
+		"invalid-path": "檔案或資料夾路徑無法使用"
 	}
 }

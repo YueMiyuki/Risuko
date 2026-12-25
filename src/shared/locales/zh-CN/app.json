@@ -193,11 +193,14 @@
 		"speed-history-60s": "60 秒速度记录",
 		"piece-grid": "分片进度",
 		"add-tracker-placeholder": "添加 Tracker 地址",
-		"camera-permission-required": "扫描分享二维码需要相机权限。",
+		"camera-permission-required": "扫描二维码需要相机权限。",
 		"grant-camera-permission": "授予相机权限",
 		"quick-check": "快速检查",
 		"copy-json": "复制 JSON",
 		"engine-running": "引擎运行中",
-		"website": "官网"
+		"website": "官网",
+		"folder-unmapped": "此文件夹在设备上没有可用路径，请选择其他文件夹。",
+		"no-app-handler": "没有可打开此项目的应用",
+		"invalid-path": "文件或文件夹路径不可用"
 	}
 }

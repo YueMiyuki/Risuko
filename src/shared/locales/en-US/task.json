@@ -380,5 +380,7 @@
 	"create-torrent-magnet": "Magnet link",
 	"create-torrent-copied": "Magnet link copied",
 	"create-torrent-another": "Create another",
-	"create-torrent-done": "Done"
+	"create-torrent-done": "Done",
+	"task-cloudflare-persist": "Save cookies for this domain",
+	"task-cloudflare-rejected": "Cloudflare refused these cookies. Solve the check again and paste the new ones."
 }

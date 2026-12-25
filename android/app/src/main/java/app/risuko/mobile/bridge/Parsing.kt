@@ -167,8 +167,9 @@ internal fun parseEvent(json: JSONObject): CoreEvent? {
     }
 }
 
-internal fun parseLinks(json: JSONArray) = json.objects { ParsedLink(it.text("uri"), it.text("out")) }
-    .filter { it.uri.isNotBlank() }
+internal fun parseLinks(json: JSONArray) =
+    json.objects { ParsedLink(it.text("uri"), it.text("out"), it.optJSONObject("curl")?.let(::parseCurl)) }
+        .filter { it.uri.isNotBlank() }
 
 internal fun parseCurl(json: JSONObject): CurlCommand {
     val headers = json.optJSONObject("headers") ?: JSONObject()
@@ -178,6 +179,8 @@ internal fun parseCurl(json: JSONObject): CurlCommand {
         userAgent = headers.text("userAgent"),
         referer = headers.text("referer"),
         cookie = headers.text("cookie"),
+        authorization = headers.text("authorization"),
+        proxy = json.text("proxy"),
     )
 }
 

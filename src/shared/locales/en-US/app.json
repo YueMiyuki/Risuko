@@ -193,11 +193,14 @@
 		"speed-history-60s": "60s speed history",
 		"piece-grid": "Pieces",
 		"add-tracker-placeholder": "Add tracker URL",
-		"camera-permission-required": "Camera permission is required to scan a share QR code.",
+		"camera-permission-required": "Camera permission is required to scan a QR code.",
 		"grant-camera-permission": "Grant camera permission",
 		"quick-check": "Quick check",
 		"copy-json": "Copy JSON",
 		"engine-running": "Engine running",
-		"website": "Website"
+		"website": "Website",
+		"folder-unmapped": "This folder has no path on the device. Choose another one.",
+		"no-app-handler": "No app available to open this item",
+		"invalid-path": "File or folder path is unavailable"
 	}
 }

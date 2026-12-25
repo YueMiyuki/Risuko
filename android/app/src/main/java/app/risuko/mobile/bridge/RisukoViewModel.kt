@@ -44,7 +44,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     val challenge = Repository.challenge
 
     val tasks = TasksState(viewModelScope)
-    val add = AddState()
+    val add = AddState(viewModelScope)
     val settings = SettingsState(viewModelScope)
     val share = ShareState(viewModelScope)
     val stats = StatsState()
