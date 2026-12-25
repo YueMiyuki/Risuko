@@ -229,7 +229,7 @@ impl EditTask {
         draft.uris = std::iter::once(link).chain(mirrors).collect();
         draft.uris.retain(|uri| !uri.is_empty());
         draft.name = self.name.read(cx).value().trim().to_string();
-        draft.dir = self.folder.read(cx).path(cx).trim().to_string();
+        draft.dir = self.folder.read(cx).path(cx);
         draft
     }
 
@@ -239,7 +239,9 @@ impl EditTask {
 
     fn can_save(&self, cx: &App) -> bool {
         let has_link = self.facts.is_torrent || !self.link.read(cx).value().trim().is_empty();
-        let has_folder = self.facts.is_torrent || !self.folder.read(cx).path(cx).trim().is_empty();
+        let folder = self.folder.read(cx);
+        let is_folder = !folder.path(cx).is_empty() && folder.is_usable(cx);
+        let has_folder = self.facts.is_torrent || is_folder;
         let is_unnamed = self.name.read(cx).value().trim().is_empty();
         let has_name = self.facts.is_torrent || !is_unnamed || self.before.name.is_empty();
         let has_files = self.files.as_ref();

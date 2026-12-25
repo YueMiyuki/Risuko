@@ -130,7 +130,7 @@ impl Checks {
             .aria_label(format!("{status}: {}", check.message))
             .flex_row_dir(cx)
             .flex_wrap()
-            .justify_end()
+            .justify_flex_end()
             .ps(inset::WELL + px(INDENT), cx)
             .pe(inset::WELL, cx)
             .py(inset::CONTROL)

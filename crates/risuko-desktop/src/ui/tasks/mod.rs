@@ -414,7 +414,9 @@ impl TasksPage {
         }
         let last = self.selection.last().map(str::to_string);
         match (key, last) {
-            ("up" | "down", Some(_)) if keys.alt => self.move_by_key(key == "down", cx),
+            ("up" | "down", Some(_)) if keys.alt => {
+                self.move_by_key(key == "down", window, cx);
+            }
             ("up" | "down" | "home" | "end", _) if !keys.secondary(cx) && !keys.alt => {
                 let place = self
                     .selection
@@ -581,7 +583,7 @@ impl TasksPage {
         tasks.into_iter().map(build).collect()
     }
 
-    fn body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn body(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let count = self.feed.read(cx).tasks().len();
         if count == 0 {
             return self.nothing_here(cx);
@@ -606,7 +608,7 @@ impl TasksPage {
             .w_full()
             .child(list);
         gesture::follow_pointer(area, cx)
-            .children(self.gesture.marks(self, cx))
+            .children(self.gesture.marks(self, window, cx))
             .into_any_element()
     }
 }
@@ -647,7 +649,7 @@ impl Render for TasksPage {
                     .size_full()
                     .pe(room.unwrap_or_default(), cx)
                     .child(self.header(cx))
-                    .child(self.body(cx)),
+                    .child(self.body(window, cx)),
             )
             .children(detail)
     }

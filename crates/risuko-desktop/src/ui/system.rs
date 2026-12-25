@@ -58,6 +58,11 @@ pub fn open_file(path: &str, name: &str, window: &Window, cx: &mut App) {
     );
 }
 
+pub fn open_log_folder(window: &Window, cx: &mut App) {
+    let folder = core(cx).log_dir.clone();
+    in_background(move || os_services::open_path(&folder), window, cx);
+}
+
 fn reveal_first(places: &[PathBuf]) -> bool {
     let can_show = |place: &&PathBuf| {
         place.is_absolute() && (place.exists() || place.parent().is_some_and(Path::exists))

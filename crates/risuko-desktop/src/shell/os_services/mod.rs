@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use gpui_kit::{ActivityGuard, App, Global, Task};
 
-pub use autostart::{is_autostart_enabled, is_opened_at_login, set_autostart, sync_autostart};
+pub use autostart::{is_autostart_enabled, is_opened_at_login, sync_autostart};
 pub use notifications::{install_notification_handler, show_os_notification};
 pub use open::{open_path, open_url, open_url_detached, reveal_in_folder};
 

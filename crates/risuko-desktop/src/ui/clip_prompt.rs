@@ -103,7 +103,7 @@ impl Render for ClipPrompt {
             .child(
                 h_flex()
                     .flex_row_dir(cx)
-                    .justify_end()
+                    .justify_flex_end()
                     .gap(gap::PEER)
                     .child(ignore)
                     .child(accept),

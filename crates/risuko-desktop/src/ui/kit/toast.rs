@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, Palette};
 
 const MOST: usize = 4;
+const MOST_WAITING: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -36,6 +38,10 @@ impl Kind {
             Self::Warning | Self::Error => Some(Duration::from_secs(5)),
             Self::Working => None,
         }
+    }
+
+    fn is_fault(self) -> bool {
+        matches!(self, Self::Warning | Self::Error)
     }
 
     fn mark(self, p: &Palette) -> (IconName, Hsla) {
@@ -117,6 +123,7 @@ pub fn error(text: impl Into<SharedString>, window: &Window, cx: &mut App) {
 pub fn dismiss(key: &'static str, window: &Window, cx: &mut App) {
     if let Some(stack) = part_of_window::<ToastStack>(window, cx) {
         stack.update(cx, |stack, cx| {
+            stack.waiting.retain(|toast| toast.key != Some(key));
             let shown = stack.shown.iter().find(|s| s.toast.key == Some(key));
             if let Some(id) = shown.map(|s| s.id) {
                 stack.leave(id, cx);
@@ -141,6 +148,8 @@ struct Shown {
 
 pub struct ToastStack {
     shown: Vec<Shown>,
+    // Faults that came while there was no room
+    waiting: VecDeque<Toast>,
     last_id: u64,
 }
 
@@ -148,6 +157,7 @@ impl ToastStack {
     pub fn attach(window: &Window, cx: &mut App) -> Entity<Self> {
         let stack = cx.new(|_| Self {
             shown: Vec::new(),
+            waiting: VecDeque::new(),
             last_id: 0,
         });
         attach_to_window(&stack, window, cx);
@@ -157,17 +167,18 @@ impl ToastStack {
     fn push(&mut self, toast: Toast, cx: &mut Context<Self>) {
         if toast.key.is_some() {
             self.shown.retain(|s| s.toast.key != toast.key);
+            self.waiting.retain(|waiting| waiting.key != toast.key);
         }
-        while self.shown.len() >= MOST {
-            let ranked = self.shown.iter().enumerate();
-            let spare = ranked.min_by_key(|(_, shown)| match shown.toast.kind {
-                Kind::Info | Kind::Success => 0,
-                Kind::Warning => 1,
-                Kind::Error => 2,
-                Kind::Working => 3,
-            });
-            let spare = spare.map_or(0, |(place, _)| place);
-            self.shown.remove(spare);
+        if self.shown.len() >= MOST {
+            let is_news = |s: &Shown| matches!(s.toast.kind, Kind::Info | Kind::Success);
+            if let Some(spare) = self.shown.iter().position(is_news) {
+                self.shown.remove(spare);
+            } else {
+                if toast.kind.is_fault() && self.waiting.len() < MOST_WAITING {
+                    self.waiting.push_back(toast);
+                }
+                return;
+            }
         }
         self.last_id += 1;
         self.shown.push(Shown {
@@ -211,6 +222,9 @@ impl ToastStack {
             cx.background_executor().timer(FADE).await;
             let _ = this.update(cx, |stack, cx| {
                 stack.shown.retain(|s| s.id != id);
+                if let Some(next) = stack.waiting.pop_front() {
+                    stack.push(next, cx);
+                }
                 cx.notify();
             });
         }));

@@ -28,8 +28,10 @@ pub fn task_menu(task: &TaskView, cx: &App) -> NativeMenu {
         menu = item(menu, "task.open", TaskAct::Open);
     }
     menu = item(menu, "task.show-in-folder", TaskAct::ShowInFolder);
-    menu = item(menu, "task.copy-link", TaskAct::CopyLink).separator();
-    menu = item(menu, toggle_label(task.state), TaskAct::Toggle);
+    if task.has_link {
+        menu = item(menu, "task.copy-link", TaskAct::CopyLink);
+    }
+    menu = item(menu.separator(), toggle_label(task.state), TaskAct::Toggle);
     if can_schedule(task) {
         let label = if task.state == TaskState::Scheduled {
             "task.reschedule-task"

@@ -9,7 +9,7 @@ use risuko_core::utils::format::format_local_datetime_with_secs;
 use super::report::{status_label, Answer, Fix, Group, Run};
 use crate::shell::{os_services, Command};
 use crate::ui::kit::{toast, Btn};
-use crate::ui::shared::{core, core_events, i18n, tr, AskCore as _};
+use crate::ui::shared::{core_events, i18n, tr, AskCore as _};
 use crate::ui::system;
 use crate::ui::tasks::may_follow;
 
@@ -184,10 +184,7 @@ impl Checks {
                     Command::FindSetting(tr(setting.label, cx)).send(cx);
                 }
             }
-            Fix::OpenLogFolder => {
-                let folder = core(cx).log_dir.clone();
-                system::in_background(move || os_services::open_path(&folder), window, cx);
-            }
+            Fix::OpenLogFolder => system::open_log_folder(window, cx),
             Fix::RestartEngine => {
                 self.is_restarting = true;
                 cx.notify();

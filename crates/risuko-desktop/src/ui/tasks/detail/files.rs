@@ -97,20 +97,25 @@ impl DetailPanel {
         let option = Value::String(picker.select_option());
         let options = Map::from_iter([("select-file".to_string(), option)]);
         let gid = self.task.gid.clone();
+        let asked = gid.clone();
         self.picks.is_saving = true;
         cx.notify();
         cx.ask(
             window,
             |core| async move { core.change_task_options(&gid, options).await },
-            |panel, answer, window, cx| {
-                panel.picks.is_saving = false;
+            move |panel, answer, window, cx| {
+                let is_saved = answer.is_ok();
                 match answer {
-                    Ok(()) => {
-                        panel.picks.saved = chosen;
-                        toast::success(tr("task.edit-success", cx), window, cx);
-                        panel.refresh(window, cx);
-                    }
+                    Ok(()) => toast::success(tr("task.edit-success", cx), window, cx),
                     Err(error) => toast::error(error, window, cx),
+                }
+                if asked != panel.task.gid {
+                    return;
+                }
+                panel.picks.is_saving = false;
+                if is_saved {
+                    panel.picks.saved = chosen;
+                    panel.refresh(window, cx);
                 }
                 cx.notify();
             },
@@ -125,7 +130,7 @@ impl DetailPanel {
         h_flex()
             .flex_row_dir(cx)
             .flex_shrink_0()
-            .justify_end()
+            .justify_flex_end()
             .gap(gap::PEER)
             .p(inset::WELL)
             .child(Btn::new("detail-files-discard", t.t("app.reset")).on_click(discard))

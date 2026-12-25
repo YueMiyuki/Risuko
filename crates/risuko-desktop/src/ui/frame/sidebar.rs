@@ -5,8 +5,8 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex, Selectable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Role,
-    StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
+    px, App, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Role,
+    StatefulInteractiveElement as _, Styled as _, Window,
 };
 use risuko_core::engine::counts::TaskCounts;
 use risuko_core::tasks::TaskFilter;
@@ -14,8 +14,8 @@ use risuko_core::utils::format::format_speed_precision;
 use risuko_core::utils::speed_limit::EngineMode;
 
 use crate::shell::{Command, Place};
-use crate::ui::kit::{icon, Btn, NavItem, TextStyle as _, HEADER_HEIGHT};
-use crate::ui::shared::{core, prefs, run_on_core, tr};
+use crate::ui::kit::{drag_area, icon, toast, Btn, NavItem, TextStyle as _, HEADER_HEIGHT};
+use crate::ui::shared::{ask_core, prefs, tr};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::Palette;
 
@@ -139,10 +139,16 @@ impl Sidebar {
             tr("preferences.transfer-settings", cx),
         )
         .selected(is_limited)
-        .on_click(|_, _, cx| {
-            run_on_core(
-                &core(cx),
+        .on_click(|_, window, cx| {
+            ask_core(
                 |core| async move { core.toggle_engine_mode().await },
+                window,
+                cx,
+                |answer, window, cx| {
+                    if let Err(error) = answer {
+                        toast::error(error, window, cx);
+                    }
+                },
             );
         });
         let row = h_flex().flex_row_dir(cx).min_h(px(28.)).gap(gap::PEER);
@@ -198,7 +204,7 @@ impl Sidebar {
 }
 
 impl RenderOnce for Sidebar {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
         let is_rail = self.is_rail;
         let add_label = tr("task.new-task", cx);
@@ -211,8 +217,7 @@ impl RenderOnce for Sidebar {
                 .with_icon(IconName::Plus)
                 .primary()
         };
-        let top = div()
-            .window_control_area(WindowControlArea::Drag)
+        let top = drag_area("sidebar-drag", window, cx)
             .w_full()
             .h(HEADER_HEIGHT)
             .flex_shrink_0();

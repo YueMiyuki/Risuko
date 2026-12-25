@@ -92,7 +92,7 @@ impl AddTask {
     pub(super) fn shared(&self, cx: &App) -> Shared {
         let mut options = serde_json::Map::new();
         self.options.read(cx).values().add_to(&mut options);
-        let folder = self.folder.read(cx).path(cx).trim().to_string();
+        let folder = self.folder.read(cx).path(cx);
         if !folder.is_empty() {
             options.insert("dir".into(), folder.into());
         }
@@ -184,6 +184,7 @@ impl AddTask {
         !self.is_busy
             && self.has_input()
             && self.options.read(cx).values().is_valid()
+            && self.folder.read(cx).is_usable(cx)
             && !self.is_start_past(cx)
             && self.not_mirrors().is_empty()
             && self.bad_mirrors().is_none()

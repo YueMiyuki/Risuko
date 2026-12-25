@@ -102,7 +102,7 @@ impl CategoryFolders {
             .flex_row_dir(cx)
             .flex_1()
             .min_w_0()
-            .justify_end()
+            .justify_flex_end()
             .gap(gap::BOUND)
             .child(path)
             .child(browse)

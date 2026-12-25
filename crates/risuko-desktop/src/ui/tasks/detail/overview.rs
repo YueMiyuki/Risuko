@@ -281,7 +281,7 @@ fn progress_facts(task: &TaskView, t: &I18n) -> Vec<Fact> {
         ));
     }
     if task.shares {
-        let ratio = task.uploaded as f64 / task.completed.max(1) as f64;
+        let ratio = task.uploaded as f64 / task.total.max(1) as f64;
         let value = format!("{} · {ratio:.2}", bytes_to_size(task.uploaded));
         let label = format!(
             "{} · {}",

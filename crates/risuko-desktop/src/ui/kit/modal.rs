@@ -154,13 +154,21 @@ pub fn holds<D: Dialog>(window: &Window, cx: &App) -> bool {
 
 // The open dialog of this kind, brought to the front
 pub fn raise<D: Dialog>(window: &mut Window, cx: &mut App) -> Option<Entity<D>> {
+    raise_if(|_: &D| true, window, cx)
+}
+
+pub fn raise_if<D: Dialog>(
+    is_meant: impl Fn(&D) -> bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<D>> {
     let modals = part_of_window::<Modals>(window, cx)?;
     modals.update(cx, |modals, cx| {
         let as_kind = |open: &Open| open.view.clone().downcast::<D>().ok();
-        let index = modals
-            .stack
-            .iter()
-            .position(|open| as_kind(open).is_some())?;
+        let index = modals.stack.iter().position(|open| {
+            let dialog = as_kind(open);
+            dialog.is_some_and(|dialog| is_meant(dialog.read(cx)))
+        })?;
         let open = modals.stack.remove(index);
         let dialog = as_kind(&open);
         open.focus.focus(window, cx);

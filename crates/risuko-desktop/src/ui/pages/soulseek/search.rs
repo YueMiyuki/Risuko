@@ -21,7 +21,7 @@ const POLL_EVERY: Duration = Duration::from_millis(500);
 pub enum Phase {
     Idle,
     Starting,
-    Running { id: u64, _follow: Task<()> },
+    Running { id: u64 },
     Finished { id: u64 },
     Stopped { id: Option<u64> },
 }
@@ -29,7 +29,7 @@ pub enum Phase {
 impl Phase {
     fn id(&self) -> Option<u64> {
         match self {
-            Phase::Running { id, .. } | Phase::Finished { id } => Some(*id),
+            Phase::Running { id } | Phase::Finished { id } => Some(*id),
             Phase::Stopped { id } => *id,
             Phase::Idle | Phase::Starting => None,
         }
@@ -43,6 +43,8 @@ impl Phase {
 pub struct Search {
     pub query: Entity<InputState>,
     pub phase: Phase,
+    // Goes on after a stop, until all that was found is listed
+    follow: Option<Task<()>>,
     generation: u64,
     pub results: Results,
     pub listing: Listing,
@@ -58,6 +60,7 @@ impl Search {
         Self {
             query: cx.new(|cx| InputState::new(window, cx)),
             phase: Phase::Idle,
+            follow: None,
             generation: 0,
             results: Results::default(),
             listing: Listing::default(),
@@ -189,6 +192,7 @@ impl SoulseekPage {
         search.end(cx);
         search.generation += 1;
         search.phase = Phase::Starting;
+        search.follow = None;
         search.results = Results::default();
         search.chosen.clear();
         search.cursor.start_over();
@@ -224,8 +228,8 @@ impl SoulseekPage {
                 self.search.phase = Phase::Stopped { id: Some(id) };
             }
             Ok(id) => {
-                let _follow = self.follow_search(id, window, cx);
-                self.search.phase = Phase::Running { id, _follow };
+                self.search.follow = Some(self.follow_search(id, window, cx));
+                self.search.phase = Phase::Running { id };
             }
             Err(error) => {
                 self.search.phase = Phase::Idle;
@@ -279,8 +283,10 @@ impl SoulseekPage {
         let poll = match answer {
             Ok(poll) => poll,
             Err(error) => {
-                self.search.phase = Phase::Finished { id };
-                toast::error(error, window, cx);
+                if self.search.phase.is_busy() {
+                    self.search.phase = Phase::Finished { id };
+                    toast::error(error, window, cx);
+                }
                 return None;
             }
         };
@@ -290,7 +296,9 @@ impl SoulseekPage {
         }
         let is_behind = poll.next < poll.responses;
         if !is_behind && poll.state != SearchState::Running {
-            self.search.phase = Phase::Finished { id };
+            if self.search.phase.is_busy() {
+                self.search.phase = Phase::Finished { id };
+            }
             self.ask_status(window, cx);
             return None;
         }

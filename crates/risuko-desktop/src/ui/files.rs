@@ -309,6 +309,8 @@ impl FilePicker {
             .checked(total > 0 && chosen == total)
             .indeterminate(chosen > 0 && chosen < total)
             .on_click(cx.listener(move |picker, _, _, cx| {
+                // The line of a folder opens and closes it
+                cx.stop_propagation();
                 picker.choose(files.clone(), chosen < total, cx);
             }))
     }

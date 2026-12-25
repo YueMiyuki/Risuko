@@ -286,7 +286,11 @@ impl RoutingRules {
                     .w(px(LABEL_WIDTH))
                     .child(line(&rule.label, "label", cx)),
             );
-        let first = row().flex_wrap().justify_end().child(fields).child(buttons);
+        let first = row()
+            .flex_wrap()
+            .justify_flex_end()
+            .child(fields)
+            .child(buttons);
         let second = row()
             .child(div().flex_1().min_w_0().child(line(&rule.dir, "dir", cx)))
             .child(browse);

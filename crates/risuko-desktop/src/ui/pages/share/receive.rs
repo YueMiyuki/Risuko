@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -113,12 +112,12 @@ impl SharePage {
         let Receive::Found(found) = &mut self.receive else {
             return;
         };
-        let folder = found.folder.read(cx).path(cx);
-        if found.is_waiting {
+        let field = found.folder.read(cx);
+        let (folder, is_usable) = (field.path(cx), field.is_usable(cx));
+        if found.is_waiting || !is_usable {
             return;
         }
-        // Anything else would be saved below wherever the app was started
-        if !Path::new(&folder).is_absolute() {
+        if folder.is_empty() {
             found.error = Some(tr("share.folder-not-full", cx));
             return cx.notify();
         }
@@ -234,7 +233,7 @@ impl SharePage {
             .child(
                 h_flex()
                     .flex_row_dir(cx)
-                    .justify_end()
+                    .justify_flex_end()
                     .gap(gap::PEER)
                     .px(inset::WELL)
                     .child(cancel)

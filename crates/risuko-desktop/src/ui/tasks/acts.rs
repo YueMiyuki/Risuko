@@ -78,6 +78,7 @@ pub fn run(act: TaskAct, task: &TaskView, window: &mut Window, cx: &mut App) {
         }
         TaskAct::RestartWithOptions => restart_with_options(task, window, cx),
         TaskAct::Delete => delete(std::slice::from_ref(task), false, window, cx),
+        TaskAct::DeleteWithFiles => delete(std::slice::from_ref(task), true, window, cx),
         TaskAct::Details => {}
     }
 }
@@ -93,7 +94,15 @@ fn toggle(task: &TaskView, window: &mut Window, cx: &mut App) {
         }
         TaskState::Active | TaskState::Checking => {
             let pause = |core: Arc<RisukoCore>| async move { core.pause_tasks(&[gid]).await };
-            ask_core(pause, window, cx, told("task.pause-task-fail", name));
+            ask_core(pause, window, cx, move |answer, window, cx| match answer {
+                Ok(()) => {
+                    let text = [("taskName", name.as_str())];
+                    let text = i18n(cx).t_args("task.download-pause-message", &text);
+                    let paused = Toast::new(Kind::Info, text).replacing("queue");
+                    paused.show(window, cx);
+                }
+                Err(_) => told("task.pause-task-fail", name)(answer, window, cx),
+            });
         }
         TaskState::Scheduled => {
             let start = |core: Arc<RisukoCore>| async move { core.start_task_now(&gid).await };

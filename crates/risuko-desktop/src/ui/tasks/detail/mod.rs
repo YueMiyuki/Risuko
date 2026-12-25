@@ -3,7 +3,7 @@ mod overview;
 mod people;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     div, px, AnyElement, App, Context, DismissEvent, EventEmitter, FocusHandle, Focusable,
@@ -22,7 +22,16 @@ use crate::ui::spacing::{gap, inset};
 use files::Picks;
 
 const WIDEST: Pixels = px(640.);
-const WINDOW_BUTTONS: f32 = if cfg!(target_os = "macos") { 0. } else { 36. };
+
+// The panel reaches the top of the window at its end, where the window buttons are
+fn room_above(cx: &App) -> f32 {
+    let is_clear = cfg!(target_os = "macos") && !LayoutDirection::global(cx).is_rtl();
+    if is_clear {
+        0.
+    } else {
+        36.
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -261,17 +270,18 @@ impl Render for DetailPanel {
         let shown = ((self.unfolded - 0.35) / 0.45).clamp(0., 1.);
         let (width, height) = (self.size.width, self.size.height);
         let is_wide = width > WIDEST;
+        let above = room_above(cx);
         v_flex()
             .id("task-detail-content")
             .track_focus(&self.focus)
             .size_full()
-            .pt(px(WINDOW_BUTTONS * self.unfolded))
+            .pt(px(above * self.unfolded))
             .child(self.top(shown, cx))
             .child(
                 // Laid out at its final size, the opening card only uncovers it
                 v_flex()
                     .w(width)
-                    .h(height - px(row_height(RowStyle::Card) + WINDOW_BUTTONS))
+                    .h(height - px(row_height(RowStyle::Card) + above))
                     .flex_shrink_0()
                     .opacity(shown)
                     .gap(gap::GROUP)

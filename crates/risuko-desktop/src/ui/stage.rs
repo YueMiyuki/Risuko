@@ -92,7 +92,8 @@ impl<'a> Stage<'a> {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        panic!("waited too long for {what}");
+        let told = self.last_toast();
+        panic!("waited too long for {what}, the last message was {told:?}");
     }
 
     pub fn wait_for(&mut self, id: &str) -> Bounds<Pixels> {

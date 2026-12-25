@@ -136,6 +136,7 @@ pub fn caption(task: &TaskView, t: &I18n) -> (String, bool) {
     if !matches!(task.protocol, "HTTP" | "BT") {
         parts.push(task.protocol.to_string());
     }
+    parts.extend(task.tag.clone());
     if let Some(warning) = &task.warning {
         parts.push(t.t(warning));
     }
@@ -265,7 +266,8 @@ fn actions(task: &TaskView, cx: &App) -> impl IntoElement {
         let gid = task.gid.clone();
         move |cx: &mut App| Command::Task(act, gid.clone()).send(cx)
     };
-    let (delete, reveal) = (send(TaskAct::Delete), send(TaskAct::ShowInFolder));
+    let reveal = send(TaskAct::ShowInFolder);
+    let (delete, delete_files) = (send(TaskAct::Delete), send(TaskAct::DeleteWithFiles));
     let menu = task.clone();
     let label = if task.state.is_stopped() {
         "task.remove-record"
@@ -282,7 +284,13 @@ fn actions(task: &TaskView, cx: &App) -> impl IntoElement {
         .child(
             Btn::icon(id("delete"), IconName::Trash, t.t(label))
                 .danger()
-                .on_click(move |_, _, cx| delete(cx)),
+                .on_click(move |event, _, cx| {
+                    if event.modifiers().shift {
+                        delete_files(cx);
+                    } else {
+                        delete(cx);
+                    }
+                }),
         )
         .child(menu_button(
             Btn::icon(id("more"), IconName::Ellipsis, t.t("task.more-actions")),
@@ -302,7 +310,7 @@ fn trailing(task: &TaskView, cx: &App) -> Div {
             h_flex()
                 .flex_row_dir(cx)
                 .h_full()
-                .justify_end()
+                .justify_flex_end()
                 .whitespace_nowrap()
                 .note(&p)
                 .text_color(p.text_2)

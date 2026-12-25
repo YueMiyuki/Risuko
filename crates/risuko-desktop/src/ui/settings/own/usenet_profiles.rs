@@ -59,10 +59,19 @@ fn profiles(cx: &App) -> Vec<UsenetProviderProfile> {
     stored::visible(&stored::all(prefs(cx).all()))
 }
 
+fn saved_login(core: &RisukoCore, id: &str) -> Saved {
+    match core.usenet_has_credentials(id) {
+        Ok(true) => Saved::Yes,
+        Ok(false) => Saved::No,
+        Err(_) => Saved::Unknown,
+    }
+}
+
 pub struct UsenetProfiles {
-    // Missing while the question is on its way
+    // For the list only, missing while the question is on its way
     logins: HashMap<String, Saved>,
     asked: Vec<String>,
+    round: u32,
     testing: Option<String>,
     _closed: Option<Subscription>,
 }
@@ -72,6 +81,7 @@ impl UsenetProfiles {
         Self {
             logins: HashMap::new(),
             asked: Vec::new(),
+            round: 0,
             testing: None,
             _closed: None,
         }
@@ -88,40 +98,39 @@ impl UsenetProfiles {
             return;
         }
         self.asked.extend(ids.iter().cloned());
+        let round = self.round;
         let work = async move |core: std::sync::Arc<RisukoCore>| {
-            let ask = |id: String| {
-                let saved = match core.usenet_has_credentials(&id) {
-                    Ok(true) => Saved::Yes,
-                    Ok(false) => Saved::No,
-                    Err(_) => Saved::Unknown,
-                };
-                (id, saved)
-            };
+            let ask = |id: String| (saved_login(&core, &id), id);
             ids.into_iter().map(ask).collect::<Vec<_>>()
         };
-        cx.ask(window, work, |view, logins, _, cx| {
-            view.logins.extend(logins);
-            cx.notify();
+        cx.ask(window, work, move |view, logins, _, cx| {
+            if view.round == round {
+                let logins = logins.into_iter().map(|(saved, id)| (id, saved));
+                view.logins.extend(logins);
+                cx.notify();
+            }
         });
     }
 
-    fn edit(
+    // Saving without a login deletes the stored one, so an older answer will not do here
+    fn edit(profile: UsenetProviderProfile, window: &Window, cx: &mut Context<Self>) {
+        let id = profile.id.clone();
+        let work = async move |core: std::sync::Arc<RisukoCore>| saved_login(&core, &id);
+        cx.ask(window, work, move |view, saved, window, cx| {
+            view.open(Some((profile, saved)), window, cx);
+        });
+    }
+
+    fn open(
         &mut self,
-        profile: Option<UsenetProviderProfile>,
+        kept: Option<(UsenetProviderProfile, Saved)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let kept = profile.map(|profile| {
-            let saved = self.logins.get(&profile.id).copied();
-            (profile, saved.unwrap_or(Saved::Unknown))
-        });
-        let id = kept.as_ref().map(|(profile, _)| profile.id.clone());
         let dialog = ProfileDialog::open(kept, window, cx);
-        self._closed = Some(cx.subscribe(&dialog, move |view, _, _: &DismissEvent, cx| {
-            // The saved login may be a different one now
-            if let Some(id) = &id {
-                view.asked.retain(|asked| asked != id);
-            }
+        self._closed = Some(cx.subscribe(&dialog, |view, _, _: &DismissEvent, cx| {
+            view.asked.clear();
+            view.round += 1;
             cx.notify();
         }));
     }
@@ -261,8 +270,8 @@ impl UsenetProfiles {
             IconName::Pencil,
             tr("preferences.usenet-edit", cx),
         )
-        .on_click(cx.listener(move |view, _, window, cx| {
-            view.edit(Some(edited.clone()), window, cx);
+        .on_click(cx.listener(move |_, _, window, cx| {
+            Self::edit(edited.clone(), window, cx);
         }));
         let removed = profile.clone();
         let remove = Btn::icon(
@@ -304,7 +313,7 @@ impl Render for UsenetProfiles {
         let rows: Vec<_> = rows.collect();
         let add = Btn::new("usenet-add", tr("preferences.usenet-add-profile", cx))
             .with_icon(IconName::Plus)
-            .on_click(cx.listener(|view, _, window, cx| view.edit(None, window, cx)));
+            .on_click(cx.listener(|view, _, window, cx| view.open(None, window, cx)));
         let label = if is_empty {
             tr("preferences.usenet-no-profiles", cx)
         } else {

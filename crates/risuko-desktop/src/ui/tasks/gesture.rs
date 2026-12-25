@@ -14,10 +14,11 @@ use gpui_kit::{
 use risuko_core::tasks::{TaskFilter, TaskSort, TaskState, TaskView};
 
 use super::acts::name_of;
+use super::feed::TaskFeed;
 use super::selection::Selection;
 use super::{TasksPage, LIST_INSET};
-use crate::ui::kit::icon;
-use crate::ui::shared::{core, run_on_core, tr};
+use crate::ui::kit::{icon, toast};
+use crate::ui::shared::{tr, AskCore as _};
 use crate::ui::spacing::inset;
 use crate::ui::theme::{sp, Palette};
 
@@ -119,15 +120,19 @@ pub fn grip(
 }
 
 pub fn follow_pointer(el: Stateful<Div>, cx: &mut Context<TasksPage>) -> Stateful<Div> {
-    el.on_mouse_down(MouseButton::Left, cx.listener(TasksPage::press))
+    // A button in a row keeps the release to itself, which leaves a rectangle behind
+    let forget =
+        cx.listener(|page: &mut TasksPage, _: &MouseDownEvent, _, _| page.gesture.area = None);
+    el.capture_any_mouse_down(forget)
+        .on_mouse_down(MouseButton::Left, cx.listener(TasksPage::press))
         .on_mouse_move(cx.listener(TasksPage::draw_area))
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|page, _, _, cx| page.release(cx)),
+            cx.listener(|page, _, window, cx| page.release(window, cx)),
         )
         .on_mouse_up_out(
             MouseButton::Left,
-            cx.listener(|page, _, _, cx| page.release(cx)),
+            cx.listener(|page, _, window, cx| page.release(window, cx)),
         )
         .on_drag_move(cx.listener(TasksPage::drag_over))
         .on_drop(cx.listener(TasksPage::drop_tasks))
@@ -138,7 +143,7 @@ impl Gesture {
         std::mem::take(&mut self.skips_click)
     }
 
-    pub fn marks(&self, page: &TasksPage, cx: &App) -> Vec<Div> {
+    pub fn marks(&self, page: &TasksPage, window: &Window, cx: &App) -> Vec<Div> {
         let p = Palette::current(cx);
         let offset = page.rows.0.borrow().base_handle.offset().y;
         let drawn = self.area.as_ref().filter(|area| area.is_drawn).map(|area| {
@@ -158,7 +163,7 @@ impl Gesture {
         let line = self.drop_at.map(|place| {
             div()
                 .absolute()
-                .top(offset + page.shown_row_height(cx) * place as f32 - px(1.))
+                .top(offset + page.height(window, cx) * place as f32 - px(1.))
                 .left(LIST_INSET)
                 .right(LIST_INSET)
                 .h(px(2.))
@@ -170,11 +175,6 @@ impl Gesture {
 }
 
 impl TasksPage {
-    fn shown_row_height(&self, _: &App) -> Pixels {
-        let list = self.rows.0.borrow();
-        list.last_item_size.map_or(px(64.), |size| size.item.height)
-    }
-
     fn spot(&self, at: Point<Pixels>) -> Point<Pixels> {
         let list = self.rows.0.borrow().base_handle.clone();
         let (view, offset) = (list.bounds(), list.offset());
@@ -213,7 +213,7 @@ impl TasksPage {
             return;
         }
         let to = self.spot(event.position);
-        let height = self.shown_row_height(cx);
+        let height = self.height(window, cx);
         let Some(area) = &mut self.gesture.area else {
             return;
         };
@@ -234,19 +234,16 @@ impl TasksPage {
         cx.notify();
     }
 
-    fn release(&mut self, cx: &mut Context<Self>) {
+    fn release(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(area) = self.gesture.area.take() {
             self.gesture.skips_click = area.is_drawn;
-            if !area.is_drawn && area.from.y > self.shown_row_height(cx) * self.count(cx) as f32 {
+            let end = self.height(window, cx) * self.feed.read(cx).tasks().len() as f32;
+            if !area.is_drawn && area.from.y > end {
                 self.selection.clear();
             }
         }
         self.gesture.drop_at = None;
         cx.notify();
-    }
-
-    fn count(&self, cx: &App) -> usize {
-        self.feed.read(cx).tasks().len()
     }
 
     // The first place of the group and the place behind its last task
@@ -265,7 +262,7 @@ impl TasksPage {
     ) {
         let group = event.drag(cx).group;
         let at = event.event.position;
-        let place = f32::from(self.spot(at).y) / f32::from(self.shown_row_height(cx));
+        let place = f32::from(self.spot(at).y) / f32::from(self.height(window, cx));
         let places = self.places_of(group, cx);
         let is_over = event.bounds.contains(&at);
         self.gesture.drop_at = places
@@ -275,14 +272,21 @@ impl TasksPage {
         cx.notify();
     }
 
-    fn drop_tasks(&mut self, dragged: &DraggedTasks, _: &mut Window, cx: &mut Context<Self>) {
+    fn drop_tasks(&mut self, dragged: &DraggedTasks, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(place) = self.gesture.drop_at.take() {
-            self.move_to(&dragged.gids, dragged.group, place, cx);
+            self.move_to(&dragged.gids, dragged.group, place, window, cx);
         }
     }
 
     // Before the task that is at the place now
-    fn move_to(&mut self, gids: &[String], group: u8, place: usize, cx: &mut Context<Self>) {
+    fn move_to(
+        &mut self,
+        gids: &[String],
+        group: u8,
+        place: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((first, end)) = self.places_of(group, cx) else {
             return;
         };
@@ -301,19 +305,20 @@ impl TasksPage {
         let gids = gids.to_vec();
         self.feed
             .update(cx, |feed, cx| feed.move_tasks(&gids, &target, after, cx));
-        let moved = run_on_core(&core(cx), |core| async move {
-            core.reorder_tasks(&gids, &target, after).await
-        });
-        let feed = self.feed.downgrade();
-        cx.spawn(async move |_, cx| {
-            let _ = moved.await;
-            let _ = feed.update(cx, |feed, cx| feed.refresh(cx));
-        })
-        .detach();
+        cx.ask(
+            window,
+            |core| async move { core.reorder_tasks(&gids, &target, after).await },
+            |page, answer, window, cx| {
+                if let Err(error) = answer {
+                    toast::error(error, window, cx);
+                }
+                page.feed.update(cx, TaskFeed::refresh);
+            },
+        );
         cx.notify();
     }
 
-    pub fn move_by_key(&mut self, down: bool, cx: &mut Context<Self>) {
+    pub fn move_by_key(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         let tasks = self.feed.read(cx).tasks();
         let Some(gid) = self.selection.last() else {
             return;
@@ -330,7 +335,7 @@ impl TasksPage {
         } else {
             place.saturating_sub(1)
         };
-        self.move_to(&gids, group, to, cx);
+        self.move_to(&gids, group, to, window, cx);
     }
 
     fn edge_step(&self, at: Point<Pixels>) -> Pixels {

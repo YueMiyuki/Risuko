@@ -14,9 +14,8 @@ use gpui_kit::{
 
 use super::lines::{Level, Line};
 use super::logs::{Logs, State};
-use crate::shell::os_services;
 use crate::ui::kit::{empty, picker, search_field, spinner, Btn, TextStyle as _};
-use crate::ui::shared::{core, tr};
+use crate::ui::shared::tr;
 use crate::ui::spacing::{gap, inset, page_inset};
 use crate::ui::system;
 use crate::ui::theme::{focus_ring, mono_font_family, sp, tabular_nums, Palette};
@@ -128,11 +127,8 @@ impl Logs {
             actions.push(jump.into_any_element());
         }
         let label = tr("health.fixes.open-log-dir", cx);
-        let open =
-            Btn::icon("log-open-folder", IconName::FolderOpen, label).on_click(|_, window, cx| {
-                let folder = core(cx).log_dir.clone();
-                system::in_background(move || os_services::open_path(&folder), window, cx);
-            });
+        let open = Btn::icon("log-open-folder", IconName::FolderOpen, label)
+            .on_click(|_, window, cx| system::open_log_folder(window, cx));
         let label = tr("health.logs-refresh", cx);
         let refresh = Btn::icon("log-refresh-btn", IconName::RefreshCw, label)
             .busy(self.state == State::Loading)
@@ -148,7 +144,7 @@ impl Logs {
         h_flex()
             .flex_row_dir(cx)
             .flex_wrap()
-            .justify_end()
+            .justify_flex_end()
             .flex_grow(1.)
             .flex_basis(px(FILTERS_WIDTH))
             .min_w_0()

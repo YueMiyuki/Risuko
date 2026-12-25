@@ -26,7 +26,7 @@ use super::dialogs::confirm::{Answer, Confirm};
 use super::dialogs::{about, create_torrent, login, terms};
 use super::kit::modal::{self, Modals};
 use super::kit::toast::{self, Kind, Toast, ToastStack};
-use super::kit::{Btn, TextStyle as _};
+use super::kit::{top_row_end, Btn, TextStyle as _};
 use super::pages::health::HealthPage;
 use super::pages::share::SharePage;
 use super::pages::soulseek::SoulseekPage;
@@ -181,7 +181,8 @@ impl Workspace {
 
     // macOS slows down windows in the background, also visible ones
     fn stay_awake(&mut self, window: &Window, cx: &Context<Self>) {
-        let is_working = self.tasks.read(cx).is_working(cx) || self.place == Place::Health;
+        let is_live = matches!(self.place, Place::Health | Place::Soulseek);
+        let is_working = is_live || self.tasks.read(cx).is_working(cx);
         let needed = is_working && !window.is_window_active() && may_follow(window, cx);
         if !needed {
             self.stays_awake = None;
@@ -392,8 +393,8 @@ impl Workspace {
     fn ask_to_quit(&self, window: &Window, cx: &mut Context<Self>) {
         let active = self.tasks.read(cx).feed().read(cx).list().counts.active;
         window.defer(cx, move |window, cx| {
-            let open = modal::raise::<Confirm>(window, cx);
-            if open.is_some_and(|open| open.read(cx).id() == "quit") {
+            let is_quit = |open: &Confirm| open.id() == "quit";
+            if modal::raise_if(is_quit, window, cx).is_some() {
                 return Command::QuitNow.send(cx);
             }
             let t = i18n(cx);
@@ -470,7 +471,8 @@ impl Workspace {
                 .flex_shrink_0()
                 .justify_between()
                 .gap(gap::GROUP)
-                .px(page_inset(window))
+                .ps(page_inset(window), cx)
+                .pe(top_row_end(window, cx), cx)
                 .py(inset::CONTROL)
                 .bg(p.danger_soft)
                 .child(div().min_w_0().truncate().body(&p).child(title))

@@ -1,6 +1,6 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
-use gpui_kit::component::{h_flex, StyledExt as _};
+use gpui_kit::component::h_flex;
 use gpui_kit::{
     px, App, InteractiveElement as _, IntoElement, ParentElement as _, Role,
     StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
@@ -96,5 +96,6 @@ pub fn window_buttons(window: &Window, cx: &App) -> impl IntoElement {
         .absolute()
         .top_0()
         .inset_e(px(0.), cx)
+        .occlude()
         .children(specs.map(|spec| button(spec, cx)))
 }

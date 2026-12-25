@@ -98,6 +98,7 @@ pub fn make_main(bounds: Bounds<Pixels>, cx: &mut App) -> Option<AnyWindowHandle
             appears_transparent: true,
             traffic_light_position: Some(point(px(18.), px(18.))),
         }),
+        app_owns_titlebar_drag: true,
         ..WindowOptions::default()
     };
     let opened = gpui_kit::open_window(options, cx, |window, cx| {

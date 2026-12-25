@@ -1,15 +1,18 @@
+use std::path::Path;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{h_flex, v_flex, Selectable as _};
 use gpui_kit::{
-    div, px, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, WeakEntity, Window,
+    div, px, App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, WeakEntity, Window,
 };
+use risuko_core::preferences::MAX_HISTORY_DIRECTORIES;
 
-use crate::ui::kit::{text_field, Btn, TextStyle as _};
+use crate::ui::kit::{problem, text_field, Btn, TextStyle as _};
 use crate::ui::shared::{prefs, tr, AskCore as _};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::system::{pick, Pick};
@@ -45,8 +48,14 @@ impl FolderField {
         }
     }
 
-    pub fn path(&self, cx: &gpui_kit::App) -> String {
+    pub fn path(&self, cx: &App) -> String {
         self.line.read(cx).value().trim().to_string()
+    }
+
+    // Any other path would lie below wherever the app was started
+    pub fn is_usable(&self, cx: &App) -> bool {
+        let path = self.path(cx);
+        path.is_empty() || Path::new(&path).is_absolute()
     }
 
     pub fn set(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -57,7 +66,7 @@ impl FolderField {
 
     fn told(&mut self, cx: &mut Context<Self>) {
         let path = self.path(cx);
-        if path != self.known {
+        if path != self.known && self.is_usable(cx) {
             self.known = path;
             cx.emit(FolderChosen);
         }
@@ -101,6 +110,7 @@ impl FolderField {
         if favorites.is_empty() && recent.is_empty() {
             return None;
         }
+        let can_star = favorites.len() < MAX_HISTORY_DIRECTORIES;
         let rows: Vec<(String, bool)> = favorites
             .into_iter()
             .map(|folder| (folder, true))
@@ -120,7 +130,8 @@ impl FolderField {
                     let is_open = state.is_open();
                     let rows = rows.iter().enumerate().filter(|_| is_open);
                     let rows = rows.map(|(index, (folder, is_favorite))| {
-                        known_folder(index, folder.clone(), *is_favorite, &field, &popover, cx)
+                        let star = (*is_favorite || can_star).then_some(*is_favorite);
+                        known_folder(index, folder.clone(), star, &field, &popover, cx)
                     });
                     v_flex().w(px(LIST_WIDTH)).children(rows)
                 }),
@@ -131,27 +142,34 @@ impl FolderField {
 fn known_folder(
     index: usize,
     folder: String,
-    is_favorite: bool,
+    // Missing where no more favourites fit
+    star: Option<bool>,
     field: &WeakEntity<FolderField>,
     popover: &Entity<gpui_kit::component::popover::PopoverState>,
-    cx: &gpui_kit::App,
+    cx: &App,
 ) -> impl IntoElement {
     let p = Palette::current(cx);
     let act = |act: fn(&mut FolderField, String, &mut Window, &mut Context<FolderField>)| {
         let (field, folder) = (field.clone(), folder.clone());
-        move |window: &mut Window, cx: &mut gpui_kit::App| {
+        move |window: &mut Window, cx: &mut App| {
             let _ = field.update(cx, |field, cx| act(field, folder.clone(), window, cx));
         }
     };
     let choose = act(|field, folder, window, cx| field.set(&folder, window, cx));
-    let star = act(|field, folder, window, cx| field.toggle_favorite(folder, window, cx));
+    let toggle = act(|field, folder, window, cx| field.toggle_favorite(folder, window, cx));
     let forget = act(|field, folder, window, cx| field.forget(folder, window, cx));
     let popover = popover.clone();
-    let tip = if is_favorite {
-        "preferences.unfavorite-directory"
-    } else {
-        "preferences.favorite-directory"
-    };
+    let star = star.map(|is_favorite| {
+        let tip = if is_favorite {
+            "preferences.unfavorite-directory"
+        } else {
+            "preferences.favorite-directory"
+        };
+        let id = SharedString::from(format!("folder-star-{index}"));
+        Btn::icon(id, IconName::Star, tr(tip, cx))
+            .selected(is_favorite)
+            .on_click(move |_, window, cx| toggle(window, cx))
+    });
     h_flex()
         .id(SharedString::from(format!("folder-{index}")))
         .flex_row_dir(cx)
@@ -172,15 +190,7 @@ fn known_folder(
                 .body(&p)
                 .child(folder.clone()),
         )
-        .child(
-            Btn::icon(
-                SharedString::from(format!("folder-star-{index}")),
-                IconName::Star,
-                tr(tip, cx),
-            )
-            .selected(is_favorite)
-            .on_click(move |_, window, cx| star(window, cx)),
-        )
+        .children(star)
         .child(
             Btn::icon(
                 SharedString::from(format!("folder-forget-{index}")),
@@ -198,7 +208,7 @@ impl Render for FolderField {
             IconName::FolderOpen,
             tr("app.browse", cx),
         );
-        h_flex()
+        let line = h_flex()
             .flex_row_dir(cx)
             .w_full()
             .gap(gap::BOUND)
@@ -213,6 +223,12 @@ impl Render for FolderField {
                 browse
                     .height(30.)
                     .on_click(cx.listener(|field, _, window, cx| field.browse(window, cx))),
-            )
+            );
+        let refused = (!self.is_usable(cx)).then(|| problem(tr("share.folder-not-full", cx), cx));
+        v_flex()
+            .w_full()
+            .gap(gap::BOUND)
+            .child(line)
+            .children(refused)
     }
 }

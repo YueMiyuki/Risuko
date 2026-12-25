@@ -2,6 +2,7 @@ mod button;
 mod chart;
 mod date_time;
 mod dialog;
+mod drag;
 mod empty;
 mod field;
 mod group;
@@ -20,13 +21,14 @@ pub use button::{keep_activation_key, Btn, OnClick, TIP_DELAY};
 pub use chart::{line_chart, trace, Line, Stroke, Under};
 pub use date_time::{DateTimeField, TimeChosen};
 pub use dialog::Sheet;
+pub use drag::drag_area;
 pub use empty::empty;
 pub use field::{
     check, code_area, is_composing, labelled, picker, problem, search_field, switch, text_area,
     text_field, Choice,
 };
 pub use group::{Group, Row};
-pub use header::{Header, HEADER_HEIGHT};
+pub use header::{top_row_end, Header, HEADER_HEIGHT};
 pub use icon::{icon, spinner};
 pub use menu::{menu_button, MenuItems};
 pub use nav::NavItem;

@@ -27,6 +27,7 @@ pub enum TaskAct {
     ShowInFolder,
     CopyLink,
     Delete,
+    DeleteWithFiles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

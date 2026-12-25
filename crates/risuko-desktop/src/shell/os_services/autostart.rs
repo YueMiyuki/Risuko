@@ -229,7 +229,7 @@ mod platform {
     }
 }
 
-pub fn set_autostart(enabled: bool) -> Result<(), String> {
+fn set_autostart(enabled: bool) -> Result<(), String> {
     platform::set(enabled)
 }
 

@@ -20,9 +20,10 @@ use crate::ui::kit::{
 };
 use crate::ui::shared::{i18n, prefs, tr};
 use crate::ui::spacing::gap;
-use crate::ui::system::{pick, Pick};
+use crate::ui::system::{open_log_folder, pick, Pick};
 use crate::ui::theme::Palette;
 
+const LOG_FOLDER: &str = "log-dir-override";
 const WIDE: f32 = 260.;
 const NARROW: f32 = 128.;
 // Up to this many letters the choices stand next to each other
@@ -244,7 +245,14 @@ impl SettingRow {
                     tr("app.browse", cx),
                 )
                 .on_click(cx.listener(move |_, _, window, cx| browse(is_folder, window, cx)));
-                Some(beside(line?.w(px(WIDE)), browse, cx))
+                let field = beside(line?.w(px(WIDE)), browse, cx);
+                if self.setting.key != LOG_FOLDER {
+                    return Some(field);
+                }
+                let tip = tr("health.fixes.open-log-dir", cx);
+                let open = Btn::icon(self.id("-open"), IconName::ExternalLink, tip)
+                    .on_click(|_, window, cx| open_log_folder(window, cx));
+                Some(beside(field, open, cx))
             }
             Kind::Text { .. } | Kind::Url { .. } => Some(line?.w(px(WIDE)).into_any_element()),
             Kind::Choice { .. } | Kind::Language => self.choices(window, cx),
@@ -376,7 +384,9 @@ fn control_for(
         Kind::Choice { .. } | Kind::Language => {
             let choices = choices_of(setting, text, cx);
             let letters: usize = choices.iter().map(|choice| choice.0.chars().count()).sum();
-            if letters <= MAX_SEGMENT_LETTERS {
+            let is_offered =
+                matches!(setting.kind, Kind::Choice { options } if options.len() == choices.len());
+            if is_offered && letters <= MAX_SEGMENT_LETTERS {
                 return (Control::None, None);
             }
             let chosen = choices.iter().position(|choice| choice.1 == shown);
@@ -420,7 +430,10 @@ fn control_for(
         | Kind::Url { .. }
         | Kind::Secret { .. }
         | Kind::Path { .. } => {
-            let hint = tr(placeholder_of(setting.kind), cx);
+            let hint = match setting.key {
+                LOG_FOLDER => prefs(cx).text("app-log-path").to_string(),
+                _ => tr(placeholder_of(setting.kind), cx),
+            };
             let is_secret = matches!(setting.kind, Kind::Secret { .. });
             let state = cx.new(|cx| {
                 let state = InputState::new(window, cx)

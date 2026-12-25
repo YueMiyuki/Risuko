@@ -136,8 +136,9 @@ impl CreateTorrent {
         }
     }
 
-    fn can_create(&self) -> bool {
+    fn can_create(&self, cx: &App) -> bool {
         matches!(self.phase, Phase::Editing)
+            && self.form.output.read(cx).is_usable(cx)
             && self
                 .source
                 .as_ref()
@@ -145,7 +146,7 @@ impl CreateTorrent {
     }
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(source) = self.source.as_ref().filter(|_| self.can_create()) else {
+        let Some(source) = self.source.as_ref().filter(|_| self.can_create(cx)) else {
             return;
         };
         let request = self.form.request(&source.path, cx);
@@ -231,7 +232,7 @@ impl CreateTorrent {
             Phase::Editing => sheet.action(cancel(tr("app.cancel", cx), cx)).action(
                 Btn::new("ctor-submit", tr("task.create-torrent-create", cx))
                     .primary()
-                    .disabled(!self.can_create())
+                    .disabled(!self.can_create(cx))
                     .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
             ),
             Phase::Hashing(hashing) => {

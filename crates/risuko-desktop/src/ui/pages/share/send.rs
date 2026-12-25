@@ -166,7 +166,7 @@ impl SharePage {
                         h_flex()
                             .flex_row_dir(cx)
                             .flex_1()
-                            .justify_end()
+                            .justify_flex_end()
                             .gap(gap::GROUP)
                             .child(div().note(&p).child(selected))
                             .child(generate),

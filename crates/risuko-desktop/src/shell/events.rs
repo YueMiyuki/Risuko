@@ -6,7 +6,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{app, app_menu, clipboard_watcher, os_services, tray, windows};
 use crate::ui::shared::{core, core_events, i18n, prefs, reload_prefs, run_on_core};
-use crate::ui::{kit::toast, theme};
+use crate::ui::{kit::toast, settings::change_one, theme};
 
 const LOOKS: &[&str] = &[
     "theme",
@@ -120,13 +120,21 @@ pub fn follow_prefs(update: impl FnOnce(&mut App), cx: &mut App) {
 }
 
 fn set_autostart(enabled: bool, cx: &mut App) {
-    let done = run_on_core(&core(cx), move |_| async move {
-        tokio::task::spawn_blocking(move || os_services::set_autostart(enabled)).await
-    });
+    let set = move || {
+        let refused = os_services::sync_autostart(enabled).err()?;
+        Some((refused, os_services::is_autostart_enabled()))
+    };
+    let done = run_on_core(&core(cx), move |_| tokio::task::spawn_blocking(set));
     cx.spawn(async move |cx| {
-        if let Ok(Ok(Err(err))) = done.await {
-            cx.update(|cx| windows::on_main(cx, |window, cx| toast::error(err, window, cx)));
-        }
+        let Ok(Ok(Some((refused, is_enabled)))) = done.await else {
+            return;
+        };
+        cx.update(|cx| {
+            if is_enabled != enabled {
+                change_one("open-at-login", is_enabled, cx);
+            }
+            windows::on_main(cx, |window, cx| toast::error(refused, window, cx));
+        });
     })
     .detach();
 }

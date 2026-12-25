@@ -13,7 +13,7 @@ pub struct TaskFeed {
     is_loaded: bool,
     is_shown: bool,
     is_stale: bool,
-    _watched: [Subscription; 2],
+    _watched: [Subscription; 3],
 }
 
 pub fn may_follow(window: &Window, cx: &gpui_kit::App) -> bool {
@@ -47,6 +47,7 @@ impl TaskFeed {
                     }
                 }),
                 cx.observe_window_activation(window, |feed, _, cx| feed.catch_up(cx)),
+                cx.observe_window_visibility(window, |feed, _, _, cx| feed.catch_up(cx)),
             ],
         };
         feed.refresh(cx);
@@ -115,9 +116,11 @@ impl TaskFeed {
                 if feed.turn.end() || !is_current {
                     feed.refresh(cx);
                 }
-                if let (true, Ok(Ok(list))) = (is_current, answer) {
-                    feed.list = list;
-                    feed.answered = asked;
+                if is_current {
+                    if let Ok(Ok(list)) = answer {
+                        feed.list = list;
+                        feed.answered = asked;
+                    }
                     feed.is_loaded = true;
                     cx.notify();
                 }
