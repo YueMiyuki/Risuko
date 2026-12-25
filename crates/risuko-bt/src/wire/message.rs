@@ -143,6 +143,13 @@ impl MessageEncoder {
         buf.freeze()
     }
 
+    pub(crate) fn encode_piece_header(buf: &mut BytesMut, index: u32, begin: u32, block: usize) {
+        buf.put_u32((9 + block) as u32);
+        buf.put_u8(id::PIECE);
+        buf.put_u32(index);
+        buf.put_u32(begin);
+    }
+
     pub fn encode_into(buf: &mut BytesMut, msg: &Message) {
         let start = buf.len();
         if let Message::Piece { data, .. } = msg {
@@ -174,10 +181,10 @@ impl MessageEncoder {
                 buf.put_u32(*length);
             }
             Message::Piece { index, begin, data } => {
-                buf.put_u8(id::PIECE);
-                buf.put_u32(*index);
-                buf.put_u32(*begin);
+                buf.truncate(start);
+                Self::encode_piece_header(buf, *index, *begin, data.len());
                 buf.extend_from_slice(data);
+                return;
             }
             Message::Cancel {
                 index,

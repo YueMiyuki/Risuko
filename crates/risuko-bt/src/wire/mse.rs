@@ -130,14 +130,6 @@ pub fn gen_pad(max_len: usize) -> Vec<u8> {
     v
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum MseError {
-    #[error("pad length too large: {0}")]
-    PadTooLarge(u16),
-    #[error("initial-payload length too large: {0}")]
-    IaTooLarge(u16),
-}
-
 pub fn find_subsequence_from(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
     if needle.is_empty() || needle.len() > hay.len() {
         return None;
@@ -156,37 +148,20 @@ pub fn scan_start_after_append(previous_len: usize, needle_len: usize) -> usize 
     previous_len.saturating_sub(needle_len.saturating_sub(1))
 }
 
-pub fn build_initiator_payload(
-    crypto_provide: u32,
-    pad_c: &[u8],
-    ia: &[u8],
-) -> Result<Vec<u8>, MseError> {
-    if pad_c.len() > u16::MAX as usize {
-        return Err(MseError::PadTooLarge(pad_c.len() as u16));
-    }
-    if ia.len() > u16::MAX as usize {
-        return Err(MseError::IaTooLarge(ia.len() as u16));
-    }
-    let mut out = Vec::with_capacity(8 + 4 + 2 + pad_c.len() + 2 + ia.len());
-    out.extend_from_slice(&VC);
-    out.extend_from_slice(&crypto_provide.to_be_bytes());
-    out.extend_from_slice(&(pad_c.len() as u16).to_be_bytes());
-    out.extend_from_slice(pad_c);
+pub fn build_initiator_payload(crypto_provide: u32, pad_c: &[u8], ia: &[u8]) -> Vec<u8> {
+    let mut out = build_responder_payload(crypto_provide, pad_c);
     out.extend_from_slice(&(ia.len() as u16).to_be_bytes());
     out.extend_from_slice(ia);
-    Ok(out)
+    out
 }
 
-pub fn build_responder_payload(crypto_select: u32, pad_d: &[u8]) -> Result<Vec<u8>, MseError> {
-    if pad_d.len() > u16::MAX as usize {
-        return Err(MseError::PadTooLarge(pad_d.len() as u16));
-    }
+pub fn build_responder_payload(crypto_select: u32, pad_d: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + 4 + 2 + pad_d.len());
     out.extend_from_slice(&VC);
     out.extend_from_slice(&crypto_select.to_be_bytes());
     out.extend_from_slice(&(pad_d.len() as u16).to_be_bytes());
     out.extend_from_slice(pad_d);
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -238,8 +213,7 @@ mod tests {
 
     #[test]
     fn payload_round_trip() {
-        let p =
-            build_initiator_payload(crypto::RC4 | crypto::PLAINTEXT, &[1, 2, 3], b"ia").unwrap();
+        let p = build_initiator_payload(crypto::RC4 | crypto::PLAINTEXT, &[1, 2, 3], b"ia");
         assert_eq!(&p[0..8], &VC);
         let provide = u32::from_be_bytes([p[8], p[9], p[10], p[11]]);
         assert_eq!(provide, 0x03);
