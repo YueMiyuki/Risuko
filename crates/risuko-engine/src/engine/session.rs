@@ -155,11 +155,14 @@ impl SessionManager {
             version: u32,
             tasks: Persisted<'a>,
         }
-        serde_json::to_vec(&Out {
+        // Large enough to never grow and one of few sizes, macOS keeps freed ones for the next save
+        let mut data = Vec::with_capacity((tasks.len() * 2048).next_power_of_two());
+        let session = Out {
             version: 1,
             tasks: Persisted(tasks),
-        })
-        .map_err(|e| e.to_string())
+        };
+        serde_json::to_writer(&mut data, &session).map_err(|e| e.to_string())?;
+        Ok(data)
     }
 
     pub fn write(&self, data: &[u8]) -> Result<(), String> {
