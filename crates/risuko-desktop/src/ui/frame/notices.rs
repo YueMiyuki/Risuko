@@ -53,7 +53,8 @@ pub fn show(event: &CoreEvent, window: &mut Window, cx: &mut App) {
         } => {
             let done = about("task.bt-download-complete-message", name);
             let hint = t.t("task.bt-download-complete-tips");
-            (Kind::Success, format!("{done}\n{hint}"))
+            let toast = Toast::new(Kind::Success, done).detail(hint);
+            return toast.show(window, cx);
         }
         CoreEvent::DownloadComplete {
             name,
@@ -138,13 +139,12 @@ fn show_failure(name: &str, error: &TaskError, window: &Window, cx: &mut App) {
         "542" => "task.media-format-unavailable",
         _ => "task.download-error-message",
     };
-    let repair = error.repair.as_ref().and_then(|_| error_text(error, &t));
-    let mut text = repair.unwrap_or_else(|| t.t_args(key, &[("taskName", name)]));
-    if !error.code.is_empty() {
-        text.push_str(&format!(" ({})", error.code));
-    }
+    let text = t.t_args(key, &[("taskName", name)]);
+    let reason = error_text(error, &t).filter(|_| key == "task.download-error-message");
     let is_long = lacks_tool || error.repair.is_some();
-    let toast = Toast::new(Kind::Error, text).lasting(if is_long { 9 } else { 5 });
+    let toast = Toast::new(Kind::Error, text)
+        .detail(reason.unwrap_or_default())
+        .lasting(if is_long { 9 } else { 5 });
     let toast = match reference_of(&error.code) {
         Some(page) => toast.action(t.t("task.open-error-code-reference"), move |window, cx| {
             open_url(&page, window, cx);

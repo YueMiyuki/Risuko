@@ -257,6 +257,11 @@ impl Workspace {
             Command::List(act) => self.run_list(act, window, cx),
             Command::PickTag(tag) => self.tasks.update(cx, |tasks, cx| tasks.pick_tag(tag, cx)),
             Command::Task(act, gid) => self.act(act, gid, window, cx),
+            Command::ToggleSpeedLimit => cx.try_ask(
+                window,
+                |core| async move { core.toggle_engine_mode().await },
+                |_, _, _, cx| cx.notify(),
+            ),
             Command::ShowMain
             | Command::CloseMain
             | Command::Minimize

@@ -257,7 +257,7 @@ impl Render for SoulseekPage {
             .child(self.header(window, cx));
         if self.is_off() {
             let text = tr("app.soulseek-disabled", cx);
-            let settings = settings_button(cx);
+            let settings = settings_button("app.soulseek-set-up", cx).primary();
             return page.child(empty(IconName::Headphones, text, Some(settings), cx));
         }
         let body = match self.tab {

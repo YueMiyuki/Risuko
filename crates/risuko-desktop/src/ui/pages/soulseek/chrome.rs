@@ -1,3 +1,4 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::{
@@ -10,7 +11,7 @@ use risuko_core::slsk_view::{Connection, Phase as DownloadPhase, Status};
 use super::browse::Shared;
 use super::{SoulseekPage, Tab};
 use crate::shell::Command;
-use crate::ui::kit::{search_field, text_field, Btn, Header, Tabs, TextStyle as _};
+use crate::ui::kit::{remark, search_field, text_field, Btn, Header, Tabs, TextStyle as _};
 use crate::ui::shared::{i18n, tr};
 use crate::ui::spacing::{gap, inset, page_inset};
 use crate::ui::theme::Palette;
@@ -152,7 +153,7 @@ impl SoulseekPage {
                 .items_center()
                 .bg(p.danger_soft)
                 .child(div().flex_1().min_w_0().body(&p).truncate().child(reason))
-                .child(settings_button(cx).small()),
+                .child(settings_button("app.nav-settings", cx).small()),
         )
     }
 
@@ -169,25 +170,23 @@ impl SoulseekPage {
             return None;
         }
         let text = summary_of(status, &i18n(cx));
+        let line = if needs_care {
+            remark(IconName::TriangleAlert, p.warning, text, cx)
+        } else {
+            div().truncate().note(&p).text_start(cx).child(text)
+        };
         Some(
-            div()
-                .flex_shrink_0()
+            line.flex_shrink_0()
                 .px(page_inset(window))
                 .py(inset::CONTROL)
                 .border_t_1()
-                .border_color(p.border)
-                .truncate()
-                .note(&p)
-                .text_start(cx)
-                .text_color(if needs_care { p.warning } else { p.text_3 })
-                .child(text),
+                .border_color(p.border),
         )
     }
 }
 
-pub(super) fn settings_button(cx: &gpui_kit::App) -> Btn {
-    let label = tr("app.nav-settings", cx);
-    Btn::new("slsk-settings", label)
+pub(super) fn settings_button(label: &str, cx: &gpui_kit::App) -> Btn {
+    Btn::new("slsk-settings", tr(label, cx))
         .on_click(|_, _, cx| Command::FindSetting(tr("preferences.slsk", cx)).send(cx))
 }
 
@@ -232,5 +231,5 @@ fn summary_of(status: &Status, t: &I18n) -> String {
         ];
         parts.push(t.t_args("app.soulseek-downloads-line", &args));
     }
-    parts.join("  ·  ")
+    t.line(parts)
 }

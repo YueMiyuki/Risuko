@@ -15,15 +15,13 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     TestSupportExt as _, UniformListScrollHandle, Window, WindowControlArea,
 };
-use risuko_core::i18n::ltr_value;
 use risuko_core::tasks::{TaskFilter, TaskList, TaskQuery};
-use risuko_core::utils::format::format_speed_precision;
 use risuko_core::utils::speed_limit::EngineMode;
 
 use crate::shell::{popup, Command, Place};
 use crate::ui::kit::toast::ToastStack;
-use crate::ui::kit::{empty, icon, is_composing, search_field, Btn, TextStyle as _, TIP_DELAY};
-use crate::ui::shared::{i18n, prefs, tr, AskCore as _};
+use crate::ui::kit::{empty, is_composing, search_field, Btn, TextStyle as _, TIP_DELAY};
+use crate::ui::shared::{prefs, speed_limit, speed_text, tr, AskCore as _};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::tasks::{run_batch, Batch, TaskFeed};
 use crate::ui::theme::{self, tabular_nums, Palette};
@@ -128,17 +126,13 @@ impl Flyout {
 
     fn speeds(list: &TaskList, cx: &App) -> impl IntoElement {
         let p = Palette::current(cx);
-        let locale = i18n(cx).locale();
-        let speed = |id: &'static str, mark, label: &str, speed: u64| {
+        let speed = |id: &'static str, arrow, label: &str, speed| {
             let tip = SharedString::from(tr(label, cx));
-            h_flex()
+            div()
                 .id(id)
-                .flex_row_dir(cx)
-                .gap(px(2.))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .tooltip_show_delay(TIP_DELAY)
-                .child(icon(mark, 11., cx).text_color(p.text_3))
-                .child(ltr_value(locale, &format_speed_precision(speed, 1)))
+                .child(speed_text(arrow, speed, cx))
         };
         h_flex()
             .id("flyout-speeds")
@@ -153,13 +147,13 @@ impl Flyout {
             .text_color(p.text_2)
             .child(speed(
                 "flyout-dl-speed",
-                IconName::ArrowDown,
+                "↓",
                 "task.task-download-speed",
                 list.download_speed,
             ))
             .child(speed(
                 "flyout-ul-speed",
-                IconName::ArrowUp,
+                "↑",
                 "task.task-upload-speed",
                 list.upload_speed,
             ))
@@ -168,44 +162,44 @@ impl Flyout {
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_limited = prefs(cx).engine_mode() == EngineMode::Limit;
         let button = |id, mark, label: &str, cx: &App| Btn::icon(id, mark, tr(label, cx));
-        let limit = button(
-            "flyout-speed-limit",
-            IconName::Gauge,
-            "preferences.speed-limit-enabled",
-            cx,
-        )
-        .selected(is_limited)
-        .on_click(cx.listener(|_, _, window, cx| {
-            cx.try_ask(
-                window,
-                |core| async move { core.toggle_engine_mode().await },
-                |_, _, _, cx| cx.notify(),
-            );
-        }));
+        let name = tr("preferences.speed-limit-enabled", cx);
+        let name = match speed_limit(cx).filter(|_| is_limited) {
+            Some(limit) => format!("{name}: {limit}"),
+            None => name,
+        };
+        let limit = Btn::icon("flyout-speed-limit", IconName::Gauge, name)
+            .selected(is_limited)
+            .on_click(cx.listener(|_, _, window, cx| {
+                cx.try_ask(
+                    window,
+                    |core| async move { core.toggle_engine_mode().await },
+                    |_, _, _, cx| cx.notify(),
+                );
+            }));
         let batch = |batch| {
             move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
                 run_batch(batch, None, window, cx);
             }
         };
         let add = button("flyout-toggle-add", IconName::Plus, "task.new-task", cx)
+            .last()
             .selected(self.adding.is_some())
             .on_click(cx.listener(|flyout, _, window, cx| flyout.toggle_adding(window, cx)));
         h_flex()
             .flex_row_dir(cx)
             .flex_shrink_0()
             .h(px(44.))
-            .ps(inset::WELL, cx)
-            .pe(inset::CONTROL, cx)
+            .px(inset::WELL)
             .gap(px(2.))
             .child(Self::speeds(self.feed.read(cx).list(), cx))
             .child(limit)
             .child(
-                button("flyout-pause", IconName::Pause, "task.pause-all-task", cx)
-                    .on_click(batch(Batch::Pause)),
-            )
-            .child(
                 button("flyout-resume", IconName::Play, "task.resume-all-task", cx)
                     .on_click(batch(Batch::Resume)),
+            )
+            .child(
+                button("flyout-pause", IconName::Pause, "task.pause-all-task", cx)
+                    .on_click(batch(Batch::Pause)),
             )
             .child(add)
     }
@@ -228,7 +222,8 @@ impl Flyout {
         uniform_list("flyout-tasks", count, rows)
             .track_scroll(&self.scroll)
             .size_full()
-            .px(inset::CONTROL)
+            // The rows bring the rest, which their highlight fills
+            .px(inset::CHIP)
             .into_any_element()
     }
 
@@ -243,16 +238,19 @@ impl Flyout {
         h_flex()
             .flex_row_dir(cx)
             .flex_shrink_0()
-            .p(inset::CONTROL)
+            .px(inset::WELL)
+            .py(inset::CONTROL)
             .gap(px(2.))
             .border_t_1()
             .border_color(p.border)
             .child(
-                Btn::new("flyout-open-main", tr("app.show", cx))
-                    .quiet()
-                    .height(28.)
-                    .with_icon(IconName::ExternalLink)
-                    .on_click(leave_for(Command::ShowMain)),
+                Btn::text(
+                    "flyout-open-main",
+                    IconName::ExternalLink,
+                    tr("app.show", cx),
+                )
+                .height(28.)
+                .on_click(leave_for(Command::ShowMain)),
             )
             .child(div().flex_1())
             .child(
@@ -265,6 +263,7 @@ impl Flyout {
             )
             .child(
                 Btn::icon("flyout-quit", IconName::Power, tr("app.quit", cx))
+                    .last()
                     .danger()
                     .on_click(leave_for(Command::Quit)),
             )
@@ -294,7 +293,8 @@ impl Render for Flyout {
             .child(
                 div()
                     .flex_shrink_0()
-                    .p(inset::CONTROL)
+                    .px(inset::WELL)
+                    .py(inset::CONTROL)
                     .child(search_field(&self.search, cx).id("flyout-search")),
             )
             .children(self.adding_bar(cx))

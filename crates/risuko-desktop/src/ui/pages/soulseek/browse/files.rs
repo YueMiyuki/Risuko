@@ -153,7 +153,7 @@ impl SoulseekPage {
         let row: Stateful<Div> = entry(numbered("slsk-lf", id), name.clone(), look, cx)
             .cursor_pointer()
             .child(tick(numbered("slsk-lfc", id), state, name.clone()))
-            .child(texts(name, file.facts(t.locale()), cx))
+            .child(texts(name, file.facts(&t), cx))
             .child(on_hover(cx).child(download))
             .on_click(cx.listener(move |page, event: &ClickEvent, window, cx| {
                 page.clicked_file(at, event.click_count(), window, cx);

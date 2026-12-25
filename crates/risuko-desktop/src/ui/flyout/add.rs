@@ -123,7 +123,7 @@ impl Flyout {
     pub(super) fn adding_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let adding = self.adding.as_ref()?;
         let is_empty = adding.links.read(cx).value().trim().is_empty();
-        let submit = Btn::new("flyout-add-submit", tr("app.add-task", cx))
+        let submit = Btn::new("flyout-add-submit", tr("task.edit-mirror-add", cx))
             .primary()
             .busy(adding.is_busy)
             .disabled(is_empty)
@@ -140,7 +140,7 @@ impl Flyout {
         Some(
             v_flex()
                 .flex_shrink_0()
-                .px(inset::CONTROL)
+                .px(inset::WELL)
                 .pb(inset::CONTROL)
                 .gap(gap::BOUND)
                 .child(line)

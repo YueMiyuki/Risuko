@@ -1,4 +1,4 @@
-use risuko_core::i18n::ltr_value;
+use risuko_core::i18n::I18n;
 use risuko_core::utils::format::bytes_to_size;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,13 +80,11 @@ impl File {
         base_name(&self.path)
     }
 
-    pub fn facts(&self, locale: &str) -> String {
+    pub fn facts(&self, t: &I18n) -> String {
         let quality = self.quality();
         let length = self.audio.duration.map(clock);
         let size = bytes_to_size(self.size);
-        let parts = quality.into_iter().chain(length).chain([size]);
-        let parts: Vec<String> = parts.map(|part| ltr_value(locale, &part)).collect();
-        parts.join(" · ")
+        t.line(quality.into_iter().chain(length).chain([size]))
     }
 
     fn quality(&self) -> Option<String> {
@@ -154,9 +152,10 @@ mod tests {
             audio(None, Some(3725), Some(44_100), Some(16)),
         );
         assert_eq!((flac.name(), flac.format), ("B.FLAC", Format::Flac));
-        assert_eq!(flac.facts("en-US"), "16-bit 44.1 kHz · 1:02:05 · 1 B");
+        let t = I18n::new("en-US");
+        assert_eq!(flac.facts(&t), "16-bit 44.1 kHz  ·  1:02:05  ·  1 B");
         let mp3 = File::new("b.mp3".into(), 1, audio(Some(320), Some(225), None, None));
-        assert_eq!(mp3.facts("en-US"), "320 kbps · 3:45 · 1 B");
+        assert_eq!(mp3.facts(&t), "320 kbps  ·  3:45  ·  1 B");
         assert_eq!(short_folder("a\\b\\c\\d\\e"), "… / c / d / e");
     }
 }

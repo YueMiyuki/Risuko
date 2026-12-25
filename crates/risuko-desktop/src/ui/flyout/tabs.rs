@@ -110,7 +110,7 @@ impl Flyout {
         h_flex()
             .flex_row_dir(cx)
             .flex_shrink_0()
-            .mx(inset::CONTROL)
+            .mx(inset::WELL)
             .p(px(2.))
             .gap(px(2.))
             .rounded(px(8.))

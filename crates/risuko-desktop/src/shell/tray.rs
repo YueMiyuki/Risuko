@@ -6,7 +6,7 @@ use gpui_kit::{App, Global};
 use objc2::MainThreadMarker;
 use risuko_core::i18n::I18n;
 use risuko_core::policies::StatUpdate;
-use risuko_core::utils::format::format_speed_precision;
+use risuko_core::utils::format::format_speed;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 #[cfg(not(target_os = "macos"))]
 use tray_icon::Icon;
@@ -198,12 +198,7 @@ fn draw(cx: &mut App) {
     let shows_speed = prefs(cx).on("tray-speedometer");
     let (down, up) = cx.global::<Tray>().speed;
     let next = Shown {
-        speeds: shows_speed.then(|| {
-            (
-                format_speed_precision(down, 1),
-                format_speed_precision(up, 1),
-            )
-        }),
+        speeds: shows_speed.then(|| (format_speed(down), format_speed(up))),
         is_active: cx.global::<Tray>().is_active,
     };
     if cx.global::<Tray>().shown.as_ref() == Some(&next) {

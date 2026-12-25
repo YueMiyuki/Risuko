@@ -8,9 +8,8 @@ use gpui_kit::{
     div, px, uniform_list, AnyElement, App, Context, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
-use risuko_core::i18n::ltr_value;
 use risuko_core::share_service::{ShareDirection, ShareStatus, ShareTransfer};
-use risuko_core::utils::format::{bytes_to_size, format_speed_precision};
+use risuko_core::utils::format::{bytes_to_size, format_speed};
 
 use super::{is_active, SharePage};
 use crate::shell::os_services;
@@ -74,12 +73,10 @@ pub(super) fn badge(transfer: &ShareTransfer, cx: &App) -> Option<impl IntoEleme
 
 pub(super) fn progress_text(transfer: &ShareTransfer, cx: &App) -> String {
     let done = bytes_to_size(transfer.transferred);
-    let mut text = format!("{done} / {}", bytes_to_size(transfer.total));
-    if transfer.status == ShareStatus::Transferring && transfer.speed_bps > 0. {
-        let speed = format_speed_precision(transfer.speed_bps as u64, 1);
-        text = format!("{text}  ·  {speed}");
-    }
-    ltr_value(i18n(cx).locale(), &text)
+    let amount = format!("{done} / {}", bytes_to_size(transfer.total));
+    let moves = transfer.status == ShareStatus::Transferring && transfer.speed_bps > 0.;
+    let speed = moves.then(|| format_speed(transfer.speed_bps as u64));
+    i18n(cx).line([amount].into_iter().chain(speed))
 }
 
 fn title(transfer: &ShareTransfer, cx: &App) -> String {

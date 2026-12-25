@@ -8,9 +8,9 @@ use gpui_kit::{
     div, px, uniform_list, AnyElement, App, Context, IntoElement, ParentElement as _, Styled as _,
     TestSupportExt as _, Window,
 };
-use risuko_core::i18n::{ltr_value, I18n};
+use risuko_core::i18n::I18n;
 use risuko_core::slsk_view::{Download, Phase, Status, Upload};
-use risuko_core::utils::format::bytes_to_size;
+use risuko_core::utils::format::{bytes_to_size, format_speed};
 
 use super::acts::Act;
 use super::model::base_name;
@@ -164,7 +164,6 @@ fn phase_text(row: &Waiting, t: &I18n) -> String {
 }
 
 fn upload_text(upload: &Upload, t: &I18n) -> String {
-    let ltr = |text: String| ltr_value(t.locale(), &text);
     let mut parts = vec![upload.username.clone()];
     if let Some(place) = upload.queue_position {
         let place = place.to_string();
@@ -172,15 +171,13 @@ fn upload_text(upload: &Upload, t: &I18n) -> String {
     } else {
         let done = upload.sent.saturating_mul(100);
         let percent = done.checked_div(upload.size).unwrap_or(0).to_string();
-        parts.push(ltr(
-            t.t_args("app.soulseek-upload-active", &[("percent", &percent)])
-        ));
+        parts.push(t.t_args("app.soulseek-upload-active", &[("percent", &percent)]));
         if upload.speed > 0 {
-            parts.push(ltr(format!("{}/s", bytes_to_size(upload.speed))));
+            parts.push(format_speed(upload.speed));
         }
     }
-    parts.push(ltr(bytes_to_size(upload.size)));
-    parts.join(" · ")
+    parts.push(bytes_to_size(upload.size));
+    t.line(parts)
 }
 
 fn heading(key: &str, cx: &App) -> AnyElement {
@@ -294,7 +291,7 @@ impl SoulseekPage {
             Line::Download(at) => {
                 let waiting = downloads.get(at)?;
                 let name = base_name(&waiting.path).to_string();
-                let note = format!("{} · {}", waiting.user, phase_text(waiting, &t));
+                let note = t.line([waiting.user.clone(), phase_text(waiting, &t)]);
                 let look = Look::tall(0, false, false);
                 let row = entry(numbered("slsk-dl", at), name.clone(), look, cx)
                     .child(mark(IconName::ArrowDown, cx))

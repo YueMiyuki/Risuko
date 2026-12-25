@@ -78,6 +78,7 @@ pub enum Command {
     List(ListAct),
     PickTag(Option<String>),
     Task(TaskAct, String),
+    ToggleSpeedLimit,
 }
 
 impl Command {
@@ -129,7 +130,11 @@ impl Command {
                 windows::open_main(cx);
                 windows::on_workspace(cx, |view, window, cx| view.run(self, window, cx));
             }
-            Self::OfferUpdate(_) | Self::List(_) | Self::PickTag(_) | Self::Task(..) => {
+            Self::OfferUpdate(_)
+            | Self::List(_)
+            | Self::PickTag(_)
+            | Self::Task(..)
+            | Self::ToggleSpeedLimit => {
                 windows::on_workspace(cx, |view, window, cx| view.run(self, window, cx));
             }
         }

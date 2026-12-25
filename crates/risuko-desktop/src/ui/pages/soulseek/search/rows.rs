@@ -5,7 +5,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::ltr_value;
-use risuko_core::utils::format::bytes_to_size;
+use risuko_core::utils::format::{bytes_to_size, format_speed};
 
 use super::super::acts::Target;
 use super::super::model::short_folder;
@@ -181,7 +181,7 @@ impl SoulseekPage {
         let t = i18n(cx);
         let group = &self.search.results.users[user];
         let name = group.name.clone();
-        let speed = format!("{}/s", bytes_to_size(u64::from(group.speed)));
+        let speed = format_speed(u64::from(group.speed));
         let availability = if group.slot_free {
             t.t("app.soulseek-free-slot")
         } else {
@@ -190,7 +190,7 @@ impl SoulseekPage {
         };
         let count = self.search.files_of(row).len().to_string();
         let count = t.t_args("app.soulseek-user-files", &[("count", &count)]);
-        let note = [availability, ltr_value(t.locale(), &speed), count].join(" · ");
+        let note = t.line([availability, speed, count]);
         let look = Look::tall(0, false, self.search.cursor.at == Some(at));
         let browse = name.clone();
         let label = t.t("app.soulseek-menu-browse");
@@ -229,8 +229,7 @@ impl SoulseekPage {
             .sum();
         let count = files.len().to_string();
         let count = t.t_args("app.soulseek-user-files", &[("count", &count)]);
-        let size = ltr_value(t.locale(), &bytes_to_size(size));
-        let note = [count, size].join(" · ");
+        let note = t.line([count, bytes_to_size(size)]);
         let name = ltr_value(t.locale(), &short_folder(&group.path));
         let look = Look::tall(1, false, self.search.cursor.at == Some(at));
         let (from, path) = (owner.name.clone(), group.path.clone());
@@ -282,7 +281,7 @@ impl SoulseekPage {
             cx,
         )
         .child(tick)
-        .child(texts(name, file.facts(t.locale()), cx))
+        .child(texts(name, file.facts(&t), cx))
         .child(on_hover(cx).child(download))
         .test_support()
         .into_any_element()
