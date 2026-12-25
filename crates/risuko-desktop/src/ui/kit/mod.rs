@@ -34,6 +34,6 @@ pub use icon::{fold_mark, icon, spinner};
 pub use menu::{menu_button, MenuItems};
 pub use nav::NavItem;
 pub use progress::{meter, Meter};
-pub use scroll::{scroll_edge, scrolling};
+pub use scroll::{reveal_below, scroll_edge, scrolling};
 pub use tabs::Tabs;
 pub use text::{remark, TextStyle};

@@ -57,7 +57,7 @@ impl TaskError {
     pub fn of(task: &DownloadTask) -> Self {
         Self {
             code: task.error_code.clone().unwrap_or_default(),
-            message: task.error_message.clone().unwrap_or_default(),
+            message: reason_of(task.error_message.as_deref().unwrap_or_default()),
             repair: task.usenet_repair_failure.clone(),
         }
     }
@@ -71,6 +71,30 @@ impl TaskError {
             _ => None,
         }
     }
+}
+
+// The engine also says at which step it failed, which only helps in its log
+fn reason_of(message: &str) -> String {
+    const STEPS: [&str; 7] = [
+        "Download failed: ",
+        "HTTP request failed: ",
+        "Range probe request failed: ",
+        "Stream error: ",
+        "connection error: ",
+        "request error: ",
+        "io error: ",
+    ];
+    let mut reason = message;
+    while let Some(rest) = STEPS.iter().find_map(|step| reason.strip_prefix(step)) {
+        reason = rest;
+    }
+    let reason = match reason.rfind(" (os error ") {
+        Some(at) if reason.ends_with(')') => &reason[..at],
+        _ => reason,
+    };
+    let mut letters = reason.chars();
+    let first = letters.next().map(|first| first.to_uppercase().to_string());
+    first.unwrap_or_default() + letters.as_str()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -204,7 +228,7 @@ mod tests {
             num_pieces: 4,
             start_at: Some(9),
             error_code: Some("2".into()),
-            error_message: Some("timed out".into()),
+            error_message: Some("Download failed: io error: timed out (os error 60)".into()),
             ..Default::default()
         };
         let checking = DownloadTask {
@@ -216,7 +240,7 @@ mod tests {
         assert!(view.can_check_files && view.error.is_none() && view.start_at.is_none());
 
         let failed = TaskView::of(&task(TaskStatus::Paused));
-        assert_eq!(failed.error.unwrap().message, "timed out");
+        assert_eq!(failed.error.unwrap().message, "Timed out");
         assert_eq!(failed.name, "g");
 
         let planned = TaskView::of(&task(TaskStatus::Scheduled));

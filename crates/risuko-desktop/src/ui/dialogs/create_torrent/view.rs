@@ -12,8 +12,8 @@ use risuko_core::utils::format::bytes_to_size;
 use super::form::{Form, Format};
 use super::{CreateTorrent, Hashing, Source};
 use crate::ui::kit::{
-    code_area, icon, labelled, picker, problem, switch, text_field, Btn, Group, Meter, Row,
-    TextStyle as _,
+    code_area, icon, labelled, picker, problem, reveal_below, switch, text_field, Btn, Group,
+    Meter, Row, TextStyle as _,
 };
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{i18n, tr};
@@ -187,8 +187,11 @@ impl CreateTorrent {
         let form = &self.form;
         let label = tr("task.create-torrent-more-options", cx);
         let toggle = Btn::disclosure("ctor-more", label, form.shows_more).on_click(cx.listener(
-            |this, _, _, cx| {
+            |this, event, _, cx| {
                 this.form.shows_more = !this.form.shows_more;
+                if this.form.shows_more {
+                    reveal_below(event, &this.scroll);
+                }
                 cx.notify();
             },
         ));

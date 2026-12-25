@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use gpui_kit::{
     div, App, AppContext as _, Context, DismissEvent, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Task,
-    Window,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
+    Styled as _, Task, Window,
 };
 use risuko_core::torrent_create::{
     inspect_torrent_source, CreateTorrentRequest, CreateTorrentResult, TorrentCreator,
@@ -40,6 +40,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
         source: None,
         phase: Phase::Editing,
         focus: cx.focus_handle(),
+        scroll: ScrollHandle::new(),
     });
     modal::open(&dialog, window, cx);
 }
@@ -89,6 +90,7 @@ struct CreateTorrent {
     source: Option<Source>,
     phase: Phase,
     focus: FocusHandle,
+    scroll: ScrollHandle,
 }
 
 impl EventEmitter<DismissEvent> for CreateTorrent {}
@@ -308,7 +310,7 @@ impl Render for CreateTorrent {
         };
         let sheet = Sheet::new("create-torrent-dialog", tr("task.create-torrent", cx))
             .width(WIDTH)
-            .child(scrolling("ctor-body").child(body));
+            .child(scrolling("ctor-body").handle(&self.scroll).child(body));
         div()
             .track_focus(&self.focus)
             .flex()

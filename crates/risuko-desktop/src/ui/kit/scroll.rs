@@ -1,7 +1,7 @@
 use gpui_kit::component::v_flex;
 use gpui_kit::{
-    canvas, div, fill, px, AnyElement, App, Canvas, Div, ElementId, InteractiveElement as _,
-    IntoElement, ParentElement, RenderOnce, ScrollHandle, Stateful,
+    canvas, div, fill, point, px, AnyElement, App, Canvas, ClickEvent, Div, ElementId,
+    InteractiveElement as _, IntoElement, ParentElement, RenderOnce, ScrollHandle, Stateful,
     StatefulInteractiveElement as _, StyleRefinement, Styled, TestSupportExt as _, Window,
 };
 
@@ -36,13 +36,31 @@ pub fn scroll_edge(handle: &ScrollHandle, cx: &App) -> impl IntoElement {
 pub fn scrolling(id: impl Into<ElementId>) -> Scroll {
     let id = id.into();
     let body = v_flex().id(id.clone()).min_h_0().p(inset::CHIP);
-    Scroll { id, body }
+    Scroll {
+        id,
+        body,
+        handle: None,
+    }
+}
+
+// Moves what a click has opened below itself into view, the next layout knows how far that goes
+pub fn reveal_below(event: &ClickEvent, handle: &ScrollHandle) {
+    let above = event.position().y - handle.bounds().top() - inset::PAGE;
+    handle.set_offset(handle.offset() - point(px(0.), above.max(px(0.))));
 }
 
 #[derive(IntoElement)]
 pub struct Scroll {
     id: ElementId,
     body: Stateful<Div>,
+    handle: Option<ScrollHandle>,
+}
+
+impl Scroll {
+    pub fn handle(mut self, handle: &ScrollHandle) -> Self {
+        self.handle = Some(handle.clone());
+        self
+    }
 }
 
 impl Styled for Scroll {
@@ -60,8 +78,8 @@ impl ParentElement for Scroll {
 impl RenderOnce for Scroll {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let key = ElementId::from((self.id, "scroll"));
-        let handle = window.use_keyed_state(key, cx, |_, _| ScrollHandle::new());
-        let handle = handle.read(cx).clone();
+        let own = window.use_keyed_state(key, cx, |_, _| ScrollHandle::new());
+        let handle = self.handle.unwrap_or_else(|| own.read(cx).clone());
         let is_cut = |handle: &ScrollHandle| handle.offset().y > -handle.max_offset().y;
         let body = self.body.overflow_y_scroll().track_scroll(&handle);
         v_flex()

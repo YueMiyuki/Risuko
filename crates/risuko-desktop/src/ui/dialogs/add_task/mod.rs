@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{
     App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    Subscription, Window,
+    ScrollHandle, Subscription, Window,
 };
 use risuko_core::parsers::batch_links::is_task_link;
 use risuko_engine::engine::upload::UploadSinkRecord;
@@ -73,6 +73,7 @@ pub struct AddTask {
     login: Option<String>,
     is_busy: bool,
     focus: FocusHandle,
+    scroll: ScrollHandle,
     _watched: Vec<Subscription>,
 }
 
@@ -188,6 +189,7 @@ impl AddTask {
             login: None,
             is_busy: false,
             focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
             _watched: watched,
         }
     }

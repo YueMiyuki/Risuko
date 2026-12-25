@@ -14,8 +14,8 @@ use crate::ui::dialogs::create_torrent;
 use crate::ui::dialogs::task_options::{pair, Field, Seeding};
 use crate::ui::kit::modal::{Dialog, Leave};
 use crate::ui::kit::{
-    check, is_composing, labelled, problem, scrolling, text_area, text_field, Btn, Sheet, Tabs,
-    TextStyle as _,
+    check, is_composing, labelled, problem, reveal_below, scrolling, text_area, text_field, Btn,
+    Sheet, Tabs, TextStyle as _,
 };
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{core, i18n, tr};
@@ -347,13 +347,20 @@ impl Render for AddTask {
         let height = (window.viewport_size().height - AROUND_BODY).max(px(160.));
         let is_advanced = self.is_on(Switch::Advanced);
         let label = tr("task.show-advanced-options", cx);
-        let toggle = Btn::disclosure("add-toggle-adv", label, is_advanced)
-            .on_click(cx.listener(|dialog, _, _, cx| dialog.flip(Switch::Advanced, cx)));
+        let toggle = Btn::disclosure("add-toggle-adv", label, is_advanced).on_click(cx.listener(
+            |dialog, event, _, cx| {
+                dialog.flip(Switch::Advanced, cx);
+                if dialog.is_on(Switch::Advanced) {
+                    reveal_below(event, &dialog.scroll);
+                }
+            },
+        ));
         let has_torrent = self.items.iter().any(|item| item.is_torrent());
         let interference =
             has_torrent.then(|| note(tr("task.torrent-network-interference-warning", cx), cx));
         let advanced = is_advanced.then(|| self.advanced(cx));
         let body = scrolling("add-task-scroll")
+            .handle(&self.scroll)
             .max_h(height)
             .gap(gap::SECTION)
             .child(self.sources(height, cx))
