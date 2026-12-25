@@ -5,7 +5,7 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext as _, Context, Entity, EventEmitter,
+    div, px, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
     WeakEntity, Window,
@@ -51,17 +51,17 @@ impl DateTimeField {
             InputEvent::Blur | InputEvent::PressEnter { .. } => field.write_clock(window, cx),
             InputEvent::Focus => {}
         });
-        let mut field = Self {
+        let field = Self {
             id,
             empty: SharedString::default(),
-            at: None,
-            shown: (0, 1),
+            at,
+            shown: month_of(at),
             is_24h: saved_clock(cx),
             is_for_later: false,
             clock,
             _typed: typed,
         };
-        field.set(at, window, cx);
+        field.write_clock(window, cx);
         field
     }
 
@@ -85,17 +85,24 @@ impl DateTimeField {
         self.at <= now
     }
 
+    // Also used while the calendar is open, so it keeps the month being looked at and the typing
     pub fn set(&mut self, at: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        if month_of(at) != month_of(self.at) {
+            self.shown = month_of(at);
+        }
         self.at = at;
-        let parts = parts_or_now(at);
-        self.shown = (parts.year, parts.month);
-        self.write_clock(window, cx);
+        if !self.clock.read(cx).focus_handle(cx).is_focused(window) {
+            self.write_clock(window, cx);
+        }
         cx.notify();
     }
 
     fn choose(&mut self, at: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
-        self.set(at, window, cx);
+        self.at = at;
+        self.shown = month_of(at);
+        self.write_clock(window, cx);
         cx.emit(TimeChosen);
+        cx.notify();
     }
 
     fn write_clock(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -171,6 +178,11 @@ impl DateTimeField {
         let clock = clock_text(parts.hour, parts.minute, self.is_24h);
         ltr_value(i18n(cx).locale(), &format!("{date}  {clock}")).into()
     }
+}
+
+fn month_of(at: Option<u64>) -> (i32, u32) {
+    let parts = parts_or_now(at);
+    (parts.year, parts.month)
 }
 
 const CLOCK_FILE: &str = "time_24h.json";

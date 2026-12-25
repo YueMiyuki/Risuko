@@ -7,6 +7,7 @@
 	"preset-6mo": "6 个月",
 	"preset-1yr": "1 年",
 	"received": "已接收",
+	"busiest": "最忙时段",
 	"collapse": "收起",
 	"expand": "+ 展开 {{count}} 项",
 	"loading": "加载中…",
@@ -24,5 +25,9 @@
 	"protocol-media": "媒体",
 	"protocol-unknown": "未知",
 	"protocol-other": "其他",
-	"load-failed": "统计数据加载失败"
+	"load-failed": "统计数据加载失败",
+	"clear": "清除统计",
+	"clear-title": "要清除所有统计数据吗？",
+	"clear-text": "下载和速度记录将被删除。任务和文件会保留。",
+	"cleared": "统计已清除"
 }

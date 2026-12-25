@@ -17,7 +17,7 @@ mod text;
 pub mod toast;
 
 pub use button::{keep_activation_key, Btn, OnClick, TIP_DELAY};
-pub use chart::{line_chart, Line};
+pub use chart::{line_chart, trace, Line, Stroke, Under};
 pub use date_time::{DateTimeField, TimeChosen};
 pub use dialog::Sheet;
 pub use empty::empty;

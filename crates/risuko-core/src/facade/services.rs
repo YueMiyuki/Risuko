@@ -296,6 +296,12 @@ impl RisukoCore {
         self.stats.query(query).await
     }
 
+    pub async fn clear_stats(&self) -> Result<(), String> {
+        // What is still waiting to be recorded goes too
+        self.policies.recorder.flush().await;
+        self.stats.clear().await
+    }
+
     pub async fn get_stats_timeline(
         &self,
         preset: crate::stats_timeline::StatsPreset,

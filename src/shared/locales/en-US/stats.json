@@ -7,6 +7,7 @@
 	"preset-6mo": "6mo",
 	"preset-1yr": "1yr",
 	"received": "Received",
+	"busiest": "Busiest",
 	"collapse": "Collapse",
 	"expand": "+ Expand {{count}}",
 	"loading": "Loading...",
@@ -24,5 +25,9 @@
 	"protocol-media": "Media",
 	"protocol-unknown": "Unknown",
 	"protocol-other": "Other",
-	"load-failed": "Failed to load stats"
+	"load-failed": "Failed to load stats",
+	"clear": "Clear statistics",
+	"clear-title": "Clear all statistics?",
+	"clear-text": "Download and speed history will be deleted. Tasks and files stay.",
+	"cleared": "Statistics cleared"
 }
