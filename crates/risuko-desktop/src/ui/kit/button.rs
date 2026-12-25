@@ -262,9 +262,15 @@ impl RenderOnce for Btn {
                     .tab_stop(true)
                     .focus_visible(move |s| focus_ring(s, &p))
             })
+            .hover(move |s| {
+                if ready {
+                    s.bg(paint.hover).text_color(text_hover)
+                } else {
+                    s
+                }
+            })
             .when(ready, |el| {
-                el.hover(move |s| s.bg(paint.hover).text_color(text_hover))
-                    .active(move |s| s.bg(paint.press))
+                el.active(move |s| s.bg(paint.press))
                     .on_key_down(keep_activation_key)
                     .when_some(self.on_click, |el, f| {
                         el.on_click(move |event, window, cx| {

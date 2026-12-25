@@ -85,10 +85,15 @@ impl RenderOnce for NavItem {
             .on_key_down(keep_activation_key)
             .on_click(self.on_click)
             .when(self.is_on, |el| el.bg(p.fill_hover).font_medium())
-            .when(!self.is_on, |el| {
-                el.hover(move |s| s.bg(p.fill).text_color(p.text_1))
-                    .active(move |s| s.bg(p.fill_hover))
+            // Always there: one that comes and goes stays hovered until the pointer moves
+            .hover(move |s| {
+                if self.is_on {
+                    s
+                } else {
+                    s.bg(p.fill).text_color(p.text_1)
+                }
             })
+            .when(!self.is_on, |el| el.active(move |s| s.bg(p.fill_hover)))
             .child(icon(self.mark, 15., cx).when(self.is_on, |el| el.text_color(p.primary)))
             .map(|el| {
                 if self.is_rail {

@@ -93,7 +93,7 @@ impl<T: Copy + PartialEq + 'static> RenderOnce for Tabs<T> {
                 .when(on && !segments, |el| {
                     el.font_semibold().child(underline(&p))
                 })
-                .when(!on, |el| el.hover(move |s| s.text_color(p.text_2)))
+                .hover(move |s| if on { s } else { s.text_color(p.text_2) })
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     select(value, window, cx);

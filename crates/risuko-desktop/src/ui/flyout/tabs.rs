@@ -99,7 +99,7 @@ impl Flyout {
                     .font_medium()
                     .text_color(if is_on { p.text_1 } else { p.text_3 })
                     .when(is_on, |el| el.bg(p.thumb).shadow(p.shadow_1()))
-                    .when(!is_on, |el| el.hover(move |s| s.text_color(p.text_1)))
+                    .hover(move |s| if is_on { s } else { s.text_color(p.text_1) })
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .tooltip_show_delay(TIP_DELAY)
                     .on_click(cx.listener(move |flyout, _, _, cx| flyout.show_filter(filter, cx)))
