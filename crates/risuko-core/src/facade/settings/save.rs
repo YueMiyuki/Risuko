@@ -7,6 +7,7 @@ use risuko_engine::engine::options::{json_bool, EngineOptions};
 use risuko_engine::engine::rpc::{is_loopback_host, ALLOW_ORIGIN_ALL_KEY};
 use serde_json::{json, Map, Value};
 
+use super::super::running_downloads;
 use super::RisukoCore;
 use crate::cloud_auth::normalize_sync_server_url;
 use crate::cloud_sync::mark_dirty_keys;
@@ -183,13 +184,14 @@ impl RisukoCore {
             self.reload_p2p_profile(stored).await?;
         }
         if stored.needs_restart {
-            if let Err(e) = self.restart_engine_locked().await {
+            let running = running_downloads().await;
+            if let Err(e) = self.restart_engine_locked(&running).await {
                 if let Ok(mut cfg) = self.config.lock() {
                     let restored =
                         keep_websites_out(stored.previous_system.clone(), cfg.get_system_config());
                     let _ = cfg.replace_config_maps(&restored, &stored.previous_user);
                 }
-                let _ = self.restart_engine_locked().await;
+                let _ = self.restart_engine_locked(&running).await;
                 return Err(e);
             }
             return Ok(());

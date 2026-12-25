@@ -8,6 +8,7 @@ use crate::cloud_sync::{
     sanitize_incoming_category, SyncMeta,
 };
 use crate::config_keys::all_sync_category_ids;
+use crate::policies::CoreEvent;
 
 pub(super) struct LocalCategory {
     pub timestamp: Option<u64>,
@@ -54,7 +55,9 @@ impl RisukoCore {
         let mut config = self.config.lock().map_err(|e| e.to_string())?;
         self.sync.check(generation)?;
         let patch = Map::from_iter([("cloud-sync-last-at".to_string(), at_ms.into())]);
-        config.set_user_config_map(&patch)
+        config.set_user_config_map(&patch)?;
+        self.policies.tell(CoreEvent::PreferencesChanged);
+        Ok(())
     }
 
     // Secrets and device paths never arrive, whatever the server sends

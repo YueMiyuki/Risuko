@@ -12,6 +12,8 @@ mod platform;
 mod safari;
 #[cfg(not(target_os = "android"))]
 mod snapshot;
+#[cfg(not(target_os = "android"))]
+mod user_agent;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -64,16 +66,17 @@ pub async fn cookies_for_url(browser: &str, target: &str) -> Result<HostCookies,
         .or_else(|_| Url::parse(&format!("https://{target}")))
         .map_err(|e| e.to_string())?;
     let host = url.host_str().ok_or("invalid url")?.to_string();
-    let cookies = cookies_for_host(browser, &host).await?;
+    let (cookies, user_agent) = read_browser(browser, &host).await?;
     tracing::debug!("{browser}: {} cookies for {host}", cookies.len());
     Ok(HostCookies {
         host,
-        user_agent: default_user_agent(browser),
+        user_agent,
         cookies,
     })
 }
 
-async fn cookies_for_host(browser: &str, host: &str) -> Result<Vec<Cookie>, String> {
+// A site may accept its cookies only together with the user agent that got them
+async fn read_browser(browser: &str, host: &str) -> Result<(Vec<Cookie>, String), String> {
     #[cfg(target_os = "android")]
     {
         let _ = (browser, host);
@@ -82,23 +85,8 @@ async fn cookies_for_host(browser: &str, host: &str) -> Result<Vec<Cookie>, Stri
     #[cfg(not(target_os = "android"))]
     {
         let (browser, host) = (browser.to_string(), host.to_string());
-        tokio::task::spawn_blocking(move || browsers::cookies(&browser, &host))
+        tokio::task::spawn_blocking(move || browsers::read(&browser, &host))
             .await
             .map_err(|e| e.to_string())?
     }
-}
-
-fn default_user_agent(browser: &str) -> String {
-    match browser {
-        "firefox" | "librewolf" | "zen" => {
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
-        }
-        "safari" => {
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
-        }
-        _ => {
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        }
-    }
-    .into()
 }

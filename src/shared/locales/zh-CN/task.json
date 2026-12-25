@@ -324,5 +324,6 @@
 	"create-torrent-another": "再制作一个",
 	"create-torrent-done": "完成",
 	"task-cloudflare-persist": "为此域名保存 Cookie",
-	"task-cloudflare-rejected": "Cloudflare 拒绝了这些 Cookie。请重新完成验证并粘贴新的 Cookie。"
+	"task-cloudflare-rejected": "Cloudflare 拒绝了这些 Cookie。请重新完成验证并粘贴新的 Cookie。",
+	"cookie-unreadable": "这不是 Cookie 请求头，请重新从浏览器复制。"
 }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -65,6 +66,8 @@ pub struct RisukoCore {
     pub last_clipboard_self_write: Mutex<Option<String>>,
     sync: SyncState,
     engine_changes: tokio::sync::Mutex<()>,
+    // Held from reading the folder lists until they are saved
+    folder_lists: tokio::sync::Mutex<()>,
     // An alarm can start the app with nobody there, and resuming waits for someone to open it
     resume_held: AtomicBool,
 }
@@ -220,6 +223,7 @@ impl RisukoCore {
             last_clipboard_self_write: Mutex::new(None),
             sync: SyncState::default(),
             engine_changes: tokio::sync::Mutex::new(()),
+            folder_lists: tokio::sync::Mutex::new(()),
             resume_held: AtomicBool::new(false),
         });
 
@@ -469,16 +473,22 @@ impl RisukoCore {
 
     pub async fn restart_engine(self: &Arc<Self>) -> Result<(), String> {
         let _turn = self.engine_changes.lock().await;
-        self.restart_engine_locked().await
+        self.restart_engine_locked(&running_downloads().await).await
     }
 
+    // The engine comes back with every download paused, so the ones that were running are started again
     fn restart_engine_locked<'a>(
         self: &'a Arc<Self>,
+        running: &'a HashSet<String>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             let stop_res = self.stop_engine().await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
             let start_res = self.start_engine_locked().await;
+            if let Some(manager) = engine::get_manager().await {
+                for gid in running {
+                    let _ = manager.unpause(gid).await;
+                }
+            }
             match (stop_res, start_res) {
                 (Ok(()), Ok(())) => Ok(()),
                 (Err(stop_err), Ok(())) => Err(stop_err),
@@ -496,7 +506,6 @@ impl RisukoCore {
             mgr.purge_download_result().await;
         }
         if let Err(err) = self.stop_engine().await {
-            tokio::time::sleep(Duration::from_millis(500)).await;
             let _ = self.start_engine_locked().await;
             return Err(err);
         }
@@ -504,6 +513,13 @@ impl RisukoCore {
         let _ = std::fs::remove_file(self.paths.config_dir.join(LEGACY_SESSION_FILENAME));
         let _ = std::fs::remove_dir_all(self.paths.config_dir.join("usenet-manifests"));
         self.start_engine_locked().await
+    }
+}
+
+async fn running_downloads() -> HashSet<String> {
+    match engine::get_manager().await {
+        Some(manager) => manager.active_gids().await,
+        None => HashSet::new(),
     }
 }
 

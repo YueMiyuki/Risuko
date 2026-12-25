@@ -6,21 +6,10 @@ use serde_json::{Map, Value};
 
 use crate::vault::VaultManager;
 
-// The secret fields of a destination, under the names they are stored by
-fn secret_fields(config: &mut SinkConfig) -> Vec<(&'static str, &mut String)> {
-    match config {
-        SinkConfig::Webdav(c) => vec![("password", &mut c.password)],
-        SinkConfig::S3(c) => vec![("secretAccessKey", &mut c.secret_access_key)],
-        SinkConfig::Sftp(c) => vec![
-            ("password", &mut c.password),
-            ("privateKey", &mut c.private_key),
-        ],
-        SinkConfig::Ftp(c) => vec![("password", &mut c.password)],
-    }
-}
-
 fn extract_sink_secrets(config: &SinkConfig) -> Option<Value> {
-    let secrets: Map<String, Value> = secret_fields(&mut config.clone())
+    let secrets: Map<String, Value> = config
+        .clone()
+        .secrets_mut()
         .into_iter()
         .filter(|(_, value)| !value.is_empty())
         .map(|(name, value)| (name.to_string(), Value::String(std::mem::take(value))))
@@ -29,7 +18,7 @@ fn extract_sink_secrets(config: &SinkConfig) -> Option<Value> {
 }
 
 fn apply_sink_secrets(config: &mut SinkConfig, secrets: &Value) {
-    for (name, value) in secret_fields(config) {
+    for (name, value) in config.secrets_mut() {
         if value.is_empty() {
             if let Some(stored) = secrets.get(name).and_then(Value::as_str) {
                 stored.clone_into(value);

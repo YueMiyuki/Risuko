@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use risuko_engine::engine;
 use serde_json::Value;
@@ -18,7 +17,6 @@ impl RisukoCore {
         let usenet_ids = self.usenet_profile_ids();
 
         if let Err(err) = self.stop_engine().await {
-            tokio::time::sleep(Duration::from_millis(500)).await;
             let _ = self.start_engine_locked().await;
             return Err(err);
         }

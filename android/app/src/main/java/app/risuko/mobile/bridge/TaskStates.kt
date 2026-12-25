@@ -126,8 +126,8 @@ class TasksState(private val scope: CoroutineScope) {
         if (skipHost && host.isNotBlank()) act { Api.skipCloudflareHost(host) }
     }
 
-    suspend fun retryWithCookies(gid: String, cookie: String, userAgent: String): Boolean {
-        Api.retryWithCookies(gid, cookie, userAgent).orSay() ?: return false
+    suspend fun retryWithCookies(gid: String, cookie: String, userAgent: String, keepFor: String?): Boolean {
+        Api.retryWithCookies(gid, cookie, userAgent, keepFor).orSay() ?: return false
         Repository.challenge.value = null
         Repository.changed()
         Repository.sync()

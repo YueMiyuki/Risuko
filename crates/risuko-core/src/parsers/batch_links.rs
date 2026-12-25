@@ -1,3 +1,5 @@
+use risuko_engine::engine::is_m3u8_uri;
+use risuko_engine::engine::media::is_youtube_uri;
 use risuko_engine::engine::torrent::decode_thunder_uri;
 use risuko_http::Url;
 use serde::{Deserialize, Serialize};
@@ -118,25 +120,6 @@ fn parse_rename_directive(line: &str) -> Option<String> {
     is_safe_rename_filename(raw).then(|| raw.to_string())
 }
 
-fn hostname_of(uri: &str) -> Option<String> {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let has_scheme = trimmed.split_once("://").is_some_and(|(s, _)| {
-        let mut chars = s.chars();
-        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-    });
-    let with_scheme = if has_scheme {
-        trimmed.to_string()
-    } else {
-        format!("https://{trimmed}")
-    };
-    let parsed = Url::parse(&with_scheme).ok()?;
-    parsed.host_str().map(|h| h.to_ascii_lowercase())
-}
-
 // Whether a line is something New Task takes, to offer what is on the clipboard
 pub fn is_task_link(line: &str) -> bool {
     const STARTS: &[&str] = &[
@@ -162,29 +145,6 @@ pub fn is_task_link(line: &str) -> bool {
     ];
     let line = line.trim().to_ascii_lowercase();
     STARTS.iter().any(|start| line.starts_with(start))
-}
-
-pub fn is_youtube_uri(uri: &str) -> bool {
-    let Some(host) = hostname_of(uri) else {
-        return false;
-    };
-    host == "youtu.be"
-        || host == "youtube.com"
-        || host == "youtube-nocookie.com"
-        || host.ends_with(".youtube.com")
-        || host.ends_with(".youtube-nocookie.com")
-}
-
-pub fn is_m3u8_uri(uri: &str) -> bool {
-    let lower = uri.trim().to_ascii_lowercase();
-    let path_only = lower
-        .split('#')
-        .next()
-        .unwrap_or(&lower)
-        .split('?')
-        .next()
-        .unwrap_or(&lower);
-    path_only.ends_with(".m3u8") || path_only.ends_with(".m3u")
 }
 
 const SCHEMES: &[(&str, &str)] = &[

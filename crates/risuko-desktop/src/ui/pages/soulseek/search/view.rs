@@ -18,7 +18,7 @@ use super::{direction_button, Phase};
 use crate::ui::kit::{empty, menu_button, Btn, TextStyle as _};
 use crate::ui::shared::{i18n, tr};
 use crate::ui::spacing::{gap, inset, page_inset};
-use crate::ui::theme::Palette;
+use crate::ui::theme::{list_ring, Palette};
 
 impl SoulseekPage {
     pub(in super::super) fn search_tools(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -226,10 +226,12 @@ impl SoulseekPage {
             )
             .track_scroll(&search.cursor.scroll)
             .size_full();
+            let p = Palette::current(cx);
+            let has_cursor = search.cursor.at.is_some();
             div()
                 .id("slsk-results-area")
                 .track_focus(&search.cursor.focus)
-                .tab_stop(true)
+                .focus_visible(move |style| list_ring(style, has_cursor, &p))
                 .flex_1()
                 .min_h_0()
                 .px(page_inset(window) - inset::CONTROL)

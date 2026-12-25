@@ -30,7 +30,7 @@ impl Cursor {
         Self {
             at: None,
             scroll: UniformListScrollHandle::new(),
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
         }
     }
 

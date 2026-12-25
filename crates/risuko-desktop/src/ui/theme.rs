@@ -216,6 +216,20 @@ pub fn focus_ring(style: StyleRefinement, p: &Palette) -> StyleRefinement {
     ring(style, p.primary.opacity(0.6), px(2.))
 }
 
+// Drawn inside the edge, because a list fills its pane. A row at the cursor shows the focus itself
+pub fn list_ring(style: StyleRefinement, has_cursor: bool, p: &Palette) -> StyleRefinement {
+    if has_cursor {
+        return style;
+    }
+    style.shadow(vec![BoxShadow {
+        color: p.primary.opacity(0.6),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+        inset: true,
+    }])
+}
+
 pub fn ring(style: StyleRefinement, color: Hsla, width: Pixels) -> StyleRefinement {
     style.shadow(vec![BoxShadow {
         color,

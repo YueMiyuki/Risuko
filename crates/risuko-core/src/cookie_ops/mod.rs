@@ -5,11 +5,10 @@ use risuko_cookies::{cookies_for_url, list_browsers};
 use std::sync::Arc;
 
 use risuko_engine::engine;
-use risuko_engine::engine::cookie_store::CookieEntry;
 #[cfg(not(target_os = "android"))]
-use risuko_engine::engine::cookie_store::{eligible_cookies, StoredCookie};
+use risuko_engine::engine::cookie_store::eligible_cookies;
+use risuko_engine::engine::cookie_store::{CookieEntry, StoredCookie};
 use risuko_engine::engine::manager::TaskManager;
-#[cfg(not(target_os = "android"))]
 use risuko_http::Url;
 use serde::{Deserialize, Serialize};
 
@@ -93,6 +92,9 @@ impl From<&CookieEntry> for CookieEntryView {
 pub struct RetryWithCookiesPayload {
     pub cookie: Option<String>,
     pub user_agent: Option<String>,
+    // The page whose later downloads use the pasted cookies too
+    #[serde(default)]
+    pub keep_for: Option<String>,
 }
 
 pub async fn available_browsers() -> Vec<BrowserInfo> {
@@ -227,16 +229,60 @@ pub async fn clear_cookie_entries() -> Result<(), String> {
 
 pub async fn retry_with_cookies(gid: &str, payload: RetryWithCookiesPayload) -> Result<(), String> {
     let manager = running_engine().await?;
-    match payload.cookie.filter(|c| !c.trim().is_empty()) {
-        Some(cookie) => {
-            manager
-                .retry_with_cookies(gid, Some(cookie), payload.user_agent)
-                .await
-        }
-        None => {
-            manager
-                .retry_with_stored_cookies(gid, payload.user_agent)
-                .await
-        }
+    let agent = payload.user_agent;
+    let Some(header) = payload.cookie.filter(|c| !c.trim().is_empty()) else {
+        return manager.retry_with_stored_cookies(gid, agent).await;
+    };
+    manager
+        .retry_with_cookies(gid, Some(header.clone()), agent.clone())
+        .await?;
+    let page = payload.keep_for.and_then(|page| Url::parse(&page).ok());
+    match page.and_then(|page| pasted_entry(&page, &header, agent.unwrap_or_default())) {
+        Some(entry) => manager.cookie_store().upsert(entry),
+        None => Ok(()),
+    }
+}
+
+fn pasted_entry(page: &Url, header: &str, user_agent: String) -> Option<CookieEntry> {
+    let host = page.host_str()?.to_string();
+    let pairs = header.split(';').filter_map(|pair| pair.split_once('='));
+    let cookies = pairs.map(|(name, value)| StoredCookie {
+        name: name.trim().to_string(),
+        value: value.trim().to_string(),
+        domain: host.clone(),
+        path: "/".to_string(),
+        secure: page.scheme() == "https",
+        http_only: false,
+        expires: None,
+    });
+    Some(CookieEntry {
+        cookies: cookies.collect(),
+        host,
+        browser_id: String::new(),
+        user_agent,
+        imported_at: 0,
+        last_validated_at: 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pasted_header_is_kept_cookie_by_cookie() {
+        let page = Url::parse("https://dl.example.com/a/file.zip").unwrap();
+        let entry = pasted_entry(&page, "cf_clearance=a=b; theme=dark;", "agent".into()).unwrap();
+        let pairs: Vec<_> = entry
+            .cookies
+            .iter()
+            .map(|c| (&*c.name, &*c.value))
+            .collect();
+        assert_eq!(pairs, [("cf_clearance", "a=b"), ("theme", "dark")]);
+        assert_eq!(entry.host, "dl.example.com");
+        assert!(entry
+            .cookies
+            .iter()
+            .all(|c| c.secure && c.domain == "dl.example.com"));
     }
 }

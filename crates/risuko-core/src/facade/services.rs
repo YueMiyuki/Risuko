@@ -47,6 +47,11 @@ impl RisukoCore {
         gid: &str,
         payload: RetryWithCookiesPayload,
     ) -> Result<(), String> {
+        // Anything but visible ASCII would be left out of the request without a word
+        let pasted = payload.cookie.as_deref().unwrap_or_default().trim();
+        if !pasted.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            return Err(self.i18n().t("task.cookie-unreadable"));
+        }
         self.policies.mark_retried_with_cookies(gid);
         cookie_ops::retry_with_cookies(gid, payload).await
     }

@@ -265,6 +265,7 @@ impl Cloudflare {
             let payload = RetryWithCookiesPayload {
                 cookie: None,
                 user_agent: Some(cookies.user_agent),
+                keep_for: None,
             };
             core.retry_with_cookies(&gid, payload).await?;
             Ok::<_, String>((browser.name, cookies.count))
@@ -291,6 +292,7 @@ impl Cloudflare {
         let payload = RetryWithCookiesPayload {
             cookie: Some(cookie_header(&self.pasted.read(cx).value())),
             user_agent: Some(agent),
+            keep_for: None,
         };
         let gid = self.challenge.gid.clone();
         let work = async move |core: Arc<RisukoCore>| core.retry_with_cookies(&gid, payload).await;

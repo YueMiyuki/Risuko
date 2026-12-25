@@ -1,5 +1,5 @@
 use super::*;
-use crate::facade::test_support::{until, TestCore};
+use crate::facade::test_support::{serve, until, Served, TestCore};
 
 #[test]
 fn boots_with_temp_paths_and_reads_config_and_i18n() {
@@ -93,6 +93,31 @@ async fn an_alarm_starts_only_what_is_due() {
 
     core.wake(true).await.unwrap();
     assert!(!is_paused().await);
+    test.stop().await;
+}
+
+#[tokio::test]
+async fn a_running_download_goes_on_after_the_engine_restarts() {
+    let test = TestCore::start().await;
+    let file = Served {
+        name: "a.bin",
+        length: 100,
+        body: vec![1; 10],
+    };
+    let server = serve(vec![file]).await;
+    let gid = test.add(format!("http://{server}/a.bin"), json!({})).await;
+    let paused = json!({ "pause": "true" });
+    let held = test.add(format!("http://{server}/a.bin"), paused).await;
+    let status = async |gid: &str| {
+        let mgr = manager().await.unwrap();
+        mgr.read_task(gid, |task| task.status).await.unwrap()
+    };
+    let runs = async || status(&gid).await == engine::task::TaskStatus::Active;
+    until("the download", runs).await;
+
+    test.core.restart_engine().await.unwrap();
+    until("the download again", runs).await;
+    assert_eq!(status(&held).await, engine::task::TaskStatus::Paused);
     test.stop().await;
 }
 

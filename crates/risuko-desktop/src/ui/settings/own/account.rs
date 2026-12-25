@@ -14,12 +14,11 @@ use risuko_core::utils::format::format_local_datetime_with_secs;
 use risuko_core::RisukoCore;
 use serde_json::json;
 
-use crate::shell::follow_prefs;
 use crate::ui::dialogs::confirm::{Answer, Confirm};
 use crate::ui::dialogs::login;
 use crate::ui::kit::{problem, switch, text_field, toast, Btn, Group, Row, TextStyle as _};
 use crate::ui::settings::change_one;
-use crate::ui::shared::{ask_core, core, core_events, i18n, prefs, reload_prefs, tr, AskCore as _};
+use crate::ui::shared::{ask_core, core, core_events, i18n, prefs, tr, AskCore as _};
 use crate::ui::spacing::gap;
 use crate::ui::theme::Palette;
 
@@ -161,9 +160,6 @@ impl Account {
         let view = cx.weak_entity();
         ask_core(work, window, cx, move |answer, window, cx| {
             let failure = answer.err();
-            // Core announces nothing for what a sync wrote, even one that failed half way
-            follow_prefs(reload_prefs, cx);
-            core_events(cx).update(cx, |_, cx| cx.emit(CoreEvent::PreferencesChanged));
             match &failure {
                 Some(error) => toast::error(error.clone(), window, cx),
                 None => {

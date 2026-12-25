@@ -20,7 +20,7 @@ use super::{Open, Shared, MAX_INDENT, STACK_BELOW, TREE_WIDTH};
 use crate::ui::kit::{empty, Btn, TextStyle as _};
 use crate::ui::shared::{i18n, tr};
 use crate::ui::spacing::{gap, inset, page_inset};
-use crate::ui::theme::Palette;
+use crate::ui::theme::{list_ring, Palette};
 
 impl SoulseekPage {
     pub(in super::super) fn library_tab(
@@ -94,10 +94,11 @@ impl SoulseekPage {
         )
         .track_scroll(&self.browse.tree_cursor.scroll)
         .size_full();
+        let has_cursor = self.browse.tree_cursor.at.is_some();
         let tree = div()
             .id("slsk-tree-area")
             .track_focus(&self.browse.tree_cursor.focus)
-            .tab_stop(true)
+            .focus_visible(move |style| list_ring(style, has_cursor, &p))
             .flex_shrink_0()
             .min_h_0()
             .on_key_down(cx.listener(Self::tree_key))

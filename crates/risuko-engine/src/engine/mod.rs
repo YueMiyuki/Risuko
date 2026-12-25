@@ -11,6 +11,7 @@ pub(crate) mod hasher;
 pub mod http;
 pub mod job;
 pub(crate) mod m3u8;
+pub use m3u8::is_m3u8_uri;
 mod maintenance;
 pub mod manager;
 pub mod media;

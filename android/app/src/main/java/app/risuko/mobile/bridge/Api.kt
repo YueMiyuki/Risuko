@@ -139,10 +139,11 @@ object Api {
     suspend fun changeTaskOptions(gid: String, options: Map<String, String>) =
         run("change_task_options", gid(gid).put("options", JSONObject(options)))
 
-    suspend fun retryWithCookies(gid: String, cookie: String, userAgent: String) = run(
-        "retry_with_cookies",
-        gid(gid).put("payload", json("cookie" to cookie.trim(), "userAgent" to userAgent.trim().ifEmpty { null })),
-    )
+    suspend fun retryWithCookies(gid: String, cookie: String, userAgent: String, keepFor: String?): Result<Unit> {
+        val agent = userAgent.trim().ifEmpty { null }
+        val payload = json("cookie" to cookie.trim(), "userAgent" to agent, "keepFor" to keepFor)
+        return run("retry_with_cookies", gid(gid).put("payload", payload))
+    }
 
     suspend fun skipCloudflareHost(host: String) = run("skip_cloudflare_host", json("host" to host))
 

@@ -18,7 +18,7 @@ use super::{Open, Shared};
 use crate::ui::kit::{empty, Btn, TextStyle as _};
 use crate::ui::shared::{i18n, tr};
 use crate::ui::spacing::{gap, inset};
-use crate::ui::theme::Palette;
+use crate::ui::theme::{list_ring, Palette};
 
 impl SoulseekPage {
     pub(super) fn file_pane(&self, open: &Open, cx: &mut Context<Self>) -> Div {
@@ -43,10 +43,12 @@ impl SoulseekPage {
         )
         .track_scroll(&self.browse.file_cursor.scroll)
         .size_full();
+        let p = Palette::current(cx);
+        let has_cursor = self.browse.file_cursor.at.is_some();
         let list = div()
             .id("slsk-lib-area")
             .track_focus(&self.browse.file_cursor.focus)
-            .tab_stop(true)
+            .focus_visible(move |style| list_ring(style, has_cursor, &p))
             .flex_1()
             .min_h_0()
             .on_key_down(cx.listener(Self::files_key))

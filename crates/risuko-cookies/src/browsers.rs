@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::{chromium, default_user_agent, firefox, BrowserInfo, Cookie};
+use crate::{chromium, firefox, user_agent, BrowserInfo, Cookie};
 
 enum Source {
     Chromium(chromium::Browser),
@@ -16,7 +16,11 @@ struct Browser {
     source: Source,
 }
 
-const fn per_os(windows: &'static str, macos: &'static str, other: &'static str) -> &'static str {
+pub(crate) const fn per_os(
+    windows: &'static str,
+    macos: &'static str,
+    other: &'static str,
+) -> &'static str {
     if cfg!(windows) {
         windows
     } else if cfg!(target_os = "macos") {
@@ -174,19 +178,35 @@ pub(crate) fn list() -> Vec<BrowserInfo> {
                 #[cfg(target_os = "macos")]
                 Source::Safari => crate::safari::cookie_file().is_some(),
             },
-            user_agent: default_user_agent(browser.id),
+            user_agent: browser.user_agent(),
         })
         .collect()
 }
 
-pub(crate) fn cookies(id: &str, host: &str) -> Result<Vec<Cookie>, String> {
-    match BROWSERS.iter().find(|browser| browser.id == id) {
-        Some(browser) => match &browser.source {
-            Source::Chromium(chromium) => chromium::cookies(chromium, host),
-            Source::Firefox(profiles) => firefox::cookies(profiles, host),
+impl Browser {
+    fn user_agent(&self) -> String {
+        match &self.source {
+            Source::Chromium(chromium) => {
+                user_agent::of_chromium(self.id, &expand(chromium.profiles))
+            }
+            Source::Firefox(profiles) => user_agent::of_firefox(&firefox::databases(profiles)),
             #[cfg(target_os = "macos")]
-            Source::Safari => crate::safari::cookies(host),
-        },
+            Source::Safari => user_agent::of_safari(),
+        }
+    }
+}
+
+pub(crate) fn read(id: &str, host: &str) -> Result<(Vec<Cookie>, String), String> {
+    match BROWSERS.iter().find(|browser| browser.id == id) {
+        Some(browser) => {
+            let cookies = match &browser.source {
+                Source::Chromium(chromium) => chromium::cookies(chromium, host),
+                Source::Firefox(profiles) => firefox::cookies(profiles, host),
+                #[cfg(target_os = "macos")]
+                Source::Safari => crate::safari::cookies(host),
+            };
+            Ok((cookies?, browser.user_agent()))
+        }
         None if matches!(id, "arc" | "safari") => Err(format!("{id} only available on macos")),
         None => Err(format!("unsupported browser: {id}")),
     }

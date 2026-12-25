@@ -32,7 +32,7 @@ use crate::shell::{Command, ListAct, TaskAct};
 use crate::ui::kit::{empty, menu_button, search_field, Btn, Header};
 use crate::ui::shared::{core, i18n, prefs, tr};
 use crate::ui::spacing::inset;
-use crate::ui::theme::Palette;
+use crate::ui::theme::{list_ring, Palette};
 
 pub use acts::{delete, name_of, run as act_on, run_batch, toggle_label, Batch};
 use detail::DetailPanel;
@@ -143,7 +143,7 @@ impl TasksPage {
             gesture: Gesture::default(),
             flight: None,
             area: Rc::default(),
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             _watched: watched,
         }
     }
@@ -593,11 +593,13 @@ impl TasksPage {
         )
         .track_scroll(&self.rows)
         .size_full();
+        let p = Palette::current(cx);
+        let has_cursor = !self.selection.is_empty();
         let area = div()
             .id("task-list-area")
             .role(Role::List)
             .track_focus(&self.focus)
-            .tab_stop(true)
+            .focus_visible(move |style| list_ring(style, has_cursor, &p))
             .relative()
             .flex_1()
             .min_h_0()

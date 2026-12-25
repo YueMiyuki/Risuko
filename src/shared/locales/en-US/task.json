@@ -336,5 +336,6 @@
 	"create-torrent-another": "Create another",
 	"create-torrent-done": "Done",
 	"task-cloudflare-persist": "Save cookies for this domain",
-	"task-cloudflare-rejected": "Cloudflare refused these cookies. Solve the check again and paste the new ones."
+	"task-cloudflare-rejected": "Cloudflare refused these cookies. Solve the check again and paste the new ones.",
+	"cookie-unreadable": "This is not a cookie header. Copy it from the browser again."
 }

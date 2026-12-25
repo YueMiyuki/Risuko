@@ -102,7 +102,8 @@ pub const SECTIONS: &[Section] = &[
                 "new-task-show-downloading",
                 "preferences.new-task-show-downloading",
                 Switch,
-            ),
+            )
+            .on(Desktop),
             set(
                 "task-notification",
                 "preferences.task-completed-notify",
@@ -210,7 +211,8 @@ pub const SECTIONS: &[Section] = &[
                     ],
                 },
             )
-            .or("card"),
+            .or("card")
+            .on(Desktop),
             set("sidebar-collapsed", "preferences.sidebar-collapsed", Switch).on(Desktop),
             set(
                 "refresh-in-background",

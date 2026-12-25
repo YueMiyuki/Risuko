@@ -10,6 +10,7 @@ use crate::preferences::{
 impl RisukoCore {
     pub async fn record_history_directory(self: &Arc<Self>, dir: &str) -> Result<(), String> {
         let dir = dir.trim();
+        let _turn = self.folder_lists.lock().await;
         let favorites = self.string_list_user_pref("favorite-directories");
         if dir.is_empty() || favorites.iter().any(|d| d == dir) {
             return Ok(());
@@ -26,6 +27,7 @@ impl RisukoCore {
     }
 
     pub async fn remove_history_directory(self: &Arc<Self>, dir: &str) -> Result<(), String> {
+        let _turn = self.folder_lists.lock().await;
         let mut history = self.string_list_user_pref("history-directories");
         let mut favorites = self.string_list_user_pref("favorite-directories");
         remove_history_directory(&mut history, dir);
@@ -38,6 +40,7 @@ impl RisukoCore {
         if dir.is_empty() {
             return Ok(false);
         }
+        let _turn = self.folder_lists.lock().await;
         let mut history = self.string_list_user_pref("history-directories");
         let mut favorites = self.string_list_user_pref("favorite-directories");
         let was_added = match favorites.iter().position(|d| d == dir) {

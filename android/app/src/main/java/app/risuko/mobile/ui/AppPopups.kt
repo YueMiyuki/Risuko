@@ -131,8 +131,9 @@ internal fun TaskPopups(viewModel: RisukoViewModel, texts: Texts, nav: Navigatio
             texts = texts,
             challenge = challenge,
             onOpenUrl = platform.onOpenExternalUrl,
-            onRetry = { cookie, userAgent, _, onDone ->
-                scope.launch { onDone(viewModel.tasks.retryWithCookies(challenge.gid, cookie, userAgent)) }
+            onRetry = { cookie, userAgent, isKept, onDone ->
+                val page = challenge.url.takeIf { isKept }
+                scope.launch { onDone(viewModel.tasks.retryWithCookies(challenge.gid, cookie, userAgent, page)) }
             },
             onSkipHost = { viewModel.tasks.dismissChallenge(skipHost = true) },
             onDismiss = { viewModel.tasks.dismissChallenge(skipHost = false) },

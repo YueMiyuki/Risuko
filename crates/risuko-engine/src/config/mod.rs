@@ -167,11 +167,13 @@ impl ConfigManager {
     }
 
     pub fn remove_user_config_key(&mut self, key: &str) -> Result<Option<Value>, String> {
-        let Some(removed) = self.user_config.remove(key) else {
-            return Ok(None);
-        };
-        self.save_user()?;
-        Ok(Some(removed))
+        let previous = self.user_config.clone();
+        let removed = self.user_config.remove(key);
+        if removed.is_some() {
+            self.save_user()
+                .inspect_err(|_| self.user_config = previous)?;
+        }
+        Ok(removed)
     }
 
     pub fn replace_config_maps(

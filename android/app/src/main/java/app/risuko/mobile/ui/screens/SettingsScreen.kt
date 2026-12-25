@@ -45,11 +45,7 @@ private val OwnBlocks = setOf(
     "slsk-password", "usenet-profiles", "usenet-limits", "account", "reset",
 )
 
-// Nothing on Android reads these, and the phone always asks before it deletes
-private val DesktopOnly = setOf("task-list-style", "new-task-show-downloading", "no-confirm-before-delete-task")
-
-internal fun Setting.isOnPhone() =
-    isShown && key !in DesktopOnly && (kind != "own" || own in OwnBlocks)
+internal fun Setting.isOnPhone() = isShown && (kind != "own" || own in OwnBlocks)
 
 internal class SettingsGroup(val title: String, val settings: List<Setting>)
 
