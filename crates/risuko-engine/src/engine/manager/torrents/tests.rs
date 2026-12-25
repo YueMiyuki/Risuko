@@ -512,8 +512,8 @@ async fn remember_torrent_id_keeps_other_mappings_without_engine() {
     t2.status = TaskStatus::Active;
     let mgr = make_test_manager(vec![t1, t2]);
 
-    mgr.remember_torrent_id("g1", 1).await;
-    mgr.remember_torrent_id("g2", 2).await;
+    remember_torrent_id(None, &mgr.torrent_ids, &mgr.tasks, "g1", 1).await;
+    remember_torrent_id(None, &mgr.torrent_ids, &mgr.tasks, "g2", 2).await;
 
     let ids = mgr.torrent_ids.read().await;
     assert_eq!(ids.get("g1"), Some(&1));
@@ -539,7 +539,7 @@ async fn saved_torrent_files_are_written_atomically() {
     let info_hash = "0123456789abcdef0123456789abcdef01234567";
     let data = b"d4:infod4:name4:testee".to_vec();
 
-    mgr.persist_torrent_file(info_hash, &data).await;
+    persist_torrent_file_in(&mgr.config_dir, info_hash, &data).await;
 
     let path = mgr.saved_torrent_path(info_hash).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), data);
@@ -586,7 +586,7 @@ async fn untrusted_rpc_torrent_restore_only_allows_existing_files_after_initiali
     );
     never_started.status = TaskStatus::Active;
     never_started.info_hash = Some(info_hash.clone());
-    mgr.persist_torrent_file(&info_hash, &created.bytes).await;
+    persist_torrent_file_in(&mgr.config_dir, &info_hash, &created.bytes).await;
     mgr.tasks.write().await.push(never_started);
 
     mgr.restore_saved_torrent_files().await;
@@ -803,4 +803,32 @@ async fn seed_created_torrent_uses_new_torrent_paths_and_rejects_checked_duplica
     drop(held);
     let gid = seed_fut.await.unwrap();
     assert!(!gid.is_empty());
+}
+
+#[tokio::test]
+async fn a_torrent_that_is_paused_and_not_loaded_cannot_be_added_twice() {
+    let (mgr, dir) = make_test_manager_with_engine().await;
+    let data = vec![1u8; 40_000];
+    let (gid, _) = add_finished_file(&mgr, dir.path(), &data).await;
+    forget_torrent_like_a_restart(&mgr, &gid).await;
+    mgr.tasks.write().await[0].status = TaskStatus::Paused;
+
+    let again = torrent_of(&[("setup.bin", &data)], "first");
+    let error = mgr.add_torrent_task(again, Map::new()).await.unwrap_err();
+    assert!(error.contains(&gid), "{error}");
+    assert_eq!(mgr.tasks.read().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_torrent_that_finishes_while_it_starts_stays_loaded() {
+    let (mgr, dir) = make_test_manager_with_engine().await;
+    let (gid, _) = add_finished_file(&mgr, dir.path(), &[1u8; 40_000]).await;
+    let (engine, id) = mgr.torrent_target(&gid).await.unwrap();
+    mgr.torrent_ids.write().await.remove(&gid);
+    mgr.tasks.write().await[0].status = TaskStatus::Complete;
+
+    mgr.attach_torrent(&gid, &engine, id).await;
+
+    assert_eq!(mgr.torrent_ids.read().await.get(&gid), Some(&id));
+    assert!(engine.get_torrent_stats(id).is_some());
 }

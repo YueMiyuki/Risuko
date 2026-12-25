@@ -73,7 +73,6 @@ impl TaskManager {
             torrent_upload_bases: Default::default(),
             torrent_ids: Arc::default(),
             pending_magnets: Arc::default(),
-            retry_magnets: Arc::default(),
             torrent_finished: Arc::default(),
             options,
             events,
@@ -126,7 +125,7 @@ impl TaskManager {
                 .collect()
         };
         let te = self.torrent_engine.write().await.take();
-        if let Some(mut te) = te {
+        if let Some(te) = te {
             let stopped = te.shutdown(|tid| recorded.contains(&tid)).await;
             self.remember_stopped_torrents(stopped, &torrent_ids).await;
         }

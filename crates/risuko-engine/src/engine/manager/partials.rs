@@ -24,29 +24,48 @@ async fn reserved_part_paths_where(
         .await
         .iter()
         .filter(|task| {
-            task.gid != gid
-                && task.uris.first().map(|other| resource_key(other)) != own
-                && !matches!(task.status, TaskStatus::Complete | TaskStatus::Removed)
-                && counts(task)
-        })
-        .filter_map(|task| {
-            let uri = task.uris.first()?;
-            let part = match task.kind {
-                TaskKind::Http | TaskKind::Metalink if task.completed_length > 0 => {
-                    http::initial_part_path(&task.dir, &task.out, uri)
-                }
-                TaskKind::Ftp if task.completed_length > 0 => {
-                    crate::engine::ftp::initial_part_path(&task.dir, &task.out, uri)?
-                }
-                TaskKind::Ed2k => crate::engine::ed2k::partial::part_path(&ed2k_target(task)?.0),
-                TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Slsk => {
-                    legacy_partial_path(uri, &task.dir)?
-                }
-                _ => return None,
+            let is_over = match task.status {
+                TaskStatus::Removed => true,
+                // The files of a finished torrent keep their names
+                TaskStatus::Complete => task.kind != TaskKind::Torrent,
+                TaskStatus::Active
+                | TaskStatus::Waiting
+                | TaskStatus::Paused
+                | TaskStatus::Error
+                | TaskStatus::Scheduled => false,
             };
-            Some(part.to_string_lossy().into_owned())
+            task.gid != gid && !is_over && counts(task)
+        })
+        .flat_map(|task| {
+            // A torrent may name files of its own like a partial, and has no address
+            if task.kind == TaskKind::Torrent {
+                let files = task.files.iter().map(|file| file.path.clone());
+                return files.filter(|path| path.ends_with(".part")).collect();
+            }
+            let other = task.uris.first().map(|other| resource_key(other));
+            let part = (other != own).then(|| partial_of(task)).flatten();
+            Vec::from_iter(part.map(|part| part.to_string_lossy().into_owned()))
         })
         .collect()
+}
+
+fn partial_of(task: &DownloadTask) -> Option<PathBuf> {
+    let uri = task.uris.first()?;
+    match task.kind {
+        TaskKind::Http | TaskKind::Metalink if task.completed_length > 0 => {
+            Some(http::initial_part_path(&task.dir, &task.out, uri))
+        }
+        TaskKind::Ftp if task.completed_length > 0 => {
+            crate::engine::ftp::initial_part_path(&task.dir, &task.out, uri)
+        }
+        TaskKind::Ed2k => Some(crate::engine::ed2k::partial::part_path(
+            &ed2k_target(task)?.0,
+        )),
+        TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Slsk => {
+            legacy_partial_path(uri, &task.dir)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn legacy_partial_path(uri: &str, dir: &str) -> Option<PathBuf> {

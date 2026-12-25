@@ -1,5 +1,9 @@
 use super::*;
 
+mod resolver;
+
+pub(super) use resolver::Resolver;
+
 async fn replay_magnet_trackers(
     engine: &TorrentEngine,
     tasks: &Arc<RevLock>,
@@ -60,34 +64,6 @@ fn is_live_magnet(task: &DownloadTask, gid: &str, uri: &str) -> bool {
         && task.uris.iter().any(|u| u == uri)
 }
 
-async fn wait_out_magnet_backoff(
-    delay: Duration,
-    tasks: &RevLock,
-    gid: &str,
-    magnet_uri: &str,
-    retry: &risuko_util::sync::Mutex<HashSet<String>>,
-    route_generation: &AtomicU64,
-    expected_generation: u64,
-) -> bool {
-    let deadline = tokio::time::Instant::now() + delay;
-    while tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        if retry.lock().remove(gid) {
-            return true;
-        }
-        if route_generation.load(Ordering::Acquire) != expected_generation
-            || !tasks
-                .read()
-                .await
-                .iter()
-                .any(|task| is_live_magnet(task, gid, magnet_uri))
-        {
-            break;
-        }
-    }
-    false
-}
-
 fn magnet_for_torrent(task: &DownloadTask) -> Option<String> {
     const QUERY_SAFE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
         .remove(b'-')
@@ -141,35 +117,17 @@ impl TaskManager {
         mut options: Map<String, Value>,
     ) -> Result<String, String> {
         let _p2p_reload_guard = self.p2p_reload_lock.lock().await;
-        let gid = generate_gid();
-        let out = options
+        let filename_hint = options
             .get("out")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
+            .and_then(Value::as_str)
+            .filter(|out| !out.is_empty())
+            .unwrap_or("download.magnet")
             .to_string();
-
-        let filename_hint = if out.is_empty() {
-            "download.magnet".to_string()
-        } else {
-            out.clone()
-        };
-
-        let (dir, tag) = self
-            .resolve_routing_for_task(&options, &filename_hint)
+        let (mut task, _) = self
+            .prepare_torrent_task(&mut options, &filename_hint)
             .await;
-        options.insert("dir".into(), Value::String(dir.clone()));
-        normalize_seed_limits(&mut options, None);
-        let merged = self.options.read().await.merge_task_options(&options);
-        let create_subfolder = merged
-            .get("bt-create-subfolder")
-            .and_then(json_bool)
-            .unwrap_or(true);
-        options.insert("bt-create-subfolder".into(), Value::Bool(create_subfolder));
-
-        let mut task = DownloadTask::new_torrent(gid.clone(), dir.clone(), tag, options.clone());
         task.uris = vec![magnet_uri.to_string()];
-
-        let should_spawn_resolver = match torrent::inspect_magnet(magnet_uri) {
+        match torrent::inspect_magnet(magnet_uri) {
             Ok(info) => {
                 task.info_hash = Some(info.info_hash);
                 task.info_hash_v2 = info.info_hash_v2;
@@ -179,28 +137,15 @@ impl TaskManager {
                 } else {
                     TaskStatus::Active
                 };
-                true
             }
-            Err(e) => {
-                task.status = TaskStatus::Error;
-                task.error_code = Some(classify_error(&e, "torrent").to_string());
-                task.error_message = Some(e);
-                false
-            }
-        };
-
-        let should_start_resolver = should_spawn_resolver && task.status == TaskStatus::Active;
-        let failed = task.status == TaskStatus::Error;
-        self.tasks.write().await.push(task);
-        self.signal_task_list_change();
-        if should_start_resolver {
+            Err(e) => mark_failed(&mut task, e),
+        }
+        let needs_lookup = task.status == TaskStatus::Active;
+        let gid = self.publish_torrent_task(task).await;
+        if needs_lookup {
             self.spawn_magnet_metadata_resolver(gid.clone(), magnet_uri.to_string())
                 .await;
         }
-        if !failed {
-            self.send_download_start(&gid);
-        }
-
         Ok(gid)
     }
 
@@ -222,255 +167,6 @@ impl TaskManager {
         engine
             .resolve_magnet_at_generation(magnet_uri, &merged, timeout_secs, generation)
             .await
-    }
-
-    pub(super) async fn spawn_magnet_metadata_resolver(&self, gid: String, magnet_uri: String) {
-        let resolver = CancellationToken::new();
-        match self.pending_magnets.write().await.entry(gid.clone()) {
-            Entry::Occupied(_) => return,
-            Entry::Vacant(slot) => {
-                slot.insert(resolver.clone());
-            }
-        }
-        self.retry_magnets.lock().remove(&gid);
-
-        let pending = self.pending_magnets.clone();
-        let retry_magnets = self.retry_magnets.clone();
-        let tasks = self.tasks.clone();
-        let options = self.options.clone();
-        let torrent_ids = self.torrent_ids.clone();
-        let torrent_engine = self.torrent_engine.clone();
-        let stamp_attempts = self.stamp_attempts.clone();
-        let events = self.events.clone();
-        let config_dir = self.config_dir.clone();
-        let mut paths = self.new_torrent_paths(&gid);
-        let p2p_route_generation = self.p2p_route_generation.clone();
-        let expected_route_generation =
-            p2p_route_generation.load(std::sync::atomic::Ordering::Acquire);
-        let expected_engine_generation = match torrent_engine.read().await.clone() {
-            Some(engine) => Some(engine.magnet_route_generation().await),
-            None => None,
-        };
-
-        tokio::spawn(async move {
-            let current_start = async || {
-                let tasks = tasks.read().await;
-                let task = tasks
-                    .iter()
-                    .find(|task| is_live_magnet(task, &gid, &magnet_uri))?;
-                Some(TorrentStart::of(task, &*options.read().await))
-            };
-            let mut failed_attempts: u32 = 0;
-            loop {
-                if resolver.is_cancelled()
-                    || p2p_route_generation.load(Ordering::Acquire) != expected_route_generation
-                {
-                    break;
-                }
-
-                let Some(start) = current_start().await else {
-                    break;
-                };
-
-                let engine = torrent_engine.read().await.clone();
-                let Some(engine) = engine else {
-                    let mut guard = tasks.write().await;
-                    if let Some(task) = guard
-                        .iter_mut()
-                        .find(|task| is_live_magnet(task, &gid, &magnet_uri))
-                    {
-                        task.status = TaskStatus::Error;
-                        task.error_code = Some(
-                            crate::engine::error_code::ErrorCode::ENGINE_NOT_RUNNING.to_string(),
-                        );
-                        task.error_message = Some("Torrent engine not available".to_string());
-                        events.send(EngineEvent::DownloadError { gid: gid.clone() });
-                    }
-                    break;
-                };
-
-                if p2p_route_generation.load(Ordering::Acquire) != expected_route_generation {
-                    break;
-                }
-
-                let found = match expected_engine_generation {
-                    Some(engine_generation) => tokio::select! {
-                        biased;
-                        () = resolver.cancelled() => break,
-                        found = engine.find_magnet(
-                            &magnet_uri,
-                            &start.options,
-                            MAGNET_METADATA_ATTEMPT_TIMEOUT_SECS,
-                            engine_generation,
-                        ) => found,
-                    },
-                    None => Err("Torrent engine route unavailable".to_string()),
-                };
-                let result = match found {
-                    Ok(found) => {
-                        let meta_bytes = found.bytes().to_vec();
-                        paths.hold().await;
-                        let Some(start) = current_start().await else {
-                            break;
-                        };
-                        paths.checks_files = start.checks_paths;
-                        engine
-                            .add_found_magnet(
-                                &magnet_uri,
-                                &start.options,
-                                found,
-                                start.known_files,
-                                start.initial_owned_files,
-                                Some(&mut paths),
-                            )
-                            .await
-                            .map(|handle| (handle, meta_bytes, start.options))
-                    }
-                    Err(e) => Err(e),
-                };
-
-                match result {
-                    Ok((handle, meta_bytes, used_options)) => {
-                        let discard = async || {
-                            if !handle.already_managed {
-                                engine.remove(handle.id, false).await.ok();
-                            }
-                        };
-                        if p2p_route_generation.load(Ordering::Acquire) != expected_route_generation
-                        {
-                            discard().await;
-                            break;
-                        }
-
-                        if handle.already_managed
-                            && owner_of_torrent(&torrent_ids, &tasks, &gid, handle.id)
-                                .await
-                                .is_some()
-                        {
-                            let mut guard = tasks.write().await;
-                            if let Some(task) = guard
-                                .iter_mut()
-                                .find(|task| is_live_magnet(task, &gid, &magnet_uri))
-                            {
-                                let msg = "InfoHash is already registered".to_string();
-                                task.status = TaskStatus::Error;
-                                task.error_code = Some(classify_error(&msg, "torrent").to_string());
-                                task.error_message = Some(msg);
-                                events.send(EngineEvent::DownloadError { gid: gid.clone() });
-                            }
-                            break;
-                        }
-
-                        let stats = engine.get_torrent_stats(handle.id);
-                        let attached = {
-                            let mut guard = tasks.write().await;
-                            let task = guard
-                                .iter_mut()
-                                .find(|task| is_live_magnet(task, &gid, &magnet_uri));
-                            task.map(|task| {
-                                if let Some(info_hash) = handle.info_hash.clone() {
-                                    task.info_hash = Some(info_hash);
-                                }
-                                task.info_hash_v2 = handle.info_hash_v2.clone();
-                                task.meta_version = handle.meta_version.clone();
-                                task.error_code = None;
-                                task.error_message = None;
-                                if let Some(selection) = handle.select_file.clone() {
-                                    task.options
-                                        .entry("select-file".to_string())
-                                        .or_insert(Value::String(selection));
-                                }
-                                task.forget_known_files();
-                                task.bt_paths_unchecked = false;
-                                describe_new_torrent(task, stats, &used_options);
-                            })
-                        };
-                        if attached.is_none() {
-                            discard().await;
-                            break;
-                        }
-                        stamp_attempts.lock().remove(&gid);
-                        Self::remember_torrent_id_in(
-                            &torrent_engine,
-                            &torrent_ids,
-                            &tasks,
-                            &gid,
-                            handle.id,
-                        )
-                        .await;
-                        let status_now = tasks
-                            .read()
-                            .await
-                            .iter()
-                            .find(|task| task.gid == gid)
-                            .map(|task| task.status);
-                        match status_now {
-                            Some(TaskStatus::Active) => {}
-                            Some(TaskStatus::Paused) => {
-                                engine.pause(handle.id).await.ok();
-                            }
-                            _ => {
-                                torrent_ids.write().await.remove(&gid);
-                                discard().await;
-                                paths.release();
-                                break;
-                            }
-                        }
-                        if let Some(info_hash) = handle.info_hash.as_deref() {
-                            Self::persist_torrent_file_in(&config_dir, info_hash, &meta_bytes)
-                                .await;
-                        }
-                        paths.release();
-                        replay_magnet_trackers(&engine, &tasks, &gid, handle.id).await;
-                        break;
-                    }
-                    Err(e) => {
-                        paths.release();
-                        if resolver.is_cancelled()
-                            || e == "P2P proxy profile changed; magnet resolution cancelled"
-                        {
-                            break;
-                        }
-                        if !is_retryable_magnet_resolution_error(&e) {
-                            let mut guard = tasks.write().await;
-                            if let Some(task) = guard
-                                .iter_mut()
-                                .find(|task| is_live_magnet(task, &gid, &magnet_uri))
-                            {
-                                task.status = TaskStatus::Error;
-                                task.error_code = Some(classify_error(&e, "torrent").to_string());
-                                task.error_message = Some(e);
-                                events.send(EngineEvent::DownloadError { gid: gid.clone() });
-                            }
-                            break;
-                        }
-                        let delay = magnet_retry_delay(failed_attempts);
-                        failed_attempts = failed_attempts.saturating_add(1);
-                        let start_over = tokio::select! {
-                            biased;
-                            _ = resolver.cancelled() => break,
-                            start_over = wait_out_magnet_backoff(
-                                delay,
-                                &tasks,
-                                &gid,
-                                &magnet_uri,
-                                &retry_magnets,
-                                &p2p_route_generation,
-                                expected_route_generation,
-                            ) => start_over,
-                        };
-                        if start_over {
-                            failed_attempts = 0;
-                        }
-                    }
-                }
-            }
-
-            let mut pending = pending.write().await;
-            if !resolver.is_cancelled() {
-                pending.remove(&gid);
-            }
-        });
     }
 
     pub(super) async fn ensure_active_magnet_resolvers(&self) {
@@ -515,10 +211,9 @@ impl TaskManager {
 
     pub(super) async fn retry_pending_magnets<'a>(&self, gids: impl IntoIterator<Item = &'a str>) {
         let pending = self.pending_magnets.read().await;
-        let resumed = gids.into_iter().filter(|gid| pending.contains_key(*gid));
-        self.retry_magnets
-            .lock()
-            .extend(resumed.map(str::to_string));
+        for resolver in gids.into_iter().filter_map(|gid| pending.get(gid)) {
+            resolver.retry.notify_one();
+        }
     }
 
     pub(super) async fn removed_torrent_magnet(&self, gid: &str) -> Result<Option<String>, String> {

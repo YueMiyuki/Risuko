@@ -1,3 +1,4 @@
+use super::resolver::wait_to_retry;
 use super::*;
 use crate::engine::manager::test_support::*;
 
@@ -122,26 +123,30 @@ async fn resuming_flags_a_magnet_that_is_still_backing_off() {
     mgr.pending_magnets
         .write()
         .await
-        .extend(["one", "all"].map(|gid| (gid.to_string(), CancellationToken::new())));
+        .extend(["one", "all"].map(|gid| (gid.to_string(), Resolver::default())));
+    let retries = |gid: &'static str| async {
+        let notify = mgr.pending_magnets.read().await[gid].retry.clone();
+        tokio::time::timeout(Duration::from_millis(10), notify.notified())
+            .await
+            .is_ok()
+    };
     mgr.unpause("one").await.unwrap();
-    assert_eq!(
-        *mgr.retry_magnets.lock(),
-        HashSet::from(["one".to_string()])
-    );
+    assert!(retries("one").await);
+    assert!(!retries("all").await);
     mgr.unpause_all().await;
-    assert!(mgr.retry_magnets.lock().contains("all"));
+    assert!(retries("all").await);
 }
 
 #[tokio::test]
 async fn removing_a_magnet_stops_its_resolver() {
     let mgr = make_test_manager(vec![make_torrent_task("m", TaskStatus::Active)]);
-    let resolver = CancellationToken::new();
+    let resolver = Resolver::default();
     mgr.pending_magnets
         .write()
         .await
         .insert("m".into(), resolver.clone());
     mgr.remove("m").await.unwrap();
-    assert!(resolver.is_cancelled());
+    assert!(resolver.cancel.is_cancelled());
     assert!(mgr.pending_magnets.read().await.is_empty());
 }
 
@@ -174,7 +179,7 @@ async fn a_replaced_magnet_resolver_leaves_the_new_one_alone() {
     {
         let mut pending = mgr.pending_magnets.write().await;
         pending.remove("m").unwrap().cancel();
-        pending.insert("m".into(), CancellationToken::new());
+        pending.insert("m".into(), Resolver::default());
     }
     for _ in 0..100 {
         tokio::task::yield_now().await;
@@ -193,22 +198,19 @@ fn a_path_conflict_is_not_retried_like_a_lookup() {
 
 #[tokio::test(start_paused = true)]
 async fn magnet_backoff_ends_early_on_a_resume_or_a_new_route() {
-    let mut task = make_torrent_task("m", TaskStatus::Active);
-    task.uris = vec!["magnet:?x".into()];
-    let tasks = RevLock::new(vec![task]);
-    let retry = risuko_util::sync::Mutex::new(HashSet::new());
-    let route = AtomicU64::new(0);
+    let resolver = Resolver::default();
+    let route = CancellationToken::new();
     let wait = || async {
         let start = tokio::time::Instant::now();
         let delay = Duration::from_secs(600);
-        let reset =
-            wait_out_magnet_backoff(delay, &tasks, "m", "magnet:?x", &retry, &route, 0).await;
-        (reset, start.elapsed().as_secs())
+        let is_reset = wait_to_retry(&resolver, Some(&route), delay).await;
+        (is_reset, start.elapsed().as_secs())
     };
-    retry.lock().insert("m".to_string());
-    assert_eq!(wait().await, (true, 5));
-    route.store(1, Ordering::Release);
-    assert_eq!(wait().await, (false, 5));
+    assert_eq!(wait().await, (false, 600));
+    resolver.retry.notify_one();
+    assert_eq!(wait().await, (true, 0));
+    route.cancel();
+    assert_eq!(wait().await, (false, 0));
 }
 
 #[tokio::test]

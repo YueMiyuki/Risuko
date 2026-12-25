@@ -306,3 +306,22 @@ async fn is_path_claimed_normalizes_separators_part_suffix_and_case() {
         cfg!(any(target_os = "macos", target_os = "android", windows))
     );
 }
+
+#[tokio::test]
+async fn files_a_torrent_names_like_partials_are_reserved() {
+    let mut torrent = make_torrent_task("t", TaskStatus::Complete);
+    torrent.files = ["/dl/x.bin.part", "/dl/y.bin"]
+        .map(|path| DownloadFile {
+            index: 1,
+            path: path.into(),
+            length: 10,
+            completed_length: 0,
+            selected: true,
+            uris: Vec::new(),
+        })
+        .into();
+    let mgr = make_test_manager(vec![torrent]);
+
+    let reserved = reserved_part_paths(&mgr.tasks, "me", Some("http://h/x.bin")).await;
+    assert_eq!(reserved, ["/dl/x.bin.part"]);
+}

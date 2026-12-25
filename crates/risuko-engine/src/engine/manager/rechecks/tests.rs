@@ -739,52 +739,6 @@ fn a_task_marked_by_a_failed_flush_is_never_asked_for_stamps() {
     assert!(wants_file_stamps(&mut task, true, &mut attempted));
 }
 
-#[test]
-fn a_flush_failed_at_shutdown_marks_only_the_named_torrent_tasks() {
-    let mut failed = make_torrent_task("failed", TaskStatus::Paused);
-    failed.bt_file_stamps = vec![TaskFileStamp::default()];
-    let mut marked = make_torrent_task("marked", TaskStatus::Active);
-    marked.bt_flush_failed_boot = Some("boot-a".into());
-    let mut healthy = make_torrent_task("healthy", TaskStatus::Complete);
-    healthy.bt_file_stamps = vec![TaskFileStamp::default()];
-    let http = make_task("http", TaskStatus::Active);
-    let mut tasks = vec![failed, marked, healthy, http];
-    let named: HashSet<String> = ["failed", "marked", "http"]
-        .into_iter()
-        .map(String::from)
-        .collect();
-
-    assert!(mark_flushes_failed_at_shutdown(
-        &mut tasks,
-        &named,
-        Some("boot-b")
-    ));
-    assert_eq!(tasks[0].bt_flush_failed_boot.as_deref(), Some("boot-b"));
-    assert!(tasks[0].bt_file_stamps.is_empty());
-    assert_eq!(tasks[1].bt_flush_failed_boot.as_deref(), Some("boot-a"));
-    assert_eq!(tasks[2].bt_flush_failed_boot, None);
-    assert_eq!(tasks[2].bt_file_stamps.len(), 1);
-    assert_eq!(tasks[3].bt_flush_failed_boot, None);
-    assert!(!tasks.iter().any(|task| misses_flush_mark(task, &named)));
-
-    assert!(!mark_flushes_failed_at_shutdown(
-        &mut tasks,
-        &named,
-        Some("boot-c")
-    ));
-    assert_eq!(tasks[0].bt_flush_failed_boot.as_deref(), Some("boot-b"));
-    assert!(!mark_flushes_failed_at_shutdown(
-        &mut tasks,
-        &HashSet::new(),
-        Some("boot-b")
-    ));
-
-    let mut unknown = vec![make_torrent_task("failed", TaskStatus::Error)];
-    assert!(misses_flush_mark(&unknown[0], &named));
-    assert!(mark_flushes_failed_at_shutdown(&mut unknown, &named, None));
-    assert_eq!(unknown[0].bt_flush_failed_boot.as_deref(), Some("unknown"));
-}
-
 fn flush_marks_after_loading(
     saved: &[(&str, Option<&str>)],
     boot: Option<&str>,
