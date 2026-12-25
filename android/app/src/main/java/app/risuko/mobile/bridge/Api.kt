@@ -49,7 +49,7 @@ object Api {
     suspend fun soulseekPassword(password: String?) =
         RisukoBridge.call("soulseek_password", json("password" to password)) { it == true }
 
-    suspend fun syncTrackers() = text("sync_trackers")
+    suspend fun syncTrackers() = text("sync_trackers", json())
 
     suspend fun listTasks(query: TaskQuery) = obj(
         "list_tasks",
@@ -183,7 +183,7 @@ object Api {
 
     suspend fun logout() = run("logout")
 
-    suspend fun syncNow() = run("sync_now")
+    suspend fun syncNow() = run("sync_now", json())
 
     suspend fun shareList() = array("share_list") { it.objects(::parseShare) }
 

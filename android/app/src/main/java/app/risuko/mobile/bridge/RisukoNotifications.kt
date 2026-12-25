@@ -16,11 +16,7 @@ internal data class Work(
     val liveShares get() = shares.filter { it.status.isLive }
 
     // Nothing starts a scheduled task once the process is gone, and a missed one waits for the user
-    val held: Int
-        get() {
-            val counts = stat.counts
-            return if (counts.active + soon == 0) (counts.scheduled - counts.missed).coerceAtLeast(0) else soon
-        }
+    val held get() = if (isIdle) (stat.counts.scheduled - stat.counts.missed).coerceAtLeast(0) else soon
 
     // Only waiting for a scheduled start
     val isIdle get() = stat.counts.active + soon == 0 && liveShares.isEmpty() && !isAwake

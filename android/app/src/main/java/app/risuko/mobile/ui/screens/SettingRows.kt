@@ -281,8 +281,8 @@ internal fun ValueDialog(
                     isSingleLine = !isList,
                     keyboard = KeyboardOptions(
                         keyboardType = when (spec.input) {
-                            Input.Digits, Input.Speed -> KeyboardType.Number
-                            Input.Decimal -> KeyboardType.Decimal
+                            Input.Digits -> KeyboardType.Number
+                            Input.Decimal, Input.Speed -> KeyboardType.Decimal
                             Input.Address -> KeyboardType.Uri
                             Input.Secret -> KeyboardType.Password
                             Input.Text, Input.Lines -> KeyboardType.Text

@@ -51,7 +51,8 @@ object Repository {
     private val scope by lazy { CoroutineScope(Dispatchers.Main.immediate) }
     private val listChanges = Channel<Int>(Channel.CONFLATED)
     private val shareChanges = Channel<Unit>(Channel.CONFLATED)
-    private val staged = mutableSetOf<File>()
+    // Copies of picked files, each kept until its share is over; no share yet while it starts
+    private val staged = mutableMapOf<File, String?>()
     private var sends = 0
     private var sendsRunning = 0
 
@@ -123,11 +124,12 @@ object Repository {
 
     suspend fun sendShare(paths: List<String>, stagingDir: File): Result<ShareTransfer> {
         val copies = paths.map(::File).filter { it.parentFile == stagingDir }
-        staged.addAll(copies)
+        copies.forEach { staged[it] = null }
         sends++
         sendsRunning++
         return try {
             withContext(NonCancellable) { Api.shareStartSend(paths) }
+                .onSuccess { share -> copies.forEach { staged[it] = share.id } }
         } finally {
             sendsRunning--
             sends++
@@ -135,7 +137,7 @@ object Repository {
         }
     }
 
-    fun stagedFiles(): Set<File> = staged.toSet()
+    fun stagedFiles(): Set<File> = staged.keys.toSet()
 
     private suspend fun readShares(app: Context) {
         val sendsBefore = sends
@@ -143,9 +145,10 @@ object Repository {
         shares_.value = list
         RisukoNotifications.update(app)
         // A list read while a send started or ended may lack it
-        if (sends != sendsBefore || sendsRunning > 0 || list.any { it.status.isLive }) return
-        val unused = staged.toList()
-        staged.clear()
+        if (sends != sendsBefore || sendsRunning > 0) return
+        val live = list.filter { it.status.isLive }.map { it.id }
+        val unused = staged.filterValues { it !in live }.keys.toList()
+        staged.keys.removeAll(unused.toSet())
         withContext(Dispatchers.IO) { unused.forEach { it.delete() } }
     }
 

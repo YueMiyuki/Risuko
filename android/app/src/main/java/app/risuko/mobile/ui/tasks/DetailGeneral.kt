@@ -91,7 +91,7 @@ internal fun GeneralTab(task: TaskView, detail: TaskDetail?, texts: Texts, viewM
                 context.copyText(value)
                 viewModel.showToast(texts.t("share.copied", "Copied"))
             },
-            openFolder = { open(context, task, viewModel, texts) },
+            openFolder = { showFolder(context, task.dir, viewModel, texts) },
         )
     }.orEmpty()
     LazyColumn(

@@ -115,7 +115,8 @@ class RisukoModelsTest {
         assertEquals("Waiting", shown(TaskCounts(waiting = 1)).text)
 
         val share = ShareTransfer("s", isSend = true, ShareStatus.Transferring, transferred = 1, total = 4, speed = 2048)
-        val sharing = renderOngoing(Texts(), Work(shares = listOf(share)))
+        val later = StatUpdate(TaskCounts(scheduled = 2))
+        val sharing = renderOngoing(Texts(), Work(later, shares = listOf(share)))
         assertEquals("Share (1)", sharing.title)
         assertEquals("2.0 KB/s", sharing.text)
         assertEquals(25, sharing.progress)

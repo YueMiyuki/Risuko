@@ -24,6 +24,7 @@ import app.risuko.mobile.openFile
 import app.risuko.mobile.revealFolder
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.theme.Gap
+import java.io.File
 
 internal class TaskAction(val icon: ImageVector, val label: String, val run: () -> Unit)
 
@@ -46,16 +47,19 @@ internal fun report(outcome: OpenOutcome, viewModel: RisukoViewModel, texts: Tex
     is OpenOutcome.Failed -> viewModel.showToast(outcome.message)
 }
 
-// A finished download opens, anything else shows its folder
+// A finished file opens, anything else shows its folder
 internal fun open(context: Context, task: TaskView, viewModel: RisukoViewModel, texts: Texts) {
-    val path = task.path.ifBlank { task.dir }
-    val outcome = if (task.state == TaskState.Complete) {
-        openFile(context, path, openLabel(task, texts))
+    val isDone = task.state == TaskState.Complete
+    if (isDone && (task.path.startsWith("content://") || File(task.path).isFile)) {
+        report(openFile(context, task.path, openLabel(task, texts)), viewModel, texts)
     } else {
-        revealFolder(context, task.dir.ifBlank { path }, openLabel(task, texts))
+        val ownFolder = task.path.takeIf { isDone && File(it).isDirectory }
+        showFolder(context, ownFolder ?: task.dir.ifBlank { task.path }, viewModel, texts)
     }
-    report(outcome, viewModel, texts)
 }
+
+internal fun showFolder(context: Context, path: String, viewModel: RisukoViewModel, texts: Texts) =
+    report(revealFolder(context, path, texts.t("task.show-in-folder", "Show in folder")), viewModel, texts)
 
 // The one thing a task most likely needs next
 internal fun mainAction(context: Context, task: TaskView, viewModel: RisukoViewModel, texts: Texts): TaskAction {

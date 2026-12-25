@@ -1,5 +1,6 @@
 package app.risuko.mobile.ui.screens
 
+import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -21,6 +22,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.input.KeyboardType
 import app.risuko.mobile.bridge.AddOptions
+import app.risuko.mobile.bridge.CurlCommand
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.bridge.TorrentContent
@@ -75,6 +77,7 @@ fun AddTaskSheet(
     var preview by remember { mutableStateOf<Preview?>(null) }
     var status by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    var command by remember { mutableStateOf<CurlCommand?>(null) }
 
     LaunchedEffect(config) {
         if (options.dir.isBlank()) options = options.copy(dir = config.dir)
@@ -86,20 +89,21 @@ fun AddTaskSheet(
         scope.launch {
             // Several commands in one box are added one by one, each with its own headers
             if (viewModel.add.countLinks(text) > 1) return@launch
-            val command = viewModel.add.parseCurlCommand(text).getOrNull()
+            val read = viewModel.add.parseCurlCommand(text).getOrNull()
             if (links != text) return@launch
-            if (command == null) {
+            if (read == null) {
                 error = texts.t("app.mobile.parse-curl-failed", "Could not parse cURL command")
                 return@launch
             }
-            links = command.uri
+            command = read
+            links = read.uri
             options = options.copy(
-                out = command.out,
-                userAgent = command.userAgent,
-                referer = command.referer,
-                cookie = command.cookie,
-                authorization = command.authorization,
-                proxy = command.proxy,
+                out = read.out,
+                userAgent = read.userAgent,
+                referer = read.referer,
+                cookie = read.cookie,
+                authorization = read.authorization,
+                proxy = read.proxy,
             )
             isAdvancedOpen = true
             status = texts.t("app.mobile.parse-curl-ok", "Parsed cURL command")
@@ -111,6 +115,12 @@ fun AddTaskSheet(
         links = text
         error = null
         if (preview?.link != singleMagnet(text)) preview = null
+        // What a command sends to its host goes to no other
+        val host = command?.let { Uri.parse(it.uri).host }
+        if (host != null && text.lineList().any { Uri.parse(it).host != host }) {
+            options = options.copy(out = "", referer = "", cookie = "", authorization = "")
+            command = null
+        }
         if (isPaste) readCurl(text)
     }
 

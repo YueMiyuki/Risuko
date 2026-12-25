@@ -29,8 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import app.risuko.mobile.bridge.HealthCategory
 import app.risuko.mobile.bridge.HealthCheck
@@ -38,6 +37,7 @@ import app.risuko.mobile.bridge.HealthReport
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.ui.RisukoIcons
+import app.risuko.mobile.ui.tasks.copyText
 import app.risuko.mobile.ui.theme.BackPage
 import app.risuko.mobile.ui.theme.BusyButton
 import app.risuko.mobile.ui.theme.Gap
@@ -69,7 +69,7 @@ internal fun settingFor(target: String?, check: String): String? = when {
 fun HealthScreen(texts: Texts, viewModel: RisukoViewModel, onBack: () -> Unit, onOpenSetting: (String) -> Unit) {
     var page by rememberSaveable { mutableStateOf(HealthPage.Checks) }
     val report by viewModel.health.report.collectAsState()
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val tick = rememberTick()
 
     BackPage(onBack) {
@@ -78,7 +78,7 @@ fun HealthScreen(texts: Texts, viewModel: RisukoViewModel, onBack: () -> Unit, o
             if (page == HealthPage.Checks && shown != null) {
                 IconButton(
                     onClick = {
-                        clipboard.setText(AnnotatedString(shown.json))
+                        context.copyText(shown.json)
                         tick()
                         viewModel.showToast(texts.t("about.copied"))
                     },

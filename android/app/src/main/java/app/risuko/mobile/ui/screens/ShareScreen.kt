@@ -33,8 +33,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.QrMatrix
@@ -42,6 +41,7 @@ import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.ShareSession
 import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.ui.RisukoIcons
+import app.risuko.mobile.ui.tasks.copyText
 import app.risuko.mobile.ui.theme.BusyButton
 import app.risuko.mobile.ui.theme.EmptyState
 import app.risuko.mobile.ui.theme.Field
@@ -228,7 +228,7 @@ private fun SendActions(
 @Composable
 private fun Transfers(texts: Texts, viewModel: RisukoViewModel, isSend: Boolean, modifier: Modifier) {
     val all by viewModel.share.transfers.collectAsState()
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val tick = rememberTick()
     val shown = all.filter { it.isSend == isSend }
     if (shown.isEmpty()) {
@@ -254,7 +254,7 @@ private fun Transfers(texts: Texts, viewModel: RisukoViewModel, isSend: Boolean,
                 transfer = transfer,
                 qr = qr,
                 onCopy = { text ->
-                    clipboard.setText(AnnotatedString(text))
+                    context.copyText(text)
                     tick()
                     viewModel.showToast(texts.t("share.copied"))
                 },
