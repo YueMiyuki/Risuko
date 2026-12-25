@@ -1,14 +1,11 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
-
-use tokio_util::sync::CancellationToken;
+use std::sync::atomic::Ordering;
 
 use crate::engine::gnutella::download::{run_urn_fetch, UrnFetch};
 use crate::engine::gnutella::types::{
     extra_source_param, link_sources, split_uri, url_decode, GnutellaError, SourceAddr,
 };
-use crate::engine::options::EngineOptions;
+use crate::engine::job::Job;
 
 pub struct G2Link {
     pub host: String,
@@ -70,16 +67,9 @@ pub fn parse_g2_uri(uri: &str) -> Option<G2Link> {
     })
 }
 
-pub async fn run_g2_download(
-    uri: &str,
-    dir: &str,
-    opts: &EngineOptions,
-    total: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
-    connections: Arc<AtomicU32>,
-    cancel_token: CancellationToken,
-) -> Result<PathBuf, GnutellaError> {
+pub async fn run_g2_download(job: &Job) -> Result<PathBuf, GnutellaError> {
+    let (uri, opts) = (job.uri(), &job.options);
+    let progress = job.progress.clone();
     if !is_g2_uri(uri) {
         return Err(GnutellaError::InvalidUri(format!("not a G2 URI: {uri}")));
     }
@@ -93,8 +83,8 @@ pub async fn run_g2_download(
     if link.file_size == 0 {
         return Err(GnutellaError::InvalidUri("G2 URI missing xl/size".into()));
     }
-    total.store(link.file_size, Ordering::Relaxed);
-    if cancel_token.is_cancelled() {
+    progress.total.store(link.file_size, Ordering::Relaxed);
+    if job.cancel.is_cancelled() {
         return Err(GnutellaError::Network("cancelled".into()));
     }
     run_urn_fetch(
@@ -108,13 +98,13 @@ pub async fn run_g2_download(
             file_size: link.file_size,
             file_name: &link.file_name,
             default_name: "g2-download",
-            dir,
+            dir: &job.dir,
             auto_rename: opts.get_bool("auto-file-renaming").unwrap_or(true),
         },
-        completed,
-        speed,
-        connections,
-        cancel_token,
+        progress.completed,
+        progress.speed,
+        progress.connections,
+        job.cancel.clone(),
         proxy,
     )
     .await

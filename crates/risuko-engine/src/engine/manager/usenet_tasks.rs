@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::future::BoxFuture;
 
 fn finish_usenet_success(task: &mut DownloadTask, warning: Option<&'static str>) {
     task.usenet_repair_failure = None;
@@ -7,10 +8,9 @@ fn finish_usenet_success(task: &mut DownloadTask, warning: Option<&'static str>)
 
 pub(super) fn complete_usenet_task(
     task: &mut DownloadTask,
-    path: &Path,
     warning: Option<&'static str>,
     output_paths: &HashMap<usize, PathBuf>,
-) -> u64 {
+) {
     finish_usenet_success(task, warning);
     if let Some(metadata) = task.usenet.as_ref() {
         task.usenet_stage = Some("complete".to_string());
@@ -36,22 +36,6 @@ pub(super) fn complete_usenet_task(
             .collect();
     }
     task.drop_usenet_articles();
-    if task.files.is_empty() {
-        path.metadata().map(|metadata| metadata.len()).unwrap_or(0)
-    } else {
-        task.files.iter().map(|file| file.completed_length).sum()
-    }
-}
-
-fn finish_usenet_failure(
-    task: &mut DownloadTask,
-    error: &str,
-    repair_failure: Option<UsenetRepairFailure>,
-) -> crate::engine::error_code::ErrorCode {
-    task.usenet_stage = Some("error".to_string());
-    task.usenet_repair_failure = repair_failure;
-    task.usenet_warning = None;
-    classify_error(error, "usenet")
 }
 
 fn apply_usenet_event(task: &mut DownloadTask, event: UsenetEvent) {
@@ -97,126 +81,105 @@ fn should_update_usenet_stage(current: Option<&str>, next: &str) -> bool {
         .unwrap_or(true)
 }
 
-impl TaskManager {
-    pub(super) fn spawn_usenet_download(
-        &self,
+#[derive(Default)]
+struct UsenetResult {
+    outputs: HashMap<usize, PathBuf>,
+    warning: Option<&'static str>,
+    repair_failure: Option<UsenetRepairFailure>,
+}
+
+pub(super) struct UsenetRunner {
+    data: Option<UsenetTaskData>,
+    tasks: Arc<RevLock>,
+    capacity: Arc<ProviderConnectionCapacityRegistry>,
+    result: risuko_util::sync::Mutex<UsenetResult>,
+}
+
+impl UsenetRunner {
+    pub(super) fn new(
         task: &DownloadTask,
-        merged_options: Map<String, Value>,
+        tasks: Arc<RevLock>,
+        capacity: Arc<ProviderConnectionCapacityRegistry>,
+    ) -> Self {
+        Self {
+            data: task.usenet.clone(),
+            tasks,
+            capacity,
+            result: risuko_util::sync::Mutex::default(),
+        }
+    }
+
+    async fn write_events(
+        &self,
+        gid: &str,
+        mut events: tokio::sync::mpsc::UnboundedReceiver<UsenetEvent>,
     ) {
-        let gid = task.gid.clone();
-        let task_snapshot = DownloadTask {
-            gid: task.gid.clone(),
-            dir: task.dir.clone(),
-            usenet: task.usenet.clone(),
-            ..Default::default()
-        };
-        let tasks = self.tasks.clone();
-        let active = self.active_downloads.clone();
-        let events = self.events.clone();
-        let connection_capacity = self.usenet_connection_capacity.clone();
-        let throttle = risuko_bt::limiter::Throttle::new(
-            self.global_speed_limiter.clone(),
-            self.task_download_limiter(
-                &gid,
-                super::torrent::task_limit(&merged_options, "max-download-limit"),
-            ),
-        );
-        let output_paths = Arc::new(risuko_util::sync::Mutex::new(
-            HashMap::<usize, PathBuf>::new(),
-        ));
-        let output_paths_for_worker = output_paths.clone();
-        let usenet_warning = Arc::new(risuko_util::sync::Mutex::new(None::<&'static str>));
-        let usenet_warning_for_worker = usenet_warning.clone();
-        let counters = Counters::new(task.total_length, 0);
-        let (worker_epoch, starting) =
-            self.publish_starting_worker(&gid, counters.cancel_token.clone());
-        tokio::spawn(async move {
-            register_active_download(
-                &active,
-                &starting,
-                gid.clone(),
-                counters.to_active_plain(worker_epoch),
-            )
-            .await;
-            if finish_if_startup_aborted(
-                &tasks,
-                &active,
-                &events,
-                &gid,
-                worker_epoch,
-                "usenet",
-                &counters,
-            )
-            .await
-            {
-                return;
+        while let Some(event) = events.recv().await {
+            let mut tasks = self.tasks.write().await;
+            if let Some(task) = tasks.iter_mut().find(|task| task.gid == gid) {
+                apply_usenet_event(task, event);
             }
-            let received = Arc::new(AtomicU64::new(0));
-            let speed_task = http::spawn_speed_tracker(
-                received.clone(),
-                counters.speed.clone(),
-                counters.cancel_token.clone(),
-            );
-            let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
-            let event_writer = tokio::spawn({
-                let tasks = tasks.clone();
-                let gid = gid.clone();
-                async move {
-                    while let Some(event) = event_rx.recv().await {
-                        let mut tasks = tasks.write().await;
-                        if let Some(task) = tasks.iter_mut().find(|task| task.gid == gid) {
-                            apply_usenet_event(task, event);
-                        }
-                    }
-                }
-            });
-            let result =
-                crate::engine::usenet_worker::run_usenet_download_with_resolver_and_capacity(
-                    &task_snapshot,
-                    &merged_options,
-                    counters.completed.clone(),
-                    counters.total.clone(),
-                    received,
-                    counters.cancel_token.clone(),
-                    crate::engine::usenet_credential_resolver().await,
-                    connection_capacity,
-                    throttle,
-                    Some(event_tx),
-                )
-                .await;
-            let _ = event_writer.await;
-            speed_task.abort();
-            counters.speed.store(0, Ordering::Relaxed);
-            let repair_failure = result
+        }
+    }
+}
+
+impl Runner for UsenetRunner {
+    fn label(&self) -> &'static str {
+        "usenet"
+    }
+
+    fn run(self: Arc<Self>, job: Job) -> BoxFuture<'static, Ended> {
+        Box::pin(async move {
+            let data = self
+                .data
                 .as_ref()
-                .err()
-                .and_then(|error| error.repair_failure().cloned());
-            let result = result
-                .map(|output| {
-                    *output_paths_for_worker.lock() = output.outputs.into_iter().collect();
-                    *usenet_warning_for_worker.lock() = output.warning;
-                    output.path
-                })
-                .map_err(|error| error.to_string());
-            finish_task(
-                &tasks,
-                &active,
-                &events,
-                &gid,
-                worker_epoch,
-                "usenet",
-                &counters,
-                result,
-                |_| {},
-                |task, path| {
-                    let warning = *usenet_warning.lock();
-                    let output_paths = output_paths.lock().clone();
-                    complete_usenet_task(task, path, warning, &output_paths)
-                },
-                |task, error| finish_usenet_failure(task, error, repair_failure),
-            )
-            .await;
-        });
+                .ok_or("Usenet task has no manifest metadata")?;
+            let received = Arc::new(AtomicU64::new(0));
+            let speed = http::spawn_speed_tracker(
+                received.clone(),
+                job.progress.speed.clone(),
+                job.cancel.clone(),
+            );
+            let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
+            let download = crate::engine::usenet_worker::run_usenet_download(
+                &job,
+                data,
+                received,
+                crate::engine::usenet_credential_resolver().await,
+                self.capacity.clone(),
+                Some(events),
+            );
+            let (ended, ()) = tokio::join!(download, self.write_events(&job.gid, incoming));
+            speed.abort();
+            job.progress.speed.store(0, Ordering::Relaxed);
+            let mut result = self.result.lock();
+            match ended {
+                Ok(output) => {
+                    result.outputs = output.outputs.into_iter().collect();
+                    result.warning = output.warning;
+                    Ok(output.path)
+                }
+                Err(error) => {
+                    result.repair_failure = error.repair_failure().cloned();
+                    Err(error.to_string().into())
+                }
+            }
+        })
+    }
+
+    fn show(&self, job: &Job, task: &mut DownloadTask) {
+        show_numbers(&job.progress, task);
+    }
+
+    fn complete(&self, task: &mut DownloadTask, _path: &Path) {
+        let result = self.result.lock();
+        complete_usenet_task(task, result.warning, &result.outputs);
+    }
+
+    fn fail(&self, task: &mut DownloadTask, _code: ErrorCode) {
+        task.usenet_stage = Some("error".to_string());
+        task.usenet_repair_failure = self.result.lock().repair_failure.take();
+        task.usenet_warning = None;
     }
 }
 

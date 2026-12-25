@@ -298,12 +298,7 @@ async fn restart_task_refuses_tasks_that_are_not_failed_or_removed() {
 #[tokio::test]
 async fn restart_task_refuses_a_removed_usenet_task_without_articles() {
     let mut completed = usenet_task_with_segments("done", TaskStatus::Active);
-    complete_usenet_task(
-        &mut completed,
-        Path::new("/dl/one.bin"),
-        None,
-        &HashMap::new(),
-    );
+    complete_usenet_task(&mut completed, None, &HashMap::new());
     completed.status = TaskStatus::Complete;
     let interrupted = usenet_task_with_segments("cut", TaskStatus::Paused);
     let mgr = make_test_manager(vec![completed, interrupted]);
@@ -498,56 +493,6 @@ async fn restart_task_refuses_a_removed_v2_only_torrent_without_its_full_hash() 
     let tasks = mgr.tasks.read().await;
     assert!(tasks.iter().all(|t| t.status == TaskStatus::Removed));
     assert!(tasks.iter().all(|t| t.uris.is_empty()));
-}
-
-#[test]
-fn plan_m3u8_temp_cleanup_protects_legacy_dir_for_live_task_with_different_gid() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let dl_dir = dir.path().to_string_lossy().into_owned();
-    let hash = "0123456789abcdef";
-
-    let stopped_own = dir.path().join(format!(".m3u8_video.ts_gida_{hash}"));
-    let live_own = dir.path().join(format!(".m3u8_video.ts_gidb_{hash}"));
-    let legacy = dir.path().join(format!(".m3u8_video.ts_{hash}"));
-    for d in [&stopped_own, &live_own, &legacy] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    std::fs::write(legacy.join("seg0"), b"legacy-seg").unwrap();
-
-    let mut stopped = DownloadTask::new_simple_protocol(
-        "gida".into(),
-        TaskKind::M3u8,
-        "https://e.com/a.m3u8".into(),
-        "video.ts".into(),
-        0,
-        dl_dir.clone(),
-        None,
-        Map::new(),
-    );
-    stopped.status = TaskStatus::Complete;
-
-    let mut live = DownloadTask::new_simple_protocol(
-        "gidb".into(),
-        TaskKind::M3u8,
-        "https://e.com/b.m3u8".into(),
-        "video.ts".into(),
-        0,
-        dl_dir,
-        None,
-        Map::new(),
-    );
-    live.status = TaskStatus::Paused;
-
-    let tasks = vec![stopped, live];
-    plan_m3u8_temp_cleanup(&tasks[0], |other| !other.status.is_stopped(), &tasks).execute();
-
-    assert!(!stopped_own.exists());
-    assert!(live_own.exists());
-    assert_eq!(std::fs::read(legacy.join("seg0")).unwrap(), b"legacy-seg");
-
-    plan_m3u8_temp_cleanup(&tasks[1], |other| !other.status.is_stopped(), &tasks).execute();
-    assert!(!live_own.exists());
-    assert!(!legacy.exists());
 }
 
 #[tokio::test]

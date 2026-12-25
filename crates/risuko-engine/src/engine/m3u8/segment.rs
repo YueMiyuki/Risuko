@@ -13,7 +13,6 @@ use tokio_util::sync::CancellationToken;
 use super::decrypt::{fetch_decryption_key, iv_from_sequence, SegmentDecryptor, KEY_UNREACHABLE};
 use super::download::RequestHeaders;
 use super::parser::{waiting_can_help, Segment};
-use crate::engine::speed_limiter::SpeedLimiter;
 
 const SEGMENT_MAX_RETRIES: u32 = 5;
 const MAX_ENCRYPTED_SEGMENT_BYTES: usize = 512 << 20;
@@ -205,8 +204,7 @@ pub(super) async fn download_segments(
     completed: Arc<AtomicU64>,
     connections: Arc<AtomicU32>,
     cancel_token: CancellationToken,
-    global_limiter: Arc<SpeedLimiter>,
-    task_limiter: Arc<SpeedLimiter>,
+    throttle: Throttle,
     max_concurrent: usize,
 ) -> Result<(Vec<PathBuf>, SharedProgress), String> {
     std::fs::create_dir_all(temp_dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
@@ -248,7 +246,7 @@ pub(super) async fn download_segments(
     let ctx = Arc::new(SegmentCtx {
         client: client.clone(),
         headers: headers.clone(),
-        throttle: Throttle::new(global_limiter, task_limiter),
+        throttle,
         key_cache: tokio::sync::Mutex::new(KeyCache::new()),
         total,
         completed,
@@ -656,8 +654,7 @@ mod tests {
                 Arc::new(AtomicU64::new(0)),
                 Arc::new(AtomicU32::new(0)),
                 CancellationToken::new(),
-                Arc::new(SpeedLimiter::new(0)),
-                Arc::new(SpeedLimiter::new(0)),
+                Throttle::unlimited(),
                 1,
             ),
         )
@@ -772,8 +769,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU32::new(0)),
             CancellationToken::new(),
-            Arc::new(SpeedLimiter::new(0)),
-            Arc::new(SpeedLimiter::new(0)),
+            Throttle::unlimited(),
             1,
         )
         .await
@@ -949,8 +945,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             Arc::new(AtomicU32::new(0)),
             CancellationToken::new(),
-            Arc::new(SpeedLimiter::new(0)),
-            Arc::new(SpeedLimiter::new(0)),
+            Throttle::unlimited(),
             1,
         )
         .await?;

@@ -80,7 +80,7 @@ async fn finished_ed2k_download_seeds_until_its_goal() {
 
     mgr.pause(&gid).await.unwrap();
     wait_for("the share to be withdrawn", async || {
-        mgr.ed2k_shares.get(&hash).is_none() && mgr.active_downloads.read().await.is_empty()
+        mgr.ed2k_shares.get(&hash).is_none() && mgr.workers.gids().is_empty()
     })
     .await;
     assert!(!claimed());
@@ -110,7 +110,7 @@ async fn finished_ed2k_download_seeds_until_its_goal() {
     switch_seeding(&mgr, false).await;
     mgr.update_progress().await;
     wait_for("the share to be withdrawn at the goal", async || {
-        mgr.ed2k_shares.get(&hash).is_none() && mgr.active_downloads.read().await.is_empty()
+        mgr.ed2k_shares.get(&hash).is_none() && mgr.workers.gids().is_empty()
     })
     .await;
     {
@@ -167,7 +167,7 @@ async fn resumed_ed2k_seeders_that_cannot_share() {
                 .await
                 .iter()
                 .any(|t| t.gid == gid && t.status == status)
-                && mgr.active_downloads.read().await.is_empty()
+                && mgr.workers.gids().is_empty()
         })
         .await;
         mgr.tasks
@@ -279,15 +279,12 @@ async fn ed2k_partials_are_kept_while_a_removed_worker_unwinds() {
         ed2k_task_in(dir.path(), "a", TaskStatus::Removed),
         ed2k_task_in(dir.path(), "b", TaskStatus::Paused),
     ]);
-    mgr.active_downloads
-        .write()
-        .await
-        .insert("a".into(), fake_worker(next_worker_epoch()));
+    let removed = mock_worker(&mgr, test_job("a"));
 
     mgr.remove("b").await.unwrap();
     assert!(part.exists());
 
-    mgr.active_downloads.write().await.remove("a");
+    drop(removed);
     mgr.purge_download_result().await;
     assert!(!part.exists());
 }
@@ -298,18 +295,7 @@ async fn removing_an_ed2k_task_waits_for_its_worker_before_cleanup() {
     let part = dir.path().join("f.bin.part");
     std::fs::write(&part, b"partial").unwrap();
     let mgr = make_test_manager(vec![ed2k_task_in(dir.path(), "a", TaskStatus::Active)]);
-    let worker = fake_worker(next_worker_epoch());
-    let cancel = worker.cancel_token.clone();
-    mgr.active_downloads
-        .write()
-        .await
-        .insert("a".into(), worker);
-    let active = mgr.active_downloads.clone();
-    tokio::spawn(async move {
-        cancel.cancelled().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        active.write().await.remove("a");
-    });
+    spawn_mock_worker(&mgr, "a", tokio::time::sleep(Duration::from_millis(100)));
 
     mgr.remove("a").await.unwrap();
     assert!(!part.exists());

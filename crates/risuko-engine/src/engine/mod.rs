@@ -9,6 +9,7 @@ pub(crate) mod falloc;
 pub(crate) mod ftp;
 pub(crate) mod hasher;
 pub mod http;
+pub mod job;
 pub(crate) mod m3u8;
 pub mod manager;
 pub mod media;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::engine::manager::test_support::*;
+use crate::engine::task::MirrorStat;
 use base64::Engine as _;
 
 #[test]
@@ -59,8 +60,9 @@ async fn change_option_retunes_the_running_task_limiter() {
     );
     task.status = TaskStatus::Active;
     let mgr = make_test_manager(vec![task]);
-    let limiter = mgr.task_download_limiter("limited", 0);
-    assert_eq!(limiter.limit_bps(), 0);
+    let job = test_job("limited");
+    let limiter = job.throttle.task().clone();
+    let _worker = mock_worker(&mgr, job);
 
     let mut patch = Map::new();
     patch.insert("max-download-limit".into(), Value::from("100K"));
@@ -620,8 +622,7 @@ async fn update_task_moves_partial_after_the_worker_stops_writing() {
     spawn_mock_worker(&mgr, "move1", async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
         std::fs::write(&flushed, b"partial+flushed").unwrap();
-    })
-    .await;
+    });
 
     let outcome = mgr
         .update_task(
@@ -668,7 +669,6 @@ async fn update_task_waits_for_a_stopping_worker_of_a_paused_task() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         std::fs::write(&flushed, b"partial+flushed").unwrap();
     })
-    .await
     .cancel();
 
     let outcome = mgr
@@ -704,7 +704,7 @@ async fn update_task_restarts_active_http_worker() {
     task.out = "file.bin".into();
     task.status = TaskStatus::Active;
     let mgr = make_test_manager(vec![task]);
-    let cancel_token = spawn_mock_worker(&mgr, "act1", async {}).await;
+    let cancel_token = spawn_mock_worker(&mgr, "act1", async {});
 
     let mut opts = Map::new();
     opts.insert("split".into(), Value::from(4));
@@ -777,7 +777,7 @@ async fn update_task_unsetting_restart_option_restarts_active_worker() {
     task.out = "file.bin".into();
     task.status = TaskStatus::Active;
     let mgr = make_test_manager(vec![task]);
-    let cancel_token = spawn_mock_worker(&mgr, "unset1", async {}).await;
+    let cancel_token = spawn_mock_worker(&mgr, "unset1", async {});
 
     let mut patch_opts = Map::new();
     patch_opts.insert("all-proxy".into(), Value::Null);
@@ -815,8 +815,7 @@ async fn make_manager_with_slow_exiting_worker(
     let mgr = make_test_manager(vec![task]);
     spawn_mock_worker(&mgr, gid, async {
         tokio::time::sleep(Duration::from_millis(300)).await;
-    })
-    .await;
+    });
     mgr
 }
 
@@ -1183,15 +1182,7 @@ async fn update_task_errors_when_cancelled_worker_does_not_exit() {
     task.status = TaskStatus::Active;
     let mgr = make_test_manager(vec![task]);
     let tasks = mgr.tasks.clone();
-    let counters = Counters::new(0, 0);
-    mgr.active_downloads.write().await.insert(
-        "stuck1".into(),
-        counters.to_active(
-            next_worker_epoch(),
-            Vec::new(),
-            Arc::new(risuko_util::sync::Mutex::new(None)),
-        ),
-    );
+    let _worker = mock_worker(&mgr, test_job("stuck1"));
 
     let update = tokio::spawn(async move {
         mgr.update_task(
@@ -1248,15 +1239,7 @@ async fn update_task_leaves_the_partial_when_a_paused_task_worker_does_not_stop(
     task.status = TaskStatus::Paused;
     let mgr = make_test_manager(vec![task]);
     let tasks = mgr.tasks.clone();
-    let counters = Counters::new(0, 0);
-    mgr.active_downloads.write().await.insert(
-        "stuck2".into(),
-        counters.to_active(
-            next_worker_epoch(),
-            Vec::new(),
-            Arc::new(risuko_util::sync::Mutex::new(None)),
-        ),
-    );
+    let _worker = mock_worker(&mgr, test_job("stuck2"));
 
     let target = new_dir.to_string_lossy().into_owned();
     let update = tokio::spawn(async move {

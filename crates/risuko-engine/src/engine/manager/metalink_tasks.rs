@@ -1,45 +1,49 @@
 use super::*;
+use futures_util::future::BoxFuture;
+use futures_util::StreamExt as _;
 
-type MetalinkFileResult = (
-    usize,
-    String,
-    Result<std::path::PathBuf, String>,
-    &'static str,
-);
-
-fn metalink_mirror_label(uris: &[String]) -> &'static str {
-    if file_transfer_mirror(uris).is_some() {
-        "ftp"
-    } else {
-        "http"
-    }
+struct FileFailure {
+    name: String,
+    label: &'static str,
+    error: String,
 }
 
-#[derive(Clone)]
-pub(super) struct MetalinkWorkerFile {
+struct MetalinkFile {
     index: usize,
-    pub(super) counters: Counters,
-    adopted: Arc<risuko_util::sync::Mutex<Option<String>>>,
-    finished: Arc<OnceLock<PathBuf>>,
+    job: Job,
+    chunks: Vec<Arc<AtomicU64>>,
+    saved: OnceLock<PathBuf>,
 }
 
-impl MetalinkWorkerFile {
-    fn new(index: usize, counters: Counters) -> Self {
-        Self {
-            index,
-            counters,
-            adopted: Arc::default(),
-            finished: Arc::default(),
+impl MetalinkFile {
+    async fn download(&self, clients: &http::ClientCache) -> Option<FileFailure> {
+        let is_file_transfer = file_transfer_mirror(&self.job.uris).is_some();
+        let ended = if is_file_transfer {
+            crate::engine::ftp::run_ftp_download(&self.job).await
+        } else {
+            let mirrors = http::MirrorTracker::default();
+            http::run_http_download(&self.job, &self.chunks, &mirrors, clients).await
+        };
+        match ended {
+            Ok(path) => {
+                let _ = self.saved.set(path);
+                None
+            }
+            Err(error) => Some(FileFailure {
+                name: self.job.out.clone(),
+                label: if is_file_transfer { "ftp" } else { "http" },
+                error,
+            }),
         }
     }
 
-    pub(super) fn write_progress(&self, files: &mut [DownloadFile]) {
+    fn show(&self, files: &mut [DownloadFile]) {
         let Some(file) = files.get_mut(self.index) else {
             return;
         };
-        let total = self.counters.total.load(Ordering::Relaxed);
-        let completed = self.counters.completed.load(Ordering::Relaxed);
-        if let Some(path) = self.finished.get() {
+        let total = self.job.progress.total.load(Ordering::Relaxed);
+        let completed = self.job.progress.completed.load(Ordering::Relaxed);
+        if let Some(path) = self.saved.get() {
             file.path = path.to_string_lossy().into_owned();
             if let Some(length) = [total, completed].into_iter().find(|&bytes| bytes > 0) {
                 file.length = length;
@@ -47,7 +51,7 @@ impl MetalinkWorkerFile {
             file.completed_length = file.length;
             return;
         }
-        if let Some(name) = self.adopted.lock().as_ref() {
+        if let Some(name) = self.job.taken_name.lock().as_ref() {
             let path = Path::new(&file.path).with_file_name(name);
             file.path = path.to_string_lossy().into_owned();
         }
@@ -60,95 +64,140 @@ impl MetalinkWorkerFile {
     }
 }
 
-fn metalink_all_selected_done(task: &DownloadTask, results: &[MetalinkFileResult]) -> bool {
-    let finished: HashSet<usize> = results
-        .iter()
-        .filter(|(_, _, r, _)| r.is_ok())
-        .map(|(idx, _, _, _)| *idx)
-        .collect();
-    let mut selected = task.files.iter().enumerate().filter(|(_, f)| f.selected);
-    let mut any = false;
-    let all = selected.all(|(i, f)| {
-        any = true;
-        finished.contains(&i) || f.has_all_bytes()
-    });
-    any && all
+pub(super) struct MetalinkRunner {
+    files: Vec<MetalinkFile>,
+    clients: Arc<http::ClientCache>,
 }
 
-async fn metalink_finish(
-    tasks: &Arc<RevLock>,
-    active: &Arc<RwLock<HashMap<String, ActiveDownload>>>,
-    events: &EventBroadcaster,
-    gid: &str,
-    worker_epoch: u64,
-    files: &[MetalinkWorkerFile],
-    results: Vec<MetalinkFileResult>,
-) {
-    // snapshot before taking tasks.write to keep the active -> tasks lock order
-    let is_current = active.read().await.get(gid).map(|ad| ad.epoch) == Some(worker_epoch);
-    let mut ended = false;
-    let mut tasks_guard = tasks.write().await;
-    if let Some(task) = tasks_guard
-        .iter_mut()
-        .find(|t| t.gid == gid)
-        .filter(|_| is_current)
-    {
-        for file in files {
-            file.write_progress(&mut task.files);
-        }
-        metalink_rollup_totals(task);
+impl MetalinkRunner {
+    pub(super) fn new(
+        task: &DownloadTask,
+        job: &Job,
+        clients: Arc<http::ClientCache>,
+        cookies: &CookieStore,
+    ) -> Self {
+        let checksums = metalink_checksums(&task.options);
+        let wanted = task.files.iter().enumerate();
+        let files = wanted
+            .filter(|(_, file)| file.selected && !file.has_all_bytes())
+            .map(|(index, file)| {
+                let checksum = checksums.get(index).filter(|sum| !sum.is_empty());
+                let job = job_for_file(job, file, checksum, cookies);
+                MetalinkFile {
+                    index,
+                    chunks: chunk_counters(&job.options),
+                    job,
+                    saved: OnceLock::new(),
+                }
+            })
+            .collect();
+        Self { files, clients }
+    }
 
-        if task.status == TaskStatus::Removed {
-            let any_error = results.iter().any(|(_, _, r, _)| r.is_err());
-            if !any_error && metalink_all_selected_done(task, &results) {
-                task.completed_before_remove = true;
+    fn has_every_selected_file(&self, task: &DownloadTask) -> bool {
+        let is_saved = |index| {
+            let mut files = self.files.iter();
+            files.any(|file| file.index == index && file.saved.get().is_some())
+        };
+        let mut selected = task.files.iter().enumerate();
+        let mut has_any = false;
+        let has_all = selected
+            .by_ref()
+            .filter(|(_, file)| file.selected)
+            .all(|(index, file)| {
+                has_any = true;
+                is_saved(index) || file.has_all_bytes()
+            });
+        has_any && has_all
+    }
+}
+
+impl Runner for MetalinkRunner {
+    fn label(&self) -> &'static str {
+        "metalink"
+    }
+
+    fn run(self: Arc<Self>, job: Job) -> BoxFuture<'static, Ended> {
+        Box::pin(async move {
+            let files = self.files.iter();
+            let downloads: Vec<_> = files.map(|file| file.download(&self.clients)).collect();
+            let ended: Vec<Option<FileFailure>> = futures_util::stream::iter(downloads)
+                .buffer_unordered(metalink_file_concurrency(job.options()))
+                .collect()
+                .await;
+            let mut failures: Vec<FileFailure> = ended.into_iter().flatten().collect();
+            if failures.is_empty() {
+                return Ok(PathBuf::from(&job.dir));
             }
-        } else if task.status == TaskStatus::Active {
-            let failures: Vec<(&str, &String, &'static str)> = results
-                .iter()
-                .filter_map(|(_, name, r, label)| match r {
-                    Err(e) if !e.contains("cancelled") => Some((name.as_str(), e, *label)),
-                    _ => None,
-                })
-                .collect();
-            task.download_speed = 0;
-            let all_done = metalink_all_selected_done(task, &results);
-            ended = all_done || !failures.is_empty();
-            if failures.is_empty() && all_done {
-                task.status = TaskStatus::Complete;
-                events.send(EngineEvent::DownloadComplete {
-                    gid: gid.to_string(),
-                    seeded: false,
-                });
-            } else if failures.is_empty() {
-                task.status = TaskStatus::Paused;
-            } else {
-                let names: Vec<&str> = failures.iter().map(|(n, _, _)| *n).collect();
-                let first_err = failures[0].1.clone();
-                let first_label = failures[0].2;
-                task.status = TaskStatus::Paused;
-                task.error_code = Some(classify_error(&first_err, first_label).to_string());
-                task.error_message = Some(format!(
+            failures.retain(|failure| !failure.error.contains("cancelled"));
+            let Some(first) = failures.first() else {
+                return Err("cancelled".into());
+            };
+            let names: Vec<&str> = failures.iter().map(|f| f.name.as_str()).collect();
+            Err(Failure {
+                message: format!(
                     "{} file(s) failed: {} — {}",
                     failures.len(),
                     names.join(", "),
-                    first_err
-                ));
-                events.send(EngineEvent::DownloadError {
-                    gid: gid.to_string(),
-                });
-            }
+                    first.error
+                ),
+                // The names in the message may hold any word the classes look for
+                code: Some(classify_error(&first.error, first.label)),
+            })
+        })
+    }
+
+    fn show(&self, _job: &Job, task: &mut DownloadTask) {
+        task.download_speed = 0;
+        task.connections = 0;
+        for file in &self.files {
+            file.show(&mut task.files);
+            task.download_speed += file.job.progress.speed.load(Ordering::Relaxed);
+            task.connections += file.job.progress.connections.load(Ordering::Relaxed);
+        }
+        metalink_rollup_totals(task);
+    }
+
+    fn complete(&self, task: &mut DownloadTask, _path: &Path) {
+        // Another file may have been selected in the meantime
+        if task.status == TaskStatus::Complete && !self.has_every_selected_file(task) {
+            task.status = TaskStatus::Paused;
         }
     }
-    drop(tasks_guard);
 
-    let mut active_guard = active.write().await;
-    if active_guard.get(gid).map(|ad| ad.epoch) == Some(worker_epoch) {
-        active_guard.remove(gid);
+    fn fail(&self, task: &mut DownloadTask, _code: ErrorCode) {
+        task.status = TaskStatus::Paused;
     }
-    drop(active_guard);
-    if ended {
-        tasks.signal_slot_freed();
+}
+
+fn job_for_file(
+    task_job: &Job,
+    file: &DownloadFile,
+    checksum: Option<&String>,
+    cookies: &CookieStore,
+) -> Job {
+    let uris: Vec<String> = file.uris.iter().map(|uri| uri.uri.clone()).collect();
+    let path = Path::new(&file.path);
+    let out = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = safe_metalink_subdir(Path::new(&task_job.dir), path)
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_else(|| task_job.dir.clone());
+    let mut options = task_job.options().clone();
+    apply_stored_cookies(cookies, &uris, &mut options);
+    options.insert("out".to_string(), out.clone().into());
+    if let Some(checksum) = checksum {
+        options.insert("checksum".to_string(), checksum.clone().into());
+    }
+    Job {
+        gid: task_job.gid.clone(),
+        out,
+        progress: Progress::resuming(file.length, file.completed_length),
+        cancel: task_job.cancel.child_token(),
+        throttle: task_job.throttle.clone(),
+        ..Job::new(uris, &dir, options)
     }
 }
 
@@ -211,185 +260,6 @@ fn metalink_checksums(options: &Map<String, Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-impl TaskManager {
-    pub(super) fn spawn_metalink_download(
-        &self,
-        task: &DownloadTask,
-        merged_options: Map<String, Value>,
-    ) {
-        let gid = task.gid.clone();
-        let dir = task.dir.clone();
-        let events = self.events.clone();
-        let tasks = self.tasks.clone();
-        let active = self.active_downloads.clone();
-        let global_limiter = self.global_speed_limiter.clone();
-
-        let split: u32 = merged_options
-            .get("split")
-            .and_then(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-            })
-            .unwrap_or(1)
-            .max(1) as u32;
-        let per_task_limit = merged_options
-            .get("max-download-limit")
-            .map(parse_speed_limit)
-            .unwrap_or(0);
-        let task_speed_limiter = self.task_download_limiter(&gid, per_task_limit);
-
-        let file_concurrency = metalink_file_concurrency(&merged_options);
-        let checksums = metalink_checksums(&task.options);
-        let parent = CancellationToken::new();
-
-        struct Spec {
-            dir: String,
-            out: String,
-            uris: Vec<String>,
-            checksum: Option<String>,
-            file: MetalinkWorkerFile,
-            chunk: Vec<Arc<AtomicU64>>,
-        }
-        let mut specs: Vec<Spec> = Vec::new();
-        let base_dir_path = Path::new(&dir);
-        for (i, f) in task.files.iter().enumerate() {
-            if !f.selected || f.has_all_bytes() {
-                continue;
-            }
-            let file_uris: Vec<String> = f.uris.iter().map(|u| u.uri.clone()).collect();
-            let fpath = Path::new(&f.path);
-            let out = fpath
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let spec_dir = safe_metalink_subdir(base_dir_path, fpath)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| dir.clone());
-            let mut counters = Counters::resuming(f.length, f.completed_length, split);
-            counters.cancel_token = parent.child_token();
-            let chunk: Vec<Arc<AtomicU64>> =
-                (0..split).map(|_| Arc::new(AtomicU64::new(0))).collect();
-            specs.push(Spec {
-                dir: spec_dir,
-                uris: file_uris,
-                out,
-                checksum: checksums.get(i).filter(|cs| !cs.is_empty()).cloned(),
-                file: MetalinkWorkerFile::new(i, counters),
-                chunk,
-            });
-        }
-        let files: Vec<MetalinkWorkerFile> = specs.iter().map(|spec| spec.file.clone()).collect();
-
-        let merged_options = Arc::new(merged_options);
-        let cookie_store = self.cookie_store.clone();
-        let http_clients = self.http_clients.clone();
-        let agg = Counters::new(0, 0);
-        let (worker_epoch, starting) = self.publish_starting_worker(&gid, parent.clone());
-        tokio::spawn(async move {
-            let mut ad = agg.to_active_plain(worker_epoch);
-            ad.cancel_token = parent.clone();
-            ad.metalink_files = files.clone();
-            register_active_download(&active, &starting, gid.clone(), ad).await;
-
-            if worker_startup_aborted(&tasks, &gid, &parent).await {
-                metalink_finish(
-                    &tasks,
-                    &active,
-                    &events,
-                    &gid,
-                    worker_epoch,
-                    &files,
-                    Vec::new(),
-                )
-                .await;
-                return;
-            }
-
-            let futs = specs.into_iter().map(|spec| {
-                let gl = global_limiter.clone();
-                let tl = task_speed_limiter.clone();
-                let base_options = merged_options.clone();
-                let cookie_store = cookie_store.clone();
-                let http_clients = http_clients.clone();
-                async move {
-                    let mut options = (*base_options).clone();
-                    Self::apply_stored_cookies_from(&cookie_store, &spec.uris, &mut options);
-                    options.insert("out".to_string(), Value::String(spec.out.clone()));
-                    if let Some(cs) = spec.checksum {
-                        options.insert("checksum".to_string(), Value::String(cs));
-                    }
-                    let MetalinkWorkerFile {
-                        index,
-                        counters: c,
-                        adopted,
-                        finished,
-                    } = spec.file;
-                    let label = metalink_mirror_label(&spec.uris);
-                    let r = match file_transfer_mirror(&spec.uris) {
-                        Some(uri) => {
-                            crate::engine::ftp::run_ftp_download(
-                                uri,
-                                &spec.dir,
-                                &spec.out,
-                                &options,
-                                c.total,
-                                c.completed,
-                                c.speed,
-                                c.connections,
-                                c.cancel_token,
-                                gl,
-                                tl,
-                                adopted,
-                            )
-                            .await
-                        }
-                        None => {
-                            http::run_http_download_tracked(
-                                &spec.uris,
-                                &spec.dir,
-                                &spec.out,
-                                &options,
-                                c.total,
-                                c.completed,
-                                c.speed,
-                                c.connections,
-                                c.cancel_token,
-                                gl,
-                                tl,
-                                spec.chunk,
-                                adopted,
-                                &http::MirrorTracker::default(),
-                                &http_clients,
-                            )
-                            .await
-                        }
-                    };
-                    if let Ok(path) = &r {
-                        let _ = finished.set(path.clone());
-                    }
-                    (index, spec.out, r, label)
-                }
-            });
-            use futures_util::StreamExt;
-            let results: Vec<_> = futures_util::stream::iter(futs)
-                .buffer_unordered(file_concurrency)
-                .collect()
-                .await;
-
-            metalink_finish(
-                &tasks,
-                &active,
-                &events,
-                &gid,
-                worker_epoch,
-                &files,
-                results,
-            )
-            .await;
-        });
-    }
 }
 
 #[cfg(test)]

@@ -9,13 +9,8 @@ pub(crate) fn is_pasted_private_key(source: &str) -> bool {
 }
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64};
-use std::sync::Arc;
 
-use serde_json::{Map, Value};
-use tokio_util::sync::CancellationToken;
-
-use super::speed_limiter::SpeedLimiter;
+use super::job::Job;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FtpProtocol {
@@ -96,61 +91,15 @@ pub fn parse_ftp_uri(uri: &str) -> Result<FtpUri, String> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn run_ftp_download(
-    uri: &str,
-    dir: &str,
-    out: &str,
-    options: &Map<String, Value>,
-    total: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
-    connections: Arc<AtomicU32>,
-    cancel_token: CancellationToken,
-    global_limiter: Arc<SpeedLimiter>,
-    task_limiter: Arc<SpeedLimiter>,
-    adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
-) -> Result<PathBuf, String> {
-    let parsed = parse_ftp_uri(uri)?;
-
+pub(crate) async fn run_ftp_download(job: &Job) -> Result<PathBuf, String> {
+    let parsed = parse_ftp_uri(job.uri())?;
     match parsed.protocol {
         FtpProtocol::Ftp | FtpProtocol::Ftps => {
-            ftp_download::run_ftp_ftps_download(
-                &parsed,
-                dir,
-                out,
-                options,
-                total,
-                completed,
-                speed,
-                connections,
-                cancel_token,
-                global_limiter,
-                task_limiter,
-                adopted_filename,
-            )
-            .await
+            ftp_download::run_ftp_ftps_download(&parsed, job).await
         }
-        FtpProtocol::Sftp => {
-            sftp_download::run_sftp_download(
-                &parsed,
-                dir,
-                out,
-                options,
-                total,
-                completed,
-                speed,
-                connections,
-                cancel_token,
-                global_limiter,
-                task_limiter,
-                adopted_filename,
-            )
-            .await
-        }
+        FtpProtocol::Sftp => sftp_download::run_sftp_download(&parsed, job).await,
     }
 }
-
 pub(crate) fn initial_part_path(dir: &str, out: &str, uri: &str) -> Option<PathBuf> {
     let parsed = parse_ftp_uri(uri).ok()?;
     Some(ftp_download::part_path_for(

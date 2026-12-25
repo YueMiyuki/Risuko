@@ -19,9 +19,7 @@ pub(super) fn make_test_manager(tasks: Vec<DownloadTask>) -> TaskManager {
         torrent_resume_seq: AtomicU64::new(0),
         tasks: Arc::new(RevLock::new(tasks)),
         saved_rev: AtomicU64::new(u64::MAX),
-        active_downloads: Arc::new(RwLock::new(HashMap::new())),
-        starting_workers: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
-        m3u8_staging_leases: Arc::new(crate::engine::m3u8::M3u8StagingLeases::default()),
+        workers: Workers::default(),
         updating_tasks: Arc::new(risuko_util::sync::Mutex::new(HashSet::new())),
         stamp_attempts: Arc::new(risuko_util::sync::Mutex::new(HashSet::new())),
         torrent_upload_bases: risuko_util::sync::Mutex::new(HashMap::new()),
@@ -39,7 +37,6 @@ pub(super) fn make_test_manager(tasks: Vec<DownloadTask>) -> TaskManager {
         torrent_engine: Arc::new(RwLock::new(None)),
         global_speed_limiter,
         global_upload_limiter: Arc::new(SpeedLimiter::new(0)),
-        task_limiters: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
         cookie_store,
         http_clients: Arc::default(),
         usenet_connection_capacity: Arc::new(ProviderConnectionCapacityRegistry::default()),
@@ -55,7 +52,6 @@ pub(super) fn make_test_manager(tasks: Vec<DownloadTask>) -> TaskManager {
             Arc::new(SpeedLimiter::new(0)),
             shared_options,
         ),
-        task_upload_limiters: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
     }
 }
 
@@ -143,7 +139,7 @@ pub(super) async fn notified_manager(
 
 pub(super) async fn wait_for_workers_to_exit(mgr: &TaskManager) {
     wait_for("the workers to exit", async || {
-        mgr.active_downloads.read().await.is_empty()
+        mgr.workers.gids().is_empty()
     })
     .await;
 }
@@ -485,32 +481,6 @@ pub(super) async fn paused_torrent_task(mgr: &TaskManager, name: &str, private: 
     .expect("torrent task")
 }
 
-pub(super) async fn spawn_mock_worker(
-    mgr: &TaskManager,
-    gid: &str,
-    on_cancel: impl std::future::Future<Output = ()> + Send + 'static,
-) -> CancellationToken {
-    let counters = Counters::new(0, 0);
-    let cancel_token = counters.cancel_token.clone();
-    mgr.active_downloads.write().await.insert(
-        gid.to_string(),
-        counters.to_active(
-            next_worker_epoch(),
-            Vec::new(),
-            Arc::new(risuko_util::sync::Mutex::new(None)),
-        ),
-    );
-    let active = mgr.active_downloads.clone();
-    let gid = gid.to_string();
-    let token = cancel_token.clone();
-    tokio::spawn(async move {
-        token.cancelled().await;
-        on_cancel.await;
-        active.write().await.remove(&gid);
-    });
-    cancel_token
-}
-
 pub(super) const ED2K_HASH: &str = "0123456789abcdef0123456789abcdef";
 
 pub(super) const OTHER_ED2K_HASH: &str = "fedcba9876543210fedcba9876543210";
@@ -546,6 +516,64 @@ pub(super) fn ed2k_task_for(dir: &Path, gid: &str, hash: &str, status: TaskStatu
     t
 }
 
-pub(super) fn fake_worker(epoch: u64) -> ActiveDownload {
-    Counters::new(0, 0).to_active_plain(epoch)
+pub(super) struct TestRunner {
+    pub(super) label: &'static str,
+    pub(super) fails_with: Option<&'static str>,
+}
+
+impl Runner for TestRunner {
+    fn label(&self) -> &'static str {
+        self.label
+    }
+
+    fn run(self: Arc<Self>, job: Job) -> futures_util::future::BoxFuture<'static, Ended> {
+        Box::pin(async move {
+            if let Some(error) = self.fails_with {
+                return Err(error.into());
+            }
+            job.cancel.cancelled().await;
+            Err("cancelled".into())
+        })
+    }
+}
+
+pub(super) fn idle_runner() -> Arc<TestRunner> {
+    Arc::new(TestRunner {
+        label: "http",
+        fails_with: None,
+    })
+}
+
+pub(super) fn test_job(gid: &str) -> Job {
+    Job {
+        gid: gid.into(),
+        ..Job::new(Vec::new(), "/dl", Map::new())
+    }
+}
+
+pub(super) struct MockWorker {
+    pub(super) cancel: CancellationToken,
+    _seat: Seat,
+}
+
+pub(super) fn mock_worker(mgr: &TaskManager, job: Job) -> MockWorker {
+    MockWorker {
+        cancel: job.cancel.clone(),
+        _seat: mgr.workers.add(job, idle_runner()),
+    }
+}
+
+pub(super) fn spawn_mock_worker(
+    mgr: &TaskManager,
+    gid: &str,
+    on_cancel: impl std::future::Future<Output = ()> + Send + 'static,
+) -> CancellationToken {
+    let worker = mock_worker(mgr, test_job(gid));
+    let cancel = worker.cancel.clone();
+    tokio::spawn(async move {
+        worker.cancel.cancelled().await;
+        on_cancel.await;
+        drop(worker);
+    });
+    cancel
 }

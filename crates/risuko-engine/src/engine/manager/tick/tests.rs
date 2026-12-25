@@ -108,29 +108,17 @@ async fn next_task_starts_after_an_exit(status: TaskStatus) -> bool {
         .write()
         .await
         .set("max-concurrent-downloads".into(), Value::from(1));
-    let counters = Counters::new(0, 0);
-    mgr.active_downloads
-        .write()
-        .await
-        .insert("running".into(), counters.to_active_plain(1));
+    let running = mock_worker(&mgr, test_job("running"));
     let (progress, save) = crate::engine::spawn_maintenance_loops(&mgr);
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     mgr.tasks.write().await[0].status = status;
-    finish_task(
-        &mgr.tasks,
-        &mgr.active_downloads,
-        &mgr.events,
-        "running",
-        1,
-        "http",
-        &counters,
-        Err("boom".to_string()),
-        |_| {},
-        |task, _| task.total_length,
-        |_, e| classify_error(e, "http"),
-    )
-    .await;
+    drop(running);
+    let fails = TestRunner {
+        label: "http",
+        fails_with: Some("boom"),
+    };
+    mgr.launch(test_job("running"), Arc::new(fails));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let started = mgr.tasks.read().await[1].status != TaskStatus::Waiting;
     progress.abort();
@@ -150,12 +138,11 @@ async fn a_task_stopped_for_a_restart_does_not_hand_its_slot_on() {
 
 async fn completed_after_signals(signal: impl Fn(&TaskManager), times: u32, gap: Duration) -> u64 {
     let mgr = Arc::new(make_test_manager(vec![make_task("a", TaskStatus::Active)]));
-    let counters = Counters::new(10, 0);
-    counters.completed.store(7, Ordering::Relaxed);
-    mgr.active_downloads
-        .write()
-        .await
-        .insert("a".into(), counters.to_active_plain(1));
+    let job = Job {
+        progress: Progress::resuming(10, 7),
+        ..test_job("a")
+    };
+    let _worker = mock_worker(&mgr, job);
     let (progress, save) = crate::engine::spawn_maintenance_loops(&mgr);
     for _ in 0..times {
         tokio::time::sleep(gap).await;

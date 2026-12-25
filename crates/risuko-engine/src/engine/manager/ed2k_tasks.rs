@@ -1,9 +1,9 @@
 use super::*;
+use crate::engine::ed2k::partial::{final_path, reserve, PathClaim};
+use crate::engine::ed2k::types::Ed2kFileLink;
+use futures_util::future::BoxFuture;
 
-pub(super) fn ed2k_file_name<'a>(
-    out: &'a str,
-    link: &'a crate::engine::ed2k::types::Ed2kFileLink,
-) -> &'a str {
+pub(super) fn ed2k_file_name<'a>(out: &'a str, link: &'a Ed2kFileLink) -> &'a str {
     if out.is_empty() {
         &link.file_name
     } else {
@@ -11,24 +11,10 @@ pub(super) fn ed2k_file_name<'a>(
     }
 }
 
-pub(super) fn ed2k_target(
-    task: &DownloadTask,
-) -> Option<(PathBuf, crate::engine::ed2k::types::Ed2kFileLink)> {
+pub(super) fn ed2k_target(task: &DownloadTask) -> Option<(PathBuf, Ed2kFileLink)> {
     let link = crate::engine::ed2k::parse_ed2k_link(task.uris.first()?).ok()?;
-    let path =
-        crate::engine::ed2k::partial::final_path(&task.dir, ed2k_file_name(&task.out, &link));
+    let path = final_path(&task.dir, ed2k_file_name(&task.out, &link));
     Some((path, link))
-}
-
-async fn record_ed2k_target(tasks: &Arc<RevLock>, gid: &str, path: &Path) {
-    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-        return;
-    };
-    let mut tasks = tasks.write().await;
-    if let Some(task) = tasks.iter_mut().find(|t| t.gid == gid && t.out != name) {
-        task.out = name;
-        refresh_persisted_file_paths(task);
-    }
 }
 
 pub(super) fn ed2k_partial_users(
@@ -55,7 +41,7 @@ pub(super) fn ed2k_partial_users(
 
 fn ed2k_partial_is_ours(
     path: &Path,
-    link: &crate::engine::ed2k::types::Ed2kFileLink,
+    link: &Ed2kFileLink,
     users: Option<&HashSet<[u8; 16]>>,
 ) -> bool {
     let met = crate::engine::ed2k::partial::met_path(path);
@@ -69,7 +55,7 @@ fn ed2k_partial_is_ours(
 pub(super) fn remove_ed2k_leftovers(
     config_dir: &Path,
     path: &Path,
-    link: &crate::engine::ed2k::types::Ed2kFileLink,
+    link: &Ed2kFileLink,
     users: Option<&HashSet<[u8; 16]>>,
 ) {
     crate::engine::ed2k::share::remove_known(config_dir, &link.file_hash_bytes);
@@ -81,7 +67,7 @@ pub(super) fn remove_ed2k_leftovers(
 pub(super) fn relocate_ed2k_partial(
     from: &Path,
     to: &Path,
-    link: &crate::engine::ed2k::types::Ed2kFileLink,
+    link: &Ed2kFileLink,
     users: Option<&HashSet<[u8; 16]>>,
 ) -> Result<bool, String> {
     use crate::engine::ed2k::partial::{met_path, part_path, PathClaim};
@@ -132,340 +118,227 @@ pub(super) fn ed2k_kad_task_status(status: &KadLookupStatus) -> Ed2kKadTaskStatu
     }
 }
 
-async fn seed_ed2k(
-    verified: Result<VerifiedFile, String>,
-    share: &ShareContext,
-    link: &crate::engine::ed2k::types::Ed2kFileLink,
-    path: &Path,
-    cancel: &CancellationToken,
-) -> Result<PathBuf, String> {
-    let verified = match verified {
-        Ok(verified) => verified,
-        Err(error) if cancel.is_cancelled() => return Err(error),
-        Err(error) => {
-            tracing::warn!("[ed2k] Not sharing {}: {error}", path.display());
-            return Ok(path.to_path_buf());
+pub(super) struct Ed2kRunner {
+    is_shared_again: bool,
+    tasks: Arc<RevLock>,
+    events: EventBroadcaster,
+    options: Arc<RwLock<EngineOptions>>,
+    kad: Option<Arc<KadService>>,
+    kad_udp_port: Option<u16>,
+    kad_status: Arc<risuko_util::sync::Mutex<Option<KadLookupStatus>>>,
+    uploads: UploadRuntime,
+    share: ShareContext,
+    config_dir: PathBuf,
+}
+
+impl Ed2kRunner {
+    async fn share_again(&self, job: &Job, link: &Ed2kFileLink) -> Result<PathBuf, String> {
+        let path = final_path(&job.dir, ed2k_file_name(&job.out, link));
+        match &self.uploads {
+            UploadRuntime::Disabled => return Ok(path),
+            UploadRuntime::Failed(reason) => {
+                return Err(format!("eD2K sharing is unavailable: {reason}"))
+            }
+            UploadRuntime::Running(_) => {}
         }
-    };
-    let _handle = share.share(
-        SharedFile::complete(
+        let _claim = PathClaim::acquire_async(path.clone()).await?;
+        let verified = verify_complete_file(
+            self.config_dir.clone(),
+            path.clone(),
+            link.file_hash_bytes,
+            link.file_size,
+            job.cancel.clone(),
+        )
+        .await;
+        match verified {
+            Ok(verified) => self.seed(verified, link, &path, &job.cancel).await,
+            Err(error) if job.cancel.is_cancelled() => Err(error),
+            Err(error) => Ok(self.not_shared(path, &error)),
+        }
+    }
+
+    async fn download(&self, job: &Job, link: &Ed2kFileLink) -> Result<PathBuf, String> {
+        let options = &job.options;
+        let auto_rename = options.get_bool("auto-file-renaming").unwrap_or(true);
+        let target = {
+            let (dir, link) = (job.dir.clone(), link.clone());
+            let name = ed2k_file_name(&job.out, &link).to_string();
+            tokio::task::spawn_blocking(move || reserve(&dir, &name, &link, auto_rename))
+                .await
+                .map_err(|e| format!("Reserve task failed: {e}"))??
+        };
+        self.record_target(&job.gid, target.path()).await;
+        let is_sharing = self.uploads.uploader().is_some();
+        let progress = job.progress.clone();
+        let done = crate::engine::ed2k::run_ed2k_download_with_proxy(
+            link,
+            target,
+            auto_rename,
+            options.ed2k_servers(),
+            options.ed2k_port(),
+            self.kad_udp_port,
+            self.kad.clone(),
+            self.kad_status.clone(),
+            progress.total,
+            progress.completed,
+            progress.speed,
+            progress.connections,
+            job.cancel.clone(),
+            options.p2p_proxy_connector()?,
+            job.throttle.clone(),
+            is_sharing.then(|| self.share.clone()),
+        )
+        .await?;
+        self.record_target(&job.gid, &done.path).await;
+        let path = done.path;
+        if !is_sharing {
+            return Ok(path);
+        }
+        let remembered = remember_complete_file(
+            self.config_dir.clone(),
+            path.clone(),
+            link.file_hash_bytes,
+            done.hashset,
+        )
+        .await;
+        let verified = match remembered {
+            Ok(verified) => verified,
+            Err(error) => return Ok(self.not_shared(path, &error)),
+        };
+        if !self.begin_seeding(job, &path).await {
+            return Ok(path);
+        }
+        self.tasks.signal_slot_freed();
+        job.progress.speed.store(0, Ordering::Relaxed);
+        self.seed(verified, link, &path, &job.cancel).await
+    }
+
+    async fn record_target(&self, gid: &str, path: &Path) {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        let mut tasks = self.tasks.write().await;
+        if let Some(task) = tasks.iter_mut().find(|t| t.gid == gid && t.out != name) {
+            task.out = name;
+            refresh_persisted_file_paths(task);
+        }
+    }
+
+    fn not_shared(&self, path: PathBuf, error: &str) -> PathBuf {
+        tracing::warn!("[ed2k] Not sharing {}: {error}", path.display());
+        path
+    }
+
+    async fn begin_seeding(&self, job: &Job, path: &Path) -> bool {
+        let goal = self.options.read().await.seed_goal();
+        let mut tasks = self.tasks.write().await;
+        let is_running = |task: &&mut DownloadTask| {
+            task.gid == job.gid && task.status == TaskStatus::Active && !job.cancel.is_cancelled()
+        };
+        let Some(task) = tasks.iter_mut().find(is_running) else {
+            return false;
+        };
+        task.upload_length = self.share.stats.uploaded();
+        if !should_seed(task, goal) {
+            return false;
+        }
+        start_seeding(task);
+        task.completed_length = task.total_length;
+        task.files = single_file(task, path);
+        tracing::info!(
+            "[task:{}] ed2k download complete, sharing {}",
+            job.gid,
+            path.display()
+        );
+        self.events.send(EngineEvent::BtDownloadComplete {
+            gid: job.gid.clone(),
+            seeding: true,
+        });
+        true
+    }
+
+    async fn seed(
+        &self,
+        verified: VerifiedFile,
+        link: &Ed2kFileLink,
+        path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf, String> {
+        let file = SharedFile::complete(
             link.file_hash_bytes,
             link.file_name.clone(),
             link.file_size,
             path.to_path_buf(),
             verified.hashset,
-        )
-        .with_stamp(verified.stamp),
-    );
-    cancel.cancelled().await;
-    Err("cancelled".to_string())
+        );
+        let _handle = self.share.share(file.with_stamp(verified.stamp));
+        cancel.cancelled().await;
+        Err("cancelled".to_string())
+    }
 }
 
-async fn begin_ed2k_seeding(
-    tasks: &Arc<RevLock>,
-    active: &Arc<RwLock<HashMap<String, ActiveDownload>>>,
-    options: &Arc<RwLock<EngineOptions>>,
-    events: &EventBroadcaster,
-    gid: &str,
-    worker_epoch: u64,
-    path: &Path,
-) -> bool {
-    let uploaded = {
-        let active = active.read().await;
-        let Some(ad) = active.get(gid).filter(|ad| ad.epoch == worker_epoch) else {
-            return false;
-        };
-        ad.ed2k_upload.as_ref().map(|upload| upload.uploaded())
-    };
-    let global = options.read().await.seed_goal();
-    let mut tasks = tasks.write().await;
-    let Some(task) = tasks
-        .iter_mut()
-        .find(|t| t.gid == gid && t.status == TaskStatus::Active)
-    else {
-        return false;
-    };
-    if let Some(uploaded) = uploaded {
-        task.upload_length = uploaded;
+impl Runner for Ed2kRunner {
+    fn label(&self) -> &'static str {
+        "ed2k"
     }
-    if !should_seed(task, global) {
-        return false;
+
+    fn run(self: Arc<Self>, job: Job) -> BoxFuture<'static, Ended> {
+        Box::pin(async move {
+            let link = crate::engine::ed2k::parse_ed2k_link(job.uri())?;
+            Ok(if self.is_shared_again {
+                self.share_again(&job, &link).await?
+            } else {
+                self.download(&job, &link).await?
+            })
+        })
     }
-    start_seeding(task);
-    task.completed_length = task.total_length;
-    task.files = single_file(task, path, task.total_length);
-    tracing::info!(
-        "[task:{gid}] ed2k download complete, sharing {}",
-        path.display()
-    );
-    events.send(EngineEvent::BtDownloadComplete {
-        gid: gid.to_string(),
-        seeding: true,
-    });
-    true
+
+    fn show(&self, job: &Job, task: &mut DownloadTask) {
+        show_numbers(&job.progress, task);
+        show_file(job, task);
+        task.ed2k_kad = self.kad_status.lock().as_ref().map(ed2k_kad_task_status);
+        task.upload_length = self.share.stats.uploaded();
+        task.upload_speed = self.share.stats.speed();
+        if task.seeder {
+            task.connections = self.share.stats.peers();
+        }
+    }
+
+    fn set_upload_limit(&self, bytes_per_second: u64) {
+        self.share.limiter.set_limit(bytes_per_second);
+    }
 }
 
 impl TaskManager {
-    pub(super) fn spawn_ed2k_download(&self, task: &DownloadTask) {
-        let gid = task.gid.clone();
-        let uri = task.uris.first().cloned().unwrap_or_default();
-        let dir = task.dir.clone();
-        let out = task.out.clone();
-        let task_options = task.options.clone();
-        let seeding = task.seeder;
-        let events = self.events.clone();
-        let tasks = self.tasks.clone();
-        let active = self.active_downloads.clone();
-        let options = self.options.clone();
-        let kad_service = self.kad_service();
-        let kad_udp_port = self.kad_udp_port();
-        let global_limiter = self.global_speed_limiter.clone();
-        let task_limiters = self.task_limiters.clone();
-        let task_upload_limiters = self.task_upload_limiters.clone();
-        let shares = self.ed2k_shares.clone();
-        let user_hash = self.ed2k_user_hash;
-        let upload_runtime = self.ed2k_upload.read().clone();
-        let uploads_enabled = upload_runtime.uploader().is_some();
-        let ed2k_port_mapper = self.ed2k_port_mapper.clone();
-        let kad_runtime = self.kad_runtime.clone();
-        let config_dir = self.config_dir.clone();
-        let upload_stats = Arc::new(UploadStats::with_uploaded(task.upload_length));
-        let kad_status = Arc::new(risuko_util::sync::Mutex::new(Some(
-            self.kad_initial_task_status(),
-        )));
-
-        let counters = Counters::new(task.total_length, 0);
-        if seeding {
-            counters
-                .completed
-                .store(task.total_length, Ordering::Relaxed);
+    pub(super) fn ed2k_runner(
+        &self,
+        task: &DownloadTask,
+        job: &Job,
+        options: &EngineOptions,
+    ) -> Ed2kRunner {
+        let uploads = self.ed2k_upload.read().clone();
+        let kad = self.kad_runtime.read().clone();
+        let mut port_mapper = self.ed2k_port_mapper.lock();
+        if port_mapper.is_none() {
+            *port_mapper = uploads.port_mapper(options, &kad, None);
         }
-        let (worker_epoch, starting) =
-            self.publish_starting_worker(&gid, counters.cancel_token.clone());
-        tokio::spawn(async move {
-            if uploads_enabled && ed2k_port_mapper.lock().is_none() {
-                let opts = options.read().await;
-                let kad = kad_runtime.read().clone();
-                let mut guard = ed2k_port_mapper.lock();
-                if guard.is_none() {
-                    *guard = upload_runtime.port_mapper(&opts, &kad, None);
-                }
-            }
-            let mut active_download = counters.to_active_plain(worker_epoch);
-            active_download.kad_status = kad_status.clone();
-            active_download.ed2k_upload = Some(upload_stats.clone());
-            register_active_download(&active, &starting, gid.clone(), active_download).await;
-
-            let still_active = tasks
-                .read()
-                .await
-                .iter()
-                .any(|task| task.gid == gid && task.status == TaskStatus::Active);
-            if !still_active {
-                counters.cancel_token.cancel();
-                finish_task(
-                    &tasks,
-                    &active,
-                    &events,
-                    &gid,
-                    worker_epoch,
-                    "ed2k",
-                    &counters,
-                    Err("cancelled during P2P proxy reload".to_string()),
-                    |_| {},
-                    |task, _| task.total_length,
-                    |_, e| classify_error(e, "ed2k"),
-                )
-                .await;
-                return;
-            }
-
-            let file_link = crate::engine::ed2k::parse_ed2k_link(&uri);
-            let effective_options = {
-                let options = options.read().await;
-                EngineOptions {
-                    global: options.merge_task_options(&task_options),
-                }
-            };
-            let share = ShareContext {
-                registry: shares,
-                user_hash,
-                stats: upload_stats,
-                limiter: register_task_limiter(
-                    &task_upload_limiters,
-                    &gid,
-                    super::torrent::task_limit(&effective_options.global, "max-upload-limit"),
-                ),
-            };
-
-            let c = counters.clone();
-            let result = match file_link {
-                Ok(link) if seeding => {
-                    let path =
-                        crate::engine::ed2k::partial::final_path(&dir, ed2k_file_name(&out, &link));
-                    match upload_runtime {
-                        UploadRuntime::Running(_) => {
-                            async {
-                                let _claim =
-                                    crate::engine::ed2k::partial::PathClaim::acquire_async(
-                                        path.clone(),
-                                    )
-                                    .await?;
-                                let verified = verify_complete_file(
-                                    config_dir,
-                                    path.clone(),
-                                    link.file_hash_bytes,
-                                    link.file_size,
-                                    c.cancel_token.clone(),
-                                )
-                                .await;
-                                seed_ed2k(verified, &share, &link, &path, &c.cancel_token).await
-                            }
-                            .await
-                        }
-                        UploadRuntime::Disabled => Ok(path),
-                        UploadRuntime::Failed(reason) => {
-                            Err(format!("eD2K sharing is unavailable: {reason}"))
-                        }
-                    }
-                }
-                Ok(link) => {
-                    async {
-                        let p2p_proxy = effective_options.p2p_proxy_connector()?;
-                        let throttle = risuko_bt::limiter::Throttle::new(
-                            global_limiter,
-                            register_task_limiter(
-                                &task_limiters,
-                                &gid,
-                                super::torrent::task_limit(
-                                    &effective_options.global,
-                                    "max-download-limit",
-                                ),
-                            ),
-                        );
-                        let auto_rename = effective_options
-                            .get_bool("auto-file-renaming")
-                            .unwrap_or(true);
-                        let target = {
-                            let (dir, name, link) = (
-                                dir.clone(),
-                                ed2k_file_name(&out, &link).to_string(),
-                                link.clone(),
-                            );
-                            tokio::task::spawn_blocking(move || {
-                                crate::engine::ed2k::partial::reserve(
-                                    &dir,
-                                    &name,
-                                    &link,
-                                    auto_rename,
-                                )
-                            })
-                            .await
-                            .map_err(|e| format!("Reserve task failed: {e}"))??
-                        };
-                        record_ed2k_target(&tasks, &gid, target.path()).await;
-                        let downloaded = crate::engine::ed2k::run_ed2k_download_with_proxy(
-                            &link,
-                            target,
-                            auto_rename,
-                            effective_options.ed2k_servers(),
-                            effective_options.ed2k_port(),
-                            kad_udp_port,
-                            kad_service,
-                            kad_status,
-                            c.total,
-                            c.completed,
-                            c.speed,
-                            c.connections,
-                            c.cancel_token.clone(),
-                            p2p_proxy,
-                            throttle,
-                            uploads_enabled.then(|| share.clone()),
-                        )
-                        .await;
-                        if let Ok(done) = &downloaded {
-                            record_ed2k_target(&tasks, &gid, &done.path).await;
-                        }
-                        let crate::engine::ed2k::download::Ed2kCompleted {
-                            path,
-                            hashset,
-                            claim: _claim,
-                        } = match downloaded {
-                            Ok(done) if uploads_enabled => done,
-                            other => return other.map(|done| done.path),
-                        };
-                        let verified = match remember_complete_file(
-                            config_dir,
-                            path.clone(),
-                            link.file_hash_bytes,
-                            hashset,
-                        )
-                        .await
-                        {
-                            Ok(verified) => verified,
-                            Err(error) => {
-                                tracing::warn!("[ed2k] Not sharing {}: {error}", path.display());
-                                return Ok(path);
-                            }
-                        };
-                        if !begin_ed2k_seeding(
-                            &tasks,
-                            &active,
-                            &options,
-                            &events,
-                            &gid,
-                            worker_epoch,
-                            &path,
-                        )
-                        .await
-                        {
-                            return Ok(path);
-                        }
-                        tasks.signal_slot_freed();
-                        counters.speed.store(0, Ordering::Relaxed);
-                        seed_ed2k(Ok(verified), &share, &link, &path, &c.cancel_token).await
-                    }
-                    .await
-                }
-                Err(e) => Err(e),
-            };
-            let ok = result.is_ok();
-
-            finish_task(
-                &tasks,
-                &active,
-                &events,
-                &gid,
-                worker_epoch,
-                "ed2k",
-                &counters,
-                result,
-                |task| {
-                    if ok && task.seeder && task.status == TaskStatus::Active {
-                        task.status = TaskStatus::Complete;
-                        clear_seeding(task);
-                    }
-                },
-                |task, _| task.total_length,
-                |_, e| classify_error(e, "ed2k"),
-            )
-            .await;
-        });
-    }
-
-    fn kad_initial_task_status(&self) -> KadLookupStatus {
-        let runtime = self.kad_runtime.read().clone();
-        match &runtime {
-            KadRuntime::Running(_) => KadLookupStatus::default(),
-            KadRuntime::Disabled { .. } => KadLookupStatus {
-                state: KadState::Disabled,
-                ..KadLookupStatus::default()
+        let limit = torrent::task_limit(job.options(), "max-upload-limit");
+        Ed2kRunner {
+            is_shared_again: task.seeder,
+            tasks: self.tasks.clone(),
+            events: self.events.clone(),
+            options: self.options.clone(),
+            kad: kad.service(),
+            kad_udp_port: kad.udp_port(),
+            kad_status: Arc::new(risuko_util::sync::Mutex::new(Some(kad.initial_status()))),
+            uploads,
+            share: ShareContext {
+                registry: self.ed2k_shares.clone(),
+                user_hash: self.ed2k_user_hash,
+                stats: Arc::new(UploadStats::with_uploaded(task.upload_length)),
+                limiter: Arc::new(SpeedLimiter::new(limit)),
             },
-            KadRuntime::Failed { error, .. } => KadLookupStatus {
-                state: KadState::Error,
-                error: Some(error.clone()),
-                ..KadLookupStatus::default()
-            },
+            config_dir: self.config_dir.clone(),
         }
     }
 }

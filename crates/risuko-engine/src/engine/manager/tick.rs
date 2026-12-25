@@ -30,11 +30,9 @@ impl TaskManager {
             };
 
             let active_torrent_gids = {
-                let active = self.active_downloads.read().await;
                 let mut tasks = self.tasks.write().await;
                 let mut active_torrent_gids = Vec::new();
                 let now = crate::engine::util::now_ms();
-
                 for task in tasks.iter_mut() {
                     checkpoint_seed_clock(task, now);
                     if task.status != TaskStatus::Active {
@@ -42,91 +40,13 @@ impl TaskManager {
                     }
                     if task.kind == TaskKind::Torrent {
                         active_torrent_gids.push(task.gid.clone());
+                        continue;
                     }
-                    if let Some(ad) = active.get(&task.gid) {
-                        if task.kind == TaskKind::Metalink {
-                            for file in &ad.metalink_files {
-                                file.write_progress(&mut task.files);
-                            }
-                            task.download_speed = ad
-                                .metalink_files
-                                .iter()
-                                .map(|file| file.counters.speed.load(Ordering::Relaxed))
-                                .sum();
-                            task.connections = ad
-                                .metalink_files
-                                .iter()
-                                .map(|file| file.counters.connections.load(Ordering::Relaxed))
-                                .sum();
-                            metalink_rollup_totals(task);
-                            continue;
-                        }
-                        task.total_length = ad.total.load(Ordering::Relaxed);
-                        task.completed_length = ad.completed.load(Ordering::Relaxed);
-                        task.download_speed = ad.speed.load(Ordering::Relaxed);
-                        task.connections = ad.connections.load(Ordering::Relaxed);
-                        if task.kind == TaskKind::Ed2k {
-                            task.ed2k_kad = ad.kad_status.lock().as_ref().map(ed2k_kad_task_status);
-                            if let Some(upload) = &ad.ed2k_upload {
-                                task.upload_length = upload.uploaded();
-                                task.upload_speed = upload.speed();
-                                if task.seeder {
-                                    task.connections = upload.peers();
-                                    if !should_seed(task, global_seed_goal) {
-                                        finish_seeding(task, &self.events);
-                                        ad.cancel_token.cancel();
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Some(name) = ad.adopted_filename.lock().clone() {
-                            if !name.is_empty() && task.out != name {
-                                task.out = name.clone();
-                                if let Some(f) = task.files.first_mut() {
-                                    f.path = format!("{}/{}", task.dir, name);
-                                }
-                            }
-                        }
-
-                        let conns = ad.connections.load(Ordering::Relaxed);
-                        if !ad.chunk_completed.is_empty() && task.total_length > 0 && conns > 1 {
-                            task.chunk_progress =
-                                chunk_progress(&ad.chunk_completed, task.total_length);
-                        } else {
-                            task.chunk_progress.clear();
-                        }
-                        if let Some(tracker) = &ad.mirrors {
-                            task.mirror_progress = mirror_progress(task, tracker);
-                        }
-
-                        if let Some(f) = task
-                            .files
-                            .first_mut()
-                            .filter(|_| task.kind != TaskKind::Usenet)
-                        {
-                            f.length = task.total_length;
-                            f.completed_length = task.completed_length;
-                            if looks_like_url(&f.path) {
-                                let filename = if !task.out.is_empty() {
-                                    task.out.clone()
-                                } else if let Some(uri) = task.uris.first() {
-                                    let name = http::infer_filename_from_uri(uri);
-                                    format!("{name}.part")
-                                } else {
-                                    String::new()
-                                };
-                                if !filename.is_empty() {
-                                    let display =
-                                        filename.strip_suffix(".part").unwrap_or(&filename);
-                                    f.path = format!("{}/{}", task.dir, display);
-                                }
-                            }
-                        }
+                    self.workers.show(task);
+                    if finish_seeding_if_due(task, global_seed_goal, &self.events) {
+                        self.workers.stop(&task.gid);
                     }
                 }
-
                 active_torrent_gids
             };
 

@@ -1,5 +1,8 @@
 use crate::engine::archive_pipeline::{cleanup_after_success, CleanupMode};
-use crate::engine::task::{DownloadTask, UsenetRepairFailure, UsenetTaskData, UsenetTaskFile};
+use crate::engine::job::{Job, Progress};
+#[cfg(test)]
+use crate::engine::task::DownloadTask;
+use crate::engine::task::{UsenetRepairFailure, UsenetTaskData, UsenetTaskFile};
 use crate::engine::usenet::{
     deferred_par2_volumes, file_role, FileRole, NzbSegment, UsenetCredentialResolver,
     UsenetCredentials, UsenetProviderProfile,
@@ -1228,22 +1231,20 @@ pub fn profiles_from_options(
         .map_err(|error| format!("Invalid Usenet provider profiles: {error}"))
 }
 
-pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
-    task: &DownloadTask,
-    options: &Map<String, Value>,
-    completed: Arc<AtomicU64>,
-    total: Arc<AtomicU64>,
+pub(crate) async fn run_usenet_download(
+    job: &Job,
+    metadata: &UsenetTaskData,
     received: Arc<AtomicU64>,
-    cancel: CancellationToken,
     resolver: Arc<dyn UsenetCredentialResolver>,
     connection_capacity: Arc<ProviderConnectionCapacityRegistry>,
-    throttle: Throttle,
     events: Option<EventSender>,
 ) -> Result<UsenetDownloadOutput, UsenetDownloadError> {
-    let metadata: &UsenetTaskData = task
-        .usenet
-        .as_ref()
-        .ok_or_else(|| "Usenet task has no manifest metadata".to_string())?;
+    let options = job.options();
+    let Progress {
+        total, completed, ..
+    } = &job.progress;
+    let cancel = job.cancel.clone();
+    let throttle = job.throttle.clone();
     let mut profiles = profiles_from_options(options)?;
     if let Some(selected) = metadata.options.profile_id.as_deref() {
         profiles.retain(|profile| profile.id == selected);
@@ -1277,7 +1278,7 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
     )?
     .with_expansion_ratio(archive_limits.max_compression_ratio);
     let mut assembly_budget = YencAssemblyBudget::default();
-    let destination = PathBuf::from(&task.dir);
+    let destination = PathBuf::from(&job.dir);
     tokio::fs::create_dir_all(&destination)
         .await
         .map_err(|error| format!("create Usenet destination: {error}"))?;
@@ -1374,8 +1375,8 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
                         metadata,
                         &destination,
                         &cancel,
-                        &completed,
-                        &total,
+                        completed,
+                        total,
                         assembly_limits,
                         &mut assembly_budget,
                         &events,
@@ -1488,8 +1489,8 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
                     metadata,
                     &destination,
                     &cancel,
-                    &completed,
-                    &total,
+                    completed,
+                    total,
                     assembly_limits,
                     &mut assembly_budget,
                     &events,
@@ -2021,6 +2022,10 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
+
+    fn job_of(task: &DownloadTask, options: &Map<String, Value>) -> Job {
+        Job::new(Vec::new(), &task.dir, options.clone())
+    }
 
     const TEST_YENC_ARTICLE: &[u8] = b"=ybegin line=128 size=1 name=x\r\nk\r\n=yend size=1\r\n";
 
@@ -4550,21 +4555,16 @@ mod tests {
             "usenet-profiles".into(),
             serde_json::to_value(vec![profile("primary", port, 0)]).unwrap(),
         );
-        let completed = Arc::new(AtomicU64::new(0));
-        let total = Arc::new(AtomicU64::new(0));
+        let job = job_of(&scenario.task, &scenario.options);
         let (event_tx, events) = tokio::sync::mpsc::unbounded_channel();
         let result = timeout(
             Duration::from_secs(20),
-            run_usenet_download_with_resolver_and_capacity(
-                &scenario.task,
-                &scenario.options,
-                completed,
-                total.clone(),
+            run_usenet_download(
+                &job,
+                scenario.task.usenet.as_ref().unwrap(),
                 Arc::new(AtomicU64::new(0)),
-                CancellationToken::new(),
                 Arc::new(EmptyUsenetCredentialResolver),
                 Arc::new(ProviderConnectionCapacityRegistry::default()),
-                Throttle::unlimited(),
                 Some(event_tx),
             ),
         )
@@ -4575,7 +4575,7 @@ mod tests {
         (
             result,
             requested,
-            total.load(Ordering::Relaxed),
+            job.progress.total.load(Ordering::Relaxed),
             dir,
             scenario,
         )
@@ -4638,21 +4638,17 @@ mod tests {
             "usenet-profiles".into(),
             serde_json::to_value(vec![profile("primary", port, 0)]).unwrap(),
         );
-        let completed = Arc::new(AtomicU64::new(0));
+        let job = job_of(&task, &options);
         let received = Arc::new(AtomicU64::new(0));
         let (event_tx, events) = tokio::sync::mpsc::unbounded_channel();
         let result = timeout(
             Duration::from_secs(20),
-            run_usenet_download_with_resolver_and_capacity(
-                &task,
-                &options,
-                completed.clone(),
-                Arc::new(AtomicU64::new(0)),
+            run_usenet_download(
+                &job,
+                task.usenet.as_ref().unwrap(),
                 received.clone(),
-                CancellationToken::new(),
                 Arc::new(EmptyUsenetCredentialResolver),
                 Arc::new(ProviderConnectionCapacityRegistry::default()),
-                Throttle::unlimited(),
                 Some(event_tx),
             ),
         )
@@ -4662,7 +4658,7 @@ mod tests {
         (
             result,
             TransferCounts {
-                completed: completed.load(Ordering::Relaxed),
+                completed: job.progress.completed.load(Ordering::Relaxed),
                 received: received.load(Ordering::Relaxed),
                 requested,
                 outputs: told_outputs(events),
@@ -5100,17 +5096,14 @@ mod tests {
                         "usenet-profiles".into(),
                         serde_json::to_value(vec![bench_profile]).unwrap(),
                     );
+                    let job = job_of(&task, &options);
                     let started = Instant::now();
-                    run_usenet_download_with_resolver_and_capacity(
-                        &task,
-                        &options,
+                    run_usenet_download(
+                        &job,
+                        task.usenet.as_ref().unwrap(),
                         Arc::new(AtomicU64::new(0)),
-                        Arc::new(AtomicU64::new(0)),
-                        Arc::new(AtomicU64::new(0)),
-                        CancellationToken::new(),
                         Arc::new(EmptyUsenetCredentialResolver),
                         Arc::new(ProviderConnectionCapacityRegistry::default()),
-                        Throttle::unlimited(),
                         None,
                     )
                     .await
@@ -5240,19 +5233,16 @@ mod tests {
             "usenet-profiles".into(),
             serde_json::to_value(vec![profile("primary", port, 0)]).unwrap(),
         );
+        let job = job_of(&scenario.task, &scenario.options);
         let (event_tx, events) = tokio::sync::mpsc::unbounded_channel();
         let result = timeout(
             Duration::from_secs(20),
-            run_usenet_download_with_resolver_and_capacity(
-                &scenario.task,
-                &scenario.options,
+            run_usenet_download(
+                &job,
+                scenario.task.usenet.as_ref().unwrap(),
                 Arc::new(AtomicU64::new(0)),
-                Arc::new(AtomicU64::new(0)),
-                Arc::new(AtomicU64::new(0)),
-                CancellationToken::new(),
                 Arc::new(EmptyUsenetCredentialResolver),
                 Arc::new(ProviderConnectionCapacityRegistry::default()),
-                Throttle::unlimited(),
                 Some(event_tx),
             ),
         )

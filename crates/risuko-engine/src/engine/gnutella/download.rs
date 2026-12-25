@@ -10,18 +10,11 @@ use super::swarm;
 use super::types::{
     is_gnutella_uri, link_sources, parse_gnutella_uri, wire_safe, GnutellaError, SourceAddr,
 };
-use crate::engine::options::EngineOptions;
+use crate::engine::job::Job;
 
-pub async fn run_gnutella_download(
-    uri: &str,
-    dir: &str,
-    opts: &EngineOptions,
-    total: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
-    connections: Arc<AtomicU32>,
-    cancel_token: CancellationToken,
-) -> Result<PathBuf, String> {
+pub async fn run_gnutella_download(job: &Job) -> Result<PathBuf, String> {
+    let (uri, opts) = (job.uri(), &job.options);
+    let progress = job.progress.clone();
     if !is_gnutella_uri(uri) {
         return Err(format!("not a Gnutella URI: {uri}"));
     }
@@ -34,9 +27,9 @@ pub async fn run_gnutella_download(
     if link.file_size == 0 {
         return Err("Gnutella URI missing xl/size parameter".into());
     }
-    total.store(link.file_size, Ordering::Relaxed);
+    progress.total.store(link.file_size, Ordering::Relaxed);
 
-    if cancel_token.is_cancelled() {
+    if job.cancel.is_cancelled() {
         return Err("cancelled".into());
     }
 
@@ -57,13 +50,13 @@ pub async fn run_gnutella_download(
             file_size: link.file_size,
             file_name: &link.file_name,
             default_name: "gnutella-download",
-            dir,
+            dir: &job.dir,
             auto_rename: opts.get_bool("auto-file-renaming").unwrap_or(true),
         },
-        completed,
-        speed,
-        connections,
-        cancel_token,
+        progress.completed,
+        progress.speed,
+        progress.connections,
+        job.cancel.clone(),
         proxy,
     )
     .await

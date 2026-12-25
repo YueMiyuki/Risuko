@@ -19,10 +19,11 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{FtpProtocol, FtpUri};
+use crate::engine::job::{Job, Progress};
 use crate::engine::options::json_bool;
 use crate::engine::part_claim::{claim_or_rename, PartClaim};
 use crate::engine::resume_meta::{self, ResumeMeta};
-use crate::engine::speed_limiter::{SpeedEma, SpeedLimiter};
+use crate::engine::speed_limiter::SpeedEma;
 pub(super) use crate::engine::util::http_proxy_from_options;
 use risuko_bt::limiter::Throttle;
 
@@ -291,20 +292,15 @@ fn retr_error(error: &FtpError) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_ftp_ftps_download(
-    parsed: &FtpUri,
-    dir: &str,
-    out: &str,
-    options: &Map<String, Value>,
-    total: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
-    connections: Arc<AtomicU32>,
-    cancel_token: CancellationToken,
-    global_limiter: Arc<SpeedLimiter>,
-    task_limiter: Arc<SpeedLimiter>,
-    adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
-) -> Result<PathBuf, String> {
+pub(super) async fn run_ftp_ftps_download(parsed: &FtpUri, job: &Job) -> Result<PathBuf, String> {
+    let options = job.options();
+    let Progress {
+        total,
+        completed,
+        speed,
+        connections,
+    } = &job.progress;
+    let cancel_token = &job.cancel;
     tracing::info!(
         "Starting FTP{} download: host={}, path={}",
         if parsed.protocol == FtpProtocol::Ftps {
@@ -316,18 +312,7 @@ pub async fn run_ftp_ftps_download(
         parsed.path,
     );
 
-    let dir_path = Path::new(dir);
-    fs::create_dir_all(dir_path).map_err(|e| format!("Failed to create dir: {e}"))?;
-
-    let output = claim_output(
-        dir_path,
-        &parsed.path,
-        out,
-        options,
-        &cancel_token,
-        &adopted_filename,
-    )
-    .await?;
+    let output = claim_output(job, &parsed.path).await?;
 
     let (user, password) = match crate::engine::saved_login::for_download(options, parsed).await? {
         Some(login) => (login.user, login.password.unwrap_or_default()),
@@ -347,27 +332,26 @@ pub async fn run_ftp_ftps_download(
 
     let http_proxy = http_proxy_from_options(options)?;
     let control_proxy = proxy_for_target(http_proxy, &parsed.host, parsed.port);
-    let throttle = Throttle::new(global_limiter, task_limiter);
     let read_timeout = read_timeout_from_options(options);
 
-    let job = FtpJob {
+    let attempt = FtpJob {
         parsed,
         options,
         part_path: &output.part_path,
         user: &user,
         password: &password,
         control_proxy,
-        total: &total,
-        completed: &completed,
-        speed: &speed,
-        connections: &connections,
-        cancel_token: &cancel_token,
-        throttle: &throttle,
+        total,
+        completed,
+        speed,
+        connections,
+        cancel_token,
+        throttle: &job.throttle,
         read_timeout,
     };
-    retry_transient(options, &cancel_token, &completed, || async {
+    retry_transient(options, cancel_token, completed, || async {
         // the back-off can be long, and a failed attempt leaves its last speed behind
-        ftp_attempt(&job)
+        ftp_attempt(&attempt)
             .await
             .inspect_err(|_| speed.store(0, Ordering::Relaxed))
     })
@@ -388,7 +372,7 @@ pub async fn run_ftp_ftps_download(
     let final_path = finalize_download(
         &output.part_path,
         &output.filename,
-        dir_path,
+        Path::new(&job.dir),
         output.auto_rename,
     )?;
     resume_meta::delete(&output.part_path);
@@ -589,31 +573,23 @@ pub(super) fn part_path_for(dir_path: &Path, filename: &str) -> PathBuf {
     }
 }
 
-pub(super) async fn claim_output(
-    dir_path: &Path,
-    remote_path: &str,
-    out: &str,
-    options: &Map<String, Value>,
-    cancel_token: &CancellationToken,
-    adopted_filename: &risuko_util::sync::Mutex<Option<String>>,
-) -> Result<ClaimedOutput, String> {
-    let mut filename = output_filename(remote_path, out);
+pub(super) async fn claim_output(job: &Job, remote_path: &str) -> Result<ClaimedOutput, String> {
+    let dir_path = Path::new(&job.dir);
+    fs::create_dir_all(dir_path).map_err(|e| format!("Failed to create dir: {e}"))?;
+    let mut filename = output_filename(remote_path, &job.out);
     let mut part_path = part_path_for(dir_path, &filename);
-    let auto_rename = options
-        .get("auto-file-renaming")
-        .and_then(json_bool)
-        .unwrap_or(true);
+    let auto_rename = job.options.get_bool("auto-file-renaming").unwrap_or(true);
     let (claim, renamed) = claim_or_rename(
         dir_path,
         &filename,
         &part_path,
-        options,
+        &job.reserved_parts,
         auto_rename,
-        cancel_token,
+        &job.cancel,
     )
     .await?;
     if let Some(renamed) = renamed {
-        *adopted_filename.lock() = Some(renamed.filename.clone());
+        *job.taken_name.lock() = Some(renamed.filename.clone());
         filename = renamed.filename;
         part_path = renamed.part_path;
     }
@@ -929,65 +905,47 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn another_downloads_partial_is_left_alone() {
-        use crate::engine::part_claim::RESERVED_PARTS_OPTION;
-
         let dir = tempfile::tempdir().unwrap();
         let theirs = dir.path().join("file.bin.part");
         fs::write(&theirs, b"paused elsewhere").unwrap();
-        let mut options = Map::new();
-        options.insert(
-            RESERVED_PARTS_OPTION.into(),
-            serde_json::json!([theirs.to_string_lossy()]),
-        );
-        let cancel = CancellationToken::new();
-        let adopted = risuko_util::sync::Mutex::new(None);
+        let job_with = |options| Job {
+            reserved_parts: vec![theirs.to_string_lossy().into_owned()],
+            ..Job::new(Vec::new(), dir.path().to_str().unwrap(), options)
+        };
 
-        let output = claim_output(dir.path(), "/pub/file.bin", "", &options, &cancel, &adopted)
-            .await
-            .unwrap();
+        let job = job_with(Map::new());
+        let output = claim_output(&job, "/pub/file.bin").await.unwrap();
         assert_eq!(output.filename, "file.1.bin");
         assert_eq!(output.part_path, dir.path().join("file.1.bin.part"));
-        assert_eq!(adopted.lock().as_deref(), Some("file.1.bin"));
+        assert_eq!(job.taken_name.lock().as_deref(), Some("file.1.bin"));
         assert_eq!(fs::read(&theirs).unwrap(), b"paused elsewhere");
 
-        options.insert("auto-file-renaming".into(), Value::Bool(false));
-        assert!(
-            claim_output(dir.path(), "/pub/file.bin", "", &options, &cancel, &adopted)
-                .await
-                .is_err()
-        );
+        let keeps_name = Map::from_iter([("auto-file-renaming".to_string(), false.into())]);
+        assert!(claim_output(&job_with(keeps_name), "/pub/file.bin")
+            .await
+            .is_err());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_downloads_own_partial_is_resumed_and_a_second_writer_is_renamed() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("file.bin.part"), b"mine").unwrap();
-        let cancel = CancellationToken::new();
-        let adopted = risuko_util::sync::Mutex::new(None);
-        let none = Map::new();
+        let new_job = || Job::new(Vec::new(), dir.path().to_str().unwrap(), Map::new());
 
-        let first = claim_output(dir.path(), "/pub/file.bin", "", &none, &cancel, &adopted)
-            .await
-            .unwrap();
+        let first_job = new_job();
+        let first = claim_output(&first_job, "/pub/file.bin").await.unwrap();
         assert_eq!(first.filename, "file.bin");
         assert!(first.auto_rename);
-        assert_eq!(*adopted.lock(), None);
+        assert_eq!(*first_job.taken_name.lock(), None);
 
-        let second = claim_output(dir.path(), "/pub/file.bin", "", &none, &cancel, &adopted)
-            .await
-            .unwrap();
+        let second = claim_output(&new_job(), "/pub/file.bin").await.unwrap();
         assert_eq!(second.filename, "file.1.bin");
         drop(first);
-        let named = claim_output(
-            dir.path(),
-            "/pub/file.bin",
-            "kept.iso",
-            &none,
-            &cancel,
-            &adopted,
-        )
-        .await
-        .unwrap();
+        let named = Job {
+            out: "kept.iso".into(),
+            ..new_job()
+        };
+        let named = claim_output(&named, "/pub/file.bin").await.unwrap();
         assert_eq!(named.part_path, dir.path().join("kept.iso.part"));
     }
 
@@ -1206,38 +1164,21 @@ mod tests {
         let parsed =
             super::super::parse_ftp_uri(&format!("ftp://127.0.0.1:{port}/file.bin")).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let speed = Arc::new(AtomicU64::new(999));
-        let download = |max_tries: u64| {
+        let job_with = |max_tries: u64| {
             let mut options = Map::new();
             options.insert("retry-wait".into(), Value::from(1));
             options.insert("max-tries".into(), Value::from(max_tries));
-            let speed = Arc::clone(&speed);
-            let parsed = &parsed;
-            let dir = dir.path().to_str().unwrap();
-            async move {
-                let counter = || Arc::new(AtomicU64::new(0));
-                run_ftp_ftps_download(
-                    parsed,
-                    dir,
-                    "",
-                    &options,
-                    counter(),
-                    counter(),
-                    speed,
-                    Arc::new(AtomicU32::new(0)),
-                    CancellationToken::new(),
-                    Arc::new(SpeedLimiter::new(0)),
-                    Arc::new(SpeedLimiter::new(0)),
-                    Arc::new(risuko_util::sync::Mutex::new(None)),
-                )
-                .await
-            }
+            Job::new(Vec::new(), dir.path().to_str().unwrap(), options)
         };
 
-        assert!(download(1).await.is_err());
-        assert_eq!(speed.load(Ordering::Relaxed), 0);
+        let once = job_with(1);
+        once.progress.speed.store(999, Ordering::Relaxed);
+        assert!(run_ftp_ftps_download(&parsed, &once).await.is_err());
+        assert_eq!(once.progress.speed.load(Ordering::Relaxed), 0);
 
-        let path = tokio::time::timeout(Duration::from_secs(20), download(5))
+        let patient = job_with(5);
+        let download = run_ftp_ftps_download(&parsed, &patient);
+        let path = tokio::time::timeout(Duration::from_secs(20), download)
             .await
             .expect("download hung")
             .unwrap();
@@ -1257,27 +1198,12 @@ mod tests {
         let mut options = Map::new();
         options.insert("retry-wait".into(), Value::from(1));
         options.insert("max-tries".into(), Value::from(3));
-        let counter = || Arc::new(AtomicU64::new(0));
+        let job = Job::new(Vec::new(), dir.path().to_str().unwrap(), options);
 
-        let result = tokio::time::timeout(
-            Duration::from_secs(20),
-            run_ftp_ftps_download(
-                &parsed,
-                dir.path().to_str().unwrap(),
-                "",
-                &options,
-                counter(),
-                counter(),
-                counter(),
-                Arc::new(AtomicU32::new(0)),
-                CancellationToken::new(),
-                Arc::new(SpeedLimiter::new(0)),
-                Arc::new(SpeedLimiter::new(0)),
-                Arc::new(risuko_util::sync::Mutex::new(None)),
-            ),
-        )
-        .await
-        .expect("the same file was downloaded over and over");
+        let download = run_ftp_ftps_download(&parsed, &job);
+        let result = tokio::time::timeout(Duration::from_secs(20), download)
+            .await
+            .expect("the same file was downloaded over and over");
 
         assert!(result.is_err());
         server.abort();
@@ -1431,10 +1357,7 @@ mod tests {
         let completed = AtomicU64::new(0);
         let speed = AtomicU64::new(0);
         let cancel = CancellationToken::new();
-        let throttle = Throttle::new(
-            Arc::new(SpeedLimiter::new(0)),
-            Arc::new(SpeedLimiter::new(0)),
-        );
+        let throttle = Throttle::unlimited();
 
         let err = copy_ftp_stream_to_file(
             &mut reader,
@@ -1468,10 +1391,7 @@ mod tests {
         };
         let completed = AtomicU64::new(0);
         let speed = AtomicU64::new(0);
-        let throttle = Throttle::new(
-            Arc::new(SpeedLimiter::new(0)),
-            Arc::new(SpeedLimiter::new(0)),
-        );
+        let throttle = Throttle::unlimited();
 
         let err = copy_ftp_stream_to_file(
             &mut reader,
@@ -1497,10 +1417,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let completed = AtomicU64::new(0);
         let speed = AtomicU64::new(0);
-        let throttle = Throttle::new(
-            Arc::new(SpeedLimiter::new(0)),
-            Arc::new(SpeedLimiter::new(0)),
-        );
+        let throttle = Throttle::unlimited();
 
         let mut writer = tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, FailingFlushWriter);
         let mut reader = ChunkThenActionReader {
@@ -1547,10 +1464,7 @@ mod tests {
         let part_path = dir.path().join("flushed.part");
         let options = Map::new();
         let token = CancellationToken::new();
-        let throttle = Throttle::new(
-            Arc::new(SpeedLimiter::new(0)),
-            Arc::new(SpeedLimiter::new(0)),
-        );
+        let throttle = Throttle::unlimited();
         let completed = AtomicU64::new(0);
         let speed = AtomicU64::new(0);
 
@@ -1698,10 +1612,7 @@ mod tests {
         let completed = AtomicU64::new(0);
         let speed = AtomicU64::new(0);
         let cancel = CancellationToken::new();
-        let throttle = Throttle::new(
-            Arc::new(SpeedLimiter::new(0)),
-            Arc::new(SpeedLimiter::new(0)),
-        );
+        let throttle = Throttle::unlimited();
 
         let err = copy_ftp_stream_to_file(
             &mut reader,

@@ -6,19 +6,20 @@ use super::ed2k::share::{
     ShareRegistry, SharedFile, UploadStats, VerifiedFile,
 };
 use super::ed2k::upload::{Ed2kUploader, UploadConfig};
-use super::error_code::classify_error;
+use super::error_code::{classify_error, ErrorCode};
 use super::events::{EngineEvent, EventBroadcaster};
 use super::http;
+use super::job::{Failure, Job, Progress};
 use super::media;
 use super::options::{json_bool, json_u64, parse_seed_ratio, EngineOptions, SeedGoal};
-use super::part_claim::{claim_part, DeletedTasks, PartClaim, UsedPaths, RESERVED_PARTS_OPTION};
+use super::part_claim::{claim_part, DeletedTasks, PartClaim, UsedPaths};
 use super::routing::{resolve_routing, strip_part_suffix, TaskRoutingRule};
 use super::session::SessionManager;
-use super::speed_limiter::{parse_speed_limit, SpeedLimiter};
+use super::speed_limiter::SpeedLimiter;
 use super::task::{
     generate_gid, BeforeCheck, ChunkProgress, DownloadFile, DownloadTask, Ed2kKadTaskStatus,
-    FileUri, M3u8StagingMigration, MirrorStat, PeerInfo, StatusKeys, TaskFileStamp, TaskKind,
-    TaskPatch, TaskResumeRecord, TaskStatus, UpdateTaskOutcome, UriStatus,
+    FileUri, PeerInfo, StatusKeys, TaskFileStamp, TaskKind, TaskPatch, TaskResumeRecord,
+    TaskStatus, UpdateTaskOutcome, UriStatus,
 };
 use super::task::{
     UsenetRepairFailure, UsenetTaskData, UsenetTaskFile, UsenetTaskOptions, UsenetTaskSegment,
@@ -32,12 +33,13 @@ use super::usenet::UsenetProviderProfile;
 use super::usenet_transport::{ProviderConnectionCapacityRegistry, ProviderConnectionLease};
 use super::usenet_worker::UsenetEvent;
 use risuko_bt::{FileScan, KnownFiles};
+use risuko_util::limiter::Throttle;
 use serde_json::{Map, Value};
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -46,9 +48,12 @@ use tokio_util::sync::CancellationToken;
 mod add;
 mod ed2k_tasks;
 mod edit;
+mod http_tasks;
 mod load;
 mod magnets;
+mod media_tasks;
 mod metalink_tasks;
+mod p2p_tasks;
 mod partials;
 mod rechecks;
 mod remove;
@@ -72,16 +77,17 @@ pub use torrents::seeds_in_place;
 use add::*;
 use ed2k_tasks::*;
 use edit::*;
+use http_tasks::*;
 use load::*;
 use magnets::*;
+use media_tasks::*;
 use metalink_tasks::*;
+use p2p_tasks::*;
 use partials::*;
 use rechecks::*;
-use remove::*;
 use revlock::*;
 use seeding::*;
 use torrents::*;
-#[cfg(test)]
 use usenet_tasks::*;
 use workers::*;
 
@@ -107,9 +113,7 @@ pub struct TaskManager {
     torrent_resume_seq: AtomicU64,
     tasks: Arc<RevLock>,
     saved_rev: AtomicU64,
-    active_downloads: Arc<RwLock<HashMap<String, ActiveDownload>>>,
-    starting_workers: Arc<StartingWorkers>,
-    m3u8_staging_leases: Arc<super::m3u8::M3u8StagingLeases>,
+    workers: Workers,
     updating_tasks: Arc<risuko_util::sync::Mutex<HashSet<String>>>,
     stamp_attempts: Arc<risuko_util::sync::Mutex<HashSet<String>>>,
     torrent_upload_bases: risuko_util::sync::Mutex<HashMap<String, TorrentUploadBase>>,
@@ -127,7 +131,6 @@ pub struct TaskManager {
     torrent_engine: Arc<RwLock<Option<TorrentEngine>>>,
     global_speed_limiter: Arc<SpeedLimiter>,
     global_upload_limiter: Arc<SpeedLimiter>,
-    task_limiters: Arc<risuko_util::sync::Mutex<HashMap<String, Arc<SpeedLimiter>>>>,
     cookie_store: Arc<CookieStore>,
     http_clients: Arc<http::ClientCache>,
     usenet_connection_capacity: Arc<ProviderConnectionCapacityRegistry>,
@@ -137,7 +140,6 @@ pub struct TaskManager {
     ed2k_upload: risuko_util::sync::RwLock<UploadRuntime>,
     ed2k_port_mapper: Arc<risuko_util::sync::Mutex<Option<risuko_bt::session::PortMapper>>>,
     slsk: Arc<super::slsk::SlskRuntime>,
-    task_upload_limiters: Arc<risuko_util::sync::Mutex<HashMap<String, Arc<SpeedLimiter>>>>,
 }
 
 #[derive(Clone)]
@@ -231,6 +233,19 @@ impl KadRuntime {
             Self::Disabled { .. } | Self::Failed { .. } => None,
         }
     }
+
+    fn initial_status(&self) -> KadLookupStatus {
+        let (state, error) = match self {
+            Self::Running(_) => return KadLookupStatus::default(),
+            Self::Disabled { .. } => (KadState::Disabled, None),
+            Self::Failed { error, .. } => (KadState::Error, Some(error.clone())),
+        };
+        KadLookupStatus {
+            state,
+            error,
+            ..KadLookupStatus::default()
+        }
+    }
 }
 
 impl TaskManager {
@@ -250,12 +265,10 @@ impl TaskManager {
                 .filter_map(|t| t.info_hash.as_deref())
                 .map(str::to_ascii_lowercase)
                 .collect();
-            let purged_m3u8: Vec<_> = saved_tasks
+            let purged_hls: Vec<_> = saved_tasks
                 .iter()
                 .filter(|t| t.status.is_stopped() && t.kind == TaskKind::M3u8)
-                .map(|t| {
-                    plan_m3u8_temp_cleanup(t, |other| !other.status.is_stopped(), &saved_tasks)
-                })
+                .map(|t| (t.dir.clone(), [t.gid.clone()]))
                 .collect();
             let purged_ed2k: Vec<_> = saved_tasks
                 .iter()
@@ -281,8 +294,8 @@ impl TaskManager {
                     }
                 }
             }
-            for cleanup in purged_m3u8 {
-                cleanup.execute();
+            for (dir, gid) in &purged_hls {
+                super::m3u8::remove_folders(Path::new(dir), gid);
             }
             let users = ed2k_partial_users(&saved_tasks, &[], &HashSet::new());
             for (path, link) in &purged_ed2k {
@@ -292,9 +305,7 @@ impl TaskManager {
         if forget_failed_flushes_from_earlier_boots(&mut saved_tasks, super::boot_id::current()) {
             clean_session = false;
         }
-        let (repaired_session, completed_migration_markers) =
-            deduplicate_session_gids_with_markers(&mut saved_tasks);
-        if repaired_session {
+        if give_duplicates_a_new_gid(&mut saved_tasks) {
             clean_session = false;
         }
         for task in &mut saved_tasks {
@@ -397,12 +408,10 @@ impl TaskManager {
 
         super::ssh_known_hosts::init_known_hosts_dir(config_dir).await;
 
-        let manager = Self {
+        Ok(Self {
             tasks: Arc::new(RevLock::new(saved_tasks)),
             saved_rev: AtomicU64::new(if clean_session { 0 } else { u64::MAX }),
-            active_downloads: Arc::new(RwLock::new(HashMap::new())),
-            starting_workers: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
-            m3u8_staging_leases: Arc::new(crate::engine::m3u8::M3u8StagingLeases::default()),
+            workers: Workers::default(),
             updating_tasks: Arc::new(risuko_util::sync::Mutex::new(HashSet::new())),
             stamp_attempts: Arc::new(risuko_util::sync::Mutex::new(HashSet::new())),
             torrent_upload_bases: risuko_util::sync::Mutex::new(HashMap::new()),
@@ -420,7 +429,6 @@ impl TaskManager {
             torrent_engine: Arc::new(RwLock::new(torrent_engine)),
             global_speed_limiter,
             global_upload_limiter,
-            task_limiters: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
             cookie_store: Arc::new(CookieStore::new(config_dir)),
             http_clients: Arc::default(),
             usenet_connection_capacity: Arc::new(ProviderConnectionCapacityRegistry::default()),
@@ -435,25 +443,7 @@ impl TaskManager {
             ed2k_upload: risuko_util::sync::RwLock::new(ed2k_upload),
             ed2k_port_mapper: Arc::new(risuko_util::sync::Mutex::new(ed2k_port_mapper)),
             slsk,
-            task_upload_limiters: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
-        };
-
-        if repaired_session {
-            match manager.save_session().await {
-                Ok(()) => {
-                    for (dir, dirs) in completed_migration_markers {
-                        super::m3u8::clear_migration_markers(&dir, &dirs);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to persist repaired session after GID deduplication: {e}"
-                    );
-                }
-            }
-        }
-
-        Ok(manager)
+        })
     }
 
     pub fn try_acquire_usenet_profile_connection(
@@ -474,39 +464,6 @@ impl TaskManager {
             .set_limit(options.max_overall_download_limit());
         self.global_upload_limiter
             .set_limit(options.effective_bt_upload_limit());
-    }
-
-    async fn worker_epoch_and_cancel(&self, gid: &str) -> Option<(u64, CancellationToken)> {
-        let starting = self.starting_workers.lock().get(gid).cloned();
-        if let Some(entry) = starting {
-            return Some(entry);
-        }
-        self.active_downloads
-            .read()
-            .await
-            .get(gid)
-            .map(|ad| (ad.epoch, ad.cancel_token.clone()))
-    }
-
-    async fn wait_for_worker_epoch_exit(&self, gid: &str, epoch: u64) -> bool {
-        let deadline = tokio::time::Instant::now() + WORKER_EXIT_TIMEOUT;
-        loop {
-            let in_active = self
-                .active_downloads
-                .read()
-                .await
-                .get(gid)
-                .map(|ad| ad.epoch)
-                == Some(epoch);
-            let in_starting = self.starting_workers.lock().get(gid).map(|(e, _)| *e) == Some(epoch);
-            if !in_active && !in_starting {
-                return true;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
     }
 
     fn is_p2p_task_kind(kind: TaskKind) -> bool {
@@ -616,32 +573,11 @@ impl TaskManager {
             engine.invalidate_magnet_resolutions().await;
         }
 
-        let deadline = tokio::time::Instant::now() + P2P_RELOAD_CANCEL_TIMEOUT;
-        loop {
-            let still_running = {
-                let active = self.active_downloads.read().await;
-                for gid in &active_gids {
-                    if let Some(download) = active.get(gid) {
-                        download.cancel_token.cancel();
-                    }
-                    cancel_starting_worker(&self.starting_workers, gid);
-                }
-                let starting = self.starting_workers.lock();
-                active.keys().any(|gid| active_gids.contains(gid))
-                    || starting.keys().any(|gid| active_gids.contains(gid))
-            };
-            if !still_running || tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let still_active = {
-            let active = self.active_downloads.read().await;
-            let starting = self.starting_workers.lock();
-            active.keys().any(|gid| active_gids.contains(gid))
-                || starting.keys().any(|gid| active_gids.contains(gid))
-        };
-        if still_active {
+        let leaving: Vec<_> = active_gids
+            .iter()
+            .filter_map(|gid| self.workers.stop(gid))
+            .collect();
+        if !all_leave_within(&leaving, P2P_RELOAD_CANCEL_TIMEOUT).await {
             self.mark_p2p_reload_failed(
                 &active_gids,
                 "timed out stopping the previous P2P runtime",
@@ -955,14 +891,8 @@ impl TaskManager {
         let mut surfaced = error.to_string();
 
         self.mark_p2p_reload_failed(gids, &surfaced).await;
-        {
-            let active = self.active_downloads.read().await;
-            for gid in gids {
-                if let Some(download) = active.get(gid) {
-                    download.cancel_token.cancel();
-                }
-                cancel_starting_worker(&self.starting_workers, gid);
-            }
+        for gid in gids {
+            self.workers.stop(gid);
         }
         if let Some(engine) = self.torrent_engine.read().await.clone() {
             let torrent_ids = self.torrent_ids.read().await.clone();
@@ -1212,22 +1142,7 @@ impl TaskManager {
         self.shutting_down.store(true, Ordering::Release);
         // Workers are published under this lock, so none can appear after it
         drop(self.tasks.write().await);
-        cancel_all_starting_workers(&self.starting_workers);
-        let active = self.active_downloads.read().await;
-        for ad in active.values() {
-            ad.cancel_token.cancel();
-        }
-        drop(active);
-
-        let deadline = tokio::time::Instant::now() + SHUTDOWN_WORKER_WAIT;
-        while tokio::time::Instant::now() < deadline {
-            let idle = self.active_downloads.read().await.is_empty()
-                && self.starting_workers.lock().is_empty();
-            if idle {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        all_leave_within(&self.workers.stop_all(), SHUTDOWN_WORKER_WAIT).await;
 
         {
             let now = crate::engine::util::now_ms();

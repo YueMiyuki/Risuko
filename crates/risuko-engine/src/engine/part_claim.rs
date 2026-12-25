@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::task::{DownloadFile, DownloadTask, TaskKind, TaskStatus};
@@ -14,7 +13,6 @@ const PART_SUFFIX: &str = ".part";
 const PART_CLAIM_WAIT: Duration = Duration::from_secs(5);
 const PART_CLAIM_POLL: Duration = Duration::from_millis(50);
 const MAX_NUMBERED_NAMES: u32 = 1000;
-pub(crate) const RESERVED_PARTS_OPTION: &str = "risuko-reserved-parts";
 
 pub(crate) struct PartClaim(PathBuf);
 
@@ -336,18 +334,12 @@ pub(crate) struct RenamedPart {
     pub part_path: PathBuf,
 }
 
-fn part_reserved_elsewhere(options: &Map<String, Value>, part_path: &Path) -> bool {
-    let target = normalized_path_key(part_path);
-    part_path.exists()
-        && options
-            .get(RESERVED_PARTS_OPTION)
-            .and_then(Value::as_array)
-            .is_some_and(|parts| {
-                parts
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|reserved| normalized_path_key(Path::new(reserved)) == target)
-            })
+pub(crate) fn is_reserved(reserved: &[String], path: &Path) -> bool {
+    let target = normalized_path_key(path);
+    let mut keys = reserved
+        .iter()
+        .map(|part| normalized_path_key(Path::new(part)));
+    keys.any(|key| key == target)
 }
 
 async fn claim_part_inner(
@@ -412,11 +404,11 @@ pub(crate) async fn claim_or_rename(
     dir_path: &Path,
     filename: &str,
     part_path: &Path,
-    options: &Map<String, Value>,
+    reserved: &[String],
     auto_rename: bool,
     cancel_token: &CancellationToken,
 ) -> Result<(PartClaim, Option<RenamedPart>), String> {
-    let claimed = if part_reserved_elsewhere(options, part_path) {
+    let claimed = if part_path.exists() && is_reserved(reserved, part_path) {
         Err(format!(
             "{} belongs to another unfinished download",
             part_path.display()
@@ -600,11 +592,10 @@ mod tests {
         let part = dir_path.join("file.bin.part");
         let holder = CancellationToken::new();
         let cancel = CancellationToken::new();
-        let none = Map::new();
         let held = PartClaim::acquire_for(&part, &holder).unwrap();
 
         let started = tokio::time::Instant::now();
-        let (_claim, renamed) = claim_or_rename(dir_path, "file.bin", &part, &none, true, &cancel)
+        let (_claim, renamed) = claim_or_rename(dir_path, "file.bin", &part, &[], true, &cancel)
             .await
             .unwrap();
         assert_eq!(renamed.unwrap().filename, "file.1.bin");
@@ -615,26 +606,11 @@ mod tests {
             tokio::time::sleep(PART_CLAIM_WAIT / 2).await;
             drop(held);
         });
-        let (_claim, renamed) = claim_or_rename(dir_path, "file.bin", &part, &none, true, &cancel)
+        let (_claim, renamed) = claim_or_rename(dir_path, "file.bin", &part, &[], true, &cancel)
             .await
             .unwrap();
         assert!(renamed.is_none());
         release.await.unwrap();
-    }
-
-    #[test]
-    fn a_part_is_reserved_only_while_it_exists_and_is_listed() {
-        let dir = tempfile::tempdir().unwrap();
-        let part = dir.path().join("file.bin.part");
-        let mut options = Map::new();
-        options.insert(
-            RESERVED_PARTS_OPTION.into(),
-            serde_json::json!([part.to_string_lossy()]),
-        );
-        assert!(!part_reserved_elsewhere(&options, &part));
-        std::fs::write(&part, b"theirs").unwrap();
-        assert!(part_reserved_elsewhere(&options, &part));
-        assert!(!part_reserved_elsewhere(&Map::new(), &part));
     }
 
     #[test]
@@ -661,30 +637,27 @@ mod tests {
         let dir_path = dir.path();
         let part = dir_path.join("file.bin.part");
         let cancel = CancellationToken::new();
-        let none = Map::new();
 
-        let (claim, renamed) = claim_or_rename(dir_path, "file.bin", &part, &none, true, &cancel)
+        let (claim, renamed) = claim_or_rename(dir_path, "file.bin", &part, &[], true, &cancel)
             .await
             .unwrap();
         assert!(renamed.is_none());
 
-        let (_second, renamed) = claim_or_rename(dir_path, "file.bin", &part, &none, true, &cancel)
+        let (_second, renamed) = claim_or_rename(dir_path, "file.bin", &part, &[], true, &cancel)
             .await
             .unwrap();
         assert_eq!(renamed.unwrap().filename, "file.1.bin");
         assert!(
-            claim_or_rename(dir_path, "file.bin", &part, &none, false, &cancel)
+            claim_or_rename(dir_path, "file.bin", &part, &[], false, &cancel)
                 .await
                 .is_err()
         );
         drop(claim);
 
+        let reserved = [part.to_string_lossy().into_owned()];
+        let unwritten = claim_or_rename(dir_path, "file.bin", &part, &reserved, true, &cancel);
+        assert!(unwritten.await.unwrap().1.is_none());
         std::fs::write(&part, b"paused").unwrap();
-        let mut reserved = Map::new();
-        reserved.insert(
-            RESERVED_PARTS_OPTION.into(),
-            serde_json::json!([part.to_string_lossy()]),
-        );
         let (_third, renamed) =
             claim_or_rename(dir_path, "file.bin", &part, &reserved, true, &cancel)
                 .await
@@ -838,7 +811,6 @@ mod tests {
         let first = PartClaim::acquire_for(&part, &stopping).unwrap();
         let runner = CancellationToken::new();
         let cancel = CancellationToken::new();
-        let none = Map::new();
 
         let handover = tokio::spawn({
             let part = part.clone();
@@ -853,7 +825,7 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         let (_claim, renamed) =
-            claim_or_rename(dir_path, "handover.bin", &part, &none, true, &cancel)
+            claim_or_rename(dir_path, "handover.bin", &part, &[], true, &cancel)
                 .await
                 .unwrap();
         assert_eq!(renamed.unwrap().filename, "handover.1.bin");

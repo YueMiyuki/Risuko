@@ -15,9 +15,10 @@ use risuko_http::Client;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
+use super::job::{Job, Progress};
 use super::options::json_bool;
 use super::resume_meta::{self, ResumeMeta};
-use super::speed_limiter::{parse_speed_limit, SpeedEma, SpeedLimiter, MIN_EMA_SAMPLE_SECS};
+use super::speed_limiter::{parse_speed_limit, SpeedEma, MIN_EMA_SAMPLE_SECS};
 use super::task::{MirrorStat, MirrorState};
 use risuko_bt::limiter::{tightest, Throttle};
 
@@ -153,67 +154,17 @@ async fn fetch_capped(
     Ok(bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn run_http_download_multi(
-    uris: &[String],
-    dir: &str,
-    out: &str,
-    options: &Map<String, Value>,
-    total: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
-    connections: Arc<AtomicU32>,
-    cancel_token: CancellationToken,
-    global_limiter: Arc<SpeedLimiter>,
-    task_limiter: Arc<SpeedLimiter>,
-    chunk_completed: Vec<Arc<AtomicU64>>,
-    adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
-) -> Result<PathBuf, String> {
-    let tracker = MirrorTracker::default();
-    let clients = ClientCache::default();
-    run_http_download_tracked(
-        uris,
-        dir,
-        out,
-        options,
-        total,
-        completed,
-        speed,
-        connections,
-        cancel_token,
-        global_limiter,
-        task_limiter,
-        chunk_completed,
-        adopted_filename,
-        &tracker,
-        &clients,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn run_http_download_tracked(
-    uris: &[String],
-    dir: &str,
-    out: &str,
-    options: &Map<String, Value>,
-    total: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
-    connections: Arc<AtomicU32>,
-    cancel_token: CancellationToken,
-    global_limiter: Arc<SpeedLimiter>,
-    task_limiter: Arc<SpeedLimiter>,
-    chunk_completed: Vec<Arc<AtomicU64>>,
-    adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
+pub async fn run_http_download(
+    job: &Job,
+    chunks: &[Arc<AtomicU64>],
     tracker: &MirrorTracker,
     clients: &ClientCache,
 ) -> Result<PathBuf, String> {
+    let uris = &job.uris;
     if uris.is_empty() {
         return Err("no URIs provided".to_string());
     }
-    let throttle = Throttle::new(global_limiter, task_limiter);
-    let strategy = super::uri_selector::strategy_from_options(options);
+    let strategy = super::uri_selector::strategy_from_options(job.options());
     let mut stats = super::uri_selector::ServerStats::default();
     let mut tried: Vec<usize> = Vec::new();
     let mut last_err: Option<String> = None;
@@ -251,30 +202,22 @@ pub async fn run_http_download_tracked(
         }
 
         // The next mirror goes on with the partial file of an earlier one
-        let begun = adopted_filename
+        let begun = job
+            .taken_name
             .lock()
             .clone()
             .or_else(|| begun_filename.clone())
             .filter(|name| {
-                let part = part_file_path(Path::new(dir), name);
+                let part = part_file_path(Path::new(&job.dir), name);
                 fs::metadata(part).is_ok_and(|part| part.len() > 0)
             });
 
-        let attempt_token = cancel_token.child_token();
         let result = run_single_uri_download(
+            job,
             uri,
-            uris,
-            dir,
-            begun.as_deref().unwrap_or(out),
-            options,
-            total.clone(),
-            completed.clone(),
-            speed.clone(),
-            connections.clone(),
-            attempt_token,
-            throttle.clone(),
-            chunk_completed.clone(),
-            adopted_filename.clone(),
+            begun.as_deref().unwrap_or(&job.out),
+            job.cancel.child_token(),
+            chunks,
             &mut begun_filename,
             false,
             tracker,
@@ -287,7 +230,7 @@ pub async fn run_http_download_tracked(
         match result {
             Ok(path) => return Ok(path),
             Err(e) => {
-                if cancel_token.is_cancelled() {
+                if job.cancel.is_cancelled() {
                     return Err(e);
                 }
                 stats.record_failure(&super::uri_selector::host_of(uri));
@@ -299,7 +242,7 @@ pub async fn run_http_download_tracked(
                     last_err = Some(e);
                 }
                 // The progress stays: without it the partial file counts as unused and is overwritten
-                speed.store(0, Ordering::Relaxed);
+                job.progress.speed.store(0, Ordering::Relaxed);
             }
         }
     }
@@ -307,19 +250,11 @@ pub async fn run_http_download_tracked(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_single_uri_download(
+    job: &Job,
     uri: &str,
-    all_uris: &[String],
-    dir: &str,
     out: &str,
-    options: &Map<String, Value>,
-    total: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
-    connections: Arc<AtomicU32>,
     cancel_token: CancellationToken,
-    throttle: Throttle,
-    chunk_completed: Vec<Arc<AtomicU64>>,
-    adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
+    chunk_completed: &[Arc<AtomicU64>],
     begun_filename: &mut Option<String>,
     is_stale_retry: bool,
     tracker: &MirrorTracker,
@@ -327,6 +262,14 @@ async fn run_single_uri_download(
     fallback: Option<&AtomicBool>,
     last_in_line: bool,
 ) -> Result<PathBuf, String> {
+    let (all_uris, dir, options) = (&job.uris, job.dir.as_str(), job.options());
+    let Progress {
+        total,
+        completed,
+        speed,
+        connections,
+    } = job.progress.clone();
+    let throttle = job.throttle.clone();
     tracing::info!(
         "Starting download: uri={}, dir={dir}, out={out}",
         super::util::redact_url(uri)
@@ -503,7 +446,7 @@ async fn run_single_uri_download(
                 tracing::info!(
                     "Adopting Content-Disposition filename: {filename:?} -> {new_name:?}"
                 );
-                *adopted_filename.lock() = Some(new_name.clone());
+                *job.taken_name.lock() = Some(new_name.clone());
                 filename = new_name;
                 part_path = new_part;
             }
@@ -523,7 +466,7 @@ async fn run_single_uri_download(
                 adopt_content_type_extension(&filename, content_type, &part_path, dir_path)
             {
                 tracing::info!("Adding Content-Type extension: {filename:?} -> {new_name:?}");
-                *adopted_filename.lock() = Some(new_name.clone());
+                *job.taken_name.lock() = Some(new_name.clone());
                 filename = new_name;
                 part_path = new_part;
             }
@@ -534,20 +477,20 @@ async fn run_single_uri_download(
         dir_path,
         &filename,
         &part_path,
-        options,
+        &job.reserved_parts,
         auto_rename,
         &cancel_token,
     )
     .await?;
     if let Some(renamed) = renamed {
-        *adopted_filename.lock() = Some(renamed.filename.clone());
+        *job.taken_name.lock() = Some(renamed.filename.clone());
         filename = renamed.filename;
         part_path = renamed.part_path;
         existing_size = 0;
     }
     let has_sidecar = existing_size > 0 && chunk_meta_path(&part_path).exists();
     // An earlier mirror that saved nothing may have used another name
-    if let Some(adopted) = adopted_filename.lock().as_mut() {
+    if let Some(adopted) = job.taken_name.lock().as_mut() {
         adopted.clone_from(&filename);
     }
     *begun_filename = Some(filename.clone());
@@ -616,7 +559,7 @@ async fn run_single_uri_download(
                     probe.etag.clone(),
                     probe.last_modified.clone(),
                     url_origin(uri),
-                    &chunk_completed,
+                    chunk_completed,
                     stall.clone(),
                     falloc_mode,
                     max_worker_retries,
@@ -765,24 +708,16 @@ async fn run_single_uri_download(
             completed.store(0, Ordering::Relaxed);
             total.store(0, Ordering::Relaxed);
             speed.store(0, Ordering::Relaxed);
-            for cc in &chunk_completed {
+            for cc in chunk_completed {
                 cc.store(0, Ordering::Relaxed);
             }
             drop(part_claim);
             return Box::pin(run_single_uri_download(
+                job,
                 uri,
-                all_uris,
-                dir,
                 out,
-                options,
-                total,
-                completed,
-                speed,
-                connections,
                 cancel_token,
-                throttle,
                 chunk_completed,
-                adopted_filename,
                 begun_filename,
                 true,
                 tracker,

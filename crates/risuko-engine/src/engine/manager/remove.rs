@@ -1,93 +1,12 @@
 use super::*;
 
-pub(super) struct M3u8TempCleanup {
-    gid_prefixes: Vec<String>,
-    exact_owner: Option<(String, Vec<String>)>,
-    include_legacy: bool,
-    dir: String,
-    uri: String,
-    out: String,
-}
-
-impl M3u8TempCleanup {
-    pub(super) fn execute(self) {
-        let exact = self
-            .exact_owner
-            .as_ref()
-            .map(|(gid, dirs)| (gid.as_str(), dirs.as_slice()));
-        if self.gid_prefixes.is_empty() && exact.is_none() && !self.include_legacy {
-            return;
-        }
-        crate::engine::m3u8::remove_temp_dirs_for(
-            &self.dir,
-            &self.uri,
-            &self.out,
-            &self.gid_prefixes,
-            exact,
-            self.include_legacy,
-        );
-    }
-}
-
-pub(super) fn plan_m3u8_temp_cleanup(
-    task: &DownloadTask,
-    mut is_live: impl FnMut(&DownloadTask) -> bool,
-    all_tasks: &[DownloadTask],
-) -> M3u8TempCleanup {
-    let mut live_uses_own_gid = false;
-    let mut live_uses_source_gid = false;
-    let mut live_shares_legacy = false;
-    let migration = task.m3u8_staging_migration.as_ref();
-    let source_gid = migration.map(|m| m.source_gid.as_str());
-    for other in all_tasks {
-        if std::ptr::eq(other, task) || !is_live(other) || other.kind != TaskKind::M3u8 {
-            continue;
-        }
-        if task_uses_m3u8_gid(other, task, &task.gid) {
-            live_uses_own_gid = true;
-        }
-        if let Some(src) = source_gid {
-            if task_uses_m3u8_gid(other, task, src) {
-                live_uses_source_gid = true;
-            }
-        }
-        if same_m3u8_legacy_namespace(other, task) {
-            live_shares_legacy = true;
-        }
-    }
-    let mut gid_prefixes = Vec::new();
-    let mut exact_owner = None;
-    if !live_uses_own_gid {
-        if let Some(mig) = migration.filter(|m| !m.shared_with_owner || !m.blocked_dirs.is_empty())
-        {
-            if !mig.migrated_dirs.is_empty() {
-                exact_owner = Some((task.gid.clone(), mig.migrated_dirs.clone()));
-            }
-        } else {
-            gid_prefixes.push(task.gid.clone());
-        }
-    }
-    if let Some(src) = source_gid {
-        if !src.is_empty() && src != task.gid && !live_uses_source_gid {
-            gid_prefixes.push(src.to_string());
-        }
-    }
-    M3u8TempCleanup {
-        gid_prefixes,
-        exact_owner,
-        include_legacy: !live_shares_legacy,
-        dir: task.dir.clone(),
-        uri: task.uris.first().cloned().unwrap_or_default(),
-        out: task.out.clone(),
-    }
+enum RetryCookies {
+    Given(Option<String>),
+    Stored,
 }
 
 impl TaskManager {
     pub async fn pause(&self, gid: &str) -> Result<(), String> {
-        if let Some((_, token)) = self.worker_epoch_and_cancel(gid).await {
-            token.cancel();
-        }
-
         let result = {
             let mut tasks = self.tasks.write().await;
             match tasks.iter_mut().find(|t| t.gid == gid) {
@@ -99,6 +18,7 @@ impl TaskManager {
                     task.download_speed = 0;
                     task.upload_speed = 0;
                     pause_seed_clock(task, crate::engine::util::now_ms());
+                    self.workers.stop(gid);
                     self.events.send(EngineEvent::DownloadPause {
                         gid: gid.to_string(),
                     });
@@ -312,7 +232,6 @@ impl TaskManager {
         cookies: RetryCookies,
         user_agent: Option<String>,
     ) -> Result<(), String> {
-        let was_active;
         {
             let mut tasks = self.tasks.write().await;
             let task = tasks
@@ -343,15 +262,8 @@ impl TaskManager {
             }
             task.error_code = None;
             task.error_message = None;
-            was_active = task.status == TaskStatus::Active;
             task.status = TaskStatus::Waiting;
-        }
-
-        if was_active {
-            let active = self.active_downloads.read().await;
-            if let Some(ad) = active.get(gid) {
-                ad.cancel_token.cancel();
-            }
+            self.workers.stop(gid);
         }
         self.try_start_next().await;
         Ok(())
@@ -359,37 +271,20 @@ impl TaskManager {
 
     pub async fn remove(&self, gid: &str) -> Result<(), String> {
         tracing::info!("[task:{}] Removing", gid);
-        let worker = self.worker_epoch_and_cancel(gid).await;
-        if let Some((_, token)) = &worker {
-            token.cancel();
-        }
-
-        let (found, is_ed2k, m3u8_cleanup) = {
+        let (kind, worker) = {
             let mut tasks = self.tasks.write().await;
-            match tasks.iter().position(|t| t.gid == gid) {
-                Some(idx) => {
-                    let task = &mut tasks[idx];
-                    if task.status == TaskStatus::Complete {
-                        task.completed_before_remove = true;
-                    }
-                    task.status = TaskStatus::Removed;
-                    task.download_speed = 0;
-                    task.upload_speed = 0;
-                    pause_seed_clock(task, crate::engine::util::now_ms());
-                    let is_ed2k = task.kind == TaskKind::Ed2k;
-                    let m3u8_cleanup = (tasks[idx].kind == TaskKind::M3u8).then(|| {
-                        plan_m3u8_temp_cleanup(
-                            &tasks[idx],
-                            |other| {
-                                !matches!(other.status, TaskStatus::Complete | TaskStatus::Removed)
-                            },
-                            &tasks,
-                        )
-                    });
-                    (true, is_ed2k, m3u8_cleanup)
-                }
-                None => (false, false, None),
+            let task = tasks
+                .iter_mut()
+                .find(|t| t.gid == gid)
+                .ok_or_else(|| format!("Task {gid} not found"))?;
+            if task.status == TaskStatus::Complete {
+                task.completed_before_remove = true;
             }
+            task.status = TaskStatus::Removed;
+            task.download_speed = 0;
+            task.upload_speed = 0;
+            pause_seed_clock(task, crate::engine::util::now_ms());
+            (task.kind, self.workers.stop(gid))
         };
 
         self.forget_saved_torrent_file(gid).await;
@@ -401,29 +296,20 @@ impl TaskManager {
         if let Some(resolver) = self.pending_magnets.write().await.remove(gid) {
             resolver.cancel();
         }
-        if let Some(cleanup) = m3u8_cleanup {
-            let _ = tokio::task::spawn_blocking(move || cleanup.execute()).await;
+        let has_left = match worker {
+            Some(worker) => worker.within(WORKER_EXIT_TIMEOUT).await,
+            None => true,
+        };
+        if has_left || kind == TaskKind::M3u8 {
+            self.remove_leftovers(&[gid.to_string()]).await;
+        } else {
+            tracing::warn!("[task:{gid}] worker still running; keeping its partial file");
         }
-        let mut worker_exited = true;
-        if let Some((epoch, _)) = worker {
-            worker_exited = self.wait_for_worker_epoch_exit(gid, epoch).await;
-            if !worker_exited && is_ed2k {
-                tracing::warn!("[task:{gid}] eD2K worker still running; keeping its partial file");
-            }
-        }
-        if worker_exited {
-            self.cleanup_p2p_partial(gid).await;
-        }
-        self.cleanup_ed2k_partials(&[gid.to_string()]).await;
-
-        if found {
-            self.signal_task_list_change();
-            self.events.send(EngineEvent::DownloadStop {
-                gid: gid.to_string(),
-            });
-            return Ok(());
-        }
-        Err(format!("Task {} not found", gid))
+        self.signal_task_list_change();
+        self.events.send(EngineEvent::DownloadStop {
+            gid: gid.to_string(),
+        });
+        Ok(())
     }
 
     pub(super) const MAX_STOPPED_RESULTS: usize = 1000;
@@ -449,75 +335,61 @@ impl TaskManager {
             gids
         };
 
-        for gid in &to_evict {
+        self.drop_results(&to_evict).await;
+    }
+
+    async fn drop_results(&self, gids: &[String]) -> bool {
+        self.remove_leftovers(gids).await;
+        let gids: HashSet<&String> = gids.iter().collect();
+        let torrents: Vec<String> = {
+            let tasks = self.tasks.read().await;
+            let torrents = tasks.iter().filter(|t| t.kind == TaskKind::Torrent);
+            let dropped = torrents.filter(|t| gids.contains(&t.gid));
+            dropped.map(|t| t.gid.clone()).collect()
+        };
+        for gid in &torrents {
             self.forget_saved_torrent_file(gid).await;
             self.drop_torrent_engine_entry(gid).await;
         }
-        self.cleanup_m3u8_temps(&to_evict, false).await;
-        self.cleanup_ed2k_partials(&to_evict).await;
-        self.cleanup_p2p_partials(&to_evict).await;
-
-        let evict: std::collections::HashSet<&str> = to_evict.iter().map(String::as_str).collect();
         let mut tasks = self.tasks.write().await;
-        let len_before = tasks.len();
-        tasks.retain(|t| !(t.status.is_stopped() && evict.contains(t.gid.as_str())));
-        if tasks.len() < len_before {
+        let count = tasks.len();
+        tasks.retain(|t| !(t.status.is_stopped() && gids.contains(&t.gid)));
+        let has_dropped = tasks.len() < count;
+        drop(tasks);
+        if has_dropped {
             self.signal_task_list_change();
         }
+        has_dropped
     }
 
-    async fn cleanup_m3u8_temps(&self, target_gids: &[String], purge_all_stopped: bool) {
-        if target_gids.is_empty() {
+    async fn remove_leftovers(&self, gids: &[String]) {
+        self.remove_hls_folders(gids).await;
+        self.cleanup_ed2k_partials(gids).await;
+        self.cleanup_p2p_partials(gids).await;
+    }
+
+    async fn remove_hls_folders(&self, gids: &[String]) {
+        let gids: HashSet<&String> = gids.iter().collect();
+        let mut folders: HashMap<String, Vec<String>> = HashMap::new();
+        for task in self.tasks.read().await.iter() {
+            if task.kind == TaskKind::M3u8 && gids.contains(&task.gid) {
+                let in_dir = folders.entry(task.dir.clone()).or_default();
+                in_dir.push(task.gid.clone());
+            }
+        }
+        if folders.is_empty() {
             return;
         }
-        let targets: Vec<_> = {
-            let target_set: HashSet<&str> = target_gids.iter().map(String::as_str).collect();
-            let tasks = self.tasks.read().await;
-            tasks
-                .iter()
-                .filter(|t| {
-                    t.kind == TaskKind::M3u8
-                        && t.status.is_stopped()
-                        && target_set.contains(t.gid.as_str())
-                })
-                .map(|t| {
-                    plan_m3u8_temp_cleanup(
-                        t,
-                        |other| {
-                            if purge_all_stopped {
-                                !other.status.is_stopped()
-                            } else {
-                                !target_set.contains(other.gid.as_str())
-                                    && !matches!(
-                                        other.status,
-                                        TaskStatus::Complete | TaskStatus::Removed
-                                    )
-                            }
-                        },
-                        &tasks,
-                    )
-                })
-                .collect()
+        let removal = move || {
+            for (dir, gids) in &folders {
+                crate::engine::m3u8::remove_folders(Path::new(dir), gids);
+            }
         };
-        if !targets.is_empty() {
-            let _ = tokio::task::spawn_blocking(move || {
-                for cleanup in targets {
-                    cleanup.execute();
-                }
-            })
-            .await;
-        }
-    }
-
-    pub(super) async fn live_worker_gids(&self) -> HashSet<String> {
-        let mut live: HashSet<String> =
-            self.active_downloads.read().await.keys().cloned().collect();
-        live.extend(self.starting_workers.lock().keys().cloned());
-        live
+        let _ = tokio::task::spawn_blocking(removal).await;
     }
 
     async fn cleanup_ed2k_partials(&self, gids: &[String]) {
-        let live = self.live_worker_gids().await;
+        let live = self.workers.gids();
         let targets: Vec<_> = {
             let tasks = self.tasks.read().await;
             let users = ed2k_partial_users(&tasks, gids, &live);
@@ -541,10 +413,6 @@ impl TaskManager {
             }
         })
         .await;
-    }
-
-    async fn cleanup_p2p_partial(&self, gid: &str) {
-        self.cleanup_p2p_partials(&[gid.to_string()]).await;
     }
 
     async fn cleanup_p2p_partials(&self, gids: &[String]) {
@@ -622,113 +490,20 @@ impl TaskManager {
     }
 
     pub async fn purge_download_result(&self) {
-        let stopped_torrent_gids: Vec<String> = {
+        let stopped: Vec<String> = {
             let tasks = self.tasks.read().await;
-            tasks
-                .iter()
-                .filter(|t| t.status.is_stopped() && t.kind == TaskKind::Torrent)
-                .map(|t| t.gid.clone())
-                .collect()
+            let stopped = tasks.iter().filter(|t| t.status.is_stopped());
+            stopped.map(|t| t.gid.clone()).collect()
         };
-        for gid in &stopped_torrent_gids {
-            self.forget_saved_torrent_file(gid).await;
-            self.drop_torrent_engine_entry(gid).await;
-        }
-        let stopped_m3u8_gids: Vec<String> = {
-            let tasks = self.tasks.read().await;
-            tasks
-                .iter()
-                .filter(|t| t.status.is_stopped() && t.kind == TaskKind::M3u8)
-                .map(|t| t.gid.clone())
-                .collect()
-        };
-        self.cleanup_m3u8_temps(&stopped_m3u8_gids, true).await;
-        let stopped_ed2k_gids: Vec<String> = {
-            let tasks = self.tasks.read().await;
-            tasks
-                .iter()
-                .filter(|t| t.status.is_stopped() && t.kind == TaskKind::Ed2k)
-                .map(|t| t.gid.clone())
-                .collect()
-        };
-        self.cleanup_ed2k_partials(&stopped_ed2k_gids).await;
-        let stopped_p2p_gids: Vec<String> = {
-            let tasks = self.tasks.read().await;
-            tasks
-                .iter()
-                .filter(|t| {
-                    t.status.is_stopped()
-                        && t.status != TaskStatus::Complete
-                        && matches!(
-                            t.kind,
-                            TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Slsk
-                        )
-                })
-                .map(|t| t.gid.clone())
-                .collect()
-        };
-        self.cleanup_p2p_partials(&stopped_p2p_gids).await;
-        let mut tasks = self.tasks.write().await;
-        let len_before = tasks.len();
-        tasks.retain(|t| !t.status.is_stopped());
-        if tasks.len() < len_before {
-            self.signal_task_list_change();
-        }
+        self.drop_results(&stopped).await;
     }
 
     pub async fn remove_download_result(&self, gid: &str) -> Result<(), String> {
-        let is_stopped_torrent = {
-            let tasks = self.tasks.read().await;
-            tasks
-                .iter()
-                .any(|t| t.gid == gid && t.status.is_stopped() && t.kind == TaskKind::Torrent)
-        };
-        if is_stopped_torrent {
-            self.forget_saved_torrent_file(gid).await;
-            self.drop_torrent_engine_entry(gid).await;
+        let is_stopped = self.read_task(gid, |task| task.status.is_stopped()).await;
+        if is_stopped == Some(true) && self.drop_results(&[gid.to_string()]).await {
+            return Ok(());
         }
-        let is_stopped_m3u8 = {
-            let tasks = self.tasks.read().await;
-            tasks
-                .iter()
-                .any(|t| t.gid == gid && t.status.is_stopped() && t.kind == TaskKind::M3u8)
-        };
-        if is_stopped_m3u8 {
-            self.cleanup_m3u8_temps(&[gid.to_string()], false).await;
-        }
-        let is_stopped_ed2k = {
-            let tasks = self.tasks.read().await;
-            tasks
-                .iter()
-                .any(|t| t.gid == gid && t.status.is_stopped() && t.kind == TaskKind::Ed2k)
-        };
-        if is_stopped_ed2k {
-            self.cleanup_ed2k_partials(&[gid.to_string()]).await;
-        }
-        let is_stopped_p2p = {
-            let tasks = self.tasks.read().await;
-            tasks.iter().any(|t| {
-                t.gid == gid
-                    && t.status.is_stopped()
-                    && t.status != TaskStatus::Complete
-                    && matches!(
-                        t.kind,
-                        TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Slsk
-                    )
-            })
-        };
-        if is_stopped_p2p {
-            self.cleanup_p2p_partial(gid).await;
-        }
-        let mut tasks = self.tasks.write().await;
-        let len_before = tasks.len();
-        tasks.retain(|t| !(t.gid == gid && t.status.is_stopped()));
-        if tasks.len() < len_before {
-            self.signal_task_list_change();
-            Ok(())
-        } else {
-            Err(format!("GID {} not found or not stopped", gid))
-        }
+        Err(format!("GID {gid} not found or not stopped"))
     }
 
     pub async fn pause_all(&self) {
@@ -751,12 +526,7 @@ impl TaskManager {
                 }
             }
         }
-        let active = self.active_downloads.read().await;
-        for ad in active.values() {
-            ad.cancel_token.cancel();
-        }
-        drop(active);
-        cancel_all_starting_workers(&self.starting_workers);
+        self.workers.stop_all();
         if let Some((te, tids)) = self.torrent_targets(&torrent_gids).await {
             futures_util::future::join_all(tids.into_iter().map(|tid| {
                 let te = te.clone();

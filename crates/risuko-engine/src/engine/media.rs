@@ -2,14 +2,13 @@ use serde_json::{Map, Value};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{watch, OnceCell};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::OnceCell;
 
+use super::job::{Job, Progress};
 use super::speed_limiter::parse_speed_limit;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -155,10 +154,10 @@ async fn ensure_yt_dlp() -> Result<&'static str, String> {
         .map(String::as_str)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MediaState {
-    pub destination: String,
-    pub missing_parts: bool,
+#[derive(Default)]
+pub struct MediaReport {
+    pub destination: risuko_util::sync::Mutex<String>,
+    pub missing_parts: AtomicBool,
 }
 
 fn no_quiet_args(version: &str) -> &'static [&'static str] {
@@ -493,19 +492,16 @@ fn media_download_command(
     Ok((cmd, home))
 }
 
-pub async fn run_media_download(
-    url: &str,
-    dir: &str,
-    out: &str,
-    options: &Map<String, Value>,
-    global_rate_limit: u64,
-    total: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
-    connections: Arc<AtomicU32>,
-    cancel_token: CancellationToken,
-    state: watch::Sender<MediaState>,
-) -> Result<PathBuf, String> {
+pub async fn run_media_download(job: &Job, report: &MediaReport) -> Result<PathBuf, String> {
+    let (url, dir, out, options) = (job.uri(), job.dir.as_str(), job.out.as_str(), job.options());
+    let Progress {
+        total,
+        completed,
+        speed,
+        connections,
+    } = &job.progress;
+    let cancel_token = &job.cancel;
+    let global_rate_limit = job.throttle.global().limit_bps();
     if !is_http_media_url(url) {
         return Err("Media URL must use http or https".to_string());
     }
@@ -580,7 +576,7 @@ pub async fn run_media_download(
                             let path_str = rest.trim().to_string();
                             if !path_str.is_empty() {
                                 last_path = Some(PathBuf::from(&path_str));
-                                state.send_modify(|state| state.destination = path_str);
+                                *report.destination.lock() = path_str;
                             }
                         } else if let Some(rest) = ours("PATH") {
                             let path_str = rest.trim();
@@ -617,7 +613,7 @@ pub async fn run_media_download(
                         }
                         else if reports_skipped_part(trimmed) {
                             tracing::warn!("yt-dlp left out a part: {trimmed}");
-                            state.send_modify(|state| state.missing_parts = true);
+                            report.missing_parts.store(true, Ordering::Relaxed);
                         }
                     }
                     Ok(None) => break,

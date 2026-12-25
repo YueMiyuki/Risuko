@@ -10,111 +10,51 @@ impl TaskManager {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        let max_concurrent = self.options.read().await.max_concurrent_downloads();
-        let busy_gids = {
-            let active = self.active_downloads.read().await;
-            let mut busy_gids = active.keys().cloned().collect::<HashSet<_>>();
-            busy_gids.extend(self.starting_workers.lock().keys().cloned());
-            busy_gids
-        };
-
-        let (active_count, has_startable) = {
-            let tasks = self.tasks.read().await;
-            let updating = self.updating_tasks.lock();
-            let busy_seeders = tasks
-                .iter()
-                .filter(|t| busy_gids.contains(&t.gid) && !t.holds_download_slot())
-                .count();
-            let active_count = busy_gids.len() - busy_seeders;
-            let has_startable = tasks.iter().any(|t| {
-                t.status == TaskStatus::Waiting
-                    && !busy_gids.contains(&t.gid)
-                    && !updating.contains(&t.gid)
-                    && (active_count < max_concurrent || !t.holds_download_slot())
-            });
-            (active_count, has_startable)
-        };
-        if !has_startable {
+        if !self.has_startable_task().await {
             return;
         }
-        let options_snapshot = self.options.read().await.clone();
-
-        let slots = max_concurrent.saturating_sub(active_count);
+        let options = self.options.read().await.clone();
         let mut tasks = self.tasks.write().await;
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        let mut started = 0;
-
+        let (busy, mut free_slots) = self.busy_gids(&tasks, options.max_concurrent_downloads());
         for task in tasks.iter_mut() {
             let holds_slot = task.holds_download_slot();
-            if started >= slots && holds_slot {
+            if busy.contains(&task.gid)
+                || task.status != TaskStatus::Waiting
+                || !task.can_be_started()
+                || (holds_slot && free_slots == 0)
+                || finish_seeding_if_due(task, options.seed_goal(), &self.events)
+            {
                 continue;
             }
-            if task.status != TaskStatus::Waiting {
-                continue;
-            }
-            if busy_gids.contains(&task.gid) || self.updating_tasks.lock().contains(&task.gid) {
-                continue;
-            }
-            if !task.can_be_started() {
-                continue;
-            }
-            if task.kind == TaskKind::Http {
-                task.status = TaskStatus::Active;
-                let mut merged = options_snapshot.merge_task_options(&task.options);
-                self.apply_stored_cookies(&task.uris, &mut merged);
-                self.spawn_http_download(task, merged);
-                self.send_download_start(&task.gid);
-            } else if task.kind == TaskKind::Media {
-                task.status = TaskStatus::Active;
-                let mut merged = options_snapshot.merge_task_options(&task.options);
-                self.apply_stored_cookies(&task.uris, &mut merged);
-                self.spawn_media_download(task, merged);
-                self.send_download_start(&task.gid);
-            } else if task.kind == TaskKind::M3u8 {
-                task.status = TaskStatus::Active;
-                let mut merged = options_snapshot.merge_task_options(&task.options);
-                self.apply_stored_cookies(&task.uris, &mut merged);
-                self.spawn_m3u8_download(task, merged);
-                self.send_download_start(&task.gid);
-            } else if task.kind == TaskKind::Ed2k {
-                if finish_seeding_if_due(task, options_snapshot.seed_goal(), &self.events) {
-                    continue;
-                }
-                task.status = TaskStatus::Active;
-                resume_seed_clock(task, crate::engine::util::now_ms());
-                self.spawn_ed2k_download(task);
-                self.send_download_start(&task.gid);
-            } else if task.kind == TaskKind::Ftp {
-                task.status = TaskStatus::Active;
-                let merged = options_snapshot.merge_task_options(&task.options);
-                self.spawn_ftp_download(task, merged);
-                self.send_download_start(&task.gid);
-            } else if task.kind == TaskKind::Metalink {
-                task.status = TaskStatus::Active;
-                let merged = options_snapshot.merge_task_options(&task.options);
-                apply_select_file(&mut task.files, &task.options);
-                self.spawn_metalink_download(task, merged);
-                self.send_download_start(&task.gid);
-            } else if task.kind == TaskKind::Usenet {
-                task.status = TaskStatus::Active;
-                task.usenet_stage = Some("connecting".to_string());
-                let merged = options_snapshot.merge_task_options(&task.options);
-                self.spawn_usenet_download(task, merged);
-                self.send_download_start(&task.gid);
-            } else if matches!(
-                task.kind,
-                TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Slsk
-            ) {
-                task.status = TaskStatus::Active;
-                self.spawn_legacy_p2p_download(task);
-                self.send_download_start(&task.gid);
-            }
-            if holds_slot && task.status == TaskStatus::Active {
-                started += 1;
+            if self.start_worker(task, &options) && holds_slot {
+                free_slots -= 1;
             }
         }
+    }
+
+    async fn has_startable_task(&self) -> bool {
+        let max_concurrent = self.options.read().await.max_concurrent_downloads();
+        let tasks = self.tasks.read().await;
+        let (busy, free_slots) = self.busy_gids(&tasks, max_concurrent);
+        tasks.iter().any(|task| {
+            task.status == TaskStatus::Waiting
+                && !busy.contains(&task.gid)
+                && task.can_be_started()
+                && (free_slots > 0 || !task.holds_download_slot())
+        })
+    }
+
+    fn busy_gids(&self, tasks: &[DownloadTask], max_concurrent: usize) -> (HashSet<String>, usize) {
+        let mut busy = self.workers.gids();
+        let is_seeder =
+            |task: &&DownloadTask| busy.contains(&task.gid) && !task.holds_download_slot();
+        let seeders = tasks.iter().filter(is_seeder).count();
+        let free_slots = (max_concurrent + seeders).saturating_sub(busy.len());
+        busy.extend(self.updating_tasks.lock().iter().cloned());
+        (busy, free_slots)
     }
 
     pub(super) async fn reconcile_active_set(&self) {
@@ -147,28 +87,20 @@ impl TaskManager {
     }
 
     async fn preempt(&self, gid: &str) {
-        let should_cancel = {
-            let mut tasks = self.tasks.write().await;
-            match tasks.iter_mut().find(|t| t.gid == gid) {
-                Some(task) if task.status == TaskStatus::Active => {
-                    tracing::info!("[task:{}] Preempted, yielding download slot", gid);
-                    task.status = TaskStatus::Waiting;
-                    task.download_speed = 0;
-                    task.upload_speed = 0;
-                    self.events.send(EngineEvent::DownloadPause {
-                        gid: gid.to_string(),
-                    });
-                    true
-                }
-                _ => false,
-            }
+        let mut tasks = self.tasks.write().await;
+        let is_running =
+            |task: &&mut DownloadTask| task.gid == gid && task.status == TaskStatus::Active;
+        let Some(task) = tasks.iter_mut().find(is_running) else {
+            return;
         };
-        if should_cancel {
-            let active = self.active_downloads.read().await;
-            if let Some(ad) = active.get(gid) {
-                ad.cancel_token.cancel();
-            }
-        }
+        tracing::info!("[task:{gid}] Preempted, yielding download slot");
+        task.status = TaskStatus::Waiting;
+        task.download_speed = 0;
+        task.upload_speed = 0;
+        self.workers.stop(gid);
+        self.events.send(EngineEvent::DownloadPause {
+            gid: gid.to_string(),
+        });
     }
 
     pub(super) async fn check_scheduled_tasks(&self) {
@@ -252,12 +184,7 @@ impl TaskManager {
             task.download_speed = 0;
             task.upload_speed = 0;
             pause_seed_clock(task, crate::engine::util::now_ms());
-        }
-        {
-            let active = self.active_downloads.read().await;
-            if let Some(ad) = active.get(gid) {
-                ad.cancel_token.cancel();
-            }
+            self.workers.stop(gid);
         }
         self.signal_task_list_change();
         self.reconcile_active_set().await;

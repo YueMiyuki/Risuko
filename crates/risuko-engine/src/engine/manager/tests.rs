@@ -299,32 +299,9 @@ async fn purge_on_start_removes_the_temp_folder_of_a_purged_m3u8_task() {
 #[tokio::test]
 async fn shutdown_cancels_active_download_tokens() {
     let mgr = make_test_manager(Vec::new());
-    let cancel_token = CancellationToken::new();
-    mgr.active_downloads.write().await.insert(
-        "gid1".to_string(),
-        ActiveDownload {
-            epoch: next_worker_epoch(),
-            cancel_token: cancel_token.clone(),
-            total: Arc::new(AtomicU64::new(0)),
-            completed: Arc::new(AtomicU64::new(0)),
-            speed: Arc::new(AtomicU64::new(0)),
-            connections: Arc::new(AtomicU32::new(0)),
-            chunk_completed: Vec::new(),
-            adopted_filename: Arc::new(risuko_util::sync::Mutex::new(None)),
-            metalink_files: Vec::new(),
-            kad_status: Arc::new(risuko_util::sync::Mutex::new(None)),
-            ed2k_upload: None,
-            mirrors: None,
-        },
-    );
-    let starting_token = CancellationToken::new();
-    mgr.starting_workers.lock().insert(
-        "gid-starting".to_string(),
-        (next_worker_epoch(), starting_token.clone()),
-    );
+    let worker = mock_worker(&mgr, test_job("gid1"));
 
     mgr.shutdown().await;
 
-    assert!(cancel_token.is_cancelled());
-    assert!(starting_token.is_cancelled());
+    assert!(worker.cancel.is_cancelled());
 }

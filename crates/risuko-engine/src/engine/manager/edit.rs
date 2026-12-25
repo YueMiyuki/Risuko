@@ -543,9 +543,8 @@ impl TaskManager {
         let mut restarted = false;
         if needs_restart {
             restarted = pending_apply.is_some();
-            if let Some((epoch, token)) = self.worker_epoch_and_cancel(gid).await {
-                token.cancel();
-                if !self.wait_for_worker_epoch_exit(gid, epoch).await {
+            if let Some(leaving) = self.workers.stop(gid) {
+                if !leaving.within(WORKER_EXIT_TIMEOUT).await {
                     {
                         let mut tasks = self.tasks.write().await;
                         if let Some(task) = tasks.iter_mut().find(|t| t.gid == gid) {
@@ -594,15 +593,14 @@ impl TaskManager {
         }
         let mut worker_lingers = false;
         if path_changed && kind != TaskKind::Torrent && !needs_restart {
-            if let Some((epoch, token)) = self.worker_epoch_and_cancel(gid).await {
-                token.cancel();
-                worker_lingers = !self.wait_for_worker_epoch_exit(gid, epoch).await;
+            if let Some(leaving) = self.workers.stop(gid) {
+                worker_lingers = !leaving.within(WORKER_EXIT_TIMEOUT).await;
             }
         }
         let mut progress_preserved = true;
         let mut ed2k_move = None;
         if kind == TaskKind::Ed2k {
-            let live = self.live_worker_gids().await;
+            let live = self.workers.gids();
             let tasks = self.tasks.read().await;
             if let Ok(link) = crate::engine::ed2k::parse_ed2k_link(&old_primary_uri) {
                 let from = crate::engine::ed2k::partial::final_path(
@@ -650,7 +648,7 @@ impl TaskManager {
                     if let Some(old_part) =
                         crate::engine::slsk::partial_path_for_uri(&old_primary_uri, &old_dir)
                     {
-                        is_reserved(
+                        crate::engine::part_claim::is_reserved(
                             &reserved_part_paths(&self.tasks, gid, None).await,
                             &old_part,
                         )
@@ -793,9 +791,7 @@ impl TaskManager {
                 self.apply_task_limits(gid, &task_options).await;
             }
             if stop_seeding {
-                if let Some((_, token)) = self.worker_epoch_and_cancel(gid).await {
-                    token.cancel();
-                }
+                self.workers.stop(gid);
                 if let Some((te, tid)) = self.torrent_target(gid).await {
                     te.pause(tid).await.ok();
                 }
@@ -812,12 +808,7 @@ impl TaskManager {
         let merged = self.options.read().await.merge_task_options(task_options);
         let download = super::torrent::task_limit(&merged, "max-download-limit");
         let upload = super::torrent::task_limit(&merged, "max-upload-limit");
-        if let Some(limiter) = self.task_limiters.lock().get(gid) {
-            limiter.set_limit(download);
-        }
-        if let Some(limiter) = self.task_upload_limiters.lock().get(gid) {
-            limiter.set_limit(upload);
-        }
+        self.workers.set_limits(gid, download, upload);
         let Some(tid) = self.torrent_ids.read().await.get(gid).copied() else {
             return;
         };

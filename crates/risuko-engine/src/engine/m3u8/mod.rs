@@ -2,11 +2,8 @@ pub mod decrypt;
 pub mod download;
 pub mod parser;
 pub mod segment;
+mod staging;
 
-pub use download::migrate_temp_dirs;
-pub(crate) use download::{
-    clear_migration_markers, dir_case_insensitivity, has_migration_marker_for,
-    legacy_temp_dir_prefix, remove_temp_dirs_for, run_m3u8_download_with_resume, temp_dir_prefix,
-    M3u8StagingLeases, M3u8StagingResume, ResolvedM3u8TempDir,
-};
+pub(crate) use download::run_m3u8_download;
 pub use parser::is_m3u8_uri;
+pub(crate) use staging::remove_folders;

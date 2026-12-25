@@ -122,9 +122,7 @@ impl FolderField {
                     let rows = rows.map(|(index, (folder, is_favorite))| {
                         known_folder(index, folder.clone(), *is_favorite, &field, &popover, cx)
                     });
-                    v_flex()
-                        .w(px(LIST_WIDTH))
-                        .children(rows.collect::<Vec<_>>())
+                    v_flex().w(px(LIST_WIDTH)).children(rows)
                 }),
         )
     }

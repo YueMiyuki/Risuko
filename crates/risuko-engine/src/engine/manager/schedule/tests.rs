@@ -16,16 +16,6 @@ fn queued_task(gid: &str, status: TaskStatus) -> DownloadTask {
     task
 }
 
-async fn park_fake_worker(mgr: &TaskManager, gid: &str) -> CancellationToken {
-    let worker = fake_worker(next_worker_epoch());
-    let token = worker.cancel_token.clone();
-    mgr.active_downloads
-        .write()
-        .await
-        .insert(gid.into(), worker);
-    token
-}
-
 async fn spawn_gated_worker(
     mgr: &TaskManager,
     gid: &str,
@@ -33,8 +23,7 @@ async fn spawn_gated_worker(
     let (release, released) = tokio::sync::oneshot::channel();
     let token = spawn_mock_worker(mgr, gid, async move {
         released.await.ok();
-    })
-    .await;
+    });
     (token, release)
 }
 
@@ -42,13 +31,15 @@ fn queue_outcome(
     mgr: &TaskManager,
     events: &mut tokio::sync::broadcast::Receiver<EngineEvent>,
 ) -> (Vec<String>, Vec<TaskStatus>) {
-    cancel_all_starting_workers(&mgr.starting_workers);
-    let started = std::iter::from_fn(|| events.try_recv().ok())
+    let started: Vec<String> = std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event {
             EngineEvent::DownloadStart { gid } => Some(gid),
             _ => None,
         })
         .collect();
+    for gid in &started {
+        mgr.workers.stop(gid);
+    }
     // read without awaiting so no spawned worker can run before the snapshot
     let statuses = mgr
         .tasks
@@ -75,7 +66,7 @@ async fn one_free_slot_starts_only_the_first_waiting_task() {
     let (started, statuses) = queue_outcome(&mgr, &mut events);
     assert_eq!(started, ["a"]);
     assert_eq!(statuses, [TaskStatus::Active, TaskStatus::Waiting]);
-    assert!(mgr.starting_workers.lock().contains_key("a"));
+    assert!(mgr.workers.gids().contains("a"));
 }
 
 #[tokio::test]
@@ -84,7 +75,7 @@ async fn a_running_download_in_the_only_slot_keeps_the_next_one_waiting() {
         queued_task("run", TaskStatus::Active),
         queued_task("next", TaskStatus::Waiting),
     ]);
-    park_fake_worker(&mgr, "run").await;
+    let _run = mock_worker(&mgr, test_job("run"));
     limit_downloads_to(&mgr, 1).await;
     let mut events = mgr.events.subscribe();
 
@@ -101,7 +92,7 @@ async fn a_seeding_worker_does_not_take_a_download_slot() {
     let mut seeding = ed2k_task_in(dir.path(), "seed", TaskStatus::Active);
     seeding.seeder = true;
     let mgr = make_test_manager(vec![seeding, queued_task("next", TaskStatus::Waiting)]);
-    park_fake_worker(&mgr, "seed").await;
+    let _seed = mock_worker(&mgr, test_job("seed"));
     limit_downloads_to(&mgr, 1).await;
     let mut events = mgr.events.subscribe();
 
@@ -118,7 +109,7 @@ async fn a_pushed_back_task_keeps_its_slot_until_its_worker_exits() {
         queued_task("stopping", TaskStatus::Waiting),
         queued_task("next", TaskStatus::Waiting),
     ]);
-    park_fake_worker(&mgr, "stopping").await;
+    let stopping = mock_worker(&mgr, test_job("stopping"));
     limit_downloads_to(&mgr, 1).await;
     let mut events = mgr.events.subscribe();
 
@@ -127,7 +118,7 @@ async fn a_pushed_back_task_keeps_its_slot_until_its_worker_exits() {
     assert!(started.is_empty());
     assert_eq!(statuses, [TaskStatus::Waiting, TaskStatus::Waiting]);
 
-    mgr.active_downloads.write().await.remove("stopping");
+    drop(stopping);
     mgr.try_start_next().await;
     let (started, statuses) = queue_outcome(&mgr, &mut events);
     assert_eq!(started, ["stopping"]);
@@ -140,8 +131,8 @@ async fn lowering_the_limit_pushes_back_the_last_running_task_on_the_next_tick()
         queued_task("first", TaskStatus::Active),
         queued_task("second", TaskStatus::Active),
     ]);
-    let first = park_fake_worker(&mgr, "first").await;
-    let second = park_fake_worker(&mgr, "second").await;
+    let first = mock_worker(&mgr, test_job("first"));
+    let second = mock_worker(&mgr, test_job("second"));
     limit_downloads_to(&mgr, 2).await;
     let mut events = mgr.events.subscribe();
 
@@ -153,8 +144,8 @@ async fn lowering_the_limit_pushes_back_the_last_running_task_on_the_next_tick()
     let (started, statuses) = queue_outcome(&mgr, &mut events);
     assert!(started.is_empty());
     assert_eq!(statuses, [TaskStatus::Active, TaskStatus::Waiting]);
-    assert!(!first.is_cancelled());
-    assert!(second.is_cancelled());
+    assert!(!first.cancel.is_cancelled());
+    assert!(second.cancel.is_cancelled());
 }
 
 #[tokio::test]
@@ -193,7 +184,7 @@ async fn starting_a_scheduled_task_now_behind_a_running_one_waits_for_a_free_slo
     let mut scheduled = queued_task("sched", TaskStatus::Scheduled);
     scheduled.start_at = Some(crate::engine::util::now_secs() + 3600);
     let mgr = make_test_manager(vec![queued_task("run", TaskStatus::Active), scheduled]);
-    let run = park_fake_worker(&mgr, "run").await;
+    let run = mock_worker(&mgr, test_job("run"));
     limit_downloads_to(&mgr, 1).await;
     let mut events = mgr.events.subscribe();
 
@@ -202,7 +193,7 @@ async fn starting_a_scheduled_task_now_behind_a_running_one_waits_for_a_free_slo
     let (started, statuses) = queue_outcome(&mgr, &mut events);
     assert!(started.is_empty());
     assert_eq!(statuses, [TaskStatus::Active, TaskStatus::Waiting]);
-    assert!(!run.is_cancelled());
+    assert!(!run.cancel.is_cancelled());
 }
 
 #[tokio::test]
@@ -242,14 +233,14 @@ async fn a_path_edit_keeps_the_queue_from_starting_the_task_until_the_move_is_do
     let mgr = Arc::new(make_test_manager(vec![task]));
     let (seen, status_in_window) = tokio::sync::oneshot::channel();
     let queue = mgr.clone();
-    spawn_mock_worker(&mgr, "edit", async move {
-        queue.active_downloads.write().await.remove("edit");
+    let worker = mock_worker(&mgr, test_job("edit"));
+    tokio::spawn(async move {
+        worker.cancel.cancelled().await;
+        drop(worker);
         queue.try_start_next().await;
-        cancel_all_starting_workers(&queue.starting_workers);
         let tasks = queue.tasks.read().await;
         seen.send(tasks[0].status).ok();
-    })
-    .await;
+    });
     let mut events = mgr.events.subscribe();
 
     let outcome = mgr
@@ -318,10 +309,7 @@ async fn a_stream_stopped_before_its_playlist_arrives_keeps_its_progress() {
     let mgr = make_test_manager(vec![stream]);
 
     mgr.try_start_next().await;
-    wait_for("the worker to start", async || {
-        !mgr.active_downloads.read().await.is_empty()
-    })
-    .await;
+    assert!(mgr.workers.gids().contains("hls"));
     mgr.pause("hls").await.unwrap();
     wait_for_workers_to_exit(&mgr).await;
 
@@ -334,7 +322,7 @@ async fn a_waiting_task_the_queue_cannot_start_does_not_push_back_a_running_one(
     let mut stuck = queued_task("stuck", TaskStatus::Waiting);
     stuck.uris.clear();
     let mgr = make_test_manager(vec![stuck, queued_task("run", TaskStatus::Active)]);
-    let run = park_fake_worker(&mgr, "run").await;
+    let run = mock_worker(&mgr, test_job("run"));
     limit_downloads_to(&mgr, 1).await;
     let mut events = mgr.events.subscribe();
 
@@ -342,7 +330,7 @@ async fn a_waiting_task_the_queue_cannot_start_does_not_push_back_a_running_one(
     let (started, statuses) = queue_outcome(&mgr, &mut events);
     assert!(started.is_empty());
     assert_eq!(statuses, [TaskStatus::Waiting, TaskStatus::Active]);
-    assert!(!run.is_cancelled());
+    assert!(!run.cancel.is_cancelled());
 }
 
 #[tokio::test]
@@ -465,7 +453,7 @@ async fn a_start_that_was_waiting_for_the_lock_gives_up_on_shutdown() {
     drop(held);
     start.await.unwrap();
     assert_eq!(mgr.tasks.read().await[0].status, TaskStatus::Waiting);
-    assert!(mgr.starting_workers.lock().is_empty());
+    assert!(mgr.workers.gids().is_empty());
 }
 
 #[tokio::test]

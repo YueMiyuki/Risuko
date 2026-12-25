@@ -8,7 +8,7 @@ pub(super) async fn reserved_part_paths(
     tasks: &Arc<RevLock>,
     gid: &str,
     uri: Option<&str>,
-) -> Vec<Value> {
+) -> Vec<String> {
     reserved_part_paths_where(tasks, gid, uri, |_| true).await
 }
 
@@ -17,7 +17,7 @@ async fn reserved_part_paths_where(
     gid: &str,
     uri: Option<&str>,
     counts: impl Fn(&DownloadTask) -> bool,
-) -> Vec<Value> {
+) -> Vec<String> {
     let own = uri.map(resource_key);
     tasks
         .read()
@@ -44,16 +44,9 @@ async fn reserved_part_paths_where(
                 }
                 _ => return None,
             };
-            Some(Value::String(part.to_string_lossy().into_owned()))
+            Some(part.to_string_lossy().into_owned())
         })
         .collect()
-}
-
-pub(super) fn is_reserved(reserved: &[Value], path: &Path) -> bool {
-    let target = crate::engine::part_claim::normalized_path_key(path);
-    reserved.iter().filter_map(Value::as_str).any(|reserved| {
-        crate::engine::part_claim::normalized_path_key(Path::new(reserved)) == target
-    })
 }
 
 pub(super) fn legacy_partial_path(uri: &str, dir: &str) -> Option<PathBuf> {
@@ -102,7 +95,7 @@ async fn foreign_partial(tasks: &Arc<RevLock>, gid: &str, uri: &str, dir: &str) 
         }
     };
     let reserved = reserved_part_paths_where(tasks, gid, Some(uri), holds_data).await;
-    is_reserved(&reserved, &path).then_some(path)
+    crate::engine::part_claim::is_reserved(&reserved, &path).then_some(path)
 }
 
 pub(super) async fn claim_legacy_part(

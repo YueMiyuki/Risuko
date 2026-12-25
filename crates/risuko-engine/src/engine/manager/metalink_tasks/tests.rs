@@ -11,133 +11,71 @@ fn metalink_file_concurrency_follows_global_limit() {
     assert_eq!(metalink_file_concurrency(&o), 1);
 }
 
-#[test]
-fn metalink_completion_follows_file_state() {
-    let file = |selected: bool, length: u64, completed_length: u64| DownloadFile {
-        index: 1,
-        path: "/dl/a".to_string(),
-        length,
-        completed_length,
-        selected,
-        uris: Vec::new(),
-    };
-    let mut task = DownloadTask::new_http(
-        "g".into(),
-        vec!["http://example.com/a".into()],
-        "/dl".into(),
-        None,
-        Map::new(),
-    );
-    task.files = vec![file(true, 10, 10), file(true, 10, 4), file(false, 0, 0)];
-    let ok = |idx: usize| {
-        (
-            idx,
-            "n".to_string(),
-            Ok(std::path::PathBuf::from("/dl/n")),
-            "http",
-        )
-    };
-
-    assert!(!metalink_all_selected_done(&task, &[ok(0)]));
-    assert!(metalink_all_selected_done(&task, &[ok(1)]));
-    task.files[1] = file(true, 10, 10);
-    assert!(metalink_all_selected_done(&task, &[]));
-    task.files = vec![file(false, 0, 0)];
-    assert!(!metalink_all_selected_done(&task, &[]));
+fn metalink_task(files: Vec<DownloadFile>) -> DownloadTask {
+    let mut task = DownloadTask::new_metalink("gm".into(), "/dl".into(), None, Map::new(), files);
+    task.status = TaskStatus::Active;
+    task
 }
 
-async fn run_metalink_finish(mgr: &TaskManager, gid: &str, results: Vec<MetalinkFileResult>) {
-    let epoch = next_worker_epoch();
-    let files: Vec<_> = results
-        .iter()
-        .map(|(i, _, result, _)| {
-            let file = MetalinkWorkerFile::new(*i, Counters::new(0, 1));
-            if let Ok(path) = result {
-                file.finished.set(path.clone()).unwrap();
-            }
-            file
-        })
-        .collect();
-    let mut ad = Counters::new(0, 0).to_active_plain(epoch);
-    ad.metalink_files = files.clone();
-    mgr.active_downloads
-        .write()
-        .await
-        .insert(gid.to_string(), ad);
-    metalink_finish(
-        &mgr.tasks,
-        &mgr.active_downloads,
-        &mgr.events,
-        gid,
-        epoch,
-        &files,
-        results,
-    )
-    .await;
+fn runner_of(task: &DownloadTask) -> MetalinkRunner {
+    let cookies = CookieStore::new(Path::new("/none"));
+    MetalinkRunner::new(task, &test_job("gm"), Arc::default(), &cookies)
+}
+
+async fn status_after(files: Vec<DownloadFile>, saved: &[usize], ended: Ended) -> DownloadTask {
+    let task = metalink_task(files);
+    let runner = runner_of(&task);
+    for file in &runner.files {
+        if saved.contains(&file.index) {
+            file.saved.set("/dl/saved".into()).unwrap();
+        }
+    }
+    let mgr = make_test_manager(vec![task]);
+    finish(&mgr.tasks, &mgr.events, &test_job("gm"), &runner, ended).await;
+    task_of(&mgr, "gm").await
 }
 
 #[tokio::test]
-async fn a_metalink_file_that_failed_at_the_end_is_not_finished() {
-    let mut task = DownloadTask::new_metalink(
-        "gm".into(),
-        "/dl".into(),
-        None,
-        Map::new(),
-        vec![mk_metalink_file(1, 100, 0), mk_metalink_file(2, 100, 0)],
-    );
-    task.status = TaskStatus::Active;
-    let mgr = make_test_manager(vec![task]);
-    let epoch = next_worker_epoch();
-    let files: Vec<_> = [100, 40]
-        .into_iter()
-        .map(|done| Counters::resuming(100, done, 1))
-        .enumerate()
-        .map(|(i, counters)| MetalinkWorkerFile::new(i, counters))
-        .collect();
-    let mut active = Counters::new(0, 0).to_active_plain(epoch);
-    active.metalink_files = files.clone();
-    mgr.active_downloads
-        .write()
-        .await
-        .insert("gm".into(), active);
+async fn a_metalink_is_complete_once_every_selected_file_is() {
+    let files = || vec![mk_metalink_file(1, 100, 100), mk_metalink_file(2, 100, 0)];
+    let ok = || Ok(PathBuf::from("/dl"));
 
-    metalink_finish(
-        &mgr.tasks,
-        &mgr.active_downloads,
-        &mgr.events,
-        "gm",
-        epoch,
-        &files,
-        vec![
-            (0, "a".into(), Err("rename failed".into()), "http"),
-            (1, "b".into(), Err("all mirrors failed".into()), "http"),
-        ],
-    )
-    .await;
+    let done = status_after(files(), &[1], ok()).await;
+    assert_eq!(done.status, TaskStatus::Complete);
+    assert_eq!(done.completed_length, 200);
 
-    let task = &mgr.tasks.read().await[0];
-    let done: Vec<u64> = task.files.iter().map(|f| f.completed_length).collect();
-    assert_eq!(done, [99, 40]);
-    assert_eq!(task.status, TaskStatus::Paused);
+    let one_selected_later = status_after(files(), &[], ok()).await;
+    assert_eq!(one_selected_later.status, TaskStatus::Paused);
+
+    let failure = Failure {
+        message: "1 file(s) failed: 2.bin — FTP login failed".into(),
+        code: Some(ErrorCode::FTP_LOGIN_FAILED),
+    };
+    let failed = status_after(files(), &[], Err(failure)).await;
+    assert_eq!(failed.status, TaskStatus::Paused);
+    let code = ErrorCode::FTP_LOGIN_FAILED.to_string();
+    assert_eq!(failed.error_code, Some(code));
 }
 
 #[test]
 fn a_metalink_file_counts_as_finished_only_after_its_last_step() {
-    let mut files = vec![mk_metalink_file(1, 100, 0)];
-    let worker = MetalinkWorkerFile::new(0, Counters::resuming(100, 100, 1));
-    worker.write_progress(&mut files);
-    assert!(!files[0].has_all_bytes());
-    assert_eq!(files[0].path, "/dl/1.bin");
+    let mut task = metalink_task(vec![mk_metalink_file(1, 100, 40)]);
+    let runner = runner_of(&task);
+    let file = &runner.files[0];
+    file.job.progress.completed.store(100, Ordering::Relaxed);
+    file.show(&mut task.files);
+    assert!(!task.files[0].has_all_bytes());
+    assert_eq!(task.files[0].path, "/dl/1.bin");
 
-    *worker.adopted.lock() = Some("1.1.bin".into());
-    worker.write_progress(&mut files);
-    assert!(!files[0].has_all_bytes());
-    assert_eq!(Path::new(&files[0].path), Path::new("/dl/1.1.bin"));
+    *file.job.taken_name.lock() = Some("1.1.bin".into());
+    file.show(&mut task.files);
+    assert!(!task.files[0].has_all_bytes());
+    assert_eq!(Path::new(&task.files[0].path), Path::new("/dl/1.1.bin"));
 
-    worker.finished.set("/dl/1.2.bin".into()).unwrap();
-    worker.write_progress(&mut files);
-    assert!(files[0].has_all_bytes());
-    assert_eq!(files[0].path, "/dl/1.2.bin");
+    file.saved.set("/dl/1.2.bin".into()).unwrap();
+    file.show(&mut task.files);
+    assert!(task.files[0].has_all_bytes());
+    assert_eq!(task.files[0].path, "/dl/1.2.bin");
 }
 
 struct HaltingServer {
@@ -242,103 +180,6 @@ async fn a_metalink_file_that_took_another_name_goes_on_after_a_pause() {
     assert!(starts.iter().any(|start| *start > 0), "{starts:?}");
 }
 
-#[tokio::test]
-async fn metalink_parks_paused_when_a_file_fails() {
-    let mut task = DownloadTask::new_metalink(
-        "gm".into(),
-        "/dl".into(),
-        None,
-        Map::new(),
-        vec![mk_metalink_file(1, 100, 100), mk_metalink_file(2, 100, 0)],
-    );
-    task.status = TaskStatus::Active;
-    let mgr = make_test_manager(vec![task]);
-
-    run_metalink_finish(
-        &mgr,
-        "gm",
-        vec![
-            (0, "a".into(), Ok(std::path::PathBuf::from("/dl/a")), "http"),
-            (1, "b".into(), Err("all mirrors failed".into()), "http"),
-        ],
-    )
-    .await;
-
-    let tasks = mgr.tasks.read().await;
-    let t = tasks.iter().find(|t| t.gid == "gm").unwrap();
-    assert_eq!(t.status, TaskStatus::Paused);
-    assert_ne!(t.status, TaskStatus::Complete);
-    assert!(t.error_code.is_some());
-}
-
-#[tokio::test]
-async fn metalink_completes_when_all_files_ok() {
-    let mut task = DownloadTask::new_metalink(
-        "gm".into(),
-        "/dl".into(),
-        None,
-        Map::new(),
-        vec![mk_metalink_file(1, 100, 100), mk_metalink_file(2, 100, 100)],
-    );
-    task.status = TaskStatus::Active;
-    let mgr = make_test_manager(vec![task]);
-
-    run_metalink_finish(
-        &mgr,
-        "gm",
-        vec![
-            (0, "a".into(), Ok(std::path::PathBuf::from("/dl/a")), "http"),
-            (1, "b".into(), Ok(std::path::PathBuf::from("/dl/b")), "http"),
-        ],
-    )
-    .await;
-
-    let tasks = mgr.tasks.read().await;
-    let t = tasks.iter().find(|t| t.gid == "gm").unwrap();
-    assert_eq!(t.status, TaskStatus::Complete);
-    assert!(t.error_code.is_none());
-}
-
-#[tokio::test]
-async fn metalink_all_cancelled_does_not_complete() {
-    let mut task = DownloadTask::new_metalink(
-        "gm".into(),
-        "/dl".into(),
-        None,
-        Map::new(),
-        vec![mk_metalink_file(1, 100, 0), mk_metalink_file(2, 100, 0)],
-    );
-    task.status = TaskStatus::Active;
-    let mgr = make_test_manager(vec![task]);
-
-    run_metalink_finish(
-        &mgr,
-        "gm",
-        vec![
-            (0, "a".into(), Err("download cancelled".into()), "http"),
-            (1, "b".into(), Err("download cancelled".into()), "http"),
-        ],
-    )
-    .await;
-
-    let tasks = mgr.tasks.read().await;
-    let t = tasks.iter().find(|t| t.gid == "gm").unwrap();
-    assert_ne!(t.status, TaskStatus::Complete);
-    assert_eq!(t.status, TaskStatus::Paused);
-    assert!(t.error_code.is_none());
-}
-
-#[test]
-fn the_metalink_error_label_follows_the_mirror_the_worker_uses() {
-    let ftp_only = vec!["sftp://a/f.iso".to_string(), "ftp://b/f.iso".to_string()];
-    assert_eq!(metalink_mirror_label(&ftp_only), "ftp");
-    let web = vec!["https://a/f.iso".to_string(), "http://b/f.iso".to_string()];
-    assert_eq!(metalink_mirror_label(&web), "http");
-    let web_first = vec!["https://a/f.iso".to_string(), "ftp://b/f.iso".to_string()];
-    assert_eq!(metalink_mirror_label(&web_first), "http");
-    assert_eq!(metalink_mirror_label(&[]), "http");
-}
-
 #[test]
 fn an_ftp_login_failure_is_only_recognised_under_the_ftp_label() {
     let text = "FTP login failed: Invalid response: [530] 530 Login incorrect.";
@@ -349,38 +190,5 @@ fn an_ftp_login_failure_is_only_recognised_under_the_ftp_label() {
     assert_ne!(
         classify_error(text, "http"),
         crate::engine::error_code::ErrorCode::FTP_LOGIN_FAILED
-    );
-}
-
-#[tokio::test]
-async fn metalink_reports_the_login_failure_code_for_an_ftp_mirror() {
-    let mut task = DownloadTask::new_metalink(
-        "gm".into(),
-        "/dl".into(),
-        None,
-        Map::new(),
-        vec![mk_metalink_file(1, 100, 0)],
-    );
-    task.status = TaskStatus::Active;
-    let mgr = make_test_manager(vec![task]);
-
-    run_metalink_finish(
-        &mgr,
-        "gm",
-        vec![(
-            0,
-            "a".into(),
-            Err("FTP login failed: Invalid response: [530] 530 Login incorrect.".into()),
-            "ftp",
-        )],
-    )
-    .await;
-
-    let tasks = mgr.tasks.read().await;
-    let t = tasks.iter().find(|t| t.gid == "gm").unwrap();
-    assert_eq!(t.status, TaskStatus::Paused);
-    assert_eq!(
-        t.error_code,
-        Some(crate::engine::error_code::ErrorCode::FTP_LOGIN_FAILED.to_string())
     );
 }

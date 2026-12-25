@@ -19,7 +19,7 @@ use super::types::{
 use crate::engine::blockcheck::{self, BlockChecks, PartFile};
 use crate::engine::gnutella::peer::{finalize_part, part_path_for};
 use crate::engine::gnutella::swarm::{map_path_for, prepare, rate_since, write_map, Plan};
-use crate::engine::options::EngineOptions;
+use crate::engine::job::{Job, Progress};
 
 const MAX_WORKERS: usize = 4;
 const MAX_FAILURES: u32 = 3;
@@ -58,7 +58,7 @@ impl Default for Tuning {
     }
 }
 
-pub(super) struct Job<'a> {
+pub(super) struct Fetch<'a> {
     pub hub: HubInfo,
     pub tth: String,
     pub size: u64,
@@ -413,7 +413,7 @@ async fn tree_root(path: &Path, cancel: &CancellationToken) -> Result<String, St
 }
 
 pub(super) async fn download(
-    mut job: Job<'_>,
+    mut job: Fetch<'_>,
     completed: Arc<AtomicU64>,
     connections: Arc<AtomicU32>,
     cancel: CancellationToken,
@@ -803,17 +803,15 @@ pub(crate) fn partial_path_for_uri(uri: &str, dir: &str) -> Option<PathBuf> {
     Some(part_path_for(&out_path(dir, &file.file_name, &tth)))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn run_adc_download(
-    uri: &str,
-    dir: &str,
-    opts: &EngineOptions,
-    total: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
-    connections: Arc<AtomicU32>,
-    cancel_token: CancellationToken,
-) -> Result<PathBuf, String> {
+pub async fn run_adc_download(job: &Job) -> Result<PathBuf, String> {
+    let (uri, opts) = (job.uri(), &job.options);
+    let Progress {
+        total,
+        completed,
+        speed,
+        connections,
+    } = job.progress.clone();
+    let cancel_token = job.cancel.clone();
     if !is_adc_uri(uri) {
         return Err(format!("not an ADC/DC URI: {uri}"));
     }
@@ -837,8 +835,8 @@ pub async fn run_adc_download(
         return Err("cancelled".into());
     }
     let proxy = opts.p2p_proxy_connector()?;
-    let target = out_path(dir, &file.file_name, &tth);
-    let job = Job {
+    let target = out_path(&job.dir, &file.file_name, &tth);
+    let fetch = Fetch {
         hub,
         tth,
         size: file.file_size,
@@ -847,7 +845,7 @@ pub async fn run_adc_download(
         identity: Identity::new(rand::random()),
         tuning: Tuning::default(),
     };
-    let transfer = download(job, completed.clone(), connections, cancel_token, proxy);
+    let transfer = download(fetch, completed.clone(), connections, cancel_token, proxy);
     tokio::pin!(transfer);
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1192,7 +1190,7 @@ mod tests {
         out: &Path,
         tuning: Tuning,
     ) -> Result<PathBuf, String> {
-        let job = Job {
+        let job = Fetch {
             hub: HubInfo {
                 host: "127.0.0.1".into(),
                 port: hub.port,
@@ -1662,20 +1660,18 @@ mod tests {
     }
 
     async fn start(uri: &str) -> (Result<PathBuf, String>, u64) {
-        let total = Arc::new(AtomicU64::new(0));
         let dir = tempfile::tempdir().unwrap();
-        let result = run_adc_download(
-            uri,
-            dir.path().to_str().unwrap(),
-            &EngineOptions::from_config(&serde_json::Map::new(), &serde_json::Map::new()),
-            total.clone(),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU32::new(0)),
-            CancellationToken::new(),
+        let job = job_for(uri, dir.path());
+        let result = run_adc_download(&job).await;
+        (result, job.progress.total.load(Ordering::Relaxed))
+    }
+
+    fn job_for(uri: &str, dir: &Path) -> Job {
+        Job::new(
+            vec![uri.to_string()],
+            dir.to_str().unwrap(),
+            serde_json::Map::new(),
         )
-        .await;
-        (result, total.load(Ordering::Relaxed))
     }
 
     #[tokio::test]
@@ -1712,21 +1708,9 @@ mod tests {
             hub.port,
             tth_of(&data)
         );
-        let opts = EngineOptions::from_config(&serde_json::Map::new(), &serde_json::Map::new());
         for _ in 0..2 {
             let dir = tempfile::tempdir().unwrap();
-            run_adc_download(
-                &uri,
-                dir.path().to_str().unwrap(),
-                &opts,
-                Arc::new(AtomicU64::new(0)),
-                Arc::new(AtomicU64::new(0)),
-                Arc::new(AtomicU64::new(0)),
-                Arc::new(AtomicU32::new(0)),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            run_adc_download(&job_for(&uri, dir.path())).await.unwrap();
         }
         let ids = hub.ids.lock().unwrap().clone();
         assert_eq!(ids.len(), 2);
@@ -1947,18 +1931,8 @@ mod tests {
             hub.port,
             tth_of(&data)
         );
-        let options = EngineOptions::from_config(&serde_json::Map::new(), &serde_json::Map::new());
-        let cancel = CancellationToken::new();
-        let waiting = run_adc_download(
-            &uri,
-            dir.path().to_str().unwrap(),
-            &options,
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU32::new(0)),
-            cancel.clone(),
-        );
+        let job = job_for(&uri, dir.path());
+        let waiting = run_adc_download(&job);
         tokio::pin!(waiting);
         while hub.logins.load(Ordering::Relaxed) == 0 {
             let step = timeout(Duration::from_millis(20), &mut waiting).await;
@@ -1968,7 +1942,7 @@ mod tests {
             .await
             .is_err());
         assert_eq!(hub.logins.load(Ordering::Relaxed), 1);
-        cancel.cancel();
+        job.cancel.cancel();
         let stopped = timeout(Duration::from_secs(5), waiting).await.unwrap();
         assert_eq!(stopped.unwrap_err(), "cancelled");
     }
@@ -2019,18 +1993,9 @@ mod tests {
             "adc://127.0.0.1:{port}/?TTH={}&xl=40&dn=a.bin",
             tth_of(&data)
         );
-        run_adc_download(
-            &uri,
-            dir.path().to_str().unwrap(),
-            &EngineOptions::from_config(&serde_json::Map::new(), &serde_json::Map::new()),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU32::new(0)),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
+        run_adc_download(&job_for(&uri, dir.path()))
+            .await
+            .unwrap_err();
         let map = std::fs::read(map_path_for(&dir.path().join("a.bin.part"))).unwrap();
         let (size, urn) = content_for_uri(&uri).unwrap();
         let done = crate::engine::gnutella::swarm::read_map(&map, size, &urn).unwrap();
@@ -2050,21 +2015,11 @@ mod tests {
             data.len()
         );
         let dir = tempfile::tempdir().unwrap();
-        let completed = Arc::new(AtomicU64::new(0));
-        let saved = run_adc_download(
-            &uri,
-            dir.path().to_str().unwrap(),
-            &EngineOptions::from_config(&serde_json::Map::new(), &serde_json::Map::new()),
-            Arc::new(AtomicU64::new(0)),
-            completed.clone(),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU32::new(0)),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        let job = job_for(&uri, dir.path());
+        let saved = run_adc_download(&job).await.unwrap();
         assert_eq!(std::fs::read(saved).unwrap(), data);
-        assert_eq!(completed.load(Ordering::Relaxed), data.len() as u64);
+        let completed = job.progress.completed.load(Ordering::Relaxed);
+        assert_eq!(completed, data.len() as u64);
         assert_eq!(
             TREES_ACCEPTED.load(Ordering::Relaxed),
             1,

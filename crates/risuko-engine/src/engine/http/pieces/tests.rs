@@ -566,10 +566,9 @@ fn reclaim_stall_after_uses_explicit_limit_and_saturates_without_panic() {
     assert_eq!(reclaim_stall_after(1, usize::MAX), std::time::Duration::MAX);
 
     use super::super::uri_selector::Strategy;
-    let global = Arc::new(SpeedLimiter::new(1));
-    let task = Arc::new(SpeedLimiter::new(0));
     let mut pool = MirrorPool::new(vec!["http://a.test/f".into()], Strategy::Feedback, 4, None);
-    pool.throttle = Throttle::new(global.clone(), task);
+    pool.throttle = Throttle::unlimited();
+    pool.throttle.global().set_limit(1);
     let now = std::time::Instant::now();
     let completed = Arc::new(AtomicU32::new(0));
     pool.leases.lock().insert(
@@ -587,6 +586,6 @@ fn reclaim_stall_after_uses_explicit_limit_and_saturates_without_panic() {
     pool.endgame.store(true, Ordering::Release);
     pool.idle.store(1, Ordering::Release);
     assert!(pool.lagging_leases(now).is_empty());
-    global.set_limit(0);
+    pool.throttle.global().set_limit(0);
     assert_eq!(pool.lagging_leases(now).len(), 1);
 }

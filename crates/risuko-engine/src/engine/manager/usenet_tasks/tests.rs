@@ -2,54 +2,28 @@ use super::*;
 use crate::engine::manager::test_support::*;
 
 #[test]
-fn usenet_failure_records_a_structured_par2_summary() {
-    let mut task = DownloadTask::new_usenet(
-        "ugid".into(),
-        "/dl".into(),
-        None,
-        None,
-        Map::new(),
-        Vec::new(),
-    );
+fn a_usenet_failure_keeps_the_par2_summary_and_drops_the_warning() {
+    let mut task = usenet_task_with_segments("ugid", TaskStatus::Active);
+    task.usenet_warning = Some("archive-cleanup-unsupported".into());
     let repair_failure = UsenetRepairFailure {
         needed_blocks: 184,
         available_blocks: 62,
         partials_retained: true,
     };
+    let runner = UsenetRunner::new(&task, make_test_manager(Vec::new()).tasks, Arc::default());
+    runner.result.lock().repair_failure = Some(repair_failure.clone());
+    let message = "PAR2 recovery is insufficient: need 184 blocks, have 62";
+    let code = classify_error(message, "usenet");
+    runner.fail(&mut task, code);
 
-    let error_code = finish_usenet_failure(
-        &mut task,
-        "PAR2 recovery is insufficient: need 184 blocks, have 62",
-        Some(repair_failure.clone()),
-    );
-
-    assert_eq!(error_code.to_string(), "554");
+    assert_eq!(code.to_string(), "554");
     assert_eq!(task.usenet_stage.as_deref(), Some("error"));
     assert_eq!(task.usenet_repair_failure, Some(repair_failure));
-}
-
-#[test]
-fn usenet_success_assigns_or_clears_the_warning() {
-    let mut task = DownloadTask::new_usenet(
-        "ugid".into(),
-        "/dl".into(),
-        None,
-        None,
-        Map::new(),
-        Vec::new(),
-    );
-    task.usenet_repair_failure = Some(UsenetRepairFailure {
-        needed_blocks: 4,
-        available_blocks: 1,
-        partials_retained: true,
-    });
+    assert!(task.usenet_warning.is_none());
 
     finish_usenet_success(&mut task, Some("cleanup-incomplete"));
     assert_eq!(task.usenet_warning.as_deref(), Some("cleanup-incomplete"));
     assert!(task.usenet_repair_failure.is_none());
-
-    finish_usenet_success(&mut task, None);
-    assert!(task.usenet_warning.is_none());
 }
 
 #[test]
@@ -62,9 +36,8 @@ fn a_completed_usenet_task_has_no_article_list() {
     let output_paths = HashMap::from([(0, first.clone()), (1, second.clone())]);
     let mut task = usenet_task_with_segments("ugid", TaskStatus::Active);
 
-    let completed = complete_usenet_task(&mut task, &first, None, &output_paths);
+    complete_usenet_task(&mut task, None, &output_paths);
 
-    assert_eq!(completed, 50);
     assert_eq!(task.usenet_stage.as_deref(), Some("complete"));
     let listed = |file: &DownloadFile| {
         (
@@ -79,23 +52,6 @@ fn a_completed_usenet_task_has_no_article_list() {
     let names: Vec<&str> = usenet.files.iter().map(|file| file.name.as_str()).collect();
     assert_eq!(names, ["one.bin", "two.bin"]);
     assert!(usenet.files.iter().all(|file| file.segments.is_empty()));
-}
-
-#[test]
-fn usenet_failure_clears_the_warning() {
-    let mut task = DownloadTask::new_usenet(
-        "ugid".into(),
-        "/dl".into(),
-        None,
-        None,
-        Map::new(),
-        Vec::new(),
-    );
-    task.usenet_warning = Some("archive-cleanup-unsupported".into());
-
-    finish_usenet_failure(&mut task, "connection refused", None);
-
-    assert!(task.usenet_warning.is_none());
 }
 
 #[test]
@@ -154,18 +110,14 @@ async fn usenet_progress_leaves_per_file_entries_alone() {
         .find(|t| t.gid == gid)
         .unwrap()
         .status = TaskStatus::Active;
-    let worker = fake_worker(next_worker_epoch());
-    worker.total.store(1500, Ordering::Relaxed);
-    worker.completed.store(700, Ordering::Relaxed);
-    mgr.active_downloads
-        .write()
-        .await
-        .insert(gid.clone(), worker);
-
-    mgr.update_progress().await;
-
-    let tasks = mgr.tasks.read().await;
-    let task = tasks.iter().find(|t| t.gid == gid).unwrap();
+    let job = Job {
+        progress: Progress::resuming(1500, 700),
+        ..test_job(&gid)
+    };
+    let mut tasks = mgr.tasks.write().await;
+    let task = tasks.iter_mut().find(|t| t.gid == gid).unwrap();
+    let runner = UsenetRunner::new(task, mgr.tasks.clone(), Arc::default());
+    runner.show(&job, task);
     assert_eq!(task.total_length, 1500);
     assert_eq!(task.completed_length, 700);
     let lengths: Vec<_> = task

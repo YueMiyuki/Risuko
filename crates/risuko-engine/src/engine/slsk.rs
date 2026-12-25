@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify, RwLock as AsyncRwLock};
 use tokio_util::sync::CancellationToken;
 
+use super::job::{Job, Progress};
 use super::options::{EngineOptions, TASK_P2P_PROXY_OVERRIDE_KEY};
 
 pub use risuko_slsk::{
@@ -547,21 +548,15 @@ impl SlskRuntime {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn download(
-        &self,
-        gid: &str,
-        uri: &str,
-        dir: &str,
-        out: &str,
-        options: &EngineOptions,
-        total: Arc<AtomicU64>,
-        completed: Arc<AtomicU64>,
-        speed: Arc<AtomicU64>,
-        connections: Arc<AtomicU32>,
-        throttle: Option<Arc<Throttle>>,
-        cancel: CancellationToken,
-    ) -> Result<PathBuf, String> {
+    pub async fn download(&self, job: &Job) -> Result<PathBuf, String> {
+        let (uri, options) = (job.uri(), &job.options);
+        let Progress {
+            total,
+            completed,
+            speed,
+            connections,
+        } = job.progress.clone();
+        let cancel = job.cancel.clone();
         let target = parse_slsk_uri(uri).map_err(|error| error.to_string())?;
         if let Some(size) = target.size {
             total.store(size, Ordering::Relaxed);
@@ -576,12 +571,12 @@ impl SlskRuntime {
             () = cancel.cancelled() => return Err(SlskError::Cancelled.to_string()),
             session = self.session() => session?,
         };
-        let part = part_path(dir, &target);
+        let part = part_path(&job.dir, &target);
         let keep_existing = options.get_bool("auto-file-renaming").unwrap_or(true);
-        let final_path = out_path(dir, &target, out);
-        let (phase, _phase_guard) = self.register_phase(gid, uri);
+        let final_path = out_path(&job.dir, &target, &job.out);
+        let (phase, _phase_guard) = self.register_phase(&job.gid, uri);
         let received = Arc::new(AtomicU64::new(0));
-        let job = DownloadJob {
+        let download = DownloadJob {
             target,
             part_path: part,
             final_path,
@@ -589,11 +584,11 @@ impl SlskRuntime {
             total,
             completed,
             phase,
-            throttle,
+            throttle: Some(Arc::new(job.throttle.clone())),
             cancel,
         };
         connections.store(1, Ordering::Relaxed);
-        let transfer = session.download_with_received(job, Some(received.clone()));
+        let transfer = session.download_with_received(download, Some(received.clone()));
         tokio::pin!(transfer);
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

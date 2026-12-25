@@ -18,8 +18,9 @@ use super::ftp_download::{
     retry_transient,
 };
 use super::{is_pasted_private_key, FtpUri};
+use crate::engine::job::{Job, Progress};
 use crate::engine::resume_meta::{self, ResumeMeta};
-use crate::engine::speed_limiter::{SpeedEma, SpeedLimiter};
+use crate::engine::speed_limiter::SpeedEma;
 use crate::engine::ssh_known_hosts::TofuHandler;
 
 const BUF_SIZE: usize = 64 * 1024;
@@ -265,38 +266,22 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_sftp_download(
-    parsed: &FtpUri,
-    dir: &str,
-    out: &str,
-    options: &Map<String, Value>,
-    total: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
-    connections: Arc<AtomicU32>,
-    cancel_token: CancellationToken,
-    global_limiter: Arc<SpeedLimiter>,
-    task_limiter: Arc<SpeedLimiter>,
-    adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
-) -> Result<PathBuf, String> {
+pub(super) async fn run_sftp_download(parsed: &FtpUri, job: &Job) -> Result<PathBuf, String> {
+    let options = job.options();
+    let Progress {
+        total,
+        completed,
+        speed,
+        connections,
+    } = &job.progress;
+    let cancel_token = &job.cancel;
     tracing::info!(
         "Starting SFTP download: host={}, path={}",
         parsed.host,
         parsed.path,
     );
 
-    let dir_path = Path::new(dir);
-    fs::create_dir_all(dir_path).map_err(|e| format!("Failed to create dir: {e}"))?;
-
-    let output = claim_output(
-        dir_path,
-        &parsed.path,
-        out,
-        options,
-        &cancel_token,
-        &adopted_filename,
-    )
-    .await?;
+    let output = claim_output(job, &parsed.path).await?;
 
     let saved = crate::engine::saved_login::for_download(options, parsed).await?;
     let (user, password, private_key_source, key_passphrase) = match saved {
@@ -318,8 +303,7 @@ pub async fn run_sftp_download(
         ),
     };
 
-    let throttle = Throttle::new(global_limiter, task_limiter);
-    let job = SftpJob {
+    let attempt = SftpJob {
         parsed,
         options,
         part_path: &output.part_path,
@@ -327,16 +311,16 @@ pub async fn run_sftp_download(
         password: password.as_deref(),
         private_key_source: private_key_source.as_deref(),
         key_passphrase: key_passphrase.as_deref(),
-        total: &total,
-        completed: &completed,
-        speed: &speed,
-        connections: &connections,
-        cancel_token: &cancel_token,
-        throttle: &throttle,
+        total,
+        completed,
+        speed,
+        connections,
+        cancel_token,
+        throttle: &job.throttle,
         read_timeout: read_timeout_from_options(options),
     };
-    retry_transient(options, &cancel_token, &completed, || async {
-        sftp_attempt(&job)
+    retry_transient(options, cancel_token, completed, || async {
+        sftp_attempt(&attempt)
             .await
             .inspect_err(|_| speed.store(0, Ordering::Relaxed))
     })
@@ -353,7 +337,7 @@ pub async fn run_sftp_download(
     let final_path = super::ftp_download::finalize_download(
         &output.part_path,
         &output.filename,
-        dir_path,
+        Path::new(&job.dir),
         output.auto_rename,
     )?;
     resume_meta::delete(&output.part_path);
@@ -708,10 +692,7 @@ mod tests {
         let completed = Arc::new(AtomicU64::new(0));
         let speed = AtomicU64::new(0);
         let cancel = CancellationToken::new();
-        let throttle = Throttle::new(
-            Arc::new(SpeedLimiter::new(0)),
-            Arc::new(SpeedLimiter::new(0)),
-        );
+        let throttle = Throttle::unlimited();
 
         let result = run_sftp_read_loop(
             |offset, len| {
@@ -754,10 +735,7 @@ mod tests {
         let completed = Arc::new(AtomicU64::new(0));
         let speed = AtomicU64::new(0);
         let cancel = CancellationToken::new();
-        let throttle = Throttle::new(
-            Arc::new(SpeedLimiter::new(0)),
-            Arc::new(SpeedLimiter::new(0)),
-        );
+        let throttle = Throttle::unlimited();
 
         let result = run_sftp_read_loop(
             |offset, len| {
@@ -800,10 +778,7 @@ mod tests {
         let completed = Arc::new(AtomicU64::new(0));
         let speed = AtomicU64::new(0);
         let cancel = CancellationToken::new();
-        let throttle = Throttle::new(
-            Arc::new(SpeedLimiter::new(0)),
-            Arc::new(SpeedLimiter::new(0)),
-        );
+        let throttle = Throttle::unlimited();
 
         let result = run_sftp_read_loop(
             |offset, len| {
@@ -890,10 +865,7 @@ mod tests {
         let completed = AtomicU64::new(0);
         let speed = AtomicU64::new(0);
         let cancel = CancellationToken::new();
-        let throttle = Throttle::new(
-            Arc::new(SpeedLimiter::new(0)),
-            Arc::new(SpeedLimiter::new(0)),
-        );
+        let throttle = Throttle::unlimited();
 
         let err = run_sftp_read_loop(
             |offset, len| async move {
@@ -932,10 +904,7 @@ mod tests {
     async fn a_lost_reply_stops_the_reads_one_window_ahead() {
         let requests = std::cell::Cell::new(0);
         let mut local_file = tokio::io::BufWriter::new(Vec::new());
-        let throttle = Throttle::new(
-            Arc::new(SpeedLimiter::new(0)),
-            Arc::new(SpeedLimiter::new(0)),
-        );
+        let throttle = Throttle::unlimited();
         let result = run_sftp_read_loop(
             |offset, len| {
                 requests.set(requests.get() + 1);
@@ -968,10 +937,7 @@ mod tests {
         for (max_read_len, depth) in [(64 * 1024, 256), (255 * 1024, 64)] {
             let requests = std::cell::Cell::new(0);
             let mut local_file = tokio::io::BufWriter::new(Vec::new());
-            let throttle = Throttle::new(
-                Arc::new(SpeedLimiter::new(0)),
-                Arc::new(SpeedLimiter::new(0)),
-            );
+            let throttle = Throttle::unlimited();
             let result = run_sftp_read_loop(
                 |_, _| {
                     requests.set(requests.get() + 1);
@@ -1004,10 +970,7 @@ mod tests {
         let counter = Arc::new(AtomicU64::new(0));
         let connections = Arc::new(AtomicU32::new(0));
         let cancel = CancellationToken::new();
-        let throttle = Throttle::new(
-            Arc::new(SpeedLimiter::new(0)),
-            Arc::new(SpeedLimiter::new(0)),
-        );
+        let throttle = Throttle::unlimited();
         let job = SftpJob {
             parsed: &parsed,
             options: &options,
