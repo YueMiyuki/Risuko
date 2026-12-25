@@ -1112,6 +1112,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                     "adc" -> "ADC"
                     "gnutella" -> "Gnutella"
                     "g2" -> "G2"
+                    "slsk" -> "Soulseek"
                     "http" -> "HTTP"
                     else -> when {
                         obj.has("bittorrent") && !obj.isNull("bittorrent") -> "BT"
@@ -1121,6 +1122,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                         uriLower.startsWith("sftp://") -> "SFTP"
                         uriLower.startsWith("ftps://") -> "FTPS"
                         uriLower.startsWith("ftp://") -> "FTP"
+                        uriLower.startsWith("slsk://") -> "Soulseek"
                         else -> "HTTP"
                     }
                 }

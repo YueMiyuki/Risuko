@@ -93,9 +93,12 @@ fn hold_on_file(task: &DownloadTask, file: &DownloadFile) -> Hold {
         }
         TaskKind::Ed2k if task.seeder => Hold::Finished,
         TaskKind::Metalink | TaskKind::Usenet if file.has_all_bytes() => Hold::Finished,
-        TaskKind::Ed2k | TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Usenet => {
-            Hold::Part
-        }
+        TaskKind::Ed2k
+        | TaskKind::Adc
+        | TaskKind::Gnutella
+        | TaskKind::G2
+        | TaskKind::Usenet
+        | TaskKind::Slsk => Hold::Part,
         _ if !has_begun => Hold::Nothing,
         TaskKind::Media => Hold::Unfinished,
         TaskKind::Http | TaskKind::Ftp | TaskKind::M3u8 | TaskKind::Metalink => Hold::Part,
@@ -146,6 +149,21 @@ impl DeletedTasks {
         let mut used = UsedPaths::default();
         for task in tasks.iter().filter(|task| !self.gids.contains(&task.gid)) {
             let stopped = matches!(task.status, TaskStatus::Error | TaskStatus::Complete);
+            if task.kind == TaskKind::Slsk
+                && !matches!(task.status, TaskStatus::Complete | TaskStatus::Removed)
+            {
+                if let Some(part) = task
+                    .uris
+                    .first()
+                    .and_then(|uri| super::slsk::partial_path_for_uri(uri, &task.dir))
+                {
+                    let part_str = part.to_string_lossy().into_owned();
+                    if !stopped || shares_a_name(&final_name(&part_str)) {
+                        used.parts.push(part_str);
+                    }
+                }
+                continue;
+            }
             for file in task
                 .files
                 .iter()
@@ -841,5 +859,61 @@ mod tests {
         assert_eq!(renamed.unwrap().filename, "handover.1.bin");
         assert!(started.elapsed() < PART_CLAIM_WAIT);
         handover.abort();
+    }
+
+    #[test]
+    fn soulseek_tasks_hold_their_hashed_part_file_by_status() {
+        let uri = "slsk://alice/Music/Album/01.flac?size=1024";
+        let part = super::super::slsk::partial_path_for_uri(uri, "/dl").unwrap();
+        let part_str = part.to_string_lossy().into_owned();
+        let make = |status| DownloadTask {
+            gid: "slsk-1".into(),
+            kind: TaskKind::Slsk,
+            status,
+            dir: "/dl".into(),
+            uris: vec![uri.into()],
+            files: vec![DownloadFile {
+                index: "1".into(),
+                path: "/dl/custom-name.flac".into(),
+                length: "1024".into(),
+                completed_length: "512".into(),
+                selected: "true".into(),
+                uris: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let unrelated = DeletedTasks {
+            gids: Vec::new(),
+            downloads: vec![DeletedDownload {
+                replaces_files: false,
+                created_at: 1,
+                info_hash: None,
+                paths: vec!["/dl/other.bin".into()],
+            }],
+        };
+        let matching = DeletedTasks {
+            gids: Vec::new(),
+            downloads: vec![DeletedDownload {
+                replaces_files: false,
+                created_at: 1,
+                info_hash: None,
+                paths: vec![part_str.clone()],
+            }],
+        };
+
+        for status in [TaskStatus::Active, TaskStatus::Waiting, TaskStatus::Paused] {
+            let claims = PathClaims::new(unrelated.paths_still_used(&[make(status)]));
+            assert!(claims.claims(&part), "{status:?}");
+        }
+
+        let err_unrelated = PathClaims::new(unrelated.paths_still_used(&[make(TaskStatus::Error)]));
+        assert!(!err_unrelated.claims(&part));
+        let err_matching = PathClaims::new(matching.paths_still_used(&[make(TaskStatus::Error)]));
+        assert!(err_matching.claims(&part));
+
+        for status in [TaskStatus::Complete, TaskStatus::Removed] {
+            let claims = PathClaims::new(matching.paths_still_used(&[make(status)]));
+            assert!(!claims.claims(&part), "{status:?}");
+        }
     }
 }

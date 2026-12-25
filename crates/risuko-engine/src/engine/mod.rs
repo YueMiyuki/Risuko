@@ -45,6 +45,7 @@ pub(crate) mod archive_safety;
 mod blockcheck;
 pub(crate) mod g2;
 pub(crate) mod gnutella;
+pub mod slsk;
 
 #[cfg(test)]
 mod p2p_tests;
@@ -333,6 +334,7 @@ pub async fn start_engine(
     }
 
     let config_dir = config.config_dir().to_path_buf();
+    slsk::ensure_file_credential_resolver(&config_dir);
     ensure_file_usenet_credential_resolver(config_dir.clone()).await;
     saved_login::set_sinks(upload_sinks.clone());
     let system = config.get_system_config();
@@ -402,6 +404,7 @@ pub async fn start_engine(
     };
 
     let (progress_task, auto_save_task) = spawn_maintenance_loops(&manager);
+    manager.slsk_sign_in_to_share().await;
     let task_list_task = spawn_task_list_notifier(&manager, event_sink.clone());
 
     let sink = event_sink.clone();

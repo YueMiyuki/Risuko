@@ -52,6 +52,8 @@ use crate::runtime_policies::{
 };
 use crate::search_index::{normalize_search_text, search_preferences, PreferenceSearchEntry};
 use crate::share_service::{ResolvedShareSession, ShareService, ShareTransfer};
+use crate::slsk_ops;
+use crate::slsk_view;
 use crate::storage::AppStorage;
 use crate::torrent_ops::{
     self, CreateTorrentProgress, CreateTorrentRequest, CreateTorrentResult, TorrentCreateState,
@@ -486,6 +488,10 @@ impl RisukoCore {
             self.paths.config_dir.clone(),
         ));
         engine::set_usenet_credential_resolver(resolver).await;
+        engine::slsk::set_credential_resolver(Some(Arc::new(slsk_ops::VaultSlskResolver::new(
+            self.vault.clone(),
+            self.paths.config_dir.clone(),
+        ))));
 
         let guard = engine::saved_login::SecretsLoading::begin();
         let sinks = self.upload_sinks.clone();
@@ -712,6 +718,14 @@ impl RisukoCore {
         for sink in self.upload_sinks.list_sinks().await {
             let _ = upload_ops::remove_sink(&self.upload_sinks, &self.vault, &sink.id).await;
         }
+        let slsk_password = {
+            let config_dir = self.paths.config_dir.clone();
+            let vault = self.vault.clone();
+            tokio::task::spawn_blocking(move || slsk_ops::clear_password(&config_dir, &vault))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|cleared| cleared)
+        };
         self.approvals.clear();
         let _ = self.stats.clear().await;
         self.auth.set_server_url(None);
@@ -720,7 +734,12 @@ impl RisukoCore {
         if let Ok(mut i18n) = self.i18n.lock() {
             *i18n = I18n::new("auto");
         }
-        self.start_engine_locked().await
+        self.start_engine_locked().await?;
+        slsk_password.map_err(|error| {
+            format!(
+                "Settings were reset, but not the saved Soulseek password: {error}. Restart Risuko"
+            )
+        })
     }
 
     pub fn get_config(&self) -> Result<Value, String> {
@@ -2182,6 +2201,155 @@ impl RisukoCore {
 
     pub fn clear_cloudflare_retried(&self, gid: &str) {
         self.policies.clear_cloudflare_retried(gid);
+    }
+
+    pub async fn slsk_status(&self) -> Result<slsk_view::Status, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        slsk_view::decode(mgr.slsk_status().await)
+    }
+
+    pub async fn slsk_search(&self, query: &str) -> Result<Value, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        mgr.slsk_search(query, std::time::Duration::from_secs(8), 400)
+            .await
+    }
+
+    pub async fn slsk_search_start(&self, query: &str) -> Result<u64, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        mgr.slsk_search_start(query).await
+    }
+
+    pub async fn slsk_search_poll(
+        &self,
+        id: u64,
+        cursor: usize,
+    ) -> Result<slsk_view::SearchPoll, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        slsk_view::decode(mgr.slsk_search_poll(id, cursor)?)
+    }
+
+    pub async fn slsk_search_stop(&self, id: u64, remove: bool) -> bool {
+        match engine::get_manager().await {
+            Some(mgr) => mgr.slsk_search_stop(id, remove),
+            None => false,
+        }
+    }
+
+    pub async fn slsk_download_files(
+        &self,
+        user: &str,
+        files: Vec<(String, u64)>,
+        folder: Option<&str>,
+    ) -> Result<usize, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let gids = mgr
+            .slsk_download_files(user, files, folder, Map::new())
+            .await?;
+        let _ = mgr.save_session().await;
+        if !gids.is_empty() {
+            self.policies.ensure_active_sampler(&self.runtime_handle());
+        }
+        Ok(gids.len())
+    }
+
+    pub async fn slsk_browse(
+        &self,
+        user: &str,
+        request: u64,
+    ) -> Result<Vec<engine::slsk::RemoteDir>, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        mgr.slsk_browse_dirs(user, request).await
+    }
+
+    pub async fn slsk_browse_stage(&self, user: &str) -> Option<engine::slsk::BrowseStage> {
+        engine::get_manager().await?.slsk_browse_stage(user)
+    }
+
+    pub async fn slsk_cancel_browse(&self, user: &str, request: u64) {
+        if let Some(mgr) = engine::get_manager().await {
+            mgr.slsk_cancel_browse(user, request);
+        }
+    }
+
+    pub async fn slsk_download(&self, user: &str, path: &str, size: u64) -> Result<String, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let uri = engine::slsk::SlskTarget {
+            username: user.to_string(),
+            path: path.to_string(),
+            size: Some(size),
+        }
+        .to_uri();
+        let gid = mgr
+            .add_legacy_p2p_task(engine::task::TaskKind::Slsk, &uri, Map::new())
+            .await?;
+        let _ = mgr.save_session().await;
+        self.policies.ensure_active_sampler(&self.runtime_handle());
+        Ok(gid)
+    }
+
+    pub async fn slsk_download_folder(&self, user: &str, folder: &str) -> Result<usize, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let gids = mgr.slsk_download_folder(user, folder, Map::new()).await?;
+        let _ = mgr.save_session().await;
+        if !gids.is_empty() {
+            self.policies.ensure_active_sampler(&self.runtime_handle());
+        }
+        Ok(gids.len())
+    }
+
+    pub async fn slsk_cancel_upload(&self, user: &str, path: &str) -> bool {
+        match engine::get_manager().await {
+            Some(mgr) => mgr.slsk_cancel_upload(user, path).await,
+            None => false,
+        }
+    }
+
+    pub async fn slsk_save_password(
+        &self,
+        password: &str,
+    ) -> Result<slsk_ops::PasswordStore, String> {
+        let config_dir = self.paths.config_dir.clone();
+        let vault = self.vault.clone();
+        let password = password.to_string();
+        let saved = tokio::task::spawn_blocking(move || {
+            slsk_ops::save_password(&config_dir, &vault, &password)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        if let Some(mgr) = engine::get_manager().await {
+            mgr.slsk_apply().await;
+        }
+        Ok(saved)
+    }
+
+    pub async fn slsk_forget_password(&self) -> Result<(), String> {
+        let config_dir = self.paths.config_dir.clone();
+        let vault = self.vault.clone();
+        let cleared =
+            tokio::task::spawn_blocking(move || slsk_ops::clear_password(&config_dir, &vault))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|res| res);
+        if let Some(mgr) = engine::get_manager().await {
+            mgr.slsk_disconnect().await;
+        }
+        cleared
+    }
+
+    pub fn slsk_clear_password(&self) -> Result<(), String> {
+        slsk_ops::clear_password(&self.paths.config_dir, &self.vault)
+    }
+
+    pub fn slsk_has_password(&self) -> bool {
+        slsk_ops::has_password(&self.paths.config_dir, &self.vault)
+    }
+
+    pub async fn slsk_has_password_async(&self) -> bool {
+        let config_dir = self.paths.config_dir.clone();
+        let vault = self.vault.clone();
+        tokio::task::spawn_blocking(move || slsk_ops::has_password(&config_dir, &vault))
+            .await
+            .unwrap_or(false)
     }
 
     pub fn usenet_save_credentials(

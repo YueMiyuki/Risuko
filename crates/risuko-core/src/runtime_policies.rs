@@ -1741,6 +1741,9 @@ fn infer_task_kind(task: &Value) -> String {
         if lower.starts_with("ed2k:") {
             return "ed2k".to_string();
         }
+        if lower.starts_with("slsk:") {
+            return "slsk".to_string();
+        }
         if lower.starts_with("ftp:") || lower.starts_with("ftps:") || lower.starts_with("sftp:") {
             return "ftp".to_string();
         }
@@ -2031,7 +2034,7 @@ fn waits_for_peers(task: &Value) -> bool {
     let kind = infer_task_kind(task);
     matches!(
         kind.as_str(),
-        "torrent" | "ed2k" | "adc" | "gnutella" | "g2"
+        "torrent" | "ed2k" | "adc" | "gnutella" | "g2" | "slsk"
     ) && !is_checking_files(task)
         && parse_u64(task.get("downloadSpeed")) == 0
         && parse_u64(task.get("uploadSpeed")) == 0

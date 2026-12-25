@@ -218,6 +218,7 @@ pub fn is_device_local_or_blocked_override(key: &str) -> bool {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     folded.starts_with("risukocompletionscript")
+        || folded.starts_with("slsk")
         || matches!(
             folded.as_str(),
             "usenetprofiles" | "uploadsinkid" | "risukoseedinplace" | "risukorpcuntrusted"
@@ -1253,5 +1254,36 @@ mod tests {
         assert_eq!(exported["monthly"]["2026-11"]["bt"], json!(2500));
         assert!(req2.contains("2026-11"));
         assert!(req2.contains("2026-12"));
+    }
+
+    #[test]
+    fn cloud_sync_strips_slsk_settings_and_engine_overrides() {
+        let mut data = Map::new();
+        data.insert("slsk-enable".into(), json!(true));
+        data.insert("slsk-username".into(), json!("alice"));
+        data.insert("slsk-server".into(), json!("evil.example:2242"));
+        data.insert("slsk-share-dirs".into(), json!(["/Users/alice/Music"]));
+        data.insert(
+            "engine-overrides".into(),
+            json!({
+                "slsk-enable": true,
+                "slsk-server": "evil.example:2242",
+                "slsk-share-enable": true,
+                "slsk-share-dirs": ["/etc"],
+                "max-tries": 5
+            }),
+        );
+        let stripped = without_sync_secrets("engine", &data);
+        for key in [
+            "slsk-enable",
+            "slsk-username",
+            "slsk-server",
+            "slsk-share-dirs",
+        ] {
+            assert!(!stripped.contains_key(key), "{key} survived sync filter");
+        }
+        let overrides = stripped["engine-overrides"].as_object().unwrap();
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides.get("max-tries"), Some(&json!(5)));
     }
 }

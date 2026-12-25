@@ -292,6 +292,14 @@ pub struct AdvancedInputs {
     pub lowest_speed_timeout: Entity<InputState>,
     pub ed2k_server: Entity<TextareaState>,
     pub ed2k_kad_port: Entity<InputState>,
+    pub slsk_username: Entity<InputState>,
+    pub slsk_password: Entity<InputState>,
+    pub slsk_server: Entity<InputState>,
+    pub slsk_port: Entity<InputState>,
+    pub slsk_slots: Entity<InputState>,
+    pub slsk_queue: Entity<InputState>,
+    pub slsk_dir: Entity<InputState>,
+    pub slsk_share_dirs: Entity<TextareaState>,
     pub ftp_user: Entity<InputState>,
     pub ftp_passwd: Entity<InputState>,
     pub sftp_private_key: Entity<InputState>,
@@ -824,6 +832,9 @@ fn extract_draft_bools(cfg: &Value) -> BTreeMap<&'static str, bool> {
         ("send-auth-to-all-mirrors", false),
         ("ed2k-enable-kad", true),
         ("ed2k-enable-upload", true),
+        ("slsk-enable", false),
+        ("slsk-share-enable", false),
+        ("slsk-file-in-parent-folder", false),
         ("auto-check-update", false),
         ("rpc-allow-origin-all", false),
         ("rpc-allow-any-dir", false),
@@ -974,6 +985,19 @@ pub fn create_advanced_inputs(t: &I18n, window: &mut Window, cx: &mut App) -> Ad
         lowest_speed_timeout: make_input("30", window, cx),
         ed2k_server: make_textarea(t.t("preferences.ed2k-server-input-tips"), 3, window, cx),
         ed2k_kad_port: make_input("4672", window, cx),
+        slsk_username: make_input("", window, cx),
+        slsk_password: make_masked_input("", window, cx),
+        slsk_server: make_input("server.slsknet.org:2242", window, cx),
+        slsk_port: make_input("2234", window, cx),
+        slsk_slots: make_input("2", window, cx),
+        slsk_queue: make_input("50", window, cx),
+        slsk_dir: make_input(t.t("preferences.slsk-download-dir-input-tips"), window, cx),
+        slsk_share_dirs: make_textarea(
+            t.t("preferences.slsk-share-dirs-input-tips"),
+            3,
+            window,
+            cx,
+        ),
         ftp_user: make_input("anonymous", window, cx),
         ftp_passwd: make_masked_input("risuko@", window, cx),
         sftp_private_key: make_input("~/.ssh/id_rsa", window, cx),
@@ -1249,6 +1273,59 @@ pub fn sync_advanced_inputs_from_config(
     sync_advanced_inputs_network_and_dev(inputs, cfg, window, cx);
 }
 
+fn sync_slsk_inputs(inputs: &AdvancedInputs, cfg: &Value, window: &mut Window, cx: &mut App) {
+    set_input_value(
+        &inputs.slsk_username,
+        &cfg_str(cfg, "slsk-username", ""),
+        window,
+        cx,
+    );
+    set_input_value(&inputs.slsk_password, "", window, cx);
+    set_input_value(
+        &inputs.slsk_server,
+        &cfg_str(cfg, "slsk-server", "server.slsknet.org:2242"),
+        window,
+        cx,
+    );
+    set_input_value(
+        &inputs.slsk_port,
+        &cfg_u64(cfg, "slsk-listen-port", 2234).to_string(),
+        window,
+        cx,
+    );
+    set_input_value(
+        &inputs.slsk_slots,
+        &cfg_u64(cfg, "slsk-upload-slots", 2).to_string(),
+        window,
+        cx,
+    );
+    set_input_value(
+        &inputs.slsk_queue,
+        &cfg_u64(cfg, "slsk-max-queued-per-user", 50).to_string(),
+        window,
+        cx,
+    );
+    set_input_value(
+        &inputs.slsk_dir,
+        &cfg_str(cfg, "slsk-download-dir", ""),
+        window,
+        cx,
+    );
+    // The engine also accepts one folder per line in a single string
+    let share_dirs = match cfg.get("slsk-share-dirs") {
+        Some(Value::String(lines)) => lines.clone(),
+        Some(Value::Array(dirs)) => dirs
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_)) | None => {
+            String::new()
+        }
+    };
+    set_textarea_value(&inputs.slsk_share_dirs, &share_dirs, window, cx);
+}
+
 fn sync_advanced_inputs_network_and_dev(
     inputs: &AdvancedInputs,
     cfg: &Value,
@@ -1292,6 +1369,7 @@ fn sync_advanced_inputs_network_and_dev(
         window,
         cx,
     );
+    sync_slsk_inputs(inputs, cfg, window, cx);
     set_input_value(&inputs.ftp_user, &cfg_str(cfg, "ftp-user", ""), window, cx);
     set_input_value(
         &inputs.ftp_passwd,

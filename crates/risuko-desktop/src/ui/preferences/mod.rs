@@ -86,6 +86,14 @@ enum SectionVisibility {
     Visible,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlskPasswordState {
+    Unknown,
+    Saved,
+    Unset,
+    Busy,
+}
+
 pub fn classify_preference_effect(
     prev: &Value,
     patch: &Value,
@@ -142,6 +150,7 @@ pub struct PreferencesView {
     pub(super) upload_rules: Vec<UploadRule>,
     pub(super) upload_jobs: Vec<UploadJobRow>,
     pub(super) usenet_cred_status: BTreeMap<String, Option<bool>>,
+    pub(super) slsk_password_state: SlskPasswordState,
     pub(super) testing_usenet_id: Option<String>,
     pub(super) testing_sink_id: Option<String>,
     pub(super) server_check: ServerCheckState,
@@ -240,6 +249,7 @@ impl PreferencesView {
             upload_rules: Vec::new(),
             upload_jobs: Vec::new(),
             usenet_cred_status: BTreeMap::new(),
+            slsk_password_state: SlskPasswordState::Unknown,
             testing_usenet_id: None,
             testing_sink_id: None,
             server_check: ServerCheckState::Idle,
@@ -705,6 +715,7 @@ impl PreferencesView {
         ) {
             self.refresh_cloud_sinks_data(window, cx);
         }
+        self.refresh_slsk_password_state(window, cx);
         self.ensure_upload_jobs_poll(window, cx);
     }
 
@@ -738,6 +749,14 @@ impl PreferencesView {
         self.search_input.update(cx, |s, cx| {
             s.set_placeholder(t.t("preferences.search-placeholder"), window, cx);
         });
+        let slsk_dir_ph = t.t("preferences.slsk-download-dir-input-tips");
+        self.adv_inputs
+            .slsk_dir
+            .update(cx, |s, cx| s.set_placeholder(slsk_dir_ph, window, cx));
+        let slsk_shares_ph = t.t("preferences.slsk-share-dirs-input-tips");
+        self.adv_inputs
+            .slsk_share_dirs
+            .update(cx, |s, cx| s.set_placeholder(slsk_shares_ph, window, cx));
         self.sync_all_selects(&t, window, cx);
     }
 

@@ -58,6 +58,9 @@ impl ErrorCode {
     pub const USENET_ARCHIVE_LIMIT: Self = Self(553);
     pub const USENET_REPAIR_FAILED: Self = Self(554);
     pub const P2P_HUB_STAY_AWAY: Self = Self(560);
+    pub const SLSK_DISABLED: Self = Self(570);
+    pub const SLSK_AUTH_FAILED: Self = Self(571);
+    pub const SLSK_DENIED: Self = Self(572);
 
     pub const ENGINE_NOT_RUNNING: Self = Self(900);
 }
@@ -137,6 +140,45 @@ pub fn classify_error(msg: &str, protocol: &str) -> ErrorCode {
     // The hub's own words come first in the message and may hold any of those below
     if protocol == "adc" && lower.contains(HUB_STAY_AWAY) {
         return ErrorCode::P2P_HUB_STAY_AWAY;
+    }
+
+    if protocol == "slsk" {
+        if lower.contains("turned off")
+            || lower.contains("one shared connection")
+            || lower.contains("not a slsk://")
+            || lower.contains("invalid soulseek")
+            || lower.contains("needs a user and a file path")
+        {
+            return ErrorCode::SLSK_DISABLED;
+        }
+        if lower.contains("login rejected")
+            || lower.contains("username and password")
+            || lower.contains("soulseek password")
+        {
+            return ErrorCode::SLSK_AUTH_FAILED;
+        }
+        if lower.contains("file not shared") || lower.contains("keeps failing the upload") {
+            return ErrorCode::SLSK_DENIED;
+        }
+        if lower.contains("timed out") || lower.contains("timeout") {
+            return ErrorCode::CONNECTION_TIMEOUT;
+        }
+        if lower.contains("connection refused") {
+            return ErrorCode::CONNECTION_REFUSED;
+        }
+        if lower.contains("connection reset") || lower.contains("broken pipe") {
+            return ErrorCode::CONNECTION_RESET;
+        }
+        if lower.contains("no space left")
+            || lower.contains("disk full")
+            || lower.contains("not enough space")
+        {
+            return ErrorCode::DISK_FULL;
+        }
+        if lower.contains("permission denied") || lower.contains("access is denied") {
+            return ErrorCode::PERMISSION_DENIED;
+        }
+        return ErrorCode::UNKNOWN;
     }
 
     if has_word(&lower, "dns")
@@ -588,6 +630,47 @@ mod tests {
         ];
         for (msg, expected) in cases {
             assert_eq!(classify_error(msg, "http"), expected, "{msg}");
+        }
+    }
+
+    #[test]
+    fn soulseek_errors_classify_permanently_and_ignore_peer_names() {
+        assert_eq!(
+            classify_error(
+                "Soulseek is turned off; enable it in Preferences > Soulseek",
+                "slsk"
+            ),
+            ErrorCode::SLSK_DISABLED
+        );
+        assert_eq!(
+            classify_error("Soulseek login rejected: INVALIDPASS", "slsk"),
+            ErrorCode::SLSK_AUTH_FAILED
+        );
+        assert_eq!(
+            classify_error("Enter your Soulseek password in Preferences", "slsk"),
+            ErrorCode::SLSK_AUTH_FAILED
+        );
+        assert_eq!(
+            classify_error("user403: File not shared", "slsk"),
+            ErrorCode::SLSK_DENIED
+        );
+        assert_eq!(
+            classify_error("proxy_dj: peer went offline", "slsk"),
+            ErrorCode::UNKNOWN
+        );
+        assert_eq!(
+            classify_error("user403: connection timed out", "slsk"),
+            ErrorCode::CONNECTION_TIMEOUT
+        );
+        for permanent in [
+            ErrorCode::SLSK_DISABLED,
+            ErrorCode::SLSK_AUTH_FAILED,
+            ErrorCode::SLSK_DENIED,
+        ] {
+            assert!(
+                crate::engine::headless_policy::is_permanent_error(Some(&permanent.to_string())),
+                "{permanent:?} should be permanent"
+            );
         }
     }
 }

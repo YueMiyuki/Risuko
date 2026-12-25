@@ -56,6 +56,7 @@ use super::preferences_view::{PreferencesCallbacks, PreferencesView};
 use super::share_view::ShareView;
 use super::shared_element::{DetailMode, DetailMotion, FlightFrame, RowGeometry, SharedAnchor};
 use super::sidebar::{bottom_pill_y, render_sidebar, top_pill_y, SidebarProps};
+use super::soulseek_view::SoulseekView;
 use super::stats_view::StatsView;
 use super::task_detail::{HeaderTitle, TaskDetailPanel};
 use super::task_row::{render_row_face, row_radius, RowFaceProps};
@@ -255,6 +256,7 @@ pub struct WorkspaceView {
     clipboard_notice_pending: bool,
     search_input: Entity<InputState>,
     share_view: Entity<ShareView>,
+    soulseek_view: Entity<SoulseekView>,
     stats_view: Entity<StatsView>,
     health_view: Entity<HealthView>,
     preferences_view: Entity<PreferencesView>,
@@ -472,6 +474,7 @@ impl WorkspaceView {
         let weak = cx.weak_entity();
         let (share_view, stats_view, health_view, preferences_view) =
             build_child_views(&core, &weak, window, cx);
+        let soulseek_view = cx.new(|cx| SoulseekView::new(core.clone(), window, cx));
         let subs = Self::build_subscriptions(&search_input, window, cx);
         let init = Self::load_initial_view_state(&core, &search_input, window, cx);
 
@@ -523,6 +526,7 @@ impl WorkspaceView {
             clipboard_notice_pending,
             search_input,
             share_view,
+            soulseek_view,
             stats_view,
             health_view,
             preferences_view,
@@ -541,6 +545,11 @@ impl WorkspaceView {
         };
         windows::register_main_window(window.window_handle(), weak, cx);
         windows::install_shell_runtime(ws.core.clone(), cx);
+        // A restored section never went through set_section
+        if ws.section == NavSection::Soulseek {
+            ws.soulseek_view
+                .update(cx, |v, cx| v.set_visible(true, window, cx));
+        }
         ws.finish_boot_setup(init.pending_update, window, cx);
         ws
     }
@@ -619,25 +628,30 @@ impl WorkspaceView {
         self.health_view.update(cx, |h, cx| {
             h.set_visible(next == NavSection::Health, window, cx)
         });
+        self.soulseek_view.update(cx, |v, cx| {
+            v.set_visible(next == NavSection::Soulseek, window, cx)
+        });
         self.preferences_view.update(cx, |p, cx| {
             p.set_visible(next == NavSection::Preferences, window, cx)
         });
         self.sync_background_refresh_guard(window, cx);
     }
 
-    fn has_live_background_activity(&self) -> bool {
+    fn has_live_background_activity(&self, cx: &Context<Self>) -> bool {
         self.poll_running
             || self.counts.active > 0
             || self.counts.pending_waiting() > 0
             || self.detail.is_open()
             || self.section == NavSection::Health
+            || (self.section == NavSection::Soulseek
+                && self.soulseek_view.read(cx).has_live_activity())
     }
 
     fn sync_background_refresh_guard(&mut self, window: &Window, cx: &Context<Self>) {
         let needed = self.background_refresh == BackgroundRefreshMode::AllowBackground
             && window.is_visible()
             && !window.is_window_active()
-            && self.has_live_background_activity();
+            && self.has_live_background_activity(cx);
         if needed {
             if self.app_nap_guard.is_none() {
                 self.app_nap_guard = Some(
@@ -664,6 +678,10 @@ impl WorkspaceView {
             if self.section == NavSection::Health {
                 self.health_view
                     .update(cx, |h, cx| h.refresh_if_stale(window, cx));
+            }
+            if self.section == NavSection::Soulseek {
+                self.soulseek_view
+                    .update(cx, |v, cx| v.refresh_if_visible(window, cx));
             }
             if self.section == NavSection::Preferences {
                 self.preferences_view
@@ -811,6 +829,8 @@ impl WorkspaceView {
             self.engine_mode = cfg.engine_mode;
             self.health_view
                 .update(cx, |h, _| h.set_background_refresh(cfg.background_refresh));
+            self.soulseek_view
+                .update(cx, |v, _| v.set_background_refresh(cfg.background_refresh));
             if let Some(panel) = self.detail.value() {
                 panel.update(cx, |p, _| p.set_background_refresh(cfg.background_refresh));
             }
@@ -820,6 +840,8 @@ impl WorkspaceView {
         let ph = self.core.i18n().t("task.filter-placeholder");
         self.search_input
             .update(cx, |s, cx| s.set_placeholder(ph, window, cx));
+        self.soulseek_view
+            .update(cx, |v, cx| v.sync_locale_ui(window, cx));
     }
 
     fn ensure_active_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1433,6 +1455,9 @@ impl WorkspaceView {
         if self.section == NavSection::Preferences {
             self.preferences_view
                 .update(cx, |v, cx| v.focus_search(window, cx));
+        } else if self.section == NavSection::Soulseek {
+            self.soulseek_view
+                .update(cx, |v, cx| v.focus_search(window, cx));
         } else {
             self.set_section(NavSection::Tasks, window, cx);
             self.search_input.focus_handle(cx).focus(window, cx);
@@ -1441,9 +1466,15 @@ impl WorkspaceView {
     }
 
     fn handle_select_all_cmd(&mut self, cx: &mut Context<Self>) {
-        if !self.modal.is_open() && !self.detail.is_open() && self.section == NavSection::Tasks {
+        if self.modal.is_open() || self.detail.is_open() {
+            return;
+        }
+        if self.section == NavSection::Tasks {
             self.select_page(true);
             cx.notify();
+        } else if self.section == NavSection::Soulseek {
+            self.soulseek_view
+                .update(cx, |v, cx| v.select_all_active(cx));
         }
     }
 
@@ -3214,6 +3245,7 @@ impl WorkspaceView {
             )
             .into_any_element(),
             NavSection::Share => self.share_view.clone().into_any_element(),
+            NavSection::Soulseek => self.soulseek_view.clone().into_any_element(),
             NavSection::Stats => self.stats_view.clone().into_any_element(),
             NavSection::Health => self.health_view.clone().into_any_element(),
             NavSection::Preferences => self.preferences_view.clone().into_any_element(),

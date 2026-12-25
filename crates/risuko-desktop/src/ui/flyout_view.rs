@@ -1189,6 +1189,7 @@ fn render_row_meta(
 fn starts_with_uri_scheme(s: &str) -> bool {
     const SCHEMES: &[&str] = &[
         "ed2k://",
+        "slsk://",
         "http://",
         "https://",
         "ftp://",

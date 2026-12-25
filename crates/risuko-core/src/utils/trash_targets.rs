@@ -129,6 +129,15 @@ pub fn trash_targets_for_task(task: &Value) -> Vec<String> {
     let base = normalize(dir);
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
+    // Until it finishes, a Soulseek task owns its partial file and not whatever has its final name
+    let slsk_finished = task.get("status").and_then(Value::as_str) == Some("complete")
+        || task.get("completedBeforeRemove").and_then(Value::as_bool) == Some(true);
+    if task.get("kind").and_then(Value::as_str) == Some("slsk") && !slsk_finished {
+        return unfinished_slsk_part(task, dir)
+            .filter(|part| is_inside_base(part, &base))
+            .into_iter()
+            .collect();
+    }
     if let Some(arr) = task.get("files").and_then(Value::as_array) {
         for f in arr {
             if f.get("selected").and_then(Value::as_str) == Some("false") {
@@ -147,6 +156,12 @@ pub fn trash_targets_for_task(task: &Value) -> Vec<String> {
         }
     }
     targets
+}
+
+fn unfinished_slsk_part(task: &Value, dir: &str) -> Option<String> {
+    let uri = task.pointer("/files/0/uris/0/uri")?.as_str()?;
+    let part = risuko_engine::engine::slsk::partial_path_for_uri(uri, dir)?;
+    Some(part.to_string_lossy().into_owned())
 }
 
 pub fn empty_subdirs_for_task(task: &Value) -> Vec<PathBuf> {
@@ -238,6 +253,29 @@ mod tests {
                 PathBuf::from("/downloads/Album"),
             ]
         );
+    }
+
+    #[test]
+    fn an_unfinished_soulseek_task_never_targets_a_file_with_its_final_name() {
+        let mut task = json!({
+            "kind": "slsk",
+            "status": "paused",
+            "dir": "/downloads",
+            "files": [{
+                "path": "/downloads/song.mp3",
+                "uris": [{"uri": "slsk://bob/Music/song.mp3?size=3"}]
+            }]
+        });
+        let targets = trash_targets_for_task(&task);
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].contains("song.mp3.") && targets[0].ends_with(".part"));
+
+        task["status"] = json!("complete");
+        assert_eq!(trash_targets_for_task(&task), ["/downloads/song.mp3"]);
+
+        task["status"] = json!("active");
+        task["completedBeforeRemove"] = json!(true);
+        assert_eq!(trash_targets_for_task(&task), ["/downloads/song.mp3"]);
     }
 
     #[test]

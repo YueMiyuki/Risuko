@@ -167,7 +167,7 @@ pnpm android:cli
 
 ## 🛠 技术栈
 
-- 统一 Rust 引擎与核心（`risuko-engine`、`risuko-bt`、`risuko-ed2k`、`risuko-http`、`risuko-share`、`risuko-core`）
+- 统一 Rust 引擎与核心（`risuko-engine`、`risuko-bt`、`risuko-ed2k`、`risuko-slsk`、`risuko-http`、`risuko-share`、`risuko-core`）
 - 原生 GPU 加速桌面端界面：[GPUI (`gpui-kit`)](https://crates.io/crates/gpui-kit)
 - 原生 Material 3 Android 客户端：Kotlin + Jetpack Compose + CameraX + JNI（`risuko-mobile`）
 

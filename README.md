@@ -165,7 +165,7 @@ Signing reads `ANDROID_SIGNING_KEYSTORE_PATH` (or `ANDROID_SIGNING_KEYSTORE_BASE
 
 ## 🛠 Technology Stack
 
-- Unified Rust Engine & Core (`risuko-engine`, `risuko-bt`, `risuko-ed2k`, `risuko-http`, `risuko-share`, `risuko-core`)
+- Unified Rust Engine & Core (`risuko-engine`, `risuko-bt`, `risuko-ed2k`, `risuko-slsk`, `risuko-http`, `risuko-share`, `risuko-core`)
 - Native GPU-accelerated Desktop UI via [GPUI (`gpui-kit`)](https://crates.io/crates/gpui-kit)
 - Native Material 3 Android UI via Kotlin + Jetpack Compose + CameraX + JNI (`risuko-mobile`)
 

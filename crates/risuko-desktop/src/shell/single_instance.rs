@@ -368,6 +368,7 @@ pub fn is_deep_link(s: &str) -> bool {
     lower.starts_with("magnet:")
         || lower.starts_with("thunder://")
         || lower.starts_with("ed2k://")
+        || lower.starts_with("slsk://")
         || lower.starts_with("adc://")
         || lower.starts_with("adcs://")
         || lower.starts_with("dchub://")
