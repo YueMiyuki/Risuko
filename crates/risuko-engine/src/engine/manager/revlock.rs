@@ -65,24 +65,6 @@ impl RevLock {
         }
     }
 
-    pub(super) fn has_duplicates(&self, tasks: &[DownloadTask]) -> bool {
-        let cur_rev = self.rev.load(Ordering::Acquire);
-        {
-            let guard = self.gid_index.read();
-            if guard.rev == cur_rev {
-                return guard.has_duplicates;
-            }
-            if !guard.has_duplicates && guard.first_by_gid.len() == tasks.len() {
-                return false;
-            }
-        }
-        let mut guard = self.gid_index.write();
-        if guard.rev != cur_rev {
-            rebuild_gid_index(&mut guard, tasks, cur_rev);
-        }
-        guard.has_duplicates
-    }
-
     pub(super) fn find_index(&self, tasks: &[DownloadTask], gid: &str) -> Option<usize> {
         let cur_rev = self.rev.load(Ordering::Acquire);
         {

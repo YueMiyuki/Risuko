@@ -1,4 +1,6 @@
 use serde_json::Value;
+
+use crate::engine::events::AppEvent;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -232,7 +234,7 @@ pub trait ConfigDirProvider: Send + Sync {
 }
 
 pub trait EventSink: Send + Sync {
-    fn emit(&self, event: &str, payload: Value);
+    fn emit(&self, event: AppEvent);
 }
 
 #[cfg(test)]
@@ -240,7 +242,7 @@ pub struct NoopEventSink;
 
 #[cfg(test)]
 impl EventSink for NoopEventSink {
-    fn emit(&self, _event: &str, _payload: Value) {}
+    fn emit(&self, _event: AppEvent) {}
 }
 
 pub trait StorageBackend: Send + Sync {

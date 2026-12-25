@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::events::AppEvent;
 use tokio::sync::RwLock;
 
 pub(super) fn make_test_manager(tasks: Vec<DownloadTask>) -> TaskManager {
@@ -110,14 +111,12 @@ pub(super) fn paused_options() -> Map<String, Value> {
 
 #[derive(Default)]
 pub(super) struct RecordingSink(
-    pub(super) risuko_util::sync::Mutex<Vec<(String, Value, tokio::time::Instant)>>,
+    pub(super) risuko_util::sync::Mutex<Vec<(AppEvent, tokio::time::Instant)>>,
 );
 
 impl crate::traits::EventSink for RecordingSink {
-    fn emit(&self, event: &str, payload: Value) {
-        self.0
-            .lock()
-            .push((event.to_string(), payload, tokio::time::Instant::now()));
+    fn emit(&self, event: AppEvent) {
+        self.0.lock().push((event, tokio::time::Instant::now()));
     }
 }
 
@@ -263,17 +262,14 @@ pub(super) fn saved_torrent_task(gid: &str, status: TaskStatus, info_hash: &str)
     task
 }
 
-pub(super) fn mk_metalink_file(index: &str, len: u64, done: u64) -> DownloadFile {
+pub(super) fn mk_metalink_file(index: usize, length: u64, completed_length: u64) -> DownloadFile {
     DownloadFile {
-        index: index.to_string(),
+        index,
         path: format!("/dl/{index}.bin"),
-        length: len.to_string(),
-        completed_length: done.to_string(),
-        selected: "true".to_string(),
-        uris: vec![FileUri {
-            uri: "http://mirror/".into(),
-            status: "waiting".into(),
-        }],
+        length,
+        completed_length,
+        selected: true,
+        uris: vec![FileUri::waiting("http://mirror/".into())],
     }
 }
 

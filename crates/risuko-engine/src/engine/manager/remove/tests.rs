@@ -134,15 +134,15 @@ async fn resuming_a_seeder_with_newly_selected_files_downloads_them() {
     let paused_seeder = |gid: &str, selection: &str| {
         let mut task = make_torrent_task(gid, TaskStatus::Paused);
         task.seeder = true;
-        task.files = [("10", "10"), ("10", "0")]
+        task.files = [(10, 10), (10, 0)]
             .iter()
             .enumerate()
-            .map(|(i, (length, done))| DownloadFile {
-                index: (i + 1).to_string(),
+            .map(|(i, &(length, completed_length))| DownloadFile {
+                index: i + 1,
                 path: format!("/dl/{i}"),
-                length: (*length).into(),
-                completed_length: (*done).into(),
-                selected: "true".into(),
+                length,
+                completed_length,
+                selected: true,
                 uris: Vec::new(),
             })
             .collect();
@@ -711,7 +711,7 @@ async fn removing_a_legacy_task_keeps_a_partial_another_task_owns() {
 
 #[tokio::test]
 async fn stopped_tasks_keep_their_files_when_another_one_is_deleted() {
-    let listed = |gid: &str, created_at, status, hash: Option<&str>, files: &[(&str, &str)]| {
+    let listed = |gid: &str, created_at, status, hash: Option<&str>, files: &[(&str, bool)]| {
         let mut task = make_task(gid, status);
         task.created_at = created_at;
         if hash.is_some() {
@@ -724,20 +724,20 @@ async fn stopped_tasks_keep_their_files_when_another_one_is_deleted() {
             .iter()
             .map(|&(path, selected)| DownloadFile {
                 path: path.into(),
-                selected: selected.into(),
+                selected,
                 ..file.clone()
             })
             .collect();
         task
     };
     let one = |created_at, status, hash: Option<&str>, path: &str| {
-        listed(path, created_at, status, hash, &[(path, "true")])
+        listed(path, created_at, status, hash, &[(path, true)])
     };
     use TaskStatus::{Complete, Error, Paused, Removed};
     let several = [
-        ("/dl/Pack/done", "true"),
-        ("/dl/Pack/skipped", "false"),
-        ("/dl/Elsewhere/done", "true"),
+        ("/dl/Pack/done", true),
+        ("/dl/Pack/skipped", false),
+        ("/dl/Elsewhere/done", true),
     ];
     let mut never_started = one(5, Error, Some("e1"), "/dl/Pack/never-started");
     never_started.completed_length = 0;

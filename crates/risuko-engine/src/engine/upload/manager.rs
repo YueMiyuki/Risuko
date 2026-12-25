@@ -1,3 +1,4 @@
+use crate::engine::events::AppEvent;
 use crate::engine::http::{sync_directory, PART_SUFFIX};
 use crate::engine::util::is_cross_device_error;
 use std::collections::HashMap;
@@ -407,7 +408,7 @@ impl UploadSinkManager {
             .lock()
             .await
             .insert(job_id.clone(), cancel.clone());
-        self.emit_event("engine:upload-queued", &job);
+        self.announce(false);
 
         let this = self.clone();
         tokio::spawn(async move {
@@ -521,18 +522,11 @@ impl UploadSinkManager {
         });
         self.active.lock().await.insert(job_id.clone(), rx);
 
-        // Drop the `jobs` guard before emitting so the event sink can't re-enter the manager
-        let snapshot = {
-            let mut jobs = self.jobs.lock().await;
-            jobs.get_mut(&job_id).map(|j| {
-                j.status = JobStatus::Active;
-                j.started_at = Some(now_secs());
-                j.clone()
-            })
-        };
-        if let Some(snap) = snapshot {
-            self.emit_event("engine:upload-start", &snap);
+        if let Some(job) = self.jobs.lock().await.get_mut(&job_id) {
+            job.status = JobStatus::Active;
+            job.started_at = Some(now_secs());
         }
+        self.announce(false);
 
         let sink_runtime = match self.sink_runtime_for(&sink_record).await {
             Ok(r) => r,
@@ -608,38 +602,32 @@ impl UploadSinkManager {
     }
 
     async fn complete_job(&self, job_id: &str) {
-        let mut jobs = self.jobs.lock().await;
-        if let Some(j) = jobs.get_mut(job_id) {
-            j.status = JobStatus::Complete;
-            j.uploaded = j.size;
-            j.finished_at = Some(now_secs());
-            let snapshot = j.clone();
-            drop(jobs);
-            self.emit_event("engine:upload-complete", &snapshot);
-        }
+        self.end_job(job_id, |job| {
+            job.status = JobStatus::Complete;
+            job.uploaded = job.size;
+        })
+        .await;
     }
 
     async fn fail_job(&self, job_id: &str, error: &str) {
-        let mut jobs = self.jobs.lock().await;
-        if let Some(j) = jobs.get_mut(job_id) {
-            j.status = JobStatus::Failed;
-            j.error = Some(error.to_string());
-            j.finished_at = Some(now_secs());
-            let snapshot = j.clone();
-            drop(jobs);
-            self.emit_event("engine:upload-error", &snapshot);
-        }
+        self.end_job(job_id, |job| {
+            job.status = JobStatus::Failed;
+            job.error = Some(error.to_string());
+        })
+        .await;
     }
 
     async fn cancel_job_state(&self, job_id: &str) {
-        let mut jobs = self.jobs.lock().await;
-        if let Some(j) = jobs.get_mut(job_id) {
-            j.status = JobStatus::Cancelled;
-            j.finished_at = Some(now_secs());
-            let snapshot = j.clone();
-            drop(jobs);
-            self.emit_event("engine:upload-cancelled", &snapshot);
+        self.end_job(job_id, |job| job.status = JobStatus::Cancelled)
+            .await;
+    }
+
+    async fn end_job(&self, job_id: &str, change: impl FnOnce(&mut UploadJob)) {
+        if let Some(job) = self.jobs.lock().await.get_mut(job_id) {
+            change(job);
+            job.finished_at = Some(now_secs());
         }
+        self.announce(true);
     }
 
     async fn touch_sink_used(&self, sink_id: &str) {
@@ -659,11 +647,8 @@ impl UploadSinkManager {
         }
     }
 
-    fn emit_event(&self, name: &str, job: &UploadJob) {
-        match serde_json::to_value(job) {
-            Ok(v) => self.event_sink.emit(name, v),
-            Err(e) => tracing::warn!("upload event serialize failed: {e}"),
-        }
+    fn announce(&self, ended: bool) {
+        self.event_sink.emit(AppEvent::UploadsChanged { ended });
     }
 }
 

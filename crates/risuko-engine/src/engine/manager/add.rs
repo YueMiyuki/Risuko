@@ -404,19 +404,12 @@ impl TaskManager {
         let mut checksums = Vec::with_capacity(files.len());
         for (i, f) in files.iter().enumerate() {
             download_files.push(DownloadFile {
-                index: (i + 1).to_string(),
+                index: i + 1,
                 path: format!("{}/{}", dir, f.name),
-                length: "0".to_string(),
-                completed_length: "0".to_string(),
-                selected: "true".to_string(),
-                uris: f
-                    .uris
-                    .iter()
-                    .map(|u| FileUri {
-                        uri: u.clone(),
-                        status: "waiting".to_string(),
-                    })
-                    .collect(),
+                length: 0,
+                completed_length: 0,
+                selected: true,
+                uris: f.uris.iter().cloned().map(FileUri::waiting).collect(),
             });
             checksums.push(Value::String(
                 f.checksum
@@ -470,14 +463,14 @@ impl TaskManager {
                     .try_fold(0u64, |total, segment| total.checked_add(segment.bytes))
                     .ok_or_else(|| format!("NZB file {:?} byte count overflowed", file.name))?;
                 Ok(DownloadFile {
-                    index: (index + 1).to_string(),
+                    index: index + 1,
                     path: Path::new(&dir)
                         .join(crate::engine::util::safe_filename(&file.name, "download"))
                         .to_string_lossy()
                         .to_string(),
-                    length: length.to_string(),
-                    completed_length: "0".to_string(),
-                    selected: "true".to_string(),
+                    length,
+                    completed_length: 0,
+                    selected: true,
                     uris: Vec::new(),
                 })
             })

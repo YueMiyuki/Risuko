@@ -30,6 +30,13 @@ pub enum EngineEvent {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppEvent {
+    Task(EngineEvent),
+    TaskListChanged,
+    UploadsChanged { ended: bool },
+}
+
 impl EngineEvent {
     pub fn method_name(&self) -> Option<&'static str> {
         Some(match self {

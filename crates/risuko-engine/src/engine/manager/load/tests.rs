@@ -72,11 +72,11 @@ fn bench_usenet_task(articles: u32) -> DownloadTask {
         .iter()
         .enumerate()
         .map(|(index, file)| DownloadFile {
-            index: (index + 1).to_string(),
+            index: index + 1,
             path: format!("/home/user/Downloads/{}", file.name),
-            length: (u64::from(PER_FILE) * 739_574).to_string(),
-            completed_length: "0".into(),
-            selected: "true".into(),
+            length: u64::from(PER_FILE) * 739_574,
+            completed_length: 0,
+            selected: true,
             uris: Vec::new(),
         })
         .collect();
@@ -113,15 +113,15 @@ fn bench_torrent_task(file_count: usize) -> DownloadTask {
     ];
     task.files = (0..file_count)
         .map(|i| DownloadFile {
-            index: (i + 1).to_string(),
+            index: i + 1,
             path: format!(
                 "/home/user/Downloads/Some.Large.Collection/Disc {:02}/{:05} - Track Title Number {i}.flac",
                 i / 500 + 1,
                 i + 1
             ),
-            length: "31457280".into(),
-            completed_length: "0".into(),
-            selected: "true".into(),
+            length: 31457280,
+            completed_length: 0,
+            selected: true,
             uris: Vec::new(),
         })
         .collect();
@@ -962,17 +962,6 @@ async fn gid_index_selects_first_match_and_updates_after_move() {
         .await
         .unwrap();
     assert_eq!(status["status"], "paused");
-
-    let both = mgr
-        .tell_statuses(&["dup".to_string()], &["status".to_string()])
-        .await;
-    let statuses: Vec<&str> = both
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["status"].as_str().unwrap())
-        .collect();
-    assert_eq!(statuses, vec!["paused", "complete"]);
 
     {
         let mut tasks = mgr.tasks.write().await;

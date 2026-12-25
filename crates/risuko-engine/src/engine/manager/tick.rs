@@ -106,8 +106,8 @@ impl TaskManager {
                             .first_mut()
                             .filter(|_| task.kind != TaskKind::Usenet)
                         {
-                            f.length = task.total_length.to_string();
-                            f.completed_length = task.completed_length.to_string();
+                            f.length = task.total_length;
+                            f.completed_length = task.completed_length;
                             if looks_like_url(&f.path) {
                                 let filename = if !task.out.is_empty() {
                                     task.out.clone()
@@ -161,10 +161,6 @@ impl TaskManager {
                     self.torrent_resume_seq.load(Ordering::SeqCst) != resume_seq;
                 for task in tasks.iter_mut() {
                     if task.kind != TaskKind::Torrent || task.status != TaskStatus::Active {
-                        if !task.peers.is_empty() {
-                            task.peers = Vec::new();
-                        }
-                        task.bt_peers_key = None;
                         task.swarm_seeders = None;
                         task.swarm_leechers = None;
                         continue;
@@ -180,17 +176,6 @@ impl TaskManager {
                         task.num_seeders = stats.num_seeders;
                         task.swarm_seeders = stats.swarm_seeders;
                         task.swarm_leechers = stats.swarm_leechers;
-
-                        let num_pieces = stats
-                            .metadata
-                            .as_ref()
-                            .map(|m| m.num_pieces)
-                            .unwrap_or(task.num_pieces);
-                        let peers_key = (stats.peers_seq, num_pieces);
-                        if task.bt_peers_key != Some(peers_key) {
-                            sync_peer_infos(&mut task.peers, &stats.peers, num_pieces);
-                            task.bt_peers_key = Some(peers_key);
-                        }
 
                         sync_torrent_metadata(task, stats, bt_create_subfolder_default);
                         let is_scanned = stats.error.is_none()

@@ -1822,7 +1822,7 @@ mod tests {
 
     fn is_a_ban(error: &str) -> bool {
         let code = crate::engine::error_code::classify_error(error, "adc").to_string();
-        code == "560" && crate::engine::is_permanent_error(Some(&code))
+        code == "560" && crate::engine::policy::is_permanent_error(Some(&code))
     }
 
     #[tokio::test]

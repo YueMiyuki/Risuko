@@ -276,11 +276,11 @@ async fn is_path_claimed_normalizes_separators_part_suffix_and_case() {
     let mut task = make_task("owner", TaskStatus::Active);
     task.kind = TaskKind::Torrent;
     task.files = vec![DownloadFile {
-        index: "1".into(),
+        index: 1,
         path: format!("{}/./Report.bin.part", sub.display()),
-        length: "10".into(),
-        completed_length: "0".into(),
-        selected: "true".into(),
+        length: 10,
+        completed_length: 0,
+        selected: true,
         uris: Vec::new(),
     }];
     let mgr = make_test_manager(vec![task]);

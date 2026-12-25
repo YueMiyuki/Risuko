@@ -100,13 +100,12 @@ async fn finished_ed2k_download_seeds_until_its_goal() {
     .await;
     mgr.update_progress().await;
     assert!(claimed());
-    let full = data.len().to_string();
     {
         let tasks = mgr.tasks.read().await;
         let task = tasks.iter().find(|t| t.gid == gid).unwrap();
         assert_eq!((task.status, task.seeder), (TaskStatus::Active, true));
         assert_eq!(task.completed_length, data.len() as u64);
-        assert_eq!(task.files[0].completed_length, full);
+        assert_eq!(task.files[0].completed_length, data.len() as u64);
     }
     switch_seeding(&mgr, false).await;
     mgr.update_progress().await;

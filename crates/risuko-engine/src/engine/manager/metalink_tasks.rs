@@ -42,9 +42,9 @@ impl MetalinkWorkerFile {
         if let Some(path) = self.finished.get() {
             file.path = path.to_string_lossy().into_owned();
             if let Some(length) = [total, completed].into_iter().find(|&bytes| bytes > 0) {
-                file.length = length.to_string();
+                file.length = length;
             }
-            file.completed_length = file.length.clone();
+            file.completed_length = file.length;
             return;
         }
         if let Some(name) = self.adopted.lock().as_ref() {
@@ -52,11 +52,11 @@ impl MetalinkWorkerFile {
             file.path = path.to_string_lossy().into_owned();
         }
         if total > 0 {
-            file.length = total.to_string();
+            file.length = total;
         }
         // With all its bytes it would count as finished, but it may still fail its checksum or its rename
-        let last = file.length.parse::<u64>().unwrap_or(0).checked_sub(1);
-        file.completed_length = completed.min(last.unwrap_or(completed)).to_string();
+        let last = file.length.checked_sub(1);
+        file.completed_length = completed.min(last.unwrap_or(completed));
     }
 }
 
@@ -66,11 +66,7 @@ fn metalink_all_selected_done(task: &DownloadTask, results: &[MetalinkFileResult
         .filter(|(_, _, r, _)| r.is_ok())
         .map(|(idx, _, _, _)| *idx)
         .collect();
-    let mut selected = task
-        .files
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.selected != "false");
+    let mut selected = task.files.iter().enumerate().filter(|(_, f)| f.selected);
     let mut any = false;
     let all = selected.all(|(i, f)| {
         any = true;
@@ -196,11 +192,10 @@ pub(super) fn metalink_rollup_totals(task: &mut DownloadTask) {
     let mut total = 0u64;
     let mut completed = 0u64;
     for f in task.files.iter() {
-        if f.selected == "false" {
-            continue;
+        if f.selected {
+            total += f.length;
+            completed += f.completed_length;
         }
-        total += f.length.parse::<u64>().unwrap_or(0);
-        completed += f.completed_length.parse::<u64>().unwrap_or(0);
     }
     task.total_length = total;
     task.completed_length = completed;
@@ -260,11 +255,9 @@ impl TaskManager {
         let mut specs: Vec<Spec> = Vec::new();
         let base_dir_path = Path::new(&dir);
         for (i, f) in task.files.iter().enumerate() {
-            if f.selected == "false" || f.has_all_bytes() {
+            if !f.selected || f.has_all_bytes() {
                 continue;
             }
-            let len: u64 = f.length.parse().unwrap_or(0);
-            let done: u64 = f.completed_length.parse().unwrap_or(0);
             let file_uris: Vec<String> = f.uris.iter().map(|u| u.uri.clone()).collect();
             let fpath = Path::new(&f.path);
             let out = fpath
@@ -274,7 +267,7 @@ impl TaskManager {
             let spec_dir = safe_metalink_subdir(base_dir_path, fpath)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| dir.clone());
-            let mut counters = Counters::resuming(len, done, split);
+            let mut counters = Counters::resuming(f.length, f.completed_length, split);
             counters.cancel_token = parent.child_token();
             let chunk: Vec<Arc<AtomicU64>> =
                 (0..split).map(|_| Arc::new(AtomicU64::new(0))).collect();

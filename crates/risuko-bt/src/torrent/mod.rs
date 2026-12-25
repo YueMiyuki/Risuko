@@ -298,6 +298,7 @@ pub enum TorrentCommand {
         ack: oneshot::Sender<(u32, u32)>,
     },
     FileStamps(oneshot::Sender<Option<Vec<super::create::FileStamp>>>),
+    Pieces(oneshot::Sender<Vec<u8>>),
     Stop {
         record: bool,
         ack: oneshot::Sender<Option<ResumeRecord>>,
@@ -401,6 +402,12 @@ impl ManagedTorrent {
             .await
             .ok()?;
         reply.await.ok().flatten()
+    }
+
+    pub async fn pieces(&self) -> Option<Vec<u8>> {
+        let (ack, reply) = oneshot::channel();
+        self.cmd_tx.send(TorrentCommand::Pieces(ack)).await.ok()?;
+        reply.await.ok()
     }
 }
 

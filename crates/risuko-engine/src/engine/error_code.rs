@@ -668,7 +668,7 @@ mod tests {
             ErrorCode::SLSK_DENIED,
         ] {
             assert!(
-                crate::engine::headless_policy::is_permanent_error(Some(&permanent.to_string())),
+                crate::engine::policy::is_permanent_error(Some(&permanent.to_string())),
                 "{permanent:?} should be permanent"
             );
         }

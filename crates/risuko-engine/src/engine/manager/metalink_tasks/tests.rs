@@ -13,12 +13,12 @@ fn metalink_file_concurrency_follows_global_limit() {
 
 #[test]
 fn metalink_completion_follows_file_state() {
-    let file = |selected: &str, len: u64, done: u64| DownloadFile {
-        index: "1".to_string(),
+    let file = |selected: bool, length: u64, completed_length: u64| DownloadFile {
+        index: 1,
         path: "/dl/a".to_string(),
-        length: len.to_string(),
-        completed_length: done.to_string(),
-        selected: selected.to_string(),
+        length,
+        completed_length,
+        selected,
         uris: Vec::new(),
     };
     let mut task = DownloadTask::new_http(
@@ -28,11 +28,7 @@ fn metalink_completion_follows_file_state() {
         None,
         Map::new(),
     );
-    task.files = vec![
-        file("true", 10, 10),
-        file("true", 10, 4),
-        file("false", 0, 0),
-    ];
+    task.files = vec![file(true, 10, 10), file(true, 10, 4), file(false, 0, 0)];
     let ok = |idx: usize| {
         (
             idx,
@@ -44,9 +40,9 @@ fn metalink_completion_follows_file_state() {
 
     assert!(!metalink_all_selected_done(&task, &[ok(0)]));
     assert!(metalink_all_selected_done(&task, &[ok(1)]));
-    task.files[1] = file("true", 10, 10);
+    task.files[1] = file(true, 10, 10);
     assert!(metalink_all_selected_done(&task, &[]));
-    task.files = vec![file("false", 0, 0)];
+    task.files = vec![file(false, 0, 0)];
     assert!(!metalink_all_selected_done(&task, &[]));
 }
 
@@ -87,7 +83,7 @@ async fn a_metalink_file_that_failed_at_the_end_is_not_finished() {
         "/dl".into(),
         None,
         Map::new(),
-        vec![mk_metalink_file("1", 100, 0), mk_metalink_file("2", 100, 0)],
+        vec![mk_metalink_file(1, 100, 0), mk_metalink_file(2, 100, 0)],
     );
     task.status = TaskStatus::Active;
     let mgr = make_test_manager(vec![task]);
@@ -120,14 +116,14 @@ async fn a_metalink_file_that_failed_at_the_end_is_not_finished() {
     .await;
 
     let task = &mgr.tasks.read().await[0];
-    let done: Vec<&str> = task.files.iter().map(|f| &*f.completed_length).collect();
-    assert_eq!(done, ["99", "40"]);
+    let done: Vec<u64> = task.files.iter().map(|f| f.completed_length).collect();
+    assert_eq!(done, [99, 40]);
     assert_eq!(task.status, TaskStatus::Paused);
 }
 
 #[test]
 fn a_metalink_file_counts_as_finished_only_after_its_last_step() {
-    let mut files = vec![mk_metalink_file("1", 100, 0)];
+    let mut files = vec![mk_metalink_file(1, 100, 0)];
     let worker = MetalinkWorkerFile::new(0, Counters::resuming(100, 100, 1));
     worker.write_progress(&mut files);
     assert!(!files[0].has_all_bytes());
@@ -209,7 +205,7 @@ async fn a_metalink_file_that_took_another_name_goes_on_after_a_pause() {
     let server = halting_server(data.clone()).await;
     let wanted = dir.path().join("film.bin");
     let taken = dir.path().join("film.1.bin");
-    let mut file = mk_metalink_file("1", data.len() as u64, 0);
+    let mut file = mk_metalink_file(1, data.len() as u64, 0);
     file.path = wanted.to_string_lossy().into_owned();
     file.uris[0].uri = format!("http://127.0.0.1:{}/film.bin", server.port);
     let save_dir = dir.path().to_string_lossy().into_owned();
@@ -253,10 +249,7 @@ async fn metalink_parks_paused_when_a_file_fails() {
         "/dl".into(),
         None,
         Map::new(),
-        vec![
-            mk_metalink_file("1", 100, 100),
-            mk_metalink_file("2", 100, 0),
-        ],
+        vec![mk_metalink_file(1, 100, 100), mk_metalink_file(2, 100, 0)],
     );
     task.status = TaskStatus::Active;
     let mgr = make_test_manager(vec![task]);
@@ -285,10 +278,7 @@ async fn metalink_completes_when_all_files_ok() {
         "/dl".into(),
         None,
         Map::new(),
-        vec![
-            mk_metalink_file("1", 100, 100),
-            mk_metalink_file("2", 100, 100),
-        ],
+        vec![mk_metalink_file(1, 100, 100), mk_metalink_file(2, 100, 100)],
     );
     task.status = TaskStatus::Active;
     let mgr = make_test_manager(vec![task]);
@@ -316,7 +306,7 @@ async fn metalink_all_cancelled_does_not_complete() {
         "/dl".into(),
         None,
         Map::new(),
-        vec![mk_metalink_file("1", 100, 0), mk_metalink_file("2", 100, 0)],
+        vec![mk_metalink_file(1, 100, 0), mk_metalink_file(2, 100, 0)],
     );
     task.status = TaskStatus::Active;
     let mgr = make_test_manager(vec![task]);
@@ -369,7 +359,7 @@ async fn metalink_reports_the_login_failure_code_for_an_ftp_mirror() {
         "/dl".into(),
         None,
         Map::new(),
-        vec![mk_metalink_file("1", 100, 0)],
+        vec![mk_metalink_file(1, 100, 0)],
     );
     task.status = TaskStatus::Active;
     let mgr = make_test_manager(vec![task]);

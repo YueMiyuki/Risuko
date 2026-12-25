@@ -66,32 +66,15 @@ fn a_completed_usenet_task_has_no_article_list() {
 
     assert_eq!(completed, 50);
     assert_eq!(task.usenet_stage.as_deref(), Some("complete"));
-    let files: Vec<(String, String, String)> = task
-        .files
-        .iter()
-        .map(|file| {
-            (
-                file.path.clone(),
-                file.length.clone(),
-                file.completed_length.clone(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        files,
-        vec![
-            (
-                first.to_string_lossy().to_string(),
-                "30".into(),
-                "30".into()
-            ),
-            (
-                second.to_string_lossy().to_string(),
-                "20".into(),
-                "20".into()
-            ),
-        ]
-    );
+    let listed = |file: &DownloadFile| {
+        (
+            PathBuf::from(&file.path),
+            file.length,
+            file.completed_length,
+        )
+    };
+    let files: Vec<_> = task.files.iter().map(listed).collect();
+    assert_eq!(files, [(first, 30, 30), (second, 20, 20)]);
     let usenet = task.usenet.as_ref().expect("usenet data is kept");
     let names: Vec<&str> = usenet.files.iter().map(|file| file.name.as_str()).collect();
     assert_eq!(names, ["one.bin", "two.bin"]);
@@ -128,7 +111,7 @@ fn usenet_stage_updates_cannot_regress() {
 fn a_usenet_file_takes_the_name_and_the_state_it_has_on_disk() {
     let mut task = make_task("u", TaskStatus::Active);
     task.kind = TaskKind::Usenet;
-    task.files = vec![mk_metalink_file("1", 10, 0), mk_metalink_file("2", 20, 0)];
+    task.files = vec![mk_metalink_file(1, 10, 0), mk_metalink_file(2, 20, 0)];
     let mut told = |is_finished| {
         let output = UsenetEvent::Output {
             index: 1,
@@ -137,16 +120,15 @@ fn a_usenet_file_takes_the_name_and_the_state_it_has_on_disk() {
         };
         apply_usenet_event(&mut task, output);
         (task.files.iter())
-            .map(|file| (file.path.clone(), file.completed_length.clone()))
+            .map(|file| (file.path.clone(), file.completed_length))
             .collect::<Vec<_>>()
     };
-    let files = |second: &str| {
-        [("/dl/1.bin", "0"), ("/dl/2 (1).bin", second)]
-            .map(|(path, bytes)| (path.to_string(), bytes.to_string()))
+    let files = |second: u64| {
+        [("/dl/1.bin", 0), ("/dl/2 (1).bin", second)].map(|(path, bytes)| (path.to_string(), bytes))
     };
-    assert_eq!(told(false), files("0"));
-    assert_eq!(told(true), files("20"));
-    assert_eq!(told(false), files("0"));
+    assert_eq!(told(false), files(0));
+    assert_eq!(told(true), files(20));
+    assert_eq!(told(false), files(0));
 }
 
 #[tokio::test]
@@ -189,7 +171,7 @@ async fn usenet_progress_leaves_per_file_entries_alone() {
     let lengths: Vec<_> = task
         .files
         .iter()
-        .map(|f| (f.length.as_str(), f.completed_length.as_str()))
+        .map(|f| (f.length, f.completed_length))
         .collect();
-    assert_eq!(lengths, [("1000", "0"), ("500", "0")]);
+    assert_eq!(lengths, [(1000, 0), (500, 0)]);
 }

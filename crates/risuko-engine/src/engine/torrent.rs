@@ -1056,7 +1056,6 @@ impl TorrentEngine {
             resolved_root: Some(handle.root_dir.to_string_lossy().into_owned()),
             single_file_mode,
             peers,
-            peers_seq: stats.peers_seq,
             metadata,
             error: stats.error,
             storage_error: stats.storage_error,
@@ -1073,6 +1072,18 @@ impl TorrentEngine {
             .as_ref()?
             .get(bt::TorrentIdOrHash::Id(torrent_id))?;
         handle.complete_file_stamps().await
+    }
+
+    pub async fn pieces(&self, torrent_id: usize) -> Option<Vec<u8>> {
+        let session = self.session.as_ref()?;
+        let handle = session.get(bt::TorrentIdOrHash::Id(torrent_id))?;
+        handle.pieces().await
+    }
+
+    pub fn peers(&self, torrent_id: usize) -> Option<Arc<[PeerSnapshot]>> {
+        let session = self.session.as_ref()?;
+        let handle = session.get(bt::TorrentIdOrHash::Id(torrent_id))?;
+        Some(handle.stats().peers)
     }
 
     pub async fn pause(&self, torrent_id: usize) -> Result<(), String> {
@@ -1526,7 +1537,6 @@ pub struct TorrentStats {
     pub resolved_root: Option<String>,
     pub single_file_mode: bool,
     pub peers: Arc<[PeerSnapshot]>,
-    pub peers_seq: u64,
     pub metadata: Option<TorrentMetadataInfo>,
     pub error: Option<String>,
     pub storage_error: bool,
@@ -2645,7 +2655,6 @@ mod tests {
         let (a, b) = (first.file_details.unwrap(), second.file_details.unwrap());
         assert_eq!(a.len(), 1);
         assert!(Arc::ptr_eq(&a, &b), "file list is rebuilt per poll");
-        assert_eq!(first.peers_seq, second.peers_seq);
         assert!(Arc::ptr_eq(&first.peers, &second.peers));
 
         engine.remove(handle.id, false).await.unwrap();

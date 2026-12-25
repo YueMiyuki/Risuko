@@ -79,46 +79,18 @@ pub(super) fn apply_task_patch(
         if uris != task.uris {
             uris_changed = true;
             primary_uri_changed = uris.first().cloned().unwrap_or_default() != old_primary;
-            task.uris = uris.clone();
+            task.uris = uris;
             task.mirror_progress.clear();
+            let mut links: Vec<_> = task.uris.iter().cloned().map(FileUri::waiting).collect();
+            if let Some(first) = links.first_mut() {
+                first.status = UriStatus::Used;
+            }
             if let Some(file) = task.files.first_mut() {
-                file.uris = uris
-                    .iter()
-                    .enumerate()
-                    .map(|(i, u)| FileUri {
-                        uri: u.clone(),
-                        status: if i == 0 {
-                            "used".to_string()
-                        } else {
-                            "waiting".to_string()
-                        },
-                    })
-                    .collect();
-            } else if !uris.is_empty() {
-                let display_out = task.out.strip_suffix(".part").unwrap_or(&task.out);
-                let path = if !display_out.is_empty() {
-                    format!("{}/{}", task.dir, display_out)
-                } else {
-                    uris.first().cloned().unwrap_or_default()
-                };
+                file.uris = links;
+            } else if !links.is_empty() {
                 task.files.push(DownloadFile {
-                    index: "1".into(),
-                    path,
-                    length: "0".into(),
-                    completed_length: "0".into(),
-                    selected: "true".into(),
-                    uris: uris
-                        .iter()
-                        .enumerate()
-                        .map(|(i, u)| FileUri {
-                            uri: u.clone(),
-                            status: if i == 0 {
-                                "used".to_string()
-                            } else {
-                                "waiting".to_string()
-                            },
-                        })
-                        .collect(),
+                    uris: links,
+                    ..DownloadFile::only(task.final_path_or_link(), 0, &[])
                 });
             }
         }
@@ -260,10 +232,7 @@ fn wanted_files(options: &Map<String, Value>, file_count: usize) -> Option<HashS
 pub(super) fn apply_select_file(files: &mut [DownloadFile], options: &Map<String, Value>) {
     let wanted = wanted_files(options, files.len());
     for (i, f) in files.iter_mut().enumerate() {
-        f.selected = wanted
-            .as_ref()
-            .is_none_or(|set| set.contains(&i))
-            .to_string();
+        f.selected = wanted.as_ref().is_none_or(|set| set.contains(&i));
     }
 }
 
@@ -276,12 +245,7 @@ pub(super) fn selects_unfinished_files(
         .iter()
         .enumerate()
         .filter(|(i, _)| wanted.as_ref().is_none_or(|set| set.contains(i)))
-        .any(|(_, f)| {
-            matches!(
-                (f.completed_length.parse::<u64>(), f.length.parse::<u64>()),
-                (Ok(done), Ok(len)) if done < len
-            )
-        })
+        .any(|(_, f)| f.completed_length < f.length)
 }
 
 impl TaskManager {
@@ -821,9 +785,7 @@ impl TaskManager {
             };
             if reselect.is_some() && shows_selection && !task.files.is_empty() {
                 apply_select_file(&mut task.files, &task.options);
-                if task.files.iter().all(|f| f.length.parse::<u64>().is_ok()) {
-                    metalink_rollup_totals(task);
-                }
+                metalink_rollup_totals(task);
             }
             let task_options = touches_limits.then(|| task.options.clone());
             drop(tasks);

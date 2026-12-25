@@ -22,75 +22,9 @@ fn refresh_torrent_file_progress_updates_in_place() {
     sync_torrent_files(&mut files, &details, &[1, 2], "/d", Some(&sel));
     let (total, done) = refresh_torrent_file_progress(&mut files, &details, &[5, 7]);
     assert_eq!((total, done), (20, 7));
-    assert_eq!(files[0].completed_length, "5");
-    assert_eq!(files[1].selected, "true");
-    assert_eq!(files[0].selected, "false");
-}
-
-#[test]
-fn peer_percent_from_bitfield() {
-    let snap = torrent::PeerSnapshot {
-        addr: "1.2.3.4:6881".parse().unwrap(),
-        bitfield: std::sync::Arc::from([0xFFu8, 0xF0].as_slice()),
-        am_choking: false,
-        am_interested: false,
-        peer_choking: false,
-        peer_interested: false,
-        seeder: false,
-        peer_id: Some(*b"-RS0001-0123456789ab"),
-        client: Some("risuko-bt".into()),
-        downloaded: 100,
-        uploaded: 50,
-        dl_speed: 10,
-        up_speed: 5,
-        incoming: false,
-        snubbed: false,
-        progress: 0.92,
-        optimistic_unchoke: false,
-    };
-    let peers = [snap];
-    let mut target = Vec::new();
-
-    sync_peer_infos(&mut target, &peers, 13);
-    assert_eq!(target[0].percent, 92);
-    assert_eq!(target[0].ip, "1.2.3.4");
-    assert_eq!(target[0].port, "6881");
-    assert_eq!(target[0].peer_client_name, "risuko-bt");
-    assert_eq!(target[0].peer_id, "%2DRS0001%2D0123456789ab");
-    assert_eq!(target[0].downloaded, 100);
-    assert_eq!(target[0].uploaded, 50);
-    assert_eq!(target[0].download_speed, 10);
-    assert_eq!(target[0].upload_speed, 5);
-    assert!(!target[0].incoming);
-    let json = serde_json::to_value(&target[0]).unwrap();
-    assert_eq!(json["peerClientName"], "risuko-bt");
-    assert_eq!(json["downloadSpeed"], 10);
-    assert_eq!(json["incoming"], false);
-
-    sync_peer_infos(&mut target, &peers, 0);
-    assert_eq!(target[0].percent, 0);
-
-    let padded = torrent::PeerSnapshot {
-        addr: "1.2.3.4:6881".parse().unwrap(),
-        bitfield: std::sync::Arc::from([0xFFu8, 0x07].as_slice()),
-        am_choking: false,
-        am_interested: false,
-        peer_choking: false,
-        peer_interested: false,
-        seeder: false,
-        peer_id: None,
-        client: None,
-        downloaded: 0,
-        uploaded: 0,
-        dl_speed: 0,
-        up_speed: 0,
-        incoming: true,
-        snubbed: false,
-        progress: 0.0,
-        optimistic_unchoke: false,
-    };
-    sync_peer_infos(&mut target, &[padded], 13);
-    assert_eq!(target[0].percent, 61);
+    assert_eq!(files[0].completed_length, 5);
+    assert!(files[1].selected);
+    assert!(!files[0].selected);
 }
 
 #[test]
@@ -217,11 +151,11 @@ async fn a_magnet_waits_for_a_torrent_that_is_still_being_added() {
     let mut first = make_torrent_task("first", TaskStatus::Active);
     first.info_hash = Some("ab".repeat(20));
     first.files = vec![DownloadFile {
-        index: "1".into(),
+        index: 1,
         path: format!("{}/downloads/setup.bin", dir.path().display()),
-        length: "10".into(),
-        completed_length: "0".into(),
-        selected: "true".into(),
+        length: 10,
+        completed_length: 0,
+        selected: true,
         uris: Vec::new(),
     }];
     mgr.tasks.write().await.push(first);
@@ -306,8 +240,8 @@ async fn an_edit_checks_and_applies_a_new_file_selection() {
     let task = task_of(&mgr, &gid).await;
     assert_eq!(task.options["select-file"], "1,3");
     assert_eq!(task.options["max-upload-limit"], "7K");
-    let selected = Vec::from_iter(task.files.iter().map(|file| file.selected.as_str()));
-    assert_eq!(selected, ["true", "false", "true"]);
+    let selected = Vec::from_iter(task.files.iter().map(|file| file.selected));
+    assert_eq!(selected, [true, false, true]);
     wait_for("the new file", async || pack.join("c.bin").exists()).await;
     assert_eq!(std::fs::read(pack.join("b.bin")).unwrap(), theirs);
 }
@@ -409,8 +343,8 @@ async fn a_torrent_added_paused_keeps_its_files_across_a_restart() {
     let tasks = mgr.tasks.read().await;
     let task = tasks.iter().find(|t| t.gid == gid).unwrap();
     assert_eq!(task.status, TaskStatus::Paused);
-    let selected: Vec<_> = task.files.iter().map(|f| f.selected.as_str()).collect();
-    assert_eq!(selected, ["false", "true"]);
+    let selected: Vec<_> = task.files.iter().map(|f| f.selected).collect();
+    assert_eq!(selected, [false, true]);
     assert_eq!(task.total_length, 30_000);
     let pack = dir.path().join("downloads").join("pack");
     assert_eq!(Path::new(&task.files[1].path), pack.join("b.bin"));

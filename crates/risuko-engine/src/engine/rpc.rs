@@ -5099,10 +5099,6 @@ mod tests {
             );
         }
 
-        let detail = state.manager.tell_status_detail(&gid).await.unwrap();
-        assert_eq!(detail["btFilesInitialized"], json!(false));
-        assert_eq!(detail["seedInPlace"], json!(false));
-
         let status = call(&state, "aria2.tellStatus", vec![json!(&gid)]).await;
         let result = status.get("result").unwrap();
         assert!(result.get("btFilesInitialized").is_none(), "{result}");

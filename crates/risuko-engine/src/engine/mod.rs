@@ -1,5 +1,6 @@
 pub(crate) mod boot_id;
 pub mod cookie_store;
+pub mod counts;
 pub(crate) mod dns;
 pub use risuko_ed2k as ed2k;
 pub(crate) mod error_code;
@@ -7,7 +8,6 @@ pub mod events;
 pub(crate) mod falloc;
 pub(crate) mod ftp;
 pub(crate) mod hasher;
-pub(crate) mod headless_policy;
 pub mod http;
 pub(crate) mod m3u8;
 pub mod manager;
@@ -16,6 +16,7 @@ pub(crate) mod metalink;
 pub(crate) mod netrc;
 pub mod options;
 pub(crate) mod part_claim;
+pub mod policy;
 pub(crate) mod resume_meta;
 pub mod routing;
 pub mod rpc;
@@ -50,7 +51,6 @@ pub mod slsk;
 #[cfg(test)]
 mod p2p_tests;
 
-pub use headless_policy::{is_permanent_error, task_path_from_status};
 pub use part_claim::{
     is_part_claimed, is_part_claimed_within, DeletedDownload, DeletedTasks, PathClaims, UsedPaths,
 };
@@ -73,7 +73,7 @@ use tokio::sync::RwLock;
 use crate::config::ConfigManager;
 use crate::traits::EventSink;
 
-use self::events::EventBroadcaster;
+use self::events::{AppEvent, EventBroadcaster};
 use self::manager::TaskManager;
 use self::options::EngineOptions;
 use self::rpc::{RpcCompatMode, RpcServer};
@@ -306,7 +306,7 @@ pub(crate) fn spawn_task_list_notifier(
     tokio::spawn(async move {
         loop {
             manager.wait_for_task_list_change().await;
-            sink.emit("engine:task-list-changed", serde_json::json!({}));
+            sink.emit(AppEvent::TaskListChanged);
             tokio::time::sleep(TASK_LIST_EVENT_GAP).await;
         }
     })
@@ -412,37 +412,15 @@ pub async fn start_engine(
     let mgr_for_uploads = manager.clone();
     let upload_mgr = upload_sinks.clone();
     let event_bridge_task = tokio::spawn(async move {
-        use events::EngineEvent;
         loop {
             match event_rx.recv().await {
                 Ok(event) => {
-                    let (name, gid) = match &event {
-                        EngineEvent::DownloadStart { gid } => {
-                            ("engine:download-start", gid.as_str())
-                        }
-                        EngineEvent::DownloadPause { gid } => {
-                            ("engine:download-pause", gid.as_str())
-                        }
-                        EngineEvent::DownloadStop { gid } => ("engine:download-stop", gid.as_str()),
-                        EngineEvent::DownloadComplete { gid, .. } => {
-                            ("engine:download-complete", gid.as_str())
-                        }
-                        EngineEvent::DownloadError { gid } => {
-                            ("engine:download-error", gid.as_str())
-                        }
-                        EngineEvent::BtDownloadComplete { gid, .. } => {
-                            ("engine:bt-download-complete", gid.as_str())
-                        }
-                        EngineEvent::BtFilesChecked { gid, .. } => {
-                            ("engine:bt-files-checked", gid.as_str())
-                        }
-                    };
-                    sink.emit(name, event.params());
+                    sink.emit(AppEvent::Task(event.clone()));
 
                     if let Some(seeding) = upload_trigger(&event) {
                         if let Some(uploads) = upload_mgr.clone() {
                             let mgr = mgr_for_uploads.clone();
-                            let gid_owned = gid.to_string();
+                            let gid_owned = event.gid().to_string();
                             tokio::spawn(async move {
                                 let Some((files, kind, override_id)) =
                                     mgr.files_for_upload(&gid_owned).await

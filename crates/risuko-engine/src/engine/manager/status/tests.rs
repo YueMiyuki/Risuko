@@ -2,19 +2,6 @@ use super::*;
 use crate::engine::manager::test_support::*;
 
 #[tokio::test]
-async fn task_detail_leaves_the_usenet_article_list_out() {
-    let task = usenet_task_with_segments("ugid", TaskStatus::Paused);
-    let mgr = make_test_manager(vec![task]);
-
-    let detail = mgr.tell_status_detail("ugid").await.unwrap();
-    let full = mgr.tell_status("ugid", &[]).await.unwrap();
-
-    assert!(detail.get("usenet").is_none());
-    assert_eq!(detail["kind"], "usenet");
-    assert!(full.get("usenet").is_some());
-}
-
-#[tokio::test]
 async fn tell_active_returns_only_active() {
     let mgr = make_test_manager(vec![
         make_task("a1", TaskStatus::Active),
@@ -154,60 +141,4 @@ async fn tell_status_found_and_not_found() {
 
     let result = mgr.tell_status("nonexistent", &[]).await;
     assert!(result.is_err());
-}
-
-#[tokio::test]
-async fn tell_statuses_finds_named_tasks_in_any_state() {
-    let mut tasks = vec![make_task("old", TaskStatus::Paused)];
-    for i in 0..12_000 {
-        tasks.push(make_task(&format!("w{i}"), TaskStatus::Waiting));
-    }
-    tasks.push(make_task("done", TaskStatus::Complete));
-    let mgr = make_test_manager(tasks);
-
-    let gids = ["done", "missing", "old", "old"].map(String::from);
-    let keys = ["gid", "status"].map(String::from);
-    let result = mgr.tell_statuses(&gids, &keys).await;
-    let rows: Vec<(&str, &str)> = result
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| {
-            (
-                row["gid"].as_str().unwrap(),
-                row["status"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(rows, [("old", "paused"), ("done", "complete")]);
-}
-
-#[tokio::test]
-async fn tell_status_detail_exposes_bt_cleanup_flags_and_completed_before_remove() {
-    let mut bt = DownloadTask::new_torrent("bt-flag".into(), "/dl".into(), None, Map::new());
-    bt.options
-        .insert(SEED_IN_PLACE_KEY.into(), Value::Bool(true));
-    let mut http = make_task("http-done", TaskStatus::Complete);
-    http.completed_length = 42;
-    let mgr = make_test_manager(vec![bt, http]);
-
-    let bt_detail = mgr.tell_status_detail("bt-flag").await.unwrap();
-    assert_eq!(bt_detail["btFilesInitialized"], Value::Bool(false));
-    assert_eq!(bt_detail["seedInPlace"], Value::Bool(true));
-    assert!(bt_detail.get("completedBeforeRemove").is_none());
-
-    let bt_rpc = mgr.tell_status("bt-flag", &[]).await.unwrap();
-    assert!(bt_rpc.get("btFilesInitialized").is_none());
-    assert!(bt_rpc.get("seedInPlace").is_none());
-
-    mgr.tasks.write().await[0].record_initialized_bt_files(&[0]);
-    let bt_detail = mgr.tell_status_detail("bt-flag").await.unwrap();
-    assert_eq!(bt_detail["btFilesInitialized"], Value::Bool(true));
-
-    mgr.remove("http-done").await.unwrap();
-    let http_detail = mgr.tell_status_detail("http-done").await.unwrap();
-    assert_eq!(http_detail["status"], Value::String("removed".into()));
-    assert_eq!(http_detail["completedBeforeRemove"], Value::Bool(true));
-    let http_rpc = mgr.tell_status("http-done", &[]).await.unwrap();
-    assert!(http_rpc.get("completedBeforeRemove").is_none());
 }

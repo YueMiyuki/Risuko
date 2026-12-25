@@ -348,10 +348,10 @@ async fn finish_task_on_removed_task_records_final_file_and_completed_before_rem
     )
     .await;
 
-    let detail = mgr.tell_status_detail("race-gid").await.unwrap();
-    assert_eq!(detail["status"], "removed");
-    assert_eq!(detail["completedBeforeRemove"], Value::Bool(true));
-    assert_eq!(detail["completedLength"], "128");
-    assert_eq!(detail["files"][0]["path"], "/dl/renamed.1.bin");
-    assert_eq!(detail["files"][0]["completedLength"], "128");
+    let task = &mgr.tasks.read().await[0];
+    assert_eq!(task.status, TaskStatus::Removed);
+    assert!(task.completed_before_remove);
+    assert_eq!(task.completed_length, 128);
+    assert_eq!(task.files[0].path, "/dl/renamed.1.bin");
+    assert_eq!(task.files[0].completed_length, 128);
 }

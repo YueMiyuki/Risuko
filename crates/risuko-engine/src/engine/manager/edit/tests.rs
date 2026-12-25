@@ -25,29 +25,27 @@ fn a_selection_that_matches_nothing_shows_every_file_as_selected() {
     let files = || -> Vec<DownloadFile> {
         (0..3)
             .map(|i| DownloadFile {
-                index: (i + 1).to_string(),
+                index: i + 1,
                 path: format!("/dl/{i}.bin"),
-                length: "10".to_string(),
-                completed_length: "0".to_string(),
-                selected: "false".to_string(),
+                length: 10,
+                completed_length: 0,
+                selected: false,
                 uris: Vec::new(),
             })
             .collect()
     };
-    let selected = |files: &[DownloadFile]| -> Vec<String> {
-        files.iter().map(|f| f.selected.clone()).collect()
-    };
+    let selected = |files: &[DownloadFile]| Vec::from_iter(files.iter().map(|f| f.selected));
 
     let mut opts = Map::new();
     opts.insert("select-file".into(), serde_json::json!("99"));
     let mut list = files();
     apply_select_file(&mut list, &opts);
-    assert_eq!(selected(&list), ["true", "true", "true"]);
+    assert_eq!(selected(&list), [true, true, true]);
 
     opts.insert("select-file".into(), serde_json::json!("2"));
     let mut list = files();
     apply_select_file(&mut list, &opts);
-    assert_eq!(selected(&list), ["false", "true", "false"]);
+    assert_eq!(selected(&list), [false, true, false]);
 }
 
 #[tokio::test]
@@ -89,12 +87,12 @@ async fn change_option_reselects_the_files_of_a_paused_task() {
     task.files = [(10, 4), (20, 0), (30, 30)]
         .iter()
         .enumerate()
-        .map(|(i, (length, done))| DownloadFile {
-            index: (i + 1).to_string(),
+        .map(|(i, &(length, completed_length))| DownloadFile {
+            index: i + 1,
             path: format!("/dl/{i}.bin"),
-            length: length.to_string(),
-            completed_length: done.to_string(),
-            selected: "true".into(),
+            length,
+            completed_length,
+            selected: true,
             uris: Vec::new(),
         })
         .collect();
@@ -104,24 +102,18 @@ async fn change_option_reselects_the_files_of_a_paused_task() {
         m.insert("select-file".into(), Value::from(selection));
         m
     };
-    async fn snapshot(mgr: &TaskManager) -> (Vec<String>, u64, u64) {
+    async fn snapshot(mgr: &TaskManager) -> (Vec<bool>, u64, u64) {
         let tasks = mgr.tasks.read().await;
         let t = tasks.iter().find(|t| t.gid == "picked").unwrap();
-        let flags = t.files.iter().map(|f| f.selected.clone()).collect();
+        let flags = t.files.iter().map(|f| f.selected).collect();
         (flags, t.total_length, t.completed_length)
     }
 
     mgr.change_option("picked", pick("1,3")).await.unwrap();
-    assert_eq!(
-        snapshot(&mgr).await,
-        (vec!["true".into(), "false".into(), "true".into()], 40, 34)
-    );
+    assert_eq!(snapshot(&mgr).await, (vec![true, false, true], 40, 34));
 
     mgr.change_option("picked", pick("")).await.unwrap();
-    assert_eq!(
-        snapshot(&mgr).await,
-        (vec!["true".into(), "true".into(), "true".into()], 60, 34)
-    );
+    assert_eq!(snapshot(&mgr).await, (vec![true, true, true], 60, 34));
 
     {
         let mut tasks = mgr.tasks.write().await;
@@ -130,10 +122,7 @@ async fn change_option_reselects_the_files_of_a_paused_task() {
         t.total_length = 99;
     }
     mgr.change_option("picked", pick("2")).await.unwrap();
-    assert_eq!(
-        snapshot(&mgr).await,
-        (vec!["true".into(), "true".into(), "true".into()], 99, 34)
-    );
+    assert_eq!(snapshot(&mgr).await, (vec![true, true, true], 99, 34));
 }
 
 #[tokio::test]
@@ -404,25 +393,25 @@ async fn update_task_relocates_every_metalink_file_path() {
     task.status = TaskStatus::Paused;
     task.files = vec![
         DownloadFile {
-            index: "1".into(),
+            index: 1,
             path: "/old/a.bin".into(),
-            length: "1".into(),
-            completed_length: "0".into(),
-            selected: "true".into(),
+            length: 1,
+            completed_length: 0,
+            selected: true,
             uris: vec![FileUri {
                 uri: "https://a.example/a.bin".into(),
-                status: "used".into(),
+                status: UriStatus::Used,
             }],
         },
         DownloadFile {
-            index: "2".into(),
+            index: 2,
             path: "/old/b.bin.part".into(),
-            length: "1".into(),
-            completed_length: "0".into(),
-            selected: "true".into(),
+            length: 1,
+            completed_length: 0,
+            selected: true,
             uris: vec![FileUri {
                 uri: "https://a.example/b.bin".into(),
-                status: "waiting".into(),
+                status: UriStatus::Waiting,
             }],
         },
     ];
@@ -446,15 +435,15 @@ async fn update_task_relocates_every_metalink_file_path() {
 
 #[tokio::test]
 async fn a_new_folder_does_not_apply_to_files_that_are_finished() {
-    let file = |index: &str, path: &str, completed: &str| DownloadFile {
-        index: index.into(),
+    let file = |index: usize, path: &str, completed: u64| DownloadFile {
+        index,
         path: path.into(),
-        length: "4".into(),
-        completed_length: completed.into(),
-        selected: "true".into(),
+        length: 4,
+        completed_length: completed,
+        selected: true,
         uris: Vec::new(),
     };
-    let files = vec![file("1", "/old/a.zip", "4"), file("2", "/old/b.zip", "1")];
+    let files = vec![file(1, "/old/a.zip", 4), file(2, "/old/b.zip", 1)];
     let mut task = DownloadTask::new_metalink("m".into(), "/old".into(), None, Map::new(), files);
     task.status = TaskStatus::Paused;
     let mgr = make_test_manager(vec![task]);

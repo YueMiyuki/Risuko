@@ -1,4 +1,5 @@
 use super::cookie_store::CookieStore;
+use super::counts::{GlobalStat, SCHEDULE_GRACE_SECS};
 use super::ed2k::kad::{KadConfig, KadHealthSnapshot, KadLookupStatus, KadService, KadState};
 use super::ed2k::share::{
     load_or_create_user_hash, remember_complete_file, verify_complete_file, ShareContext,
@@ -16,8 +17,8 @@ use super::session::SessionManager;
 use super::speed_limiter::{parse_speed_limit, SpeedLimiter};
 use super::task::{
     generate_gid, BeforeCheck, ChunkProgress, DownloadFile, DownloadTask, Ed2kKadTaskStatus,
-    FileUri, M3u8StagingMigration, MirrorStat, PeerInfo, TaskFileStamp, TaskKind, TaskPatch,
-    TaskResumeRecord, TaskStatus, UpdateTaskOutcome,
+    FileUri, M3u8StagingMigration, MirrorStat, PeerInfo, StatusKeys, TaskFileStamp, TaskKind,
+    TaskPatch, TaskResumeRecord, TaskStatus, UpdateTaskOutcome, UriStatus,
 };
 use super::task::{
     UsenetRepairFailure, UsenetTaskData, UsenetTaskFile, UsenetTaskOptions, UsenetTaskSegment,
@@ -96,8 +97,6 @@ const SEED_IN_PLACE_KEY: &str = "risuko-seed-in-place";
 const WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SHUTDOWN_WORKER_WAIT: Duration = Duration::from_secs(3);
-
-const SCHEDULE_GRACE_SECS: u64 = 300;
 
 pub struct TaskManager {
     config_dir: PathBuf,

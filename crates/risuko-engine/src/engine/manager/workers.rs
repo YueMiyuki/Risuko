@@ -383,19 +383,12 @@ async fn finish_task_boxed(
 
 pub(super) fn single_file(task: &DownloadTask, path: &Path, completed: u64) -> Vec<DownloadFile> {
     vec![DownloadFile {
-        index: "1".to_string(),
+        index: 1,
         path: path.to_string_lossy().to_string(),
-        length: task.total_length.to_string(),
-        completed_length: completed.to_string(),
-        selected: "true".to_string(),
-        uris: task
-            .uris
-            .iter()
-            .map(|u| FileUri {
-                uri: u.clone(),
-                status: "used".to_string(),
-            })
-            .collect(),
+        length: task.total_length,
+        completed_length: completed,
+        selected: true,
+        uris: task.uris.iter().cloned().map(FileUri::used).collect(),
     }]
 }
 

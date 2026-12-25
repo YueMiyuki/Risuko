@@ -806,6 +806,9 @@ pub(super) async fn torrent_loop(
                     choke_dirty = true;
                     let _ = ack.send((disconnected, removed));
                 }
+                TorrentCommand::Pieces(ack) => {
+                    let _ = ack.send(piece_tracker.bitfield());
+                }
                 TorrentCommand::FileStamps(ack) => {
                     let stamps = if scanning
                         || write_tasks.halted.is_some()

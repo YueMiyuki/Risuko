@@ -7,9 +7,9 @@ use tokio::task::JoinHandle;
 
 use crate::config::defaults;
 use crate::engine::events::EventBroadcaster;
-use crate::engine::headless_policy::PolicyTask;
 use crate::engine::manager::TaskManager;
 use crate::engine::options::EngineOptions;
+use crate::engine::policy::PolicyTask;
 use crate::engine::rpc::{RpcCompatMode, RpcServer};
 
 const APP_CONFIG_DIR_NAME: &str = "app.risuko.Risuko";
@@ -159,7 +159,7 @@ impl StandaloneEngine {
             tracing::info!(
                 "headless policies: auto-retry and completion script are handled by the engine"
             );
-            crate::engine::headless_policy::spawn(manager.clone(), &events, &config_dir)
+            crate::engine::policy::spawn(manager.clone(), &events, &config_dir)
         });
 
         let (rpc_shutdown_tx, mut rpc_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);

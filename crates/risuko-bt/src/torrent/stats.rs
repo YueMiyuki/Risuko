@@ -1,8 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-
-static PEERS_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct PeerSnapshot {
@@ -89,7 +86,6 @@ pub struct TorrentStats {
     pub flush_failed: bool,
     pub live: Option<LiveStats>,
     pub peers: Arc<[PeerSnapshot]>,
-    pub peers_seq: u64,
     pub swarm_seeders: Option<u32>,
     pub swarm_leechers: Option<u32>,
     pub(crate) finished_signal: Option<Arc<tokio::sync::Notify>>,
@@ -113,7 +109,6 @@ impl TorrentStats {
             flush_failed: false,
             live: Some(LiveStats::default()),
             peers: Arc::from(Vec::new()),
-            peers_seq: 0,
             swarm_seeders: None,
             swarm_leechers: None,
             finished_signal: None,
@@ -132,7 +127,6 @@ impl TorrentStats {
 
     pub(crate) fn set_peers(&mut self, peers: Vec<PeerSnapshot>) {
         self.peers = peers.into();
-        self.peers_seq = PEERS_SEQ.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn clear_peers(&mut self) {
@@ -149,44 +143,6 @@ impl TorrentStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn snap() -> PeerSnapshot {
-        PeerSnapshot {
-            addr: "127.0.0.1:6881".parse().unwrap(),
-            bitfield: Arc::from(Vec::new()),
-            am_choking: true,
-            am_interested: false,
-            peer_choking: true,
-            peer_interested: false,
-            seeder: false,
-            peer_id: None,
-            client: None,
-            downloaded: 0,
-            uploaded: 0,
-            dl_speed: 0,
-            up_speed: 0,
-            incoming: false,
-            snubbed: false,
-            progress: 0.0,
-            optimistic_unchoke: false,
-        }
-    }
-
-    #[test]
-    fn peers_seq_changes_only_when_the_list_does() {
-        let mut stats = TorrentStats::initial(10, 10, vec![10]);
-        let first = stats.peers_seq;
-        stats.clear_peers();
-        assert_eq!(stats.peers_seq, first);
-        stats.set_peers(vec![snap()]);
-        assert_ne!(stats.peers_seq, first);
-        let polled = stats.clone();
-        assert_eq!(polled.peers_seq, stats.peers_seq);
-        assert!(Arc::ptr_eq(&polled.peers, &stats.peers));
-        stats.clear_peers();
-        assert_ne!(stats.peers_seq, polled.peers_seq);
-        assert!(stats.peers.is_empty());
-    }
 
     #[test]
     fn clearing_the_error_also_clears_its_kind() {

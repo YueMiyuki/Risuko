@@ -1,197 +1,87 @@
 use super::*;
 
 impl TaskManager {
-    pub async fn tell_status(&self, gid: &str, keys: &[String]) -> Result<Value, String> {
-        let mask = crate::engine::task::RpcKeyMask::from_keys(keys);
-        self.tell_status_masked(gid, mask).await
+    pub async fn read_tasks<R>(&self, read: impl FnOnce(&[DownloadTask]) -> R) -> R {
+        read(&self.tasks.read().await)
     }
 
-    pub async fn tell_status_detail(&self, gid: &str) -> Result<Value, String> {
-        let mask = crate::engine::task::RpcKeyMask::without_usenet_articles();
-        let tasks = self.tasks.read().await;
-        let task = self
-            .tasks
-            .find_task(&tasks, gid)
-            .ok_or_else(|| format!("GID {} not found", gid))?;
-        let mut value = task.to_rpc_status_masked(mask);
-        if let Value::Object(ref mut map) = value {
-            if task.kind == TaskKind::Torrent {
-                map.insert(
-                    "btFilesInitialized".into(),
-                    Value::Bool(task.has_initialized_bt_files()),
-                );
-                map.insert(
-                    "seedInPlace".into(),
-                    Value::Bool(seeds_in_place(&task.options)),
-                );
-            }
-            if task.completed_before_remove {
-                map.insert("completedBeforeRemove".into(), Value::Bool(true));
-            }
-        }
-        Ok(value)
-    }
-
-    async fn tell_status_masked(
+    pub async fn read_task<R>(
         &self,
         gid: &str,
-        mask: crate::engine::task::RpcKeyMask,
-    ) -> Result<Value, String> {
+        read: impl FnOnce(&DownloadTask) -> R,
+    ) -> Option<R> {
         let tasks = self.tasks.read().await;
-        self.tasks
-            .find_task(&tasks, gid)
-            .map(|t| t.to_rpc_status_masked(mask))
-            .ok_or_else(|| format!("GID {} not found", gid))
+        self.tasks.find_task(&tasks, gid).map(read)
     }
 
-    pub async fn tell_statuses(&self, gids: &[String], keys: &[String]) -> Value {
-        if gids.is_empty() {
-            return Value::Array(Vec::new());
-        }
-        let mask = crate::engine::task::RpcKeyMask::from_keys(keys);
-        let tasks = self.tasks.read().await;
-        if self.tasks.has_duplicates(&tasks) {
-            let wanted: HashSet<&str> = gids.iter().map(String::as_str).collect();
-            return Value::Array(
-                tasks
-                    .iter()
-                    .filter(|t| wanted.contains(t.gid.as_str()))
-                    .map(|t| t.to_rpc_status_masked(mask))
-                    .collect(),
-            );
-        }
-        let mut indices: Vec<usize> = gids
-            .iter()
-            .filter_map(|gid| self.tasks.find_index(&tasks, gid))
-            .collect();
-        indices.sort_unstable();
-        indices.dedup();
-        Value::Array(
-            indices
-                .into_iter()
-                .map(|idx| tasks[idx].to_rpc_status_masked(mask))
-                .collect(),
-        )
+    pub async fn active_gids(&self) -> Vec<String> {
+        self.read_tasks(|tasks| {
+            let active = tasks.iter().filter(|t| t.status == TaskStatus::Active);
+            active.map(|t| t.gid.clone()).collect()
+        })
+        .await
+    }
+
+    pub async fn tell_status(&self, gid: &str, keys: &[String]) -> Result<Value, String> {
+        self.read_task(gid, |task| task.to_rpc_status(keys))
+            .await
+            .ok_or_else(|| format!("GID {gid} not found"))
     }
 
     pub async fn tell_active(&self, keys: &[String]) -> Value {
-        let mask = crate::engine::task::RpcKeyMask::from_keys(keys);
-        let tasks = self.tasks.read().await;
-        let active: Vec<Value> = tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Active)
-            .map(|t| t.to_rpc_status_masked(mask))
-            .collect();
-        Value::Array(active)
+        let keys = StatusKeys::new(keys);
+        self.read_tasks(|tasks| {
+            let active = tasks.iter().filter(|t| t.status == TaskStatus::Active);
+            active.map(|t| t.status_fields(&keys)).collect()
+        })
+        .await
     }
 
     pub async fn tell_waiting(&self, offset: i64, num: usize, keys: &[String]) -> Value {
-        let tasks = self.tasks.read().await;
-        let waiting: Vec<&DownloadTask> = tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Waiting || t.status == TaskStatus::Paused)
-            .collect();
-        let num = num.min(10_000);
-        Value::Array(Self::paginate_newest_first(&waiting, offset, num, keys))
+        let waits = |t: &DownloadTask| matches!(t.status, TaskStatus::Waiting | TaskStatus::Paused);
+        self.tell_newest_first(waits, offset, num, keys).await
     }
 
     pub async fn tell_stopped(&self, offset: i64, num: usize, keys: &[String]) -> Value {
-        let tasks = self.tasks.read().await;
-        let stopped: Vec<&DownloadTask> = tasks.iter().filter(|t| t.status.is_stopped()).collect();
-        let num = num.min(10_000);
-        Value::Array(Self::paginate_newest_first(&stopped, offset, num, keys))
+        self.tell_newest_first(|t| t.status.is_stopped(), offset, num, keys)
+            .await
     }
 
-    pub async fn tell_scheduled(&self, offset: i64, num: usize, keys: &[String]) -> Value {
-        let tasks = self.tasks.read().await;
-        let scheduled: Vec<&DownloadTask> = tasks
-            .iter()
-            .filter(|t| t.status == TaskStatus::Scheduled)
-            .collect();
-        let num = num.min(10_000);
-        Value::Array(Self::paginate_newest_first(&scheduled, offset, num, keys))
-    }
-
-    fn paginate_newest_first(
-        items: &[&DownloadTask],
+    async fn tell_newest_first(
+        &self,
+        belongs: impl Fn(&DownloadTask) -> bool,
         offset: i64,
         num: usize,
         keys: &[String],
-    ) -> Vec<Value> {
-        let mask = crate::engine::task::RpcKeyMask::from_keys(keys);
-        let len = items.len();
-        let (start, end) = if offset >= 0 {
-            let end = len.saturating_sub(offset as usize);
-            let start = end.saturating_sub(num);
-            (start, end)
-        } else {
-            let back = usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX);
-            let start = len.saturating_sub(back);
-            let end = start.saturating_add(num).min(len);
-            (start, end)
-        };
-        items[start..end]
-            .iter()
-            .map(|t| t.to_rpc_status_masked(mask))
-            .collect()
+    ) -> Value {
+        let keys = StatusKeys::new(keys);
+        let num = num.min(10_000);
+        self.read_tasks(|tasks| {
+            let listed: Vec<&DownloadTask> = tasks.iter().filter(|t| belongs(t)).collect();
+            let distance = usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX);
+            let (start, end) = if offset >= 0 {
+                let end = listed.len().saturating_sub(distance);
+                (end.saturating_sub(num), end)
+            } else {
+                let start = listed.len().saturating_sub(distance);
+                (start, start.saturating_add(num).min(listed.len()))
+            };
+            listed[start..end]
+                .iter()
+                .map(|t| t.status_fields(&keys))
+                .collect()
+        })
+        .await
+    }
+
+    pub async fn global_stat(&self) -> GlobalStat {
+        let mut stat = self.read_tasks(GlobalStat::of).await;
+        stat.upload_speed = stat.upload_speed.saturating_add(self.slsk.upload_speed());
+        stat
     }
 
     pub async fn get_global_stat(&self) -> Value {
-        let now = crate::engine::util::now_secs();
-        let tasks = self.tasks.read().await;
-        let mut num_active = 0u64;
-        let mut num_waiting = 0u64;
-        let mut num_stopped = 0u64;
-        let mut num_completed = 0u64;
-        let mut num_scheduled = 0u64;
-        let mut num_missed = 0u64;
-        let mut num_paused = 0u64;
-        let mut dl_speed = 0u64;
-        let mut ul_speed = 0u64;
-
-        for task in tasks.iter() {
-            match task.status {
-                TaskStatus::Active => {
-                    num_active += 1;
-                    dl_speed += task.download_speed;
-                    ul_speed += task.upload_speed;
-                }
-                TaskStatus::Waiting => num_waiting += 1,
-                TaskStatus::Paused => {
-                    num_waiting += 1;
-                    num_paused += 1;
-                }
-                TaskStatus::Scheduled => {
-                    num_waiting += 1;
-                    num_scheduled += 1;
-                    let overdue = task
-                        .start_at
-                        .is_some_and(|ts| now.saturating_sub(ts) > SCHEDULE_GRACE_SECS);
-                    num_missed += u64::from(task.schedule_missed || overdue);
-                }
-                TaskStatus::Complete => {
-                    num_stopped += 1;
-                    num_completed += 1;
-                }
-                _ => num_stopped += 1,
-            }
-        }
-
-        ul_speed = ul_speed.saturating_add(self.slsk.upload_speed());
-
-        serde_json::json!({
-            "numActive": num_active.to_string(),
-            "numWaiting": num_waiting.to_string(),
-            "numStopped": num_stopped.to_string(),
-            "numStoppedTotal": num_stopped.to_string(),
-            "numCompleted": num_completed.to_string(),
-            "numStoppedError": (num_stopped - num_completed).to_string(),
-            "numScheduled": num_scheduled.to_string(),
-            "numScheduleMissed": num_missed.to_string(),
-            "numPaused": num_paused.to_string(),
-            "downloadSpeed": dl_speed.to_string(),
-            "uploadSpeed": ul_speed.to_string(),
-        })
+        self.global_stat().await.to_rpc()
     }
 
     pub async fn bt_health_snapshot(&self) -> Option<super::torrent::BtHealthSnapshot> {
@@ -251,31 +141,31 @@ impl TaskManager {
         seen.into_iter().collect()
     }
 
+    pub async fn peers(&self, gid: &str) -> Vec<PeerInfo> {
+        let is_running = |task: &DownloadTask| task.status == TaskStatus::Active;
+        if self.read_task(gid, is_running).await != Some(true) {
+            return Vec::new();
+        }
+        let running = self.torrent_target(gid).await;
+        let peers = running.and_then(|(engine, id)| engine.peers(id));
+        peers
+            .iter()
+            .flat_map(|p| p.iter())
+            .map(PeerInfo::from)
+            .collect()
+    }
+
     pub async fn get_peers(&self, gid: &str) -> Value {
-        let tasks = self.tasks.read().await;
-        if let Some(task) = self.tasks.find_task(&tasks, gid) {
-            let peers: Vec<Value> = task
-                .peers
-                .iter()
-                .filter_map(|p| match serde_json::to_value(p) {
-                    Ok(mut v) => {
-                        if let Some(obj) = v.as_object_mut() {
-                            obj.insert(
-                                "bitfield".into(),
-                                Value::String(hex::encode(p.raw_bitfield.as_ref())),
-                            );
-                        }
-                        Some(v)
-                    }
-                    Err(e) => {
-                        tracing::warn!("[task:{}] failed to serialize peer entry: {e}", gid);
-                        None
-                    }
-                })
-                .collect();
-            Value::Array(peers)
-        } else {
-            Value::Array(Vec::new())
+        serde_json::json!(self.peers(gid).await)
+    }
+
+    pub async fn pieces(&self, gid: &str) -> Option<Vec<u8>> {
+        if let Some((engine, id)) = self.torrent_target(gid).await {
+            return engine.pieces(id).await;
+        }
+        match self.read_task(gid, DownloadTask::known_files).await? {
+            KnownFiles::Resumed(record) => Some(record.pieces),
+            _ => None,
         }
     }
 
@@ -290,55 +180,24 @@ impl TaskManager {
     }
 
     pub async fn get_uris(&self, gid: &str) -> Result<Value, String> {
-        let tasks = self.tasks.read().await;
-        let task = self
-            .tasks
-            .find_task(&tasks, gid)
-            .ok_or_else(|| format!("GID {} not found", gid))?;
-        let uris: Vec<Value> = match task.files.first().filter(|f| !f.uris.is_empty()) {
-            Some(file) => file
-                .uris
-                .iter()
-                .map(|u| {
-                    serde_json::json!({
-                        "uri": u.uri,
-                        "status": u.status,
-                    })
-                })
-                .collect(),
-            None => task
-                .uris
-                .iter()
-                .enumerate()
-                .map(|(i, u)| {
-                    serde_json::json!({
-                        "uri": u,
-                        "status": if i == 0 { "used" } else { "waiting" },
-                    })
-                })
-                .collect(),
-        };
-        Ok(Value::Array(uris))
+        self.read_task(gid, |task| {
+            if let Some(file) = task.files.first().filter(|f| !f.uris.is_empty()) {
+                return serde_json::json!(file.uris);
+            }
+            let mut links: Vec<_> = task.uris.iter().cloned().map(FileUri::waiting).collect();
+            if let Some(first) = links.first_mut() {
+                first.status = UriStatus::Used;
+            }
+            serde_json::json!(links)
+        })
+        .await
+        .ok_or_else(|| format!("GID {gid} not found"))
     }
 
     pub async fn get_files(&self, gid: &str) -> Result<Value, String> {
-        let tasks = self.tasks.read().await;
-        let task = self
-            .tasks
-            .find_task(&tasks, gid)
-            .ok_or_else(|| format!("GID {} not found", gid))?;
-        let files: Vec<Value> = task
-            .files
-            .iter()
-            .filter_map(|f| match serde_json::to_value(f) {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    tracing::warn!("[task:{}] failed to serialize file entry: {e}", gid);
-                    None
-                }
-            })
-            .collect();
-        Ok(Value::Array(files))
+        self.read_task(gid, |task| serde_json::json!(task.files))
+            .await
+            .ok_or_else(|| format!("GID {gid} not found"))
     }
 
     pub async fn files_for_upload(
@@ -358,7 +217,7 @@ impl TaskManager {
         let snapshots = task
             .files
             .iter()
-            .filter(|f| f.selected != "false")
+            .filter(|f| f.selected)
             .filter_map(|f| {
                 let local = std::path::PathBuf::from(&f.path);
                 let rel_path = local
@@ -404,39 +263,25 @@ impl TaskManager {
     }
 
     pub async fn get_servers(&self, gid: &str) -> Result<Value, String> {
-        let tasks = self.tasks.read().await;
-        let task = tasks
-            .iter()
-            .find(|t| t.gid == gid)
-            .ok_or_else(|| format!("GID {} not found", gid))?;
-        let servers: Vec<Value> = task
-            .files
-            .iter()
-            .map(|f| {
-                let svrs: Vec<Value> = f
-                    .uris
-                    .iter()
-                    .map(|u| {
-                        let speed = task
-                            .mirror_progress
-                            .iter()
-                            .find(|m| m.uri == u.uri)
-                            .map(|m| m.speed)
-                            .unwrap_or(0);
-                        serde_json::json!({
-                            "uri": u.uri,
-                            "currentUri": u.uri,
-                            "downloadSpeed": speed.to_string(),
-                        })
-                    })
-                    .collect();
+        self.read_task(gid, |task| {
+            let server = |link: &FileUri| {
+                let mirror = task.mirror_progress.iter().find(|m| m.uri == link.uri);
                 serde_json::json!({
-                    "index": f.index,
-                    "servers": svrs,
+                    "uri": link.uri,
+                    "currentUri": link.uri,
+                    "downloadSpeed": mirror.map_or(0, |m| m.speed).to_string(),
                 })
-            })
-            .collect();
-        Ok(Value::Array(servers))
+            };
+            let file = |file: &DownloadFile| {
+                serde_json::json!({
+                    "index": file.index.to_string(),
+                    "servers": file.uris.iter().map(server).collect::<Vec<_>>(),
+                })
+            };
+            task.files.iter().map(file).collect()
+        })
+        .await
+        .ok_or_else(|| format!("GID {gid} not found"))
     }
 }
 

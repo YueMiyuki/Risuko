@@ -175,7 +175,7 @@ fn torrents_with_a_name_of(
                 Some(ListedFile {
                     position,
                     path: path.to_path_buf(),
-                    length: file.length.parse().ok()?,
+                    length: file.length,
                 })
             })
             .collect();
@@ -183,7 +183,7 @@ fn torrents_with_a_name_of(
             continue;
         }
         let selected = (task.files.iter().enumerate())
-            .filter(|(_, file)| file.selected == "true")
+            .filter(|(_, file)| file.selected)
             .map(|(position, _)| position)
             .collect();
         found.push(ListedTorrent {

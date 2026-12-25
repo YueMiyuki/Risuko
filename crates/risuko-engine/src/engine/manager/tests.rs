@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::events::AppEvent;
 use crate::engine::manager::test_support::*;
 
 #[tokio::test]
@@ -56,8 +57,7 @@ async fn a_paused_add_tells_the_host_the_task_list_changed() {
 
     let emitted = sink.0.lock().clone();
     assert_eq!(emitted.len(), 1);
-    assert_eq!(emitted[0].0, "engine:task-list-changed");
-    assert_eq!(emitted[0].1, serde_json::json!({}));
+    assert_eq!(emitted[0].0, AppEvent::TaskListChanged);
     assert!(events.try_recv().is_err());
 
     notifier.abort();
@@ -86,7 +86,7 @@ async fn adds_in_a_row_tell_the_host_far_fewer_times_than_they_add() {
         "{} events for {ADDS} adds",
         emitted.len()
     );
-    assert!(emitted.last().unwrap().2 >= last_add);
+    assert!(emitted.last().unwrap().1 >= last_add);
     assert_eq!(mgr.tasks.read().await.len(), ADDS);
 
     notifier.abort();

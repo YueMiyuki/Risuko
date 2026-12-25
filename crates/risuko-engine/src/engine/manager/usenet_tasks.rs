@@ -23,22 +23,13 @@ pub(super) fn complete_usenet_task(
                 if !path.exists() {
                     return None;
                 }
+                let length = file.segments.iter().map(|segment| segment.bytes).sum();
                 Some(DownloadFile {
-                    index: (index + 1).to_string(),
+                    index: index + 1,
                     path: path.to_string_lossy().to_string(),
-                    length: file
-                        .segments
-                        .iter()
-                        .map(|segment| segment.bytes)
-                        .sum::<u64>()
-                        .to_string(),
-                    completed_length: file
-                        .segments
-                        .iter()
-                        .map(|segment| segment.bytes)
-                        .sum::<u64>()
-                        .to_string(),
-                    selected: "true".to_string(),
+                    length,
+                    completed_length: length,
+                    selected: true,
                     uris: Vec::new(),
                 })
             })
@@ -48,10 +39,7 @@ pub(super) fn complete_usenet_task(
     if task.files.is_empty() {
         path.metadata().map(|metadata| metadata.len()).unwrap_or(0)
     } else {
-        task.files
-            .iter()
-            .filter_map(|file| file.completed_length.parse::<u64>().ok())
-            .sum()
+        task.files.iter().map(|file| file.completed_length).sum()
     }
 }
 
@@ -80,14 +68,9 @@ fn apply_usenet_event(task: &mut DownloadTask, event: UsenetEvent) {
             path,
             is_finished,
         } => {
-            let number = (index + 1).to_string();
-            if let Some(file) = task.files.iter_mut().find(|file| file.index == number) {
+            if let Some(file) = task.files.iter_mut().find(|file| file.index == index + 1) {
                 file.path = path.to_string_lossy().into_owned();
-                file.completed_length = if is_finished {
-                    file.length.clone()
-                } else {
-                    "0".to_string()
-                };
+                file.completed_length = if is_finished { file.length } else { 0 };
             }
         }
     }

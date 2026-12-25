@@ -178,7 +178,7 @@ impl DeletedTasks {
                         let mut downloads = deleted.get(&name).into_iter().flatten();
                         downloads.any(|download| download.replaced_the_file_of(task))
                     };
-                    if file.selected == "false"
+                    if !file.selected
                         || !shares_a_name(&name)
                         || (!matches!(hold, Hold::Part) && was_replaced())
                     {
@@ -469,11 +469,11 @@ mod tests {
             status,
             completed_length: bytes,
             files: vec![DownloadFile {
-                index: "1".into(),
+                index: 1,
                 path: path.into(),
-                length: "10".into(),
-                completed_length: bytes.to_string(),
-                selected: "true".into(),
+                length: 10,
+                completed_length: bytes,
+                selected: true,
                 uris: Vec::new(),
             }],
             ..Default::default()
@@ -707,11 +707,11 @@ mod tests {
                 seeder: true,
                 completed_length: 10,
                 files: vec![DownloadFile {
-                    index: "1".into(),
+                    index: 1,
                     path: "/dl/shared.iso".into(),
-                    length: "10".into(),
-                    completed_length: "10".into(),
-                    selected: "true".into(),
+                    length: 10,
+                    completed_length: 10,
+                    selected: true,
                     uris: Vec::new(),
                 }],
                 ..Default::default()
@@ -747,11 +747,11 @@ mod tests {
             created_at: 5,
             completed_length: 10,
             files: vec![DownloadFile {
-                index: "1".into(),
+                index: 1,
                 path: "/dl/pack.bin".into(),
-                length: "10".into(),
-                completed_length: "10".into(),
-                selected: "true".into(),
+                length: 10,
+                completed_length: 10,
+                selected: true,
                 uris: Vec::new(),
             }],
             ..Default::default()
@@ -764,11 +764,11 @@ mod tests {
             info_hash: Some("aa".repeat(20)),
             completed_length: 10,
             files: vec![DownloadFile {
-                index: "1".into(),
+                index: 1,
                 path: "/dl/bt.bin".into(),
-                length: "10".into(),
-                completed_length: "10".into(),
-                selected: "true".into(),
+                length: 10,
+                completed_length: 10,
+                selected: true,
                 uris: Vec::new(),
             }],
             ..Default::default()
@@ -873,11 +873,11 @@ mod tests {
             dir: "/dl".into(),
             uris: vec![uri.into()],
             files: vec![DownloadFile {
-                index: "1".into(),
+                index: 1,
                 path: "/dl/custom-name.flac".into(),
-                length: "1024".into(),
-                completed_length: "512".into(),
-                selected: "true".into(),
+                length: 1024,
+                completed_length: 512,
+                selected: true,
                 uris: Vec::new(),
             }],
             ..Default::default()

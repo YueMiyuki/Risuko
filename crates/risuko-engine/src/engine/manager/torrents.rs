@@ -89,66 +89,6 @@ fn upload_total(base: &mut u64, last: &mut u64, counter: u64) -> u64 {
     base.saturating_add(counter)
 }
 
-pub(super) fn sync_peer_infos(
-    target: &mut Vec<PeerInfo>,
-    peers: &[torrent::PeerSnapshot],
-    num_pieces: u32,
-) {
-    *target = peers
-        .iter()
-        .map(|p| {
-            let percent = if p.seeder {
-                100
-            } else if num_pieces > 0 {
-                let full_bytes = (num_pieces / 8) as usize;
-                let mut ones: u64 = p.bitfield[..full_bytes.min(p.bitfield.len())]
-                    .iter()
-                    .map(|b| u64::from(b.count_ones()))
-                    .sum();
-                let trailing_bits = num_pieces % 8;
-                if trailing_bits > 0 {
-                    if let Some(&b) = p.bitfield.get(full_bytes) {
-                        let mask = 0xffu8 << (8 - trailing_bits);
-                        ones += u64::from((b & mask).count_ones());
-                    }
-                }
-                (ones * 100 / num_pieces as u64) as u8
-            } else {
-                0
-            };
-            PeerInfo {
-                ip: p.addr.ip().to_string(),
-                port: p.addr.port().to_string(),
-                percent,
-                am_choking: p.am_choking.to_string(),
-                peer_choking: p.peer_choking.to_string(),
-                seeder: p.seeder.to_string(),
-                peer_id: p
-                    .peer_id
-                    .map(|id| {
-                        percent_encoding::percent_encode(&id, percent_encoding::NON_ALPHANUMERIC)
-                            .to_string()
-                    })
-                    .unwrap_or_default(),
-                peer_client_name: p.client.clone().unwrap_or_default(),
-                am_interested: p.am_interested.to_string(),
-                peer_interested: p.peer_interested.to_string(),
-                download_speed: p.dl_speed,
-                upload_speed: p.up_speed,
-                downloaded: p.downloaded,
-                uploaded: p.uploaded,
-                progress: p.progress,
-                incoming: p.incoming,
-                snubbed: p.snubbed,
-                handshaking: false,
-                optimistic_unchoke: p.optimistic_unchoke,
-                bitfield: String::new(),
-                raw_bitfield: p.bitfield.clone(),
-            }
-        })
-        .collect();
-}
-
 pub(super) fn sync_torrent_metadata(
     task: &mut DownloadTask,
     stats: &torrent::TorrentStats,
@@ -223,19 +163,16 @@ pub(super) fn sync_torrent_metadata(
         }
     } else if task.files.is_empty() {
         if let Some(ref name) = stats.name {
+            let path = format!("{}/{}", task.dir, torrent::disk_component(name));
             task.files = vec![DownloadFile {
-                index: "1".to_string(),
-                path: format!("{}/{}", task.dir, torrent::disk_component(name)),
-                length: stats.total_bytes.to_string(),
-                completed_length: stats.downloaded_bytes.to_string(),
-                selected: "true".to_string(),
-                uris: Vec::new(),
+                completed_length: stats.downloaded_bytes,
+                ..DownloadFile::only(path, stats.total_bytes, &[])
             }];
         }
     } else {
         if let Some(f) = task.files.first_mut() {
-            f.length = stats.total_bytes.to_string();
-            f.completed_length = stats.downloaded_bytes.to_string();
+            f.length = stats.total_bytes;
+            f.completed_length = stats.downloaded_bytes;
         }
     }
 }
@@ -270,14 +207,12 @@ fn refresh_torrent_file_progress(
     file_details: &[torrent::TorrentFileInfo],
     file_progress: &[u64],
 ) -> (u64, u64) {
-    use std::fmt::Write;
     let mut selected_total = 0;
     let mut selected_completed = 0;
     for (f, fd) in target.iter_mut().zip(file_details) {
         let completed = file_progress.get(fd.torrent_index).copied().unwrap_or(0);
-        f.completed_length.clear();
-        let _ = write!(f.completed_length, "{completed}");
-        if f.selected == "true" {
+        f.completed_length = completed;
+        if f.selected {
             selected_total += fd.length;
             selected_completed += completed;
         }
@@ -304,11 +239,11 @@ fn sync_torrent_files(
                 selected_completed += completed;
             }
             DownloadFile {
-                index: (fd.index + 1).to_string(),
+                index: fd.index + 1,
                 path: format!("{}/{}", base_dir, torrent::disk_path(&fd.path)),
-                length: fd.length.to_string(),
-                completed_length: completed.to_string(),
-                selected: is_selected.to_string(),
+                length: fd.length,
+                completed_length: completed,
+                selected: is_selected,
                 uris: Vec::new(),
             }
         })
