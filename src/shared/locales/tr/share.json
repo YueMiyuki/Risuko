@@ -1,7 +1,6 @@
 {
 	"title": "Paylaş",
 	"login-required-title": "Dosya paylaşmak için oturum açın",
-	"login-required-description": "P2P dosya paylaşımı için bir hesap gerekir. Dosyaları güvenle göndermek ve almak için oturum açın.",
 	"send": "Gönder",
 	"receive": "Al",
 	"send-title": "Dosya gönder",

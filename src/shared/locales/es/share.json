@@ -1,7 +1,6 @@
 {
 	"title": "Compartir",
 	"login-required-title": "Inicia sesión para compartir archivos",
-	"login-required-description": "Compartir archivos P2P requiere una cuenta. Inicia sesión para enviar y recibir archivos de forma segura.",
 	"send": "Enviar",
 	"receive": "Recibir",
 	"send-title": "Enviar archivos",

@@ -1,7 +1,6 @@
 {
 	"title": "分享",
 	"login-required-title": "登录后即可分享文件",
-	"login-required-description": "点对点文件分享需要账户。登录后即可安全地发送和接收文件。",
 	"send": "发送",
 	"receive": "接收",
 	"send-title": "发送文件",

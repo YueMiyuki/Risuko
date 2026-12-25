@@ -1,7 +1,6 @@
 {
 	"title": "Share",
 	"login-required-title": "Sign in to share files",
-	"login-required-description": "Sharing files needs an account.",
 	"send": "Send",
 	"receive": "Receive",
 	"send-title": "Send files",

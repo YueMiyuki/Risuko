@@ -1,7 +1,6 @@
 {
 	"title": "Comparteix",
 	"login-required-title": "Inicia sessió per compartir fitxers",
-	"login-required-description": "La compartició de fitxers P2P requereix un compte. Inicia sessió per enviar i rebre fitxers de manera segura.",
 	"send": "Envia",
 	"receive": "Rep",
 	"send-title": "Envia fitxers",

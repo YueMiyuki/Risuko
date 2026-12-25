@@ -1,7 +1,6 @@
 {
 	"title": "Partage",
 	"login-required-title": "Connectez-vous pour partager des fichiers",
-	"login-required-description": "Le partage de fichiers P2P nécessite un compte. Connectez-vous pour envoyer et recevoir des fichiers en toute sécurité.",
 	"send": "Envoyer",
 	"receive": "Recevoir",
 	"send-title": "Envoyer des fichiers",

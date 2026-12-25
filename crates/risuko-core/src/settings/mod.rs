@@ -6,7 +6,7 @@ use serde::Serialize;
 
 pub use search::search;
 pub use table::SECTIONS;
-pub use value::{join_speed, split_speed, Refused};
+pub use value::{join_speed, speed_limit, split_speed, Refused};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]

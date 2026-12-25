@@ -73,12 +73,7 @@ fun ShareScreen(
     ScreenBar(texts.t("share.title"))
     if (!account.isLoggedIn) {
         Column(Modifier.padding(Inset.Page), verticalArrangement = Arrangement.spacedBy(Gap.Group)) {
-            EmptyState(
-                RisukoIcons.Share,
-                texts.t("share.login-required-title"),
-                Modifier.weight(1f),
-                hint = texts.t("share.login-required-description"),
-            )
+            EmptyState(RisukoIcons.Share, texts.t("share.login-required-title"), Modifier.weight(1f))
             BusyButton(texts.t("sync.login"), onOpenLogin, Modifier.fillMaxWidth())
         }
         return

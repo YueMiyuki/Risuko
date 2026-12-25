@@ -1,7 +1,6 @@
 {
 	"title": "Megosztás",
 	"login-required-title": "Jelentkezzen be a fájlmegosztáshoz",
-	"login-required-description": "A P2P fájlmegosztáshoz fiók szükséges. Jelentkezzen be a fájlok biztonságos küldéséhez és fogadásához.",
 	"send": "Küldés",
 	"receive": "Fogadás",
 	"send-title": "Fájlok küldése",

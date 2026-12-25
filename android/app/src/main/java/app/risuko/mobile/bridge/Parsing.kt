@@ -206,7 +206,8 @@ internal fun parseConfig(json: JSONObject) = AppConfig(
     theme = json.text("theme").ifBlank { "auto" },
     locale = json.text("locale").ifBlank { "auto" },
     isLegalAccepted = json.optBoolean("legal-accepted"),
-    engineMode = json.text("engine-mode").ifBlank { "MAX" },
+    isLimited = json.text("engine-mode") == "LIMIT",
+    speedLimit = json.text("speed-limit"),
     dir = json.text("dir"),
     split = json.text("split").ifBlank { "16" },
     notifiesTasks = json.optBoolean("task-notification", true),
@@ -327,7 +328,6 @@ internal fun parseTimeline(json: JSONObject) = StatsTimeline(
 
 internal fun parseHealth(json: JSONObject) = HealthReport(
     status = json.text("overallStatus"),
-    isEngineRunning = json.optBoolean("engineRunning"),
     categories = json.optJSONArray("categories").objects { category ->
         HealthCategory(
             category.text("id"),

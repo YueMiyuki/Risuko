@@ -1,7 +1,6 @@
 {
 	"title": "공유",
 	"login-required-title": "파일을 공유하려면 로그인하세요",
-	"login-required-description": "P2P 파일 공유에는 계정이 필요합니다. 로그인하여 파일을 안전하게 주고받으세요.",
 	"send": "보내기",
 	"receive": "받기",
 	"send-title": "파일 보내기",

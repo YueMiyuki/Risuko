@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -34,6 +35,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoViewModel
@@ -54,6 +57,7 @@ internal fun ListBar(
     list: TaskList,
     query: TaskQuery,
     onSearch: () -> Unit,
+    onSetLimit: () -> Unit,
 ) {
     val config by viewModel.config.collectAsState()
     TopAppBar(
@@ -76,9 +80,25 @@ internal fun ListBar(
             }
         },
         actions = {
-            TextButton(onClick = { viewModel.tasks.toggleEngineMode() }) {
-                Icon(RisukoIcons.Speed, contentDescription = null, modifier = Modifier.padding(end = Gap.Bound))
-                Text(config.engineMode)
+            TextButton(
+                onClick = {
+                    viewModel.tasks.toggleEngineMode()
+                    // Without a number there is nothing to limit yet
+                    if (!config.isLimited && config.speedLimit.isEmpty()) onSetLimit()
+                },
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = if (config.isLimited) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                ),
+                modifier = Modifier.semantics { selected = config.isLimited },
+            ) {
+                Icon(RisukoIcons.Speed, contentDescription = texts.t("preferences.speed-limit-enabled"))
+                if (config.isLimited && config.speedLimit.isNotEmpty()) {
+                    Text(texts.isolate(config.speedLimit), Modifier.padding(start = Gap.Bound))
+                }
             }
             IconButton(onClick = onSearch) {
                 Icon(RisukoIcons.Search, contentDescription = texts.t("task.filter-placeholder"))

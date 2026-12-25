@@ -1,7 +1,6 @@
 {
 	"title": "Teilen",
 	"login-required-title": "Zum Teilen von Dateien anmelden",
-	"login-required-description": "Für die P2P-Dateifreigabe ist ein Konto erforderlich. Melden Sie sich an, um Dateien sicher zu senden und zu empfangen.",
 	"send": "Senden",
 	"receive": "Empfangen",
 	"send-title": "Dateien senden",

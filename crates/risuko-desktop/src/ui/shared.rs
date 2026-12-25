@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use risuko_core::i18n::{ltr_value, I18n};
 use risuko_core::policies::CoreEvent;
-use risuko_core::settings::{split_speed, Setting};
+use risuko_core::settings;
 use risuko_core::utils::format::format_speed;
 use risuko_core::RisukoCore;
 use serde_json::{Map, Value};
@@ -76,12 +76,7 @@ pub fn i18n(cx: &App) -> I18n {
 
 // The limit the switch turns on, such as "2 MB/s". The one for downloads counts first
 pub fn speed_limit(cx: &App) -> Option<String> {
-    let limit = |key, mark: &str| {
-        let text = Setting::find(key)?.text(prefs(cx).all());
-        let (amount, unit) = split_speed(&text);
-        (amount > 0).then(|| format!("{mark}{amount} {unit}B/s"))
-    };
-    limit("max-overall-download-limit", "").or_else(|| limit("max-overall-upload-limit", "↑ "))
+    settings::speed_limit(prefs(cx).all())
 }
 
 // The arrow stays in front of the number in right to left lines too

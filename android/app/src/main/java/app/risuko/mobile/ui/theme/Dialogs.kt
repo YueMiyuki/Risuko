@@ -83,7 +83,7 @@ fun Problem(text: String?) {
 }
 
 @Composable
-fun EmptyState(icon: ImageVector, title: String, modifier: Modifier = Modifier, hint: String = "") {
+fun EmptyState(icon: ImageVector, title: String, modifier: Modifier = Modifier) {
     Column(
         modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Inset.Empty),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -91,14 +91,6 @@ fun EmptyState(icon: ImageVector, title: String, modifier: Modifier = Modifier, 
     ) {
         Icon(icon, contentDescription = null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.outline)
         Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
-        if (hint.isNotEmpty()) {
-            Text(
-                hint,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
-        }
         Spacer(Modifier.height(Gap.Region))
     }
 }

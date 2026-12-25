@@ -67,7 +67,7 @@ fn rpc_secret(
     }
     HealthCheck::ok(
         ID,
-        "RPC is protected by a secret or open to this computer only",
+        "RPC is protected by a secret or open to this device only",
     )
 }
 

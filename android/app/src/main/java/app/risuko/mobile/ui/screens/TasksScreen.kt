@@ -53,6 +53,7 @@ fun TasksScreen(
     flight: TaskFlight,
     onOpenDetail: (String) -> Unit,
     onEditTask: (TaskView) -> Unit,
+    onSetLimit: () -> Unit,
 ) {
     val list by viewModel.tasks.list.collectAsState()
     val query by viewModel.tasks.query.collectAsState()
@@ -77,7 +78,7 @@ fun TasksScreen(
                 onClose = viewModel.tasks::clearSelection,
             )
             isSearching -> SearchBar(texts, query.text, viewModel.tasks::setSearch, ::closeSearch)
-            else -> ListBar(texts, viewModel, list, query) { isSearching = true }
+            else -> ListBar(texts, viewModel, list, query, { isSearching = true }, onSetLimit)
         }
         FilterRow(texts, viewModel, list, query)
 

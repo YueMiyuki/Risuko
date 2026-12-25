@@ -201,7 +201,9 @@ data class AppConfig(
     val theme: String = "auto",
     val locale: String = "auto",
     val isLegalAccepted: Boolean = false,
-    val engineMode: String = "MAX",
+    val isLimited: Boolean = false,
+    // Blank as long as no limit has a number
+    val speedLimit: String = "",
     val dir: String = "",
     val split: String = "16",
     val notifiesTasks: Boolean = true,
@@ -305,7 +307,6 @@ data class HealthCategory(val id: String, val status: String, val checks: List<H
 
 data class HealthReport(
     val status: String,
-    val isEngineRunning: Boolean,
     val categories: List<HealthCategory>,
     val json: String,
 )

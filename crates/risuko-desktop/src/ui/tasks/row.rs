@@ -116,6 +116,7 @@ pub fn caption(task: &TaskView, t: &I18n) -> (String, bool) {
     let mut parts = Vec::new();
     match task.state {
         TaskState::Active if is_connecting(task) => parts.push(t.t("share.status-connecting")),
+        TaskState::Active if task.total == 0 => {}
         TaskState::Active => parts.push(format_progress_percent(task.total, task.completed)),
         TaskState::Checking => {
             parts.push(t.t("task.checking-files"));

@@ -216,6 +216,15 @@ pub fn split_speed(text: &str) -> (u64, char) {
     read_speed(text).unwrap_or((0, 'M'))
 }
 
+// What stands beside the gauge: the limit for downloads, or else the one for uploads
+pub fn speed_limit(all: &Value) -> Option<String> {
+    let limit = |key, mark: &str| {
+        let (amount, unit) = split_speed(&Setting::find(key)?.text(all));
+        (amount > 0).then(|| format!("{mark}{amount} {unit}B/s"))
+    };
+    limit("max-overall-download-limit", "").or_else(|| limit("max-overall-upload-limit", "↑ "))
+}
+
 fn read_speed(text: &str) -> Option<(u64, char)> {
     let text = text.trim().to_ascii_uppercase();
     let number = text.trim_end_matches(|c: char| !c.is_ascii_digit());

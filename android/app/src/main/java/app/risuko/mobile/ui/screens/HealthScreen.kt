@@ -30,6 +30,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import app.risuko.mobile.bridge.HealthCategory
 import app.risuko.mobile.bridge.HealthCheck
@@ -88,7 +90,7 @@ fun HealthScreen(texts: Texts, viewModel: RisukoViewModel, onBack: () -> Unit, o
             }
         }
         Segmented(
-            listOf(HealthPage.Checks to texts.t("health.title"), HealthPage.Logs to texts.t("health.inspect-logs")),
+            listOf(HealthPage.Checks to texts.t("health.title"), HealthPage.Logs to texts.t("health.categories.logs")),
             page,
             Modifier.padding(horizontal = Inset.Page, vertical = Gap.Peer),
         ) { page = it }
@@ -131,15 +133,12 @@ private fun Checks(
         ) {
             if (report != null) {
                 item(key = "overall") {
-                    val engine = texts.t(if (report.isEngineRunning) "app.yes" else "app.no")
-                    Column(Modifier.padding(horizontal = Inset.Card)) {
-                        Status(texts, report.status, MaterialTheme.typography.headlineSmall)
-                        Text(
-                            "${texts.t("app.mobile.engine-running")}: $engine",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    Status(
+                        texts,
+                        report.status,
+                        MaterialTheme.typography.headlineSmall,
+                        Modifier.padding(horizontal = Inset.Card),
+                    )
                 }
                 items(report.categories, key = { it.id }, contentType = { "category" }) { category ->
                     Category(texts, category, ::fix)
@@ -177,8 +176,12 @@ private fun statusColor(status: String): Color = when (status) {
 }
 
 @Composable
-private fun Status(texts: Texts, status: String, style: TextStyle) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
+private fun Status(texts: Texts, status: String, style: TextStyle, modifier: Modifier = Modifier) {
+    Row(
+        modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
+    ) {
         Box(Modifier.size(Gap.Group).background(statusColor(status), CircleShape))
         Text(texts.t("health.statuses.$status"), style = style)
     }
@@ -200,20 +203,19 @@ private fun Category(texts: Texts, category: HealthCategory, onFix: (HealthCheck
                 Column {
                     Row(horizontalArrangement = Arrangement.spacedBy(Gap.Group)) {
                         val color = statusColor(check.status)
+                        val status = texts.t("health.statuses.${check.status}")
                         Box(
                             Modifier
                                 .padding(top = Gap.Peer)
                                 .size(Gap.Peer)
-                                .background(color, CircleShape),
+                                .background(color, CircleShape)
+                                .semantics { contentDescription = status },
                         )
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Gap.Bound)) {
-                            Text(texts.isolate(check.message), style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                texts.isolate("${check.id} · ${texts.t("health.statuses.${check.status}")}"),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        Text(
+                            texts.isolate(check.message),
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
                     }
                     val canFix = check.fix == RESTART || check.fix == LOGS ||
                         (check.fix != null && settingFor(check.fixTarget, check.id) != null)

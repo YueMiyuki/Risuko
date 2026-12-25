@@ -12,6 +12,7 @@ use risuko_core::parsers::batch_links::split_task_links_with_renames;
 use risuko_core::parsers::curl::parse_curl_command;
 use risuko_core::parsers::rename_pattern::build_outs;
 use risuko_core::preferences::TRACKER_SOURCE_OPTIONS;
+use risuko_core::settings::speed_limit;
 use risuko_core::share_service::{generate_qr_matrix, parse_share_input, ResolvedShareSession};
 use risuko_core::slsk_ops::PasswordStore;
 use risuko_core::stats_timeline::StatsPreset;
@@ -313,7 +314,11 @@ fn palettes(config: &Value) -> Value {
 impl Call {
     pub async fn run(self, core: &Arc<RisukoCore>) -> Answer {
         match self {
-            Self::GetConfig => core.get_config(),
+            Self::GetConfig => {
+                let mut config = core.get_config()?;
+                config["speed-limit"] = json!(speed_limit(&config));
+                Ok(config)
+            }
             Self::SavePreference { patch, skip_sync } => {
                 answer(core.save_preference(patch, skip_sync).await?)
             }

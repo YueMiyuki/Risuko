@@ -1,7 +1,6 @@
 {
 	"title": "共有",
 	"login-required-title": "ファイルを共有するにはログインしてください",
-	"login-required-description": "P2P ファイル共有にはアカウントが必要です。ログインすると、ファイルを安全に送受信できます。",
 	"send": "送信",
 	"receive": "受信",
 	"send-title": "ファイルを送信",

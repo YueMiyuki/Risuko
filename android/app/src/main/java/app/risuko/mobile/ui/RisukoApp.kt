@@ -228,6 +228,7 @@ private fun Pages(
                             flight = flight,
                             onOpenDetail = { nav.detailGid = it },
                             onEditTask = { nav.editTask = it },
+                            onSetLimit = { nav.openSetting("engine-mode") },
                         )
                     }
                 }
@@ -316,7 +317,7 @@ private fun AddButton(viewModel: RisukoViewModel, texts: Texts, nav: Navigation,
         onClick = {
             if (!isStorageAsked) {
                 isStorageAsked = true
-                platform.onRequestStorageAccess()
+                val _ = platform.onRequestStorageAccess()
             }
             nav.popup = Popup.Add
         },
