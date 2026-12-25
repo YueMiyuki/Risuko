@@ -21,10 +21,6 @@ impl RisukoCore {
                 "app-log-path".into(),
                 Value::String(self.log_dir.to_string_lossy().into_owned()),
             );
-            map.insert(
-                "vault-enabled".into(),
-                Value::Bool(self.vault.enabled_if_ready().unwrap_or(false)),
-            );
         }
         Ok(merged)
     }

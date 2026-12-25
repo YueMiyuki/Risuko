@@ -70,14 +70,11 @@ impl VaultManager {
         }
     }
 
-    pub fn warm_up(self: &Arc<Self>) {
-        #[cfg(not(target_os = "android"))]
-        {
-            let vault = self.clone();
-            std::thread::spawn(move || {
-                vault.enabled();
-            });
-        }
+    // The first question opens the keychain, for which the system may ask the user
+    pub async fn ask_enabled(self: &Arc<Self>) -> bool {
+        let vault = self.clone();
+        let asked = tokio::task::spawn_blocking(move || vault.enabled());
+        asked.await.unwrap_or(false)
     }
 
     pub fn enabled(&self) -> bool {

@@ -2,6 +2,7 @@
 	"all": "Todas",
 	"active": "Descargando",
 	"waiting": "Esperando",
+	"paused": "En pausa",
 	"scheduled": "Programadas",
 	"stopped": "Detenida",
 	"completed": "Completadas",

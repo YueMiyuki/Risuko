@@ -2,6 +2,7 @@
 	"all": "Toutes",
 	"active": "Actives",
 	"waiting": "En attente",
+	"paused": "En pause",
 	"scheduled": "Planifiées",
 	"stopped": "Stopées",
 	"completed": "Terminées",

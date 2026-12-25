@@ -2,6 +2,7 @@
 	"all": "Totes",
 	"active": "Descarregant",
 	"waiting": "Esperant",
+	"paused": "En pausa",
 	"scheduled": "Programada",
 	"stopped": "Detinguda",
 	"completed": "Completada",

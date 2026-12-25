@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::v_flex;
@@ -8,6 +10,7 @@ use gpui_kit::{
 };
 use risuko_core::engine::usenet::UsenetProviderProfile;
 use risuko_core::preferences::new_uuid_v4;
+use risuko_core::RisukoCore;
 
 use super::checked::{checked, Auth, Plain, Saved, Security, Typed};
 use super::stored;
@@ -16,7 +19,7 @@ use crate::ui::kit::{
     check, labelled, problem, scrolling, text_field, toast, Btn, Sheet, Tabs, TextStyle as _,
 };
 use crate::ui::paragraph::paragraph;
-use crate::ui::shared::{ask_core, core, prefs, tr};
+use crate::ui::shared::{ask_core, core, prefs, tr, AskCore as _};
 use crate::ui::spacing::gap;
 use crate::ui::theme::Palette;
 
@@ -122,6 +125,10 @@ impl ProfileDialog {
             error: None,
         });
         modal::open(&dialog, window, cx);
+        dialog.update(cx, |_, cx| {
+            let ask = |core: Arc<RisukoCore>| async move { core.vault.ask_enabled().await };
+            cx.ask(window, ask, |_, _, _, cx| cx.notify());
+        });
         dialog
     }
 

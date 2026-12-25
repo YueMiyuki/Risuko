@@ -2,6 +2,7 @@
 	"all": "すべて",
 	"active": "ダウンロード中",
 	"waiting": "待機中",
+	"paused": "一時停止中",
 	"scheduled": "スケジュール済み",
 	"stopped": "一時停止中",
 	"completed": "完了",

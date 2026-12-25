@@ -193,7 +193,6 @@ impl RisukoCore {
         }
 
         let vault = Arc::new(VaultManager::new());
-        vault.warm_up();
         std::thread::spawn(|| {
             risuko_http::tls_roots();
         });

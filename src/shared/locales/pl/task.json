@@ -2,6 +2,7 @@
 	"all": "Wszystkie",
 	"active": "Pobieranie",
 	"waiting": "Wstrzymane",
+	"paused": "Wstrzymano",
 	"scheduled": "Zaplanowane",
 	"stopped": "Zatrzymane",
 	"completed": "Ukończone",

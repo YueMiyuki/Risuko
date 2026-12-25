@@ -326,10 +326,7 @@ impl RisukoCore {
         slow_probes: bool,
         mut platform: HealthPlatformContext,
     ) -> Result<HealthReport, String> {
-        let vault = self.vault.clone();
-        platform.vault_enabled = tokio::task::spawn_blocking(move || vault.enabled())
-            .await
-            .unwrap_or(false);
+        platform.vault_enabled = self.vault.ask_enabled().await;
         let (sys, usr) = {
             let cfg = self.config.lock().map_err(|e| e.to_string())?;
             (

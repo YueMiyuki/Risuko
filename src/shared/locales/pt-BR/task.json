@@ -2,6 +2,7 @@
 	"all": "Todas",
 	"active": "Baixando",
 	"waiting": "Aguardando",
+	"paused": "Pausado",
 	"scheduled": "Agendadas",
 	"stopped": "Parou",
 	"completed": "Concluídas",

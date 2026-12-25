@@ -2,6 +2,7 @@
 	"all": "Alle",
 	"active": "Laster ned",
 	"waiting": "Venter",
+	"paused": "På pause",
 	"scheduled": "Planlagt",
 	"stopped": "Stoppet",
 	"completed": "Fullført",

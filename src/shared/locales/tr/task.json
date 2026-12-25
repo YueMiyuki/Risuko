@@ -2,6 +2,7 @@
 	"all": "Tümü",
 	"active": "İndiriliyor",
 	"waiting": "Bekleniyor",
+	"paused": "Duraklatıldı",
 	"scheduled": "Zamanlanmış",
 	"stopped": "Durdu",
 	"completed": "Tamamlandı",

@@ -2,6 +2,7 @@
 	"all": "Toate",
 	"active": "Se descarcă",
 	"waiting": "În aşteptare",
+	"paused": "În pauză",
 	"scheduled": "Programate",
 	"stopped": "Oprite",
 	"completed": "Finalizate",

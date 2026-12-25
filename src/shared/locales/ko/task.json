@@ -2,6 +2,7 @@
 	"all": "전체",
 	"active": "다운로드 중",
 	"waiting": "대기 중",
+	"paused": "일시정지됨",
 	"scheduled": "예약됨",
 	"stopped": "중단됨",
 	"completed": "완료됨",

@@ -2,6 +2,7 @@
 	"all": "Tất cả",
 	"active": "Đang tải về",
 	"waiting": "Đang chờ",
+	"paused": "Đã tạm dừng",
 	"scheduled": "Đã lên lịch",
 	"stopped": "Ngừng",
 	"completed": "Đã hoàn tất",

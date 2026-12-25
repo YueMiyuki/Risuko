@@ -2,6 +2,7 @@
 	"all": "Alle",
 	"active": "Actief",
 	"waiting": "Wachten",
+	"paused": "Gepauzeerd",
 	"scheduled": "Gepland",
 	"stopped": "Gestopt",
 	"completed": "Voltooid",

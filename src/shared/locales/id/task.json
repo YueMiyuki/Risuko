@@ -2,6 +2,7 @@
 	"all": "Semua",
 	"active": "Mengunduh",
 	"waiting": "Menunggu",
+	"paused": "Ditunda",
 	"scheduled": "Terjadwal",
 	"stopped": "Terhenti",
 	"completed": "Selesai",

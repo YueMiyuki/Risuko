@@ -2,6 +2,7 @@
 	"all": "Alle",
 	"active": "Aktiv",
 	"waiting": "Warteschlange",
+	"paused": "Pausiert",
 	"scheduled": "Geplant",
 	"stopped": "Gestoppt",
 	"completed": "Abgeschlossen",

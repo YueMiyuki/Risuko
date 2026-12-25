@@ -2,6 +2,7 @@
 	"all": "Összes",
 	"active": "Letöltés",
 	"waiting": "Várakozás",
+	"paused": "Szüneteltetve",
 	"scheduled": "Ütemezett",
 	"stopped": "Leállítva",
 	"completed": "Befejezett",

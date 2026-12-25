@@ -30,11 +30,10 @@ impl SavedLogins {
     pub fn new(_: &'static Setting, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let work = async |core: std::sync::Arc<risuko_core::RisukoCore>| {
             let logins = saved_logins(&core.list_upload_sinks().await);
-            let vault = core.vault.clone();
-            let is_vault_on = tokio::task::spawn_blocking(move || vault.enabled()).await;
+            let is_vault_on = core.vault.ask_enabled().await;
             Known {
                 logins,
-                is_vault_on: is_vault_on.unwrap_or(false),
+                is_vault_on,
             }
         };
         cx.ask(window, work, |view, known, _, cx| {
