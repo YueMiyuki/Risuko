@@ -15,11 +15,16 @@ use super::plan::Plan;
 
 // Buffered bytes must not wait longer than this to reach the file and the progress counters
 const TICK: Duration = Duration::from_millis(100);
-const BUFFERS_BYTES: usize = 8 << 20;
 
-// Two per connection: one filling while the other is written
+// Two per connection, one filling while the other is written
+// Measured at full speed: smaller ones cost more writes, larger ones only take memory
 pub(super) fn buffer_size(connections: usize) -> usize {
-    (BUFFERS_BYTES / (2 * connections.max(1))).clamp(32 << 10, 256 << 10)
+    match connections {
+        0..=1 => 1 << 20,
+        2..=3 => 512 << 10,
+        4..=16 => 256 << 10,
+        many => ((4 << 20) / many).max(32 << 10),
+    }
 }
 
 pub(super) struct Counters {
