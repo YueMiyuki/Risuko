@@ -9,7 +9,7 @@ fn boots_with_temp_paths_and_reads_config_and_i18n() {
     let cfg = core.get_config().unwrap();
     assert!(cfg.get("rpc-secret").and_then(Value::as_str).is_some());
     assert!(!core.i18n().t("app:yes").is_empty());
-    assert!(!core.search_preferences("proxy", true).is_empty());
+    assert!(!core.search_settings("proxy").is_empty());
 }
 
 #[test]

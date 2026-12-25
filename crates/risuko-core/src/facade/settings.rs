@@ -18,7 +18,7 @@ use crate::preferences::{
     remove_history_directory, LIVE_TASK_OPTION_KEYS, MAX_HISTORY_DIRECTORIES,
     P2P_RUNTIME_OPTION_KEYS,
 };
-use crate::search_index::{search_preferences, PreferenceSearchEntry};
+use crate::settings::{self, Refused, Setting, SettingsSection};
 use crate::usenet_ops::{self};
 use crate::utils::speed_limit::{effective_global_speed_options, EngineMode};
 use crate::{slsk_ops, upload_ops};
@@ -537,9 +537,25 @@ impl RisukoCore {
         Ok(true)
     }
 
-    pub fn search_preferences(&self, query: &str, is_desktop: bool) -> Vec<PreferenceSearchEntry> {
-        let i18n = self.i18n();
-        search_preferences(query, &i18n, is_desktop)
+    pub fn settings(&self) -> Result<Vec<SettingsSection>, String> {
+        Ok(settings::sections(&self.get_config()?))
+    }
+
+    pub fn search_settings(&self, query: &str) -> Vec<&'static str> {
+        let hits = settings::search(query, &self.i18n());
+        hits.into_iter().map(|setting| setting.key).collect()
+    }
+
+    pub async fn change_setting(self: &Arc<Self>, key: &str, text: &str) -> Result<(), String> {
+        let setting = Setting::find(key).ok_or_else(|| format!("unknown setting {key}"))?;
+        match setting.parse(text) {
+            Ok(value) => {
+                let patch = Value::Object(setting.patch(value));
+                self.save_preference(patch, false).await.map(|_| ())
+            }
+            Err(Refused::Unreadable) => Ok(()),
+            Err(Refused::Problem(key)) => Err(self.i18n().t(key)),
+        }
     }
 }
 

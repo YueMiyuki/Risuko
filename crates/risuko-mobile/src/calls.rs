@@ -36,8 +36,13 @@ pub enum Call {
     GetI18nBundle {
         system_locale: String,
     },
-    SearchPreferences {
+    Settings,
+    SearchSettings {
         query: String,
+    },
+    ChangeSetting {
+        key: String,
+        text: String,
     },
     ToggleEngineMode,
     SyncTrackers {
@@ -245,7 +250,9 @@ impl Call {
                 answer(core.save_preference(patch, skip_sync).await?)
             }
             Self::GetI18nBundle { system_locale } => answer(texts(core, &system_locale)),
-            Self::SearchPreferences { query } => answer(core.search_preferences(&query, false)),
+            Self::Settings => answer(core.settings()?),
+            Self::SearchSettings { query } => answer(core.search_settings(&query)),
+            Self::ChangeSetting { key, text } => answer(core.change_setting(&key, &text).await?),
             Self::ToggleEngineMode => answer(core.toggle_engine_mode().await?),
             Self::SyncTrackers { urls } => {
                 let known = TRACKER_SOURCE_OPTIONS.iter().take(2);
@@ -417,7 +424,7 @@ mod tests {
             (&texts["locale"], &texts["rtl"]),
             (&json!("ar"), &json!(true))
         );
-        let search = json!({ "method": "search_preferences", "params": { "query": "proxy" } });
+        let search = json!({ "method": "search_settings", "params": { "query": "proxy" } });
         assert_ne!(call(&core, search).unwrap(), json!([]));
         let log = json!({ "method": "read_log_file", "params": { "name": "risuko.log" } });
         let entry = &call(&core, log).unwrap()["entries"][0];

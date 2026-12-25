@@ -12,7 +12,7 @@ pub mod parsers;
 pub mod paths;
 pub mod policies;
 pub mod preferences;
-pub mod search_index;
+pub mod settings;
 pub mod share_service;
 pub mod slsk_ops;
 pub mod slsk_view;

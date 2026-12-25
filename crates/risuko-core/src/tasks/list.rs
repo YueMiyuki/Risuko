@@ -5,7 +5,7 @@ use risuko_engine::engine::task::{DownloadTask, TaskStatus};
 use serde::{Deserialize, Serialize};
 
 use super::TaskView;
-use crate::search_index::normalize_search_text;
+use crate::utils::fold::folded;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -108,7 +108,7 @@ impl TaskList {
             TaskSort::Default => {}
             TaskSort::Name => shown.sort_by_cached_key(|task| {
                 let name = task.name();
-                (normalize_search_text(&name), name.to_lowercase())
+                (folded(&name), name.to_lowercase())
             }),
             TaskSort::Size => shown.sort_by_key(|task| task.total_length),
             TaskSort::Time => shown.sort_by_key(|task| task.created_at),
