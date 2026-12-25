@@ -2,17 +2,8 @@ use std::path::{Path, PathBuf};
 
 use super::{DownloadTask, TaskKind, TaskStatus};
 use crate::engine::part_claim::swarm_partial_path;
+use crate::engine::part_file::without_part_suffix;
 use crate::engine::torrent::disk_component;
-
-const PART_SUFFIX: &str = ".part";
-
-pub fn without_part_suffix(path: &str) -> &str {
-    let cut = path.len().saturating_sub(PART_SUFFIX.len());
-    match path.get(cut..) {
-        Some(tail) if tail.eq_ignore_ascii_case(PART_SUFFIX) => &path[..cut],
-        _ => path,
-    }
-}
 
 fn is_link(path: &str) -> bool {
     path.contains("://") || path.starts_with("magnet:")
@@ -69,7 +60,8 @@ impl DownloadTask {
         }
         match self.files.first().map(|file| file.path.as_str()) {
             None | Some("") => self.dir.clone(),
-            Some(path) if self.status == TaskStatus::Complete => {
+            // A torrent writes under the names it lists, and one of those can end in .part
+            Some(path) if self.status == TaskStatus::Complete && self.kind != TaskKind::Torrent => {
                 without_part_suffix(path).to_string()
             }
             Some(path) => path.to_string(),

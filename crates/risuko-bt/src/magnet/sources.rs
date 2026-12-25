@@ -30,7 +30,6 @@ pub(super) struct Search<'a> {
     pub(super) request: &'a AnnounceRequest,
     pub(super) budget: Duration,
     pub(super) proxy: Option<&'a risuko_http::ProxyConnector>,
-    pub(super) tracker_source: Option<SocketAddr>,
 }
 
 pub(super) async fn find_peers(search: Search<'_>) -> Sources {
@@ -50,17 +49,8 @@ pub(super) async fn find_peers(search: Search<'_>) -> Sources {
         let tracker_ids = tracker_ids.clone();
         let per_tracker = search.budget.min(TRACKER_TIMEOUT);
         let proxy = search.proxy.cloned();
-        let tracker_source = search.tracker_source;
         tasks.spawn(async move {
-            match crate::tracker::announce_with_proxy_and_source(
-                &url,
-                &req,
-                per_tracker,
-                proxy.as_ref(),
-                tracker_source,
-            )
-            .await
-            {
+            match crate::tracker::announce(&url, &req, per_tracker, proxy.as_ref()).await {
                 Ok(r) => {
                     tracing::debug!(
                         "tracker {} returned {} peers",
@@ -142,7 +132,6 @@ pub(super) fn send_stopped(
     started: &AnnounceRequest,
     tracker_ids: HashMap<String, Vec<u8>>,
     proxy: Option<risuko_http::ProxyConnector>,
-    tracker_source: Option<SocketAddr>,
 ) {
     if trackers.is_empty() {
         return;
@@ -158,15 +147,9 @@ pub(super) fn send_stopped(
             stopped.tracker_id = tracker_ids.get(&url).cloned();
             let proxy = proxy.clone();
             set.spawn(async move {
-                if let Err(e) = crate::tracker::announce_with_proxy_and_source(
-                    &url,
-                    &stopped,
-                    crate::tracker::STOPPED_ANNOUNCE_TIMEOUT,
-                    proxy.as_ref(),
-                    tracker_source,
-                )
-                .await
-                {
+                let limit = crate::tracker::STOPPED_ANNOUNCE_TIMEOUT;
+                let announced = crate::tracker::announce(&url, &stopped, limit, proxy.as_ref());
+                if let Err(e) = announced.await {
                     tracing::debug!(
                         "tracker {} stopped announce failed: {e}",
                         crate::tracker::redacted_tracker_url(&url)

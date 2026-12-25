@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 use super::command::{self, Download};
-use super::process::{last_lines, tail, ProcessTree, ERROR_TAIL_BYTES};
+use super::process::{tail, ytdlp_failure, ProcessTree, ERROR_TAIL_BYTES};
 use super::{find_ffmpeg, is_http_media_url, yt_dlp_version};
 use crate::engine::job::{Job, Progress};
 
@@ -167,12 +167,7 @@ pub async fn run_media_download(job: &Job, report: &MediaReport) -> Result<PathB
         if status.success() {
             return Ok(file);
         }
-        match last_lines(&errors, 5) {
-            errors if errors.is_empty() => {
-                Err(format!("yt-dlp failed with exit code {:?}", status.code()))
-            }
-            errors => Err(errors),
-        }
+        Err(ytdlp_failure(&errors, status))
     };
     let ended = tokio::select! {
         ended = work => Some(ended),

@@ -16,13 +16,11 @@ pub struct TorrentInit {
     pub encryption: peer::EncryptionPolicy,
     pub advertise_v2: bool,
     pub verifier: PieceVerifier,
-    pub create_subfolder: bool,
     pub utp: Option<Arc<UtpSocket>>,
     pub limits: TorrentLimits,
     pub dht: Option<Arc<dht::Dht>>,
     pub p2p_proxy: Option<risuko_http::ProxyConnector>,
     pub p2p_proxy_is_task_override: bool,
-    pub tracker_source_addr: Option<SocketAddr>,
     pub blocklist: Arc<RwLock<BlockList>>,
     pub conn_budget: Arc<conn_budget::ConnBudget>,
     pub finished_signal: Option<Arc<tokio::sync::Notify>>,
@@ -75,28 +73,10 @@ pub enum TorrentCommand {
     Remove(oneshot::Sender<()>, watch::Sender<()>),
 }
 
-pub struct MetadataSlot(Option<Arc<TorrentMeta>>);
-
-impl MetadataSlot {
-    pub fn new(meta: Option<Arc<TorrentMeta>>) -> Self {
-        Self(meta)
-    }
-
-    pub fn load(&self) -> &Option<Arc<TorrentMeta>> {
-        &self.0
-    }
-
-    pub fn load_full(&self) -> Option<Arc<TorrentMeta>> {
-        self.0.clone()
-    }
-}
-
 pub struct ManagedTorrent {
     pub id: usize,
     pub info_hash: Id20,
-    pub name: Option<String>,
-    pub metadata: MetadataSlot,
-    pub create_subfolder: bool,
+    pub meta: Arc<TorrentMeta>,
     pub root_dir: PathBuf,
     pub advertise_v2: Arc<AtomicBool>,
     pub ext_handshake_builder: crate::peer::ExtHandshakeBuilder,
@@ -110,37 +90,16 @@ pub struct ManagedTorrent {
 }
 
 impl ManagedTorrent {
-    pub fn info_hash(&self) -> Id20 {
-        self.info_hash
-    }
     pub fn set_download_limit(&self, bps: u64) {
         self.limits.down.task().set_limit(bps);
     }
     pub fn set_upload_limit(&self, bps: u64) {
         self.limits.up.task().set_limit(bps);
     }
-    pub fn info_hash_v2(&self) -> Option<crate::core::hash::Id32> {
-        self.metadata.load().as_ref().and_then(|m| m.info_hash_v2)
-    }
-    pub fn meta_version(&self) -> Option<&'static str> {
-        self.metadata
-            .load()
-            .as_ref()
-            .map(|m| m.meta_version.as_str())
-    }
-    pub fn name(&self) -> Option<String> {
-        self.name.clone()
-    }
     pub fn stats(&self) -> TorrentStats {
         let mut stats = self.stats.lock().clone();
         stats.owned_files = owned_file_indices_from(&self.owned_files);
         stats
-    }
-    pub fn with_metadata<T>(&self, f: impl FnOnce(&TorrentMeta) -> T) -> Result<T, &'static str> {
-        match self.metadata.load().as_ref() {
-            Some(m) => Ok(f(m.as_ref())),
-            None => Err("metadata not yet available"),
-        }
     }
     pub(crate) fn cmd_tx(&self) -> mpsc::Sender<TorrentCommand> {
         self.cmd_tx.clone()
@@ -177,8 +136,6 @@ pub async fn spawn(
     our_peer_id: Id20,
     listen_port: u16,
 ) -> std::io::Result<Arc<ManagedTorrent>> {
-    let info_hash = init.meta.info_hash;
-    let name = Some(init.meta.info.name.clone());
     let (cmd_tx, cmd_rx) = mpsc::channel::<TorrentCommand>(64);
     let file_lens: Vec<u64> = init.meta.info.iter_file_details().map(|f| f.len).collect();
     let owned_files = Arc::new(Mutex::new(initial_owned_flags(
@@ -195,7 +152,6 @@ pub async fn spawn(
     initial.owned_files = owned_file_indices_from(&owned_files);
     initial.finished_signal = init.finished_signal.clone();
     let stats = Arc::new(Mutex::new(initial));
-    let metadata_swap = MetadataSlot::new(Some(Arc::clone(&init.meta)));
     let upload_only_flag = Arc::new(AtomicBool::new(false));
     let our_ext = OurExtHandshake {
         listen_port,
@@ -222,10 +178,8 @@ pub async fn spawn(
     let upload_read_failures = Arc::new(AtomicU32::new(0));
     let handle = Arc::new(ManagedTorrent {
         id,
-        info_hash,
-        name,
-        metadata: metadata_swap,
-        create_subfolder: init.create_subfolder,
+        info_hash: init.meta.info_hash,
+        meta: Arc::clone(&init.meta),
         root_dir: init.root_dir.clone(),
         advertise_v2: Arc::clone(&advertise_v2_flag),
         ext_handshake_builder,

@@ -66,7 +66,6 @@ impl Discovery {
             proxy: None,
             lifecycle: Arc::clone(&tracker_state),
             tier_change_tx: private.then_some(tier_change_tx),
-            source_addr: init.tracker_source_addr,
             generation: generation.clone(),
             obfuscated_tiers,
             ranker_for: PeerRanker::observed,

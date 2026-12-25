@@ -21,7 +21,6 @@ use crate::wire::{Message, MessageEncoder};
 pub(super) const OUR_UT_METADATA_ID: u8 = 3;
 const OUR_UT_PEX_ID: u8 = 4;
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const PEER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const PEER_METADATA_WINDOW: usize = 16;
 
 // The info dictionary, its piece layers, and whether every needed layer arrived
@@ -43,7 +42,6 @@ pub(super) async fn try_fetch_from_peer(addr: SocketAddr, ctx: &FetchCtx) -> Opt
             info_hash: ctx.info_hash,
             our_peer_id: ctx.our_peer_id,
             connect_timeout: PEER_CONNECT_TIMEOUT,
-            read_timeout: PEER_READ_TIMEOUT,
             encryption: ctx.encryption,
             advertise_v2: ctx.want.v1.is_none() && ctx.want.v2.is_some(),
             advertise_dht: true,
@@ -76,10 +74,10 @@ pub(super) async fn try_fetch_from_peer_inner(
     let peer_ext = loop {
         match rx.recv().await? {
             PeerEvent::Handshook { reserved, .. } => {
-                if !reserved_bit(&reserved, handshake_reserved::EXT_PROTOCOL) {
+                if !handshake_reserved::has(&reserved, handshake_reserved::EXT_PROTOCOL) {
                     return None;
                 }
-                peer_supports_v2 = reserved_bit(&reserved, handshake_reserved::V2);
+                peer_supports_v2 = handshake_reserved::has(&reserved, handshake_reserved::V2);
                 peer_supports_ext = Some(true);
                 announce_empty_availability(handle, &reserved).await?;
             }
@@ -88,9 +86,13 @@ pub(super) async fn try_fetch_from_peer_inner(
                 if peer_supports_ext.is_none() {
                     match wait_for_handshook(&mut rx).await {
                         Some(reserved)
-                            if reserved_bit(&reserved, handshake_reserved::EXT_PROTOCOL) =>
+                            if handshake_reserved::has(
+                                &reserved,
+                                handshake_reserved::EXT_PROTOCOL,
+                            ) =>
                         {
-                            peer_supports_v2 = reserved_bit(&reserved, handshake_reserved::V2);
+                            peer_supports_v2 =
+                                handshake_reserved::has(&reserved, handshake_reserved::V2);
                             announce_empty_availability(handle, &reserved).await?;
                             break h;
                         }
@@ -224,10 +226,6 @@ pub(super) async fn try_fetch_from_peer_inner(
     Some((info_bytes, layers.unwrap_or_default(), complete))
 }
 
-fn reserved_bit(reserved: &[u8; 8], (byte, mask): (usize, u8)) -> bool {
-    reserved[byte] & mask != 0
-}
-
 async fn wait_for_handshook(rx: &mut mpsc::Receiver<PeerEvent>) -> Option<[u8; 8]> {
     loop {
         match rx.recv().await? {
@@ -242,7 +240,7 @@ async fn announce_empty_availability(
     handle: &crate::peer::PeerHandle,
     remote_reserved: &[u8; 8],
 ) -> Option<()> {
-    if reserved_bit(remote_reserved, handshake_reserved::FAST) {
+    if handshake_reserved::has(remote_reserved, handshake_reserved::FAST) {
         handle
             .tx
             .send(PeerCommand::Send(Message::HaveNone))

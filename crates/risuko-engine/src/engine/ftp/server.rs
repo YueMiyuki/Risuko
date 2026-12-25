@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use super::{FtpProtocol, FtpUri};
 use crate::engine::options::json_u64;
 use crate::engine::saved_login;
+use crate::engine::util::host_and_port;
 
 pub(super) struct Server<'a> {
     pub uri: &'a FtpUri,
@@ -65,11 +66,6 @@ impl<'a> Server<'a> {
     }
 
     pub fn address(&self) -> String {
-        let FtpUri { host, port, .. } = self.uri;
-        if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        }
+        host_and_port(&self.uri.host, self.uri.port)
     }
 }

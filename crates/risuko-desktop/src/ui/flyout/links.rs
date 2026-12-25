@@ -1,40 +1,13 @@
-// Links pasted into one line. An ed2k file name may hold spaces
-fn starts_with_uri_scheme(s: &str) -> bool {
-    const SCHEMES: &[&str] = &[
-        "ed2k://",
-        "slsk://",
-        "http://",
-        "https://",
-        "ftp://",
-        "ftps://",
-        "sftp://",
-        "magnet:",
-        "thunder://",
-        "qqdl://",
-        "flashget://",
-        "adc://",
-        "adcs://",
-        "dchub://",
-        "nmdc://",
-        "gnutella:",
-        "gnet:",
-        "g2:",
-        "nzb://",
-        "risuko://",
-    ];
-    SCHEMES.iter().any(|scheme| {
-        s.get(..scheme.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
-    })
-}
+use risuko_core::parsers::batch_links::is_link;
 
+// Links pasted into one line. An ed2k file name may hold spaces
 fn next_uri_boundary(line: &str) -> usize {
     let mut prev_ws = false;
     for (idx, ch) in line.char_indices() {
         if ch.is_whitespace() {
             prev_ws = true;
         } else if prev_ws {
-            if starts_with_uri_scheme(&line[idx..]) {
+            if is_link(&line[idx..]) {
                 return idx;
             }
             prev_ws = false;

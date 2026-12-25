@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use risuko_bt::storage::parts_dir_for;
 use risuko_engine::engine;
 use risuko_engine::engine::manager::{seeds_in_place, TaskManager};
 use risuko_engine::engine::task::{
@@ -61,6 +62,8 @@ pub(super) struct FileCleanup {
     targets: Vec<CleanupTarget>,
     usenet_files: Vec<PathBuf>,
     root_folder: Option<PathBuf>,
+    // Pieces of files that were not wanted, which end in a file that is
+    part_folders: Vec<PathBuf>,
     empty_subdirs: Vec<PathBuf>,
 }
 
@@ -138,6 +141,18 @@ pub(super) fn plan_file_cleanup(task: &DownloadTask, before: Reached) -> FileCle
         .chain(usenet_parts)
         .collect();
     let has_folders = has_files && (is_torrent || paths.len() > 1);
+    let empty_subdirs = if has_folders {
+        folders_above(&paths, &task.dir)
+    } else {
+        Vec::new()
+    };
+    let part_folders = task.info_hash.as_ref().filter(|_| is_torrent && has_files);
+    let part_folders = part_folders.map(|hash| {
+        let hash = hash.to_ascii_lowercase();
+        let roots = empty_subdirs.iter().map(PathBuf::as_path);
+        let roots = roots.chain([Path::new(task.dir.trim())]);
+        roots.map(|root| parts_dir_for(root, &hash)).collect()
+    });
     FileCleanup {
         // yt-dlp, Usenet, and seed-in-place torrents reuse files that are already there
         replaces_files: is_finished
@@ -150,11 +165,8 @@ pub(super) fn plan_file_cleanup(task: &DownloadTask, before: Reached) -> FileCle
         targets,
         usenet_files,
         root_folder: own_folder(task).filter(|_| is_torrent && has_files),
-        empty_subdirs: if has_folders {
-            folders_above(&paths, &task.dir)
-        } else {
-            Vec::new()
-        },
+        part_folders: part_folders.unwrap_or_default(),
+        empty_subdirs,
     }
 }
 

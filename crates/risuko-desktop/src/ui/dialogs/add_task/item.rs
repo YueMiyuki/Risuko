@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::select::SelectState;
 use gpui_kit::{App, Entity};
 use risuko_core::parsers::batch_links::{
-    detect_uri_protocol_opt, is_media_uri, split_task_links_with_renames,
+    is_media_uri, protocol_name, split_task_links_with_renames,
 };
 use risuko_core::parsers::curl::ParsedCurlCommand;
 use risuko_core::parsers::mirrors::{is_mirror_url, parse_mirror_list, MirrorList};
@@ -134,7 +134,7 @@ pub fn links_of(text: &str) -> Vec<(Source, String)> {
 pub fn kind_of(source: &Source) -> Option<&'static str> {
     match source {
         Source::Link { own, .. } if !own.is_empty() => Some("cURL"),
-        Source::Link { uri, .. } => detect_uri_protocol_opt(uri),
+        Source::Link { uri, .. } => protocol_name(uri),
         Source::File { kind, .. } => Some(match kind {
             FileKind::Torrent => "Torrent",
             FileKind::Nzb => "NZB",

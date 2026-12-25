@@ -309,7 +309,6 @@ async fn run_outbound_peer(
         } else {
             OUTBOUND_CONNECT_TIMEOUT
         },
-        read_timeout: Duration::from_secs(120),
         encryption: dial_policy(setup.encryption, mse_capable),
         advertise_v2: setup.advertise_v2,
         advertise_dht: setup.advertise_dht,

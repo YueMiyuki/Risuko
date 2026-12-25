@@ -8,7 +8,7 @@ async fn a_completed_x_file_is_executable_before_the_torrent_reports_finished() 
     let info = ValidatedTorrentMetaV1Info {
         name: "run.sh".into(),
         piece_length,
-        pieces: vec![0; 20],
+        pieces: vec![0; 20].into(),
         private: false,
         files: vec![TorrentMetaInfo {
             path: vec!["run.sh".into()],
@@ -206,7 +206,7 @@ async fn a_peer_rests_from_a_failing_piece_longer_than_once_and_through_an_uncho
     let info = ValidatedTorrentMetaV1Info {
         name: "f".into(),
         piece_length: lengths.piece_length(),
-        pieces: vec![0; 4 * 20],
+        pieces: vec![0; 4 * 20].into(),
         private: false,
         files: vec![TorrentMetaInfo {
             path: vec!["f".into()],

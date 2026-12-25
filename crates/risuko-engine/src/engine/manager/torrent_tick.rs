@@ -5,7 +5,6 @@ type Stats = HashMap<String, (usize, torrent::TorrentStats)>;
 #[derive(Clone, Copy)]
 struct Tick {
     seed_goal: SeedGoal,
-    creates_subfolder: bool,
     // A resume during this tick makes its snapshot of the engine stale
     is_stale: bool,
 }
@@ -19,12 +18,7 @@ struct Effects {
 }
 
 impl TaskManager {
-    pub(super) async fn sync_torrents(
-        &self,
-        gids: Vec<String>,
-        seed_goal: SeedGoal,
-        creates_subfolder: bool,
-    ) {
+    pub(super) async fn sync_torrents(&self, gids: Vec<String>, seed_goal: SeedGoal) {
         let mut effects = Effects::default();
         if !gids.is_empty() {
             let resume_seq = self.torrent_resume_seq.load(Ordering::SeqCst);
@@ -32,7 +26,6 @@ impl TaskManager {
             let mut tasks = self.tasks.write().await;
             let tick = Tick {
                 seed_goal,
-                creates_subfolder,
                 is_stale: self.torrent_resume_seq.load(Ordering::SeqCst) != resume_seq,
             };
             for task in tasks.iter_mut() {
@@ -84,7 +77,7 @@ impl TaskManager {
         task.num_seeders = stats.num_seeders;
         task.swarm_seeders = stats.swarm_seeders;
         task.swarm_leechers = stats.swarm_leechers;
-        sync_torrent_metadata(task, stats, tick.creates_subfolder);
+        sync_torrent_metadata(task, stats);
 
         let is_scanned =
             stats.error.is_none() && (stats.is_finished || stats.file_scan == FileScan::Done);
@@ -123,7 +116,8 @@ impl TaskManager {
         if tick.is_stale {
             return None;
         }
-        task.verified_length = verified_length(task, stats);
+        task.verified_length =
+            verified_length(task, stats.file_scan, stats.total_bytes, stats.is_finished);
         let before = task.bt_recheck.take_if(|_| is_scanned)?;
         self.signal_task_list_change();
         if !stats.is_finished {

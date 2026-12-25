@@ -242,6 +242,17 @@ async fn add_magnet_task_returns_before_metadata_is_resolved() {
     assert_eq!(task.uris, vec![uri.to_string()]);
 }
 
+#[tokio::test]
+async fn a_magnet_of_a_paused_torrent_is_refused() {
+    let hash = "aa".repeat(20);
+    let mut owner = saved_torrent_task("owner", TaskStatus::Paused, &hash);
+    owner.files = vec![mk_metalink_file(1, 10, 4)];
+    let mgr = make_test_manager(vec![owner]);
+    let magnet = format!("magnet:?xt=urn:btih:{hash}");
+    let refusal = mgr.add_magnet_task(&magnet, Map::new()).await.unwrap_err();
+    assert!(refusal.contains(ALREADY_REGISTERED), "{refusal}");
+}
+
 #[test]
 fn magnet_retry_delay_backs_off_and_caps() {
     assert_eq!(magnet_retry_delay(0), Duration::from_secs(15));

@@ -266,7 +266,7 @@ async fn download_with_failing_flushes() -> (
         .push(leech_dir.path().to_path_buf());
     let handle = add(Arc::clone(&leech)).await;
     let seed_addr: SocketAddr = format!("127.0.0.1:{}", seed.listen_port()).parse().unwrap();
-    leech.add_peer(handle.info_hash(), seed_addr).await.unwrap();
+    leech.add_peer(handle.info_hash, seed_addr).await.unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while handle.stats().left_bytes != 0 {
         assert!(
@@ -384,7 +384,7 @@ fn two_single_piece_files(root: &Path) -> (FilesystemStorage, Lengths) {
     let info = ValidatedTorrentMetaV1Info {
         name: "pair".into(),
         piece_length: 16,
-        pieces: vec![0; 40],
+        pieces: vec![0; 40].into(),
         private: false,
         files: vec![file("a"), file("b")],
         single_file_mode: false,
@@ -573,7 +573,7 @@ async fn a_torrent_paused_as_soon_as_it_finishes_still_tells_the_tracker() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let seed_addr: SocketAddr = format!("127.0.0.1:{}", seed.listen_port()).parse().unwrap();
-    leech.add_peer(handle.info_hash(), seed_addr).await.unwrap();
+    leech.add_peer(handle.info_hash, seed_addr).await.unwrap();
     tokio::time::timeout(Duration::from_secs(20), signal.notified())
         .await
         .expect("no completion signal");
@@ -996,7 +996,7 @@ async fn stamps_skip_the_recheck_only_while_the_files_keep_their_times() {
     eventually("the payload to verify", || handle.stats().finished).await;
     let stamps = handle.complete_file_stamps().await.unwrap();
     session
-        .delete(crate::TorrentIdOrHash::Id(handle.id), false)
+        .delete(crate::TorrentIdOrHash::Id(handle.id))
         .await
         .unwrap();
     assert_eq!(handle.complete_file_stamps().await, None);
@@ -1043,7 +1043,7 @@ async fn stamps_skip_the_recheck_only_while_the_files_keep_their_times() {
     eventually("the stamped torrent to finish", || trusted.stats().finished).await;
     assert_eq!(trusted.stats().left_bytes, 0);
     session
-        .delete(crate::TorrentIdOrHash::Id(trusted.id), false)
+        .delete(crate::TorrentIdOrHash::Id(trusted.id))
         .await
         .unwrap();
 
@@ -1159,7 +1159,7 @@ async fn a_selection_failure_at_start_is_an_error_and_resume_retries() {
     assert!(!stats.storage_error);
     assert_eq!(handle.upload_read_failures.load(Ordering::Relaxed), 0);
     assert_eq!(stats.left_bytes, 2 * piece);
-    let parts = crate::storage::parts_dir_for(&root, &handle.info_hash().to_hex());
+    let parts = crate::storage::parts_dir_for(&root, &handle.info_hash.to_hex());
     assert!(!parts.join("1").exists());
     session.shutdown().await;
 }

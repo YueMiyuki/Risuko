@@ -13,7 +13,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::balance;
 use super::error::HttpError;
-use super::finish::finalize;
 use super::headers::{headers_for_uri, redirect_target};
 use super::meter::{self, alongside};
 use super::monitor::Monitor;
@@ -24,6 +23,7 @@ use super::sidecar::{self, ChunkMeta, Validators};
 use super::transfer::{buffer_size, sync_file};
 use super::worker::{self, Shared};
 use crate::engine::job::Job;
+use crate::engine::part_file::finalize;
 use crate::engine::{falloc, resume_meta};
 
 const SAVE_INTERVAL: Duration = Duration::from_secs(10);

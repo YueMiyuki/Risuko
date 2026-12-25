@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use bytes::Bytes;
+
 use super::super::hash::{sha1, sha256, Id20, Id32};
 use super::names::dedupe_file_list;
 use super::v1::{check_meta_version, get_str, validate_info_v1};
@@ -29,7 +31,7 @@ pub fn parse_torrent(bytes: &[u8]) -> Result<TorrentMeta, MetaError> {
         (false, false) => return Err(MetaError::BadInfo("info dict has neither v1 nor v2")),
     };
 
-    let (info, info_v2, piece_layers) = match meta_version {
+    let (mut info, info_v2, piece_layers) = match meta_version {
         MetaVersion::V1 => {
             let mut info = validate_info_v1(info_value)?;
             dedupe_file_list(&mut info.files);
@@ -62,6 +64,8 @@ pub fn parse_torrent(bytes: &[u8]) -> Result<TorrentMeta, MetaError> {
         _ => sha1(info_raw),
     };
     let (bootstrap_nodes, bootstrap_hosts) = parse_bootstrap_nodes(&value);
+    let info_bytes = Bytes::copy_from_slice(info_raw);
+    info.pieces = shared_pieces(&info_bytes, &info.pieces);
 
     Ok(TorrentMeta {
         info,
@@ -81,8 +85,21 @@ pub fn parse_torrent(bytes: &[u8]) -> Result<TorrentMeta, MetaError> {
         info_hash_v2,
         meta_version,
         piece_layers,
-        info_bytes: info_raw.to_vec(),
+        info_bytes,
     })
+}
+
+// The hashes are most of a torrent, and a client may hold many torrents
+fn shared_pieces(info: &Bytes, pieces: &[u8]) -> Bytes {
+    let key = format!("6:pieces{}:", pieces.len());
+    let at = info
+        .windows(key.len())
+        .position(|part| part == key.as_bytes());
+    let found = at.and_then(|at| info.get(at + key.len()..)?.get(..pieces.len()));
+    match found.filter(|found| *found == pieces) {
+        Some(found) => info.slice_ref(found),
+        None => Bytes::copy_from_slice(pieces),
+    }
 }
 
 fn tier_list(value: &Value, key: &[u8]) -> Vec<Vec<String>> {

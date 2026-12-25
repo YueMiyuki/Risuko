@@ -162,7 +162,7 @@ impl TaskManager {
         drop(options);
         resolve_routing(
             &rules,
-            strip_part_suffix(filename),
+            without_part_suffix(filename),
             &raw_dir,
             &file_category_dirs,
         )

@@ -95,6 +95,20 @@ pub(crate) fn last_lines(output: &[u8], count: usize) -> String {
     lines[lines.len().saturating_sub(count)..].join("\n")
 }
 
+// Its warnings come first and say nothing about why it stopped
+pub(crate) fn ytdlp_failure(output: &[u8], status: ExitStatus) -> String {
+    let text = String::from_utf8_lossy(output);
+    let errors: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("ERROR: "))
+        .collect();
+    match errors.last() {
+        Some(error) => (*error).to_string(),
+        None if output.is_empty() => format!("yt-dlp failed with exit code {:?}", status.code()),
+        None => last_lines(output, 3),
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum RunError {
     Io(io::Error),

@@ -9,7 +9,8 @@ use risuko_util::sync::Mutex;
 use super::super::bencode::{decode_all_external, DecodeLimits, Value};
 use super::compact;
 use super::{
-    is_announce_path, is_valid_endpoint, AnnounceRequest, AnnounceResponse, RetryIn, TrackerError,
+    is_announce_path, is_valid_endpoint, AddressFamily, AnnounceRequest, AnnounceResponse, RetryIn,
+    TrackerError,
 };
 
 const TRACKER_RESPONSE_LIMITS: DecodeLimits = DecodeLimits::new(2 * 1024 * 1024, 64, 262_144);
@@ -64,45 +65,44 @@ pub fn probe_client_builder(url: &str) -> risuko_http::ClientBuilder {
     client_builder(Destination::of(url))
 }
 
-fn source_client(
-    source: Option<SocketAddr>,
+fn client_for(
+    proxy: Option<&risuko_http::ProxyConnector>,
+    family: Option<AddressFamily>,
     destination: Destination,
 ) -> Result<risuko_http::Client, TrackerError> {
-    type Clients = HashMap<(Option<SocketAddr>, Destination), risuko_http::Client>;
-    static CLIENTS: LazyLock<Mutex<Clients>> = LazyLock::new(Mutex::default);
+    type Clients = HashMap<(Option<AddressFamily>, Destination), risuko_http::Client>;
+    static DIRECT: LazyLock<Mutex<Clients>> = LazyLock::new(Mutex::default);
 
-    let key = (source.map(tracker_source_addr), destination);
-    let mut clients = CLIENTS.lock();
-    if let Some(client) = clients.get(&key) {
+    let key = (family, destination);
+    if let Some(client) = DIRECT.lock().get(&key).filter(|_| proxy.is_none()) {
         return Ok(client.clone());
     }
     let mut builder = client_builder(destination);
-    if let Some(source) = key.0 {
-        builder = builder.local_socket_address(source);
+    if let Some(route) = proxy.and_then(|proxy| proxy.proxy()) {
+        builder = builder.proxy(route);
+    }
+    if let Some(bypass) = proxy.and_then(|proxy| proxy.no_proxy()) {
+        builder = builder.no_proxy(bypass);
+    }
+    if let Some(family) = family {
+        builder = builder.local_socket_address(family.unspecified());
     }
     let client = builder
         .build()
         .map_err(|e| TrackerError::Http(e.to_string()))?;
-    clients.insert(key, client.clone());
+    if proxy.is_none() {
+        DIRECT.lock().insert(key, client.clone());
+    }
     Ok(client)
-}
-
-fn tracker_source_addr(mut source: SocketAddr) -> SocketAddr {
-    source.set_port(0);
-    source
 }
 
 pub(super) async fn announce(
     url: &str,
     req: &AnnounceRequest,
     proxy: Option<&risuko_http::ProxyConnector>,
-    source: Option<SocketAddr>,
+    family: Option<AddressFamily>,
 ) -> Result<AnnounceResponse, TrackerError> {
-    let destination = Destination::of(url);
-    let client = match proxy {
-        Some(proxy) => proxy_client(proxy, source, destination)?,
-        None => source_client(source, destination)?,
-    };
+    let client = client_for(proxy, family, Destination::of(url))?;
     fetch_announce(&client, url, req).await
 }
 
@@ -113,26 +113,6 @@ pub(super) fn routes_via_proxy(url: &str, proxy: &risuko_http::ProxyConnector) -
                 .no_proxy()
                 .is_some_and(|no_proxy| no_proxy.matches_url(&url))
         })
-}
-
-fn proxy_client(
-    proxy: &risuko_http::ProxyConnector,
-    source: Option<SocketAddr>,
-    destination: Destination,
-) -> Result<risuko_http::Client, TrackerError> {
-    let mut builder = client_builder(destination);
-    if let Some(route) = proxy.proxy() {
-        builder = builder.proxy(route);
-    }
-    if let Some(bypass) = proxy.no_proxy() {
-        builder = builder.no_proxy(bypass);
-    }
-    if let Some(source) = source {
-        builder = builder.local_socket_address(tracker_source_addr(source));
-    }
-    builder
-        .build()
-        .map_err(|e| TrackerError::Http(e.to_string()))
 }
 
 const MAX_ANNOUNCE_BYTES: usize = 2 * 1024 * 1024;
@@ -454,21 +434,6 @@ mod tests {
     }
 
     #[test]
-    fn tracker_source_keeps_ipv6_scope_id() {
-        let source = SocketAddr::V6(std::net::SocketAddrV6::new(
-            Ipv6Addr::LOCALHOST,
-            43123,
-            0,
-            7,
-        ));
-
-        assert_eq!(
-            tracker_source_addr(source),
-            SocketAddr::V6(std::net::SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 7))
-        );
-    }
-
-    #[test]
     fn parses_compact_peers6_and_deduplicates_response_endpoints() {
         let ip = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7);
         let mut peers6 = ip.octets().to_vec();
@@ -557,15 +522,9 @@ mod tests {
             head
         });
 
-        let response = super::super::announce_with_proxy_and_source(
-            &url,
-            &request,
-            Duration::from_secs(10),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let response = super::super::announce(&url, &request, Duration::from_secs(10), None)
+            .await
+            .unwrap();
         let head = tracker.await.unwrap();
         let expected_sha = percent_encode(sha_ih(&info_hash).as_bytes(), QUERY_SAFE).to_string();
         assert!(head.contains(&format!("sha_ih={expected_sha}")));
@@ -819,13 +778,12 @@ mod tests {
 
     #[tokio::test]
     async fn every_tracker_client_sends_a_user_agent() {
-        let (url, task) = record_requests(3).await;
-        let source: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let (url, task) = record_requests(2).await;
         let destination = Destination::of(&url);
+        let direct = risuko_http::ProxyConnector::direct();
         let clients = [
-            source_client(None, destination).unwrap(),
-            source_client(Some(source), destination).unwrap(),
-            proxy_client(&risuko_http::ProxyConnector::direct(), None, destination).unwrap(),
+            client_for(None, Some(AddressFamily::V4), destination).unwrap(),
+            client_for(Some(&direct), None, destination).unwrap(),
         ];
         for client in &clients {
             fetch_announce(client, &url, &req()).await.unwrap();
@@ -851,26 +809,10 @@ mod tests {
         let url = format!("http://{}/admin", listener.local_addr().unwrap());
         let reached = probe(listener);
         let direct = risuko_http::ProxyConnector::direct();
-        let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
-        let unspecified = SocketAddr::from(([0, 0, 0, 0], 0));
-        for (index, (proxy, source)) in [
-            (None, None),
-            (None, Some(loopback)),
-            (None, Some(unspecified)),
-            (Some(&direct), Some(loopback)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let announced = super::super::announce_with_proxy_and_source(
-                &url,
-                &req(),
-                Duration::from_secs(2),
-                proxy,
-                source,
-            )
-            .await;
-            assert!(announced.is_err(), "route {index}");
+        for proxy in [None, Some(&direct)] {
+            let request = req();
+            let announced = super::super::announce(&url, &request, Duration::from_secs(2), proxy);
+            assert!(announced.await.is_err(), "proxy: {}", proxy.is_some());
         }
         assert!(
             !reached.await.unwrap(),
@@ -904,14 +846,7 @@ mod tests {
             }
         });
 
-        let announced = super::super::announce_with_proxy_and_source(
-            &url,
-            &req(),
-            Duration::from_secs(2),
-            None,
-            None,
-        )
-        .await;
+        let announced = super::super::announce(&url, &req(), Duration::from_secs(2), None).await;
         assert!(
             !reached.await.unwrap(),
             "the redirect left the announce path"

@@ -42,45 +42,51 @@ pub struct Resolved {
 
 const DEFAULT_LISTEN_PORT: u16 = 6881;
 
-pub async fn resolve_with_peers(
-    magnet_uri: &str,
-    extra_trackers: &[String],
-    extra_peers: &[SocketAddr],
-    budget: Duration,
-    encryption: crate::peer::EncryptionPolicy,
-) -> Result<Resolved, String> {
-    resolve_with_conn_budget(
-        magnet_uri,
-        extra_trackers,
-        extra_peers,
-        DEFAULT_LISTEN_PORT,
-        budget,
-        encryption,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
+pub struct Lookup<'a> {
+    pub magnet: &'a str,
+    pub extra_trackers: &'a [String],
+    pub extra_peers: &'a [SocketAddr],
+    pub listen_port: u16,
+    pub budget: Duration,
+    pub encryption: crate::peer::EncryptionPolicy,
+    pub utp: Option<Arc<crate::utp::UtpSocket>>,
+    pub proxy: Option<risuko_http::ProxyConnector>,
+    pub conn_budget: Option<Arc<crate::conn_budget::ConnBudget>>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "public signature the engine calls"
-)]
-pub async fn resolve_with_conn_budget(
-    magnet_uri: &str,
-    extra_trackers: &[String],
-    extra_peers: &[SocketAddr],
-    listen_port: u16,
-    budget: Duration,
-    encryption: crate::peer::EncryptionPolicy,
-    utp: Option<Arc<crate::utp::UtpSocket>>,
-    proxy: Option<risuko_http::ProxyConnector>,
-    conn_budget: Option<Arc<crate::conn_budget::ConnBudget>>,
-    tracker_source: Option<SocketAddr>,
-) -> Result<Resolved, String> {
-    let magnet = Magnet::parse(magnet_uri).map_err(|e| e.to_string())?;
+impl<'a> Lookup<'a> {
+    pub fn new(
+        magnet: &'a str,
+        budget: Duration,
+        encryption: crate::peer::EncryptionPolicy,
+    ) -> Self {
+        Self {
+            magnet,
+            extra_trackers: &[],
+            extra_peers: &[],
+            listen_port: DEFAULT_LISTEN_PORT,
+            budget,
+            encryption,
+            utp: None,
+            proxy: None,
+            conn_budget: None,
+        }
+    }
+}
+
+pub async fn resolve(lookup: Lookup<'_>) -> Result<Resolved, String> {
+    let Lookup {
+        extra_trackers,
+        extra_peers,
+        listen_port,
+        budget,
+        encryption,
+        utp,
+        proxy,
+        conn_budget,
+        ..
+    } = lookup;
+    let magnet = Magnet::parse(lookup.magnet).map_err(|e| e.to_string())?;
     let info_hash = magnet.info_hash();
     let want = TorrentInfoHashes {
         v1: magnet.info_hash_v1(),
@@ -105,7 +111,6 @@ pub async fn resolve_with_conn_budget(
         request: &request,
         budget,
         proxy: proxy.as_ref(),
-        tracker_source,
     })
     .await;
 
@@ -133,7 +138,7 @@ pub async fn resolve_with_conn_budget(
 
     sources.tasks.shutdown().await;
     let tracker_ids = std::mem::take(&mut *sources.tracker_ids.lock());
-    send_stopped(&trackers, &request, tracker_ids, proxy, tracker_source);
+    send_stopped(&trackers, &request, tracker_ids, proxy);
     while let Ok(addr) = sources.peers.try_recv() {
         if is_dialable_peer_addr(addr) && discovered.len() < MAX_DISCOVERED_PEERS {
             discovered.insert(addr);

@@ -4,7 +4,8 @@ use std::path::{Component, Path, PathBuf};
 
 use super::config::{PostUploadAction, UploadSinkRecord};
 use super::sink::Source;
-use crate::engine::http::{sync_directory, PART_SUFFIX};
+use crate::engine::http::sync_directory;
+use crate::engine::part_file::PART_SUFFIX;
 use crate::engine::util::is_cross_device_error;
 
 pub(super) async fn run(

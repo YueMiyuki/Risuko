@@ -17,6 +17,7 @@ use super::single::Single;
 use super::{names, sidecar, MAX_PIECE_SIZE};
 use crate::engine::job::Job;
 use crate::engine::part_claim::{claim_or_rename, PartClaim};
+use crate::engine::part_file::{part_path, without_part_suffix};
 use crate::engine::resume_meta;
 use crate::engine::util::redact_url;
 
@@ -113,9 +114,9 @@ impl Download<'_> {
             names::sanitize_filename(turn.out)
         };
         let is_url_named = turn.out.is_empty()
-            || name.trim_end_matches(super::PART_SUFFIX) == inferred
+            || without_part_suffix(&name) == inferred
             || names::is_placeholder(&name);
-        let part = names::part_path(dir, &name);
+        let part = part_path(dir, &name);
 
         let is_challenged = has_cookie(&link.client, &link.headers, uri, "cf_clearance");
         let is_probed = is_http(uri) && (settings.split > 1 || is_url_named) && !is_challenged;
@@ -307,7 +308,7 @@ impl Download<'_> {
     ) -> Result<Target, String> {
         let job = self.job;
         let dir = Path::new(&job.dir);
-        let mut part = names::part_path(dir, &name);
+        let mut part = part_path(dir, &name);
         if let Some(probe) = probe.filter(|_| is_url_named) {
             let suggested = probe.filename.as_deref();
             let better = names::better_name(dir, &name, suggested, probe.media_type.as_deref());

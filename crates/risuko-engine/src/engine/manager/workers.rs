@@ -139,7 +139,7 @@ pub(super) fn show_file(job: &Job, task: &mut DownloadTask) {
                 .map(|uri| http::infer_filename_from_uri(uri))
                 .unwrap_or_default()
         } else {
-            strip_part_suffix(&task.out).to_string()
+            without_part_suffix(&task.out).to_string()
         };
         if !name.is_empty() {
             file.path = format!("{}/{name}", task.dir);
@@ -327,7 +327,7 @@ impl TaskManager {
         let seat = self.workers.add(job.clone(), runner.clone());
         let (tasks, events) = (self.tasks.clone(), self.events.clone());
         tokio::spawn(async move {
-            job.reserved_parts = reserved_part_paths(&tasks, &job.gid, Some(job.uri())).await;
+            job.reserved_parts = reserved_part_paths(&tasks, &job.gid).await;
             let ended = if job.cancel.is_cancelled() {
                 Err("cancelled".into())
             } else {

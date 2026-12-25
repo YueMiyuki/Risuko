@@ -178,11 +178,11 @@ async fn a_finished_torrent_is_picked_up_before_the_next_tick() {
 }
 
 #[tokio::test]
-async fn a_missed_schedule_leaves_the_engine_idle() {
+async fn a_schedule_is_looked_at_now_and_then_and_a_missed_one_never() {
     let mut task = make_task("s", TaskStatus::Scheduled);
     task.start_at = Some(crate::engine::util::now_secs() + 3600);
     let mgr = make_test_manager(vec![task]);
-    assert!(mgr.has_progress_work().await);
+    assert_eq!(mgr.next_tick().await, Some(SCHEDULE_TICK));
     let rev = mgr.tasks.rev();
     mgr.update_progress().await;
     assert_eq!(
@@ -191,7 +191,7 @@ async fn a_missed_schedule_leaves_the_engine_idle() {
         "waiting for a schedule writes nothing"
     );
     mgr.tasks.write().await[0].schedule_missed = true;
-    assert!(!mgr.has_progress_work().await);
+    assert_eq!(mgr.next_tick().await, None);
 }
 
 #[tokio::test]

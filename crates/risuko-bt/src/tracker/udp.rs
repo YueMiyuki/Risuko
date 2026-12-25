@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use rand::RngExt;
@@ -27,64 +27,36 @@ fn retransmit_timeout(attempt: u32) -> Duration {
     Duration::from_secs(3u64 << attempt.min(3))
 }
 
-pub(super) async fn announce(
+pub(super) async fn announce_through(
     url: &str,
     req: &AnnounceRequest,
-    proxy: Option<&risuko_http::ProxyConnector>,
-    source: Option<SocketAddr>,
+    proxy: &risuko_http::ProxyConnector,
 ) -> Result<AnnounceResponse, TrackerError> {
     reject_obfuscation(req, url)?;
     let (host, port) = parse_udp_url(url)?;
-    let url_data = udp_url_data(url);
-    let source = source.filter(|source| !source.ip().is_unspecified());
-    let proxy = proxy.filter(|proxy| {
-        proxy.has_proxy() && !(source.is_some() && is_bypassed(proxy, &host, port))
-    });
-    if let Some(proxy) = proxy {
-        let socket = proxy
-            .bind_udp_with_bypass()
-            .await
-            .map_err(|e| TrackerError::Http(e.to_string()))?;
-        return announce_endpoint_proxy(socket, &host, port, req, &url_data).await;
-    }
-    announce_direct(&host, port, req, source, url_data, |target| {
-        source.is_none_or(|source| source.is_ipv4() == target.is_ipv4())
-    })
-    .await
+    let socket = proxy
+        .bind_udp_with_bypass()
+        .await
+        .map_err(|e| TrackerError::Http(e.to_string()))?;
+    announce_endpoint_proxy(socket, &host, port, req, &udp_url_data(url)).await
 }
 
-pub(super) async fn announce_for_family(
+pub(super) async fn announce(
     url: &str,
     req: &AnnounceRequest,
     family: super::AddressFamily,
 ) -> Result<AnnounceResponse, TrackerError> {
     reject_obfuscation(req, url)?;
     let (host, port) = parse_udp_url(url)?;
-    let url_data = udp_url_data(url);
-    announce_direct(&host, port, req, None, url_data, |target| {
-        family.matches(target)
-    })
-    .await
-}
-
-async fn announce_direct(
-    host: &str,
-    port: u16,
-    req: &AnnounceRequest,
-    source: Option<SocketAddr>,
-    url_data: Vec<u8>,
-    is_wanted: impl Fn(&SocketAddr) -> bool,
-) -> Result<AnnounceResponse, TrackerError> {
-    let targets = dedupe_endpoints(lookup_host((host, port)).await?)
+    let targets = dedupe_endpoints(lookup_host((host.as_str(), port)).await?)
         .into_iter()
-        .filter(|target| is_wanted(target))
+        .filter(|target| family.matches(target))
         .collect();
     race_endpoints(
         targets,
-        host,
+        &host,
         req,
-        source,
-        url_data,
+        udp_url_data(url),
         ENDPOINT_STAGGER,
         ENDPOINT_FAILOVER,
     )
@@ -384,7 +356,9 @@ fn parse_udp_url(url: &str) -> Result<(String, u16), TrackerError> {
 
 #[cfg(test)]
 mod tests {
-    use super::race::{connect_endpoint, direct_bind_addr, keep_tracker_answer, limit_per_family};
+    use std::net::SocketAddr;
+
+    use super::race::{connect_endpoint, keep_tracker_answer, limit_per_family};
     use super::*;
     use std::sync::Arc;
     use tokio::time::timeout;
@@ -496,22 +470,6 @@ mod tests {
 
         let parsed = parse_announce_response(&response, true);
         assert_eq!(parsed.peers, vec!["[::1]:6881".parse().unwrap()]);
-    }
-
-    #[test]
-    fn direct_bind_uses_matching_source_family() {
-        let v4_target: SocketAddr = "192.0.2.1:6969".parse().unwrap();
-        let v4_source: SocketAddr = "192.0.2.7:0".parse().unwrap();
-        assert_eq!(
-            direct_bind_addr(v4_target, Some(v4_source)),
-            "192.0.2.7:0".parse().unwrap()
-        );
-
-        let v6_target: SocketAddr = "[2001:db8::1]:6969".parse().unwrap();
-        assert_eq!(
-            direct_bind_addr(v6_target, Some(v4_source)),
-            "[::]:0".parse().unwrap()
-        );
     }
 
     #[test]
@@ -783,10 +741,9 @@ mod tests {
     async fn announce_endpoint(
         target: SocketAddr,
         req: &AnnounceRequest,
-        source: Option<SocketAddr>,
         url_data: &[u8],
     ) -> Result<AnnounceResponse, TrackerError> {
-        let (sock, conn_id) = connect_endpoint(target, source).await?;
+        let (sock, conn_id) = connect_endpoint(target).await?;
         announce_on(&Direct(&sock), conn_id, req, url_data).await
     }
 
@@ -798,12 +755,9 @@ mod tests {
     async fn every_announce_connects_from_its_own_socket() {
         let tracker = mock_tracker(honest).await;
         for _ in 0..2 {
-            let response = within(
-                10,
-                announce_endpoint(tracker.addr, &announce_req(), None, b""),
-            )
-            .await
-            .unwrap();
+            let response = within(10, announce_endpoint(tracker.addr, &announce_req(), b""))
+                .await
+                .unwrap();
             assert_eq!(response.peers.len(), 1);
         }
         assert_eq!(tracker.count(Seen::Connect), 2);
@@ -817,12 +771,9 @@ mod tests {
             Seen::Announce => vec![error_reply(txn, "torrent not registered")],
         })
         .await;
-        let error = within(
-            10,
-            announce_endpoint(tracker.addr, &announce_req(), None, b""),
-        )
-        .await
-        .unwrap_err();
+        let error = within(10, announce_endpoint(tracker.addr, &announce_req(), b""))
+            .await
+            .unwrap_err();
         assert_eq!(rejection(&error), Some("torrent not registered"));
         settle().await;
         assert_eq!(tracker.count(Seen::Connect), 1);
@@ -872,12 +823,9 @@ mod tests {
             }
         })
         .await;
-        let response = within(
-            10,
-            announce_endpoint(tracker.addr, &announce_req(), None, b""),
-        )
-        .await
-        .unwrap();
+        let response = within(10, announce_endpoint(tracker.addr, &announce_req(), b""))
+            .await
+            .unwrap();
         assert_eq!(response.peers.len(), 1);
     }
 
@@ -894,12 +842,9 @@ mod tests {
             replies
         })
         .await;
-        let response = within(
-            10,
-            announce_endpoint(tracker.addr, &announce_req(), None, b""),
-        )
-        .await
-        .unwrap();
+        let response = within(10, announce_endpoint(tracker.addr, &announce_req(), b""))
+            .await
+            .unwrap();
         assert_eq!(response.peers.len(), 1);
         settle().await;
         assert_eq!(tracker.count(Seen::Connect), 1);
@@ -910,12 +855,9 @@ mod tests {
     async fn connect_error_text_is_reported_in_full() {
         let text = "connection rate limited please slow down";
         let tracker = mock_tracker(move |_, txn, _, _| vec![error_reply(txn, text)]).await;
-        let error = within(
-            10,
-            announce_endpoint(tracker.addr, &announce_req(), None, b""),
-        )
-        .await
-        .unwrap_err();
+        let error = within(10, announce_endpoint(tracker.addr, &announce_req(), b""))
+            .await
+            .unwrap_err();
         assert_eq!(rejection(&error), Some(text));
         assert_eq!(tracker.count(Seen::Connect), 1);
     }
@@ -986,7 +928,6 @@ mod tests {
                 targets,
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_secs(60),
                 ENDPOINT_FAILOVER,
@@ -1030,7 +971,6 @@ mod tests {
                 vec![slow_connect.addr, slow_announce.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_millis(20),
                 ENDPOINT_FAILOVER,
@@ -1059,7 +999,6 @@ mod tests {
                 vec![rejecting.addr, live.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_secs(60),
                 ENDPOINT_FAILOVER,
@@ -1087,7 +1026,6 @@ mod tests {
                 vec![silent.addr, rejecting.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_millis(20),
                 Duration::from_millis(300),
@@ -1117,7 +1055,6 @@ mod tests {
                 vec![rejecting.addr, drops_announce.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_secs(60),
                 Duration::from_millis(300),
@@ -1173,7 +1110,6 @@ mod tests {
                 vec![drops_announce.addr, slow_connect.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_millis(20),
                 Duration::from_millis(300),
@@ -1205,7 +1141,6 @@ mod tests {
                 vec![slow.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_millis(20),
                 Duration::from_millis(300),
@@ -1227,7 +1162,6 @@ mod tests {
                 vec![silent.addr, live.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 ENDPOINT_STAGGER,
                 ENDPOINT_FAILOVER,

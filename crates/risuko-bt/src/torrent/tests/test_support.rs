@@ -15,7 +15,6 @@ pub(super) fn tracker_ctx(
         proxy: None,
         lifecycle,
         tier_change_tx,
-        source_addr: None,
         generation: GenerationToken::new(),
         obfuscated_tiers: 0,
         ranker_for: PeerRanker::observed,
@@ -134,7 +133,7 @@ pub(super) fn two_file_layout() -> (Lengths, FileSet) {
     let info = ValidatedTorrentMetaV1Info {
         name: "root".into(),
         piece_length: 10,
-        pieces: vec![0; 20 * 3],
+        pieces: vec![0; 20 * 3].into(),
         private: false,
         files: vec![
             TorrentMetaInfo {
@@ -246,10 +245,10 @@ pub(super) fn failure() -> TrackerError {
 }
 
 pub(super) async fn ticks_in(handle: &ManagedTorrent, time: Duration) -> u32 {
-    handle.stats.lock().live_mut().download_speed.mbps = 1.0;
+    handle.stats.lock().download_speed.0 = 1.0;
     tokio::time::sleep(time).await;
-    let left = handle.stats.lock().live_mut().download_speed.mbps;
-    (left.ln() / 0.7f32.ln()).round() as u32
+    let left = handle.stats.lock().download_speed.0;
+    (left.ln() / 0.7f64.ln()).round() as u32
 }
 
 pub(super) async fn settle() {
@@ -377,7 +376,6 @@ pub(super) async fn test_actor(meta: TorrentMeta, root: &std::path::Path) -> Act
         hash_fail_ban_strikes: None,
         encryption: crate::peer::EncryptionPolicy::Prefer,
         advertise_v2: false,
-        create_subfolder: false,
         utp: None,
         limits: TorrentLimits {
             down: Throttle::unlimited(),
@@ -386,7 +384,6 @@ pub(super) async fn test_actor(meta: TorrentMeta, root: &std::path::Path) -> Act
         dht: None,
         p2p_proxy: None,
         p2p_proxy_is_task_override: false,
-        tracker_source_addr: None,
         blocklist: Default::default(),
         conn_budget: crate::conn_budget::ConnBudget::new(64),
         finished_signal: None,
@@ -462,7 +459,6 @@ pub(super) fn spawn_tracker_pollers(
             proxy,
             lifecycle: Arc::new(Mutex::new(TrackerLifecycle::default())),
             tier_change_tx: None,
-            source_addr: None,
             generation: GenerationToken::new(),
             obfuscated_tiers: 0,
             ranker_for: PeerRanker::observed,

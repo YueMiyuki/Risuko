@@ -23,7 +23,7 @@ pub(super) struct SendHalf {
     pub(super) needs_flush: bool,
 }
 
-pub(super) struct Link {
+pub(crate) struct Link {
     pub(super) recv: RecvHalf,
     pub(super) send: SendHalf,
     pub(super) utp: bool,
@@ -46,12 +46,12 @@ impl Link {
         }
     }
 
-    pub(super) fn tcp(stream: TcpStream) -> Self {
+    pub(crate) fn tcp(stream: TcpStream) -> Self {
         let (reader, writer) = stream.into_split();
         Self::new(Box::new(reader), Box::new(writer))
     }
 
-    pub(super) fn utp(stream: UtpStream) -> Self {
+    pub(crate) fn utp(stream: UtpStream) -> Self {
         let (reader, writer) = tokio::io::split(stream);
         let mut link = Self::new(Box::new(reader), Box::new(writer));
         link.utp = true;

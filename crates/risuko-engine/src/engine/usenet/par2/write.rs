@@ -241,8 +241,7 @@ mod tests {
         Watch {
             cancel: None,
             started: std::time::Instant::now(),
-            elapsed_before: Default::default(),
-            max_seconds: 60,
+            limit: std::time::Duration::from_secs(60),
         }
     }
 

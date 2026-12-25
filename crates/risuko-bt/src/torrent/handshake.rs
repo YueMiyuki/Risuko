@@ -28,16 +28,6 @@ impl OurExtHandshake {
     }
 }
 
-pub(super) fn fast_bit(reserved: &[u8; 8]) -> bool {
-    let (b, m) = crate::wire::handshake::reserved::FAST;
-    reserved[b] & m != 0
-}
-
-fn dht_bit(reserved: &[u8; 8]) -> bool {
-    let (b, m) = crate::wire::handshake::reserved::DHT;
-    reserved[b] & m != 0
-}
-
 pub(super) fn allowed_fast_set(info_hash: &Id20, addr: SocketAddr, total_pieces: u32) -> Vec<u32> {
     if total_pieces == 0 {
         return Vec::new();
@@ -156,7 +146,7 @@ pub(super) fn dht_port_for(
 }
 
 fn send_dht_port(peer: &Peer, reserved: &[u8; 8], port: Option<u16>) {
-    if let Some(port) = port.filter(|_| dht_bit(reserved)) {
+    if let Some(port) = port.filter(|_| reserved_bits::has(reserved, reserved_bits::DHT)) {
         let _ = peer.cmd_tx.try_send(PeerCommand::Send(Message::Port(port)));
     }
 }

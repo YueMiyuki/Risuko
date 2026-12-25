@@ -10,7 +10,7 @@ use risuko_util::sync::Mutex;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::http::PART_SUFFIX;
+use super::part_file::PART_SUFFIX;
 
 pub use used::{DeletedDownload, DeletedTasks, PathClaims, UsedPaths};
 

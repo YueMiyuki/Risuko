@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use super::super::hash::{sha1, Id20};
 use super::super::metainfo::{aligned_starts, TorrentMeta, TorrentMetaInfoV2};
 use super::{MerkleError, MerkleProofTable};
@@ -69,10 +71,10 @@ impl FileStarts {
 #[derive(Debug, Clone)]
 pub enum PieceVerifier {
     V1Sha1 {
-        pieces: Arc<Vec<u8>>,
+        pieces: Bytes,
     },
     Hybrid {
-        pieces: Arc<Vec<u8>>,
+        pieces: Bytes,
         tables: Arc<Vec<Option<MerkleProofTable>>>,
         starts: FileStarts,
     },
@@ -85,7 +87,7 @@ pub enum PieceVerifier {
 impl PieceVerifier {
     pub fn from_meta(meta: &TorrentMeta) -> Result<Self, MerkleError> {
         if meta.meta_version.has_v1() {
-            let pieces = Arc::new(meta.info.pieces.clone());
+            let pieces = meta.info.pieces.clone();
             return Ok(Self::hybrid(meta, pieces.clone()).unwrap_or(Self::V1Sha1 { pieces }));
         }
         let v2 = meta
@@ -99,7 +101,7 @@ impl PieceVerifier {
         })
     }
 
-    fn hybrid(meta: &TorrentMeta, pieces: Arc<Vec<u8>>) -> Option<Self> {
+    fn hybrid(meta: &TorrentMeta, pieces: Bytes) -> Option<Self> {
         let v2 = meta.info_v2.as_ref()?;
         let tables: Vec<Option<MerkleProofTable>> = v2
             .files

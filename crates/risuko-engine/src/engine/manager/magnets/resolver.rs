@@ -22,7 +22,6 @@ enum Attempt {
 struct Added {
     handle: TorrentHandle,
     torrent_file: Arc<[u8]>,
-    options: Map<String, Value>,
 }
 
 struct Resolution {
@@ -160,7 +159,6 @@ impl Resolution {
         Ok(Some(Added {
             handle,
             torrent_file,
-            options: start.options,
         }))
     }
 
@@ -168,11 +166,10 @@ impl Resolution {
         let Added {
             handle,
             torrent_file,
-            options,
         } = added;
         let discard = async || {
             if !handle.already_managed {
-                engine.remove(handle.id, false).await.ok();
+                engine.remove(handle.id).await.ok();
             }
         };
         if self.route_generation.load(Ordering::Acquire) != self.generation {
@@ -191,11 +188,9 @@ impl Resolution {
         let stats = engine.get_torrent_stats(handle.id);
         let is_attached = self
             .change_live_task(|task| {
-                if let Some(info_hash) = handle.info_hash.clone() {
-                    task.info_hash = Some(info_hash);
-                }
+                task.info_hash = Some(handle.info_hash.clone());
                 task.info_hash_v2 = handle.info_hash_v2.clone();
-                task.meta_version = handle.meta_version.clone();
+                task.meta_version = Some(handle.meta_version.clone());
                 task.error_code = None;
                 task.error_message = None;
                 if let Some(selection) = handle.select_file.clone() {
@@ -205,7 +200,7 @@ impl Resolution {
                 }
                 task.forget_known_files();
                 task.bt_paths_unchecked = false;
-                describe_new_torrent(task, stats, &options);
+                describe_new_torrent(task, stats);
             })
             .await;
         if !is_attached {
@@ -214,14 +209,11 @@ impl Resolution {
         }
         self.stamp_attempts.lock().remove(&self.gid);
         // Saved before the torrent counts as loaded, the task may finish right then
-        if let Some(info_hash) = handle.info_hash.as_deref() {
-            persist_torrent_file_in(&self.config_dir, info_hash, &torrent_file).await;
-        }
+        let info_hash = handle.info_hash.as_str();
+        persist_torrent_file_in(&self.config_dir, info_hash, &torrent_file).await;
         let (ids, tasks) = (&self.torrent_ids, &self.tasks);
         if !settle_torrent(engine, ids, tasks, &self.gid, handle.id).await {
-            if let Some(info_hash) = handle.info_hash.as_deref() {
-                forget_saved_torrent_file_in(&self.config_dir, tasks, &self.gid, info_hash).await;
-            }
+            forget_saved_torrent_file_in(&self.config_dir, tasks, &self.gid, info_hash).await;
             discard().await;
             return;
         }

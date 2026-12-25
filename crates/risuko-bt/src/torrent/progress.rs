@@ -191,7 +191,7 @@ impl Actor {
 
     pub(super) fn publish_no_peers(&self) {
         let mut stats = self.cfg.stats.lock();
-        stats.live_mut().snapshot.peer_stats.live = 0;
+        stats.peer_count = 0;
         stats.clear_peers();
     }
 }

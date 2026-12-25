@@ -13,7 +13,7 @@ async fn scan_existing_pieces_recovers_complete_piece_when_sibling_file_is_missi
     let info = ValidatedTorrentMetaV1Info {
         name: "root".into(),
         piece_length: 10,
-        pieces,
+        pieces: pieces.into(),
         private: false,
         files: vec![
             TorrentMetaInfo {
@@ -40,7 +40,7 @@ async fn scan_existing_pieces_recovers_complete_piece_when_sibling_file_is_missi
 
     let lengths = Lengths::new(30, 10).unwrap();
     let verifier = PieceVerifier::V1Sha1 {
-        pieces: Arc::new(info.pieces.clone()),
+        pieces: info.pieces.clone(),
     };
     let mut piece_tracker = PieceTracker::new(lengths);
     let (tx, mut rx) = mpsc::channel(16);
@@ -109,7 +109,7 @@ async fn a_torrent_answers_and_can_be_deleted_while_its_files_are_prepared() {
     tokio::time::timeout(Duration::from_secs(5), async {
         session.pause(&handle).await.unwrap();
         session
-            .delete(crate::TorrentIdOrHash::Id(id), true)
+            .delete(crate::TorrentIdOrHash::Id(id))
             .await
             .unwrap();
     })

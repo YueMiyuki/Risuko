@@ -35,15 +35,13 @@ async fn only_other_unfinished_downloads_of_another_file_reserve_their_part() {
         with_progress("me", TaskStatus::Active, mine),
     ]);
 
-    let reserved = reserved_part_paths(&mgr.tasks, "me", Some(mine)).await;
+    let reserved = reserved_part_paths(&mgr.tasks, "me").await;
     assert_eq!(reserved, vec![part_in_dl("f.bin.part"); 2]);
     mgr.tasks
         .write()
         .await
         .retain(|task| !task.gid.starts_with("other-"));
-    assert!(reserved_part_paths(&mgr.tasks, "me", Some(mine))
-        .await
-        .is_empty());
+    assert!(reserved_part_paths(&mgr.tasks, "me").await.is_empty());
 }
 
 #[tokio::test]
@@ -87,7 +85,7 @@ async fn partials_of_other_protocols_are_reserved_too() {
         let path = crate::engine::gnutella::download::partial_path_for_uri(uri, "/dl").unwrap();
         Value::String(path.to_string_lossy().into_owned())
     };
-    let reserved = reserved_part_paths(&mgr.tasks, "me", Some(mine)).await;
+    let reserved = reserved_part_paths(&mgr.tasks, "me").await;
     assert_eq!(
         reserved,
         vec![part_in_dl("x.iso.part"), partial(gnutella), partial(g2)]
@@ -253,7 +251,7 @@ async fn an_ftp_download_reserves_the_part_its_own_worker_would_write() {
     renamed.out = "My File.1.iso".into();
     let mgr = make_test_manager(vec![paused, renamed]);
 
-    let reserved = reserved_part_paths(&mgr.tasks, "me", Some("ftp://other/x.iso")).await;
+    let reserved = reserved_part_paths(&mgr.tasks, "me").await;
     assert_eq!(
         reserved,
         vec![
@@ -261,11 +259,7 @@ async fn an_ftp_download_reserves_the_part_its_own_worker_would_write() {
             part_in_dl("My File.1.iso.part"),
         ]
     );
-    assert!(
-        reserved_part_paths(&mgr.tasks, "ftp", Some("sftp://host/pub/My%20File.iso"))
-            .await
-            .is_empty()
-    );
+    assert!(reserved_part_paths(&mgr.tasks, "ftp").await.is_empty());
 }
 
 #[tokio::test]
@@ -322,6 +316,27 @@ async fn files_a_torrent_names_like_partials_are_reserved() {
         .into();
     let mgr = make_test_manager(vec![torrent]);
 
-    let reserved = reserved_part_paths(&mgr.tasks, "me", Some("http://h/x.bin")).await;
+    let reserved = reserved_part_paths(&mgr.tasks, "me").await;
     assert_eq!(reserved, ["/dl/x.bin.part"]);
+}
+
+#[tokio::test]
+async fn the_begun_files_of_a_metalink_are_reserved_except_for_their_own_link() {
+    let mut metalink = make_task("m", TaskStatus::Paused);
+    metalink.kind = TaskKind::Metalink;
+    metalink.uris.clear();
+    metalink.files = vec![
+        mk_metalink_file(1, 10, 4),
+        mk_metalink_file(2, 10, 10),
+        mk_metalink_file(3, 10, 0),
+    ];
+    let mut again = make_task("again", TaskStatus::Active);
+    again.uris = vec!["http://mirror/".into()];
+    let mgr = make_test_manager(vec![metalink, again]);
+
+    assert_eq!(
+        reserved_part_paths(&mgr.tasks, "me").await,
+        ["/dl/1.bin.part"]
+    );
+    assert!(reserved_part_paths(&mgr.tasks, "again").await.is_empty());
 }

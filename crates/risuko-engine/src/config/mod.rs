@@ -181,24 +181,33 @@ impl ConfigManager {
         system: &Map<String, Value>,
         user: &Map<String, Value>,
     ) -> Result<(), String> {
-        let was_settled = is_secret_settled(&self.system_config);
-        self.system_config = system.clone();
-        if was_settled {
-            self.system_config
-                .entry(RPC_SECRET_INIT_KEY)
-                .or_insert(json!(true));
+        let mut system = system.clone();
+        if is_secret_settled(&self.system_config) {
+            system.entry(RPC_SECRET_INIT_KEY).or_insert(json!(true));
         }
-        self.user_config = with_normalized_proxy(user.clone());
-        self.save_system()?;
-        self.save_user()
+        self.replace(system, with_normalized_proxy(user.clone()))
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
-        self.system_config = defaults::system_defaults();
-        ensure_rpc_secret(&mut self.system_config);
-        self.user_config = defaults::user_defaults();
-        self.save_system()?;
-        self.save_user()
+        let mut system = defaults::system_defaults();
+        ensure_rpc_secret(&mut system);
+        self.replace(system, defaults::user_defaults())
+    }
+
+    // Changes both files or neither
+    fn replace(
+        &mut self,
+        system: Map<String, Value>,
+        user: Map<String, Value>,
+    ) -> Result<(), String> {
+        let old_system = std::mem::replace(&mut self.system_config, system);
+        let old_user = std::mem::replace(&mut self.user_config, user);
+        let saved = self.save_system().and_then(|()| self.save_user());
+        if saved.is_err() {
+            (self.system_config, self.user_config) = (old_system, old_user);
+            let _ = self.save_system();
+        }
+        saved
     }
 
     fn save_system(&self) -> Result<(), String> {

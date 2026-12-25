@@ -49,6 +49,14 @@ pub(crate) fn is_cross_device_error(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::CrossesDevices
 }
 
+pub(crate) fn host_and_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 pub(crate) fn http_proxy_from_options(
     options: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Option<risuko_http::ProxyConnector>, String> {

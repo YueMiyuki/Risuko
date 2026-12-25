@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ pub use super::sftp_packet::{
     encode_write_packet, FileAttributes, OpenFlags, SftpError, StatusCode,
 };
 
-pub const LIMITS_EXT: &str = "limits@openssh.com";
+const LIMITS_EXT: &str = "limits@openssh.com";
 
 const MAX_INCOMING_PACKET: usize = 16 * 1024 * 1024;
 const WRITER_QUEUE_CAPACITY: usize = 64;
@@ -28,39 +28,6 @@ pub struct Limits {
     pub packet_len: Option<u64>,
     pub read_len: Option<u64>,
     pub write_len: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LimitsExtension {
-    pub max_packet_len: u64,
-    pub max_read_len: u64,
-    pub max_write_len: u64,
-}
-
-impl From<LimitsExtension> for Limits {
-    fn from(ext: LimitsExtension) -> Self {
-        Self {
-            packet_len: (ext.max_packet_len > 0).then_some(ext.max_packet_len),
-            read_len: (ext.max_read_len > 0).then_some(ext.max_read_len),
-            write_len: (ext.max_write_len > 0).then_some(ext.max_write_len),
-        }
-    }
-}
-
-pub struct Version {
-    pub extensions: HashMap<String, String>,
-}
-
-pub struct AttrsReply {
-    pub attrs: FileAttributes,
-}
-
-pub struct HandleReply {
-    pub handle: Vec<u8>,
-}
-
-pub struct DataReply {
-    pub data: Bytes,
 }
 
 type PacketResult = Result<(u8, Bytes), SftpError>;
@@ -96,8 +63,8 @@ pub struct RawSftpSession {
     writer_tx: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<Pending>>,
     next_id: AtomicU32,
-    timeout_secs: AtomicU64,
-    limits: Mutex<Limits>,
+    timeout_secs: u64,
+    pub limits: Limits,
     reader_task: AbortHandle,
     writer_task: AbortHandle,
 }
@@ -110,14 +77,23 @@ impl Drop for RawSftpSession {
 }
 
 impl RawSftpSession {
-    pub fn new<S>(stream: S) -> Self
+    // Opens the session and asks for the server's limits. A timeout of 0 waits for ever
+    pub async fn start<S>(stream: S, timeout_secs: u64) -> Result<Self, SftpError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        Self::with_queue_capacity(stream, WRITER_QUEUE_CAPACITY)
+        let mut session = Self::new(stream, WRITER_QUEUE_CAPACITY, timeout_secs);
+        let extensions = session.init().await?;
+        if extensions.get(LIMITS_EXT).is_some_and(|v| v == "1") {
+            match session.ask_limits().await {
+                Ok(limits) => session.limits = limits,
+                Err(e) => tracing::warn!("SFTP limits extension failed: {e}"),
+            }
+        }
+        Ok(session)
     }
 
-    fn with_queue_capacity<S>(stream: S, capacity: usize) -> Self
+    fn new<S>(stream: S, capacity: usize, timeout_secs: u64) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -139,20 +115,11 @@ impl RawSftpSession {
             writer_tx,
             pending,
             next_id: AtomicU32::new(1),
-            timeout_secs: AtomicU64::new(30),
-            limits: Mutex::new(Limits::default()),
+            timeout_secs,
+            limits: Limits::default(),
             reader_task: reader_task.abort_handle(),
             writer_task: writer_task.abort_handle(),
         }
-    }
-
-    // 0 waits for ever
-    pub fn set_timeout(&self, secs: u64) {
-        self.timeout_secs.store(secs, Ordering::Relaxed);
-    }
-
-    pub fn set_limits(&self, limits: Limits) {
-        *self.limits.lock() = limits;
     }
 
     async fn within<T>(secs: u64, step: impl Future<Output = T>) -> Result<T, SftpError> {
@@ -165,8 +132,7 @@ impl RawSftpSession {
     }
 
     async fn write_frame(&self, packet: Vec<u8>) -> Result<(), SftpError> {
-        let secs = self.timeout_secs.load(Ordering::Relaxed);
-        let sent = Self::within(secs, self.writer_tx.send(packet)).await?;
+        let sent = Self::within(self.timeout_secs, self.writer_tx.send(packet)).await?;
         sent.map_err(|_| {
             let reason = self.pending.lock().closed.clone();
             SftpError::Io(reason.unwrap_or_else(|| "session closed".to_string()))
@@ -180,7 +146,7 @@ impl RawSftpSession {
     }
 
     async fn request(&self, id: u32, packet: Vec<u8>) -> PacketResult {
-        if let Some(max) = self.limits.lock().packet_len {
+        if let Some(max) = self.limits.packet_len {
             if packet.len() as u64 > max {
                 return Err(SftpError::Limited(format!(
                     "packet length {} exceeds server limit {max}",
@@ -201,7 +167,7 @@ impl RawSftpSession {
         // queued reads and writes wait for those ahead, so their callers limit the gap between replies
         let secs = match packet.get(4) {
             Some(&(SSH_FXP_READ | SSH_FXP_WRITE)) => 0,
-            _ => self.timeout_secs.load(Ordering::Relaxed),
+            _ => self.timeout_secs,
         };
         self.write_frame(packet).await?;
         Self::reply(rx, secs).await
@@ -231,7 +197,7 @@ impl RawSftpSession {
         }
     }
 
-    pub async fn init(&self) -> Result<Version, SftpError> {
+    async fn init(&self) -> Result<HashMap<String, String>, SftpError> {
         let (tx, rx) = oneshot::channel();
         {
             let mut pending = self.pending.lock();
@@ -243,7 +209,7 @@ impl RawSftpSession {
         frame.push(SSH_FXP_INIT);
         frame.extend_from_slice(&3u32.to_be_bytes());
         self.write_frame(frame).await?;
-        let (_, body) = Self::reply(rx, self.timeout_secs.load(Ordering::Relaxed)).await?;
+        let (_, body) = Self::reply(rx, self.timeout_secs).await?;
         let mut cur = Cursor::new(&body);
         let _version = cur.read_u32()?;
         let mut extensions = HashMap::new();
@@ -251,33 +217,32 @@ impl RawSftpSession {
             let name = cur.read_string()?;
             extensions.insert(name, cur.read_string()?);
         }
-        Ok(Version { extensions })
+        Ok(extensions)
     }
 
-    pub async fn limits(&self) -> Result<LimitsExtension, SftpError> {
+    async fn ask_limits(&self) -> Result<Limits, SftpError> {
         let reply = self
             .call(SSH_FXP_EXTENDED, |packet| packet.put_str(LIMITS_EXT))
             .await?;
         let body = Self::expect(SSH_FXP_EXTENDED_REPLY, reply)?;
         let mut cur = Cursor::new(&body);
-        Ok(LimitsExtension {
-            max_packet_len: cur.read_u64()?,
-            max_read_len: cur.read_u64()?,
-            max_write_len: cur.read_u64()?,
+        let mut told = || Ok(Some(cur.read_u64()?).filter(|limit| *limit > 0));
+        Ok(Limits {
+            packet_len: told()?,
+            read_len: told()?,
+            write_len: told()?,
         })
     }
 
-    pub async fn stat(&self, path: &str) -> Result<AttrsReply, SftpError> {
+    pub async fn stat(&self, path: &str) -> Result<FileAttributes, SftpError> {
         let reply = self
             .call(SSH_FXP_STAT, |packet| packet.put_str(path))
             .await?;
         let body = Self::expect(SSH_FXP_ATTRS, reply)?;
-        Ok(AttrsReply {
-            attrs: parse_attrs(&mut Cursor::new(&body))?,
-        })
+        parse_attrs(&mut Cursor::new(&body))
     }
 
-    pub async fn open(&self, path: &str, flags: OpenFlags) -> Result<HandleReply, SftpError> {
+    pub async fn open(&self, path: &str, flags: OpenFlags) -> Result<Arc<[u8]>, SftpError> {
         let reply = self
             .call(SSH_FXP_OPEN, |packet| {
                 packet.put_str(path);
@@ -286,9 +251,7 @@ impl RawSftpSession {
             })
             .await?;
         let body = Self::expect(SSH_FXP_HANDLE, reply)?;
-        Ok(HandleReply {
-            handle: Cursor::new(&body).read_bytes()?.to_vec(),
-        })
+        Ok(Cursor::new(&body).read_bytes()?.into())
     }
 
     pub async fn close(&self, handle: &[u8]) -> Result<(), SftpError> {
@@ -296,8 +259,8 @@ impl RawSftpSession {
             .await
     }
 
-    pub async fn read(&self, handle: &[u8], offset: u64, len: u32) -> Result<DataReply, SftpError> {
-        if let Some(max) = self.limits.lock().read_len {
+    pub async fn read(&self, handle: &[u8], offset: u64, len: u32) -> Result<Bytes, SftpError> {
+        if let Some(max) = self.limits.read_len {
             if u64::from(len) > max {
                 return Err(SftpError::Limited(format!(
                     "read length {len} exceeds server limit {max}"
@@ -313,13 +276,11 @@ impl RawSftpSession {
             .await?;
         let body = Self::expect(SSH_FXP_DATA, reply)?;
         let count = Cursor::new(&body).read_bytes()?.len();
-        Ok(DataReply {
-            data: body.slice(4..4 + count),
-        })
+        Ok(body.slice(4..4 + count))
     }
 
     pub async fn write(&self, handle: &[u8], offset: u64, data: &[u8]) -> Result<(), SftpError> {
-        if let Some(max) = self.limits.lock().write_len {
+        if let Some(max) = self.limits.write_len {
             if data.len() as u64 > max {
                 return Err(SftpError::Limited(format!(
                     "write length {} exceeds server limit {max}",

@@ -74,7 +74,10 @@ impl TaskError {
 }
 
 // The engine also says at which step it failed, which only helps in its log
-fn reason_of(message: &str) -> String {
+pub(crate) fn reason_of(message: &str) -> String {
+    if message.contains("is already registered") {
+        return "This torrent is already in the list".to_string();
+    }
     const STEPS: [&str; 7] = [
         "Download failed: ",
         "HTTP request failed: ",

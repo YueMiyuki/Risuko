@@ -9,7 +9,6 @@ pub struct TorrentFileInfo {
 
 pub struct TorrentContent {
     pub name: String,
-    pub is_single_file: bool,
     pub files: Vec<TorrentFileInfo>,
 }
 
@@ -17,7 +16,6 @@ impl TorrentContent {
     pub(super) fn of(info: &bt::ValidatedTorrentMetaV1Info) -> Self {
         Self {
             name: info.name.clone(),
-            is_single_file: info.single_file_mode,
             files: file_details(info),
         }
     }

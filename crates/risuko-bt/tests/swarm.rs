@@ -37,7 +37,7 @@ fn build_meta(payload: &[u8]) -> TorrentMeta {
     let info = ValidatedTorrentMetaV1Info {
         name: "payload.bin".to_string(),
         piece_length: PIECE_LEN,
-        pieces,
+        pieces: pieces.into(),
         private: false,
         files: vec![TorrentMetaInfo {
             path: vec!["payload.bin".to_string()],
@@ -67,7 +67,7 @@ fn build_meta(payload: &[u8]) -> TorrentMeta {
         info_hash_v2: None,
         meta_version: risuko_bt::core::MetaVersion::V1,
         piece_layers: std::collections::BTreeMap::new(),
-        info_bytes: Vec::new(),
+        info_bytes: bytes::Bytes::new(),
     }
 }
 
@@ -149,9 +149,7 @@ async fn leecher_downloads_from_seeder() {
         if std::time::Instant::now() > deadline {
             panic!(
                 "timed out: progress={} / {} bytes (peers={})",
-                s.progress_bytes,
-                s.total_bytes,
-                s.live.map(|l| l.snapshot.peer_stats.live).unwrap_or(0),
+                s.progress_bytes, s.total_bytes, s.peer_count,
             );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -240,9 +238,7 @@ async fn pause_if_halted_leaves_a_healthy_torrent_running() {
         if std::time::Instant::now() > deadline {
             panic!(
                 "timed out: progress={} / {} bytes (peers={})",
-                s.progress_bytes,
-                s.total_bytes,
-                s.live.map(|l| l.snapshot.peer_stats.live).unwrap_or(0),
+                s.progress_bytes, s.total_bytes, s.peer_count,
             );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -367,10 +363,7 @@ async fn session_connection_budget_caps_live_peers() {
     let mut max_live = 0;
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
-        let live = leech_handle
-            .stats()
-            .live
-            .map_or(0, |live| live.snapshot.peer_stats.live);
+        let live = leech_handle.stats().peer_count;
         max_live = max_live.max(live);
         assert!(live <= 1, "budget of 1 exceeded: {live} live peers");
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1127,9 +1120,7 @@ mod v2 {
             if std::time::Instant::now() > deadline {
                 panic!(
                     "pure-v2 timed out: progress={} / {} bytes (peers={})",
-                    s.progress_bytes,
-                    s.total_bytes,
-                    s.live.map(|l| l.snapshot.peer_stats.live).unwrap_or(0),
+                    s.progress_bytes, s.total_bytes, s.peer_count,
                 );
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1179,13 +1170,14 @@ mod v2 {
         let seed_addr: SocketAddr = format!("127.0.0.1:{}", seed.listen_port()).parse().unwrap();
         let magnet_uri = format!("magnet:?xt=urn:btmh:1220{}", hex::encode(v2_hash.0));
 
-        let resolved = risuko_bt::magnet::resolve_with_peers(
-            &magnet_uri,
-            &[],
-            &[seed_addr],
-            Duration::from_secs(30),
-            risuko_bt::peer::EncryptionPolicy::PlaintextOnly,
-        )
+        let resolved = risuko_bt::magnet::resolve(risuko_bt::magnet::Lookup {
+            extra_peers: &[seed_addr],
+            ..risuko_bt::magnet::Lookup::new(
+                &magnet_uri,
+                Duration::from_secs(30),
+                risuko_bt::peer::EncryptionPolicy::PlaintextOnly,
+            )
+        })
         .await
         .expect("magnet resolves");
         assert_eq!(resolved.info_hash_v2, Some(v2_hash));
@@ -1240,9 +1232,7 @@ mod v2 {
             if std::time::Instant::now() > deadline {
                 panic!(
                     "pure-v2 magnet timed out: progress={} / {} bytes (peers={})",
-                    s.progress_bytes,
-                    s.total_bytes,
-                    s.live.map(|l| l.snapshot.peer_stats.live).unwrap_or(0),
+                    s.progress_bytes, s.total_bytes, s.peer_count,
                 );
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1287,7 +1277,6 @@ mod v2 {
             info_hash: meta.info_hash,
             our_peer_id: Id20::new([0x77; 20]),
             connect_timeout: Duration::from_secs(5),
-            read_timeout: Duration::from_secs(5),
             encryption: EncryptionPolicy::PlaintextOnly,
             advertise_v2: true,
             advertise_dht: false,

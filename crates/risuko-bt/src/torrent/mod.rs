@@ -40,12 +40,11 @@ use super::wire::extended::{
     ut_metadata_type, ExtHandshake, HolepunchMsg, EXT_HANDSHAKE_ID, EXT_NAME_UT_HOLEPUNCH,
     EXT_NAME_UT_METADATA, EXT_NAME_UT_PEX,
 };
+use super::wire::handshake::reserved as reserved_bits;
 use super::wire::{Message, MessageEncoder};
 
-pub use handle::{spawn, InboundPeer, ManagedTorrent, MetadataSlot, TorrentCommand, TorrentInit};
-pub use stats::{
-    AggregatedLiveStats, FileScan, LiveStats, PeerSnapshot, Snapshot, SpeedSample, TorrentStats,
-};
+pub use handle::{spawn, InboundPeer, ManagedTorrent, TorrentCommand, TorrentInit};
+pub use stats::{FileScan, PeerSnapshot, Speed, TorrentStats};
 
 mod actor;
 mod check;

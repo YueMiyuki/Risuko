@@ -8,7 +8,6 @@ use risuko_http::header::{HeaderMap, ACCEPT_ENCODING, IF_RANGE, RANGE};
 use risuko_http::{Client, Response};
 
 use super::error::HttpError;
-use super::finish::finalize;
 use super::meter::{self, alongside};
 use super::names;
 use super::reply::{self, ContentRange};
@@ -18,6 +17,7 @@ use super::transfer::{
     Interrupted, Sink,
 };
 use crate::engine::job::Job;
+use crate::engine::part_file::finalize;
 use crate::engine::resume_meta::{self, ResumeMeta};
 use crate::engine::util::redact_url;
 use resume::{describe, next_step, record_to_keep, Next};

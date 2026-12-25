@@ -107,21 +107,15 @@ async fn seed_in_place(mgr: &TaskManager, dir: &Path, data: &[u8]) -> (String, P
 fn a_check_is_measured_in_bytes_of_the_selected_files() {
     let mut task = make_torrent_task("t", TaskStatus::Active);
     task.total_length = 50;
-    let mut stats = torrent::TorrentStats {
-        total_bytes: 200,
-        file_scan: FileScan::Reading(100),
-        ..Default::default()
-    };
-    assert_eq!(verified_length(&task, &stats), Some(25));
-    stats.file_scan = FileScan::Done;
-    assert_eq!(verified_length(&task, &stats), None);
+    let verified = |task: &DownloadTask, scan| verified_length(task, scan, 200, false);
+    assert_eq!(verified(&task, FileScan::Reading(100)), Some(25));
+    assert_eq!(verified(&task, FileScan::Done), None);
 
-    stats.file_scan = FileScan::Pending;
-    assert_eq!(verified_length(&task, &stats), None);
+    assert_eq!(verified(&task, FileScan::Pending), None);
     task.bt_recheck = check_from(TaskStatus::Active);
-    assert_eq!(verified_length(&task, &stats), Some(0));
+    assert_eq!(verified(&task, FileScan::Pending), Some(0));
     task.verified_length = Some(25);
-    assert_eq!(verified_length(&task, &stats), Some(25));
+    assert_eq!(verified(&task, FileScan::Pending), Some(25));
 }
 
 #[tokio::test]
@@ -997,13 +991,12 @@ async fn a_finished_seeder_fails_on_a_storage_error_but_not_a_hash_disagreement(
         mgr.update_progress().await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let root = restored_stats(&mgr, &gid, "the seeder to finish", |stats| {
+    let root: PathBuf = restored_stats(&mgr, &gid, "the seeder to finish", |stats| {
         stats.is_finished
     })
     .await
-    .resolved_root
-    .map(PathBuf::from)
-    .unwrap();
+    .root_dir
+    .into();
     let force = |error: &str, storage: bool| {
         let mut forced = torrent::FORCED_ERRORS.lock();
         forced.retain(|(dir, ..)| *dir != root);

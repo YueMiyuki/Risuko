@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use risuko_util::sync::Mutex;
@@ -12,7 +11,7 @@ use crate::torrent::{ManagedTorrent, TorrentCommand};
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Session {
-    pub async fn delete(&self, which: TorrentIdOrHash, with_files: bool) -> Result<(), String> {
+    pub async fn delete(&self, which: TorrentIdOrHash) -> Result<(), String> {
         let (removed_tx, removed_rx) = watch::channel(());
         // The claim is released only once the actor has stopped
         let (handle, claim) = {
@@ -33,57 +32,16 @@ impl Session {
             (handle, inner.claims.remove(&id))
         };
         let hash_release = InfoHashReleaseGuard::new(&self.inner, handle.info_hash, handle.id);
-        let is_private = handle
-            .metadata
-            .load()
-            .as_ref()
-            .is_some_and(|meta| meta.info.private);
-        if !is_private {
-            if let Some(lsd) = self.lsd.lock().as_ref() {
-                let hashes = handle
-                    .metadata
-                    .load()
-                    .as_ref()
-                    .map_or_else(|| vec![handle.info_hash], |meta| meta.announce_infohashes());
-                for hash in hashes {
-                    lsd.remove_infohash(hash);
-                }
-            }
-        }
-        let data = with_files.then(|| data_paths(&handle)).flatten();
+        self.list_in_lan(&handle, false);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        if let Err(error) = handle
+        handle
             .cmd_tx()
             .send(TorrentCommand::Remove(tx, removed_tx))
             .await
-        {
-            return Err(error.to_string());
-        }
+            .map_err(|error| error.to_string())?;
         let _ = rx.await;
         drop(hash_release);
         drop(claim);
-        if let Some(paths) = data {
-            for (p, is_dir) in paths {
-                let res = if is_dir {
-                    tokio::fs::remove_dir_all(&p).await
-                } else {
-                    tokio::fs::remove_file(&p).await
-                };
-                match res {
-                    Ok(()) => tracing::info!("deleted torrent data: {}", p.display()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => tracing::warn!("failed to delete {}: {}", p.display(), e),
-                }
-                if p.parent()
-                    .and_then(|parent| parent.file_name())
-                    .is_some_and(|name| name == crate::storage::PARTS_DIR)
-                {
-                    if let Some(parent) = p.parent() {
-                        let _ = tokio::fs::remove_dir(parent).await;
-                    }
-                }
-            }
-        }
         Ok(())
     }
 
@@ -144,45 +102,4 @@ impl Session {
         }
         records.into_inner()
     }
-}
-
-fn data_paths(handle: &ManagedTorrent) -> Option<Vec<(PathBuf, bool)>> {
-    let create_subfolder = handle.create_subfolder;
-    let root = handle.root_dir.clone();
-    handle
-        .with_metadata(|meta| {
-            let name_empty = meta.info.name.is_empty();
-            let parts_dir = (
-                crate::storage::parts_dir_for(&root, &handle.info_hash.to_hex()),
-                true,
-            );
-            if meta.info.single_file_mode && !name_empty {
-                vec![
-                    (
-                        root.join(&*crate::core::metainfo::fs_component(&meta.info.name)),
-                        false,
-                    ),
-                    parts_dir,
-                ]
-            } else if !meta.info.single_file_mode && create_subfolder && !name_empty {
-                vec![(root, true)]
-            } else {
-                meta.info
-                    .iter_file_details()
-                    .filter(|f| !f.padding)
-                    .filter_map(|f| {
-                        let mut p = root.clone();
-                        for c in f.filename.split('/') {
-                            if !crate::core::metainfo::is_safe_component(c) {
-                                return None;
-                            }
-                            p.push(&*crate::core::metainfo::fs_component(c));
-                        }
-                        Some((p, false))
-                    })
-                    .chain(std::iter::once(parts_dir))
-                    .collect()
-            }
-        })
-        .ok()
 }

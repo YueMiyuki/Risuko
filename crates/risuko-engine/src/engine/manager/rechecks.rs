@@ -40,14 +40,19 @@ pub(super) fn go_on_after_check(
     }
 }
 
-pub(super) fn verified_length(task: &DownloadTask, stats: &torrent::TorrentStats) -> Option<u64> {
-    match stats.file_scan {
+pub(super) fn verified_length(
+    task: &DownloadTask,
+    scan: FileScan,
+    total_bytes: u64,
+    is_finished: bool,
+) -> Option<u64> {
+    match scan {
         // The files that are not selected are read as well
         FileScan::Reading(read) => {
             let share = u128::from(read) * u128::from(task.total_length);
-            u64::try_from(share / u128::from(stats.total_bytes.max(1))).ok()
+            u64::try_from(share / u128::from(total_bytes.max(1))).ok()
         }
-        FileScan::Pending if task.bt_recheck.is_some() && !stats.is_finished => {
+        FileScan::Pending if task.bt_recheck.is_some() && !is_finished => {
             task.verified_length.or(Some(0))
         }
         FileScan::Pending | FileScan::Done => None,
@@ -87,7 +92,7 @@ impl TaskManager {
         };
         if let Some(id) = check.loaded_id {
             // This waits for the drive of the torrent, so the other tasks must not wait for it
-            check.engine.remove(id, false).await.ok();
+            check.engine.remove(id).await.ok();
         }
         let _p2p_reload_guard = self.p2p_reload_lock.lock().await;
         if self.shutting_down.load(Ordering::Acquire) {

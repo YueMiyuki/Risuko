@@ -15,75 +15,27 @@ pub(super) fn upload_total(base: &mut u64, last: &mut u64, counter: u64) -> u64 
     base.saturating_add(counter)
 }
 
-pub(crate) fn sync_torrent_metadata(
-    task: &mut DownloadTask,
-    stats: &torrent::TorrentStats,
-    bt_create_subfolder_default: bool,
-) {
-    adopt_torrent_details(task, stats);
-    if let Some(file_details) = &stats.file_details {
-        sync_listed_files(task, stats, file_details, bt_create_subfolder_default);
-    } else if task.files.is_empty() {
-        if let Some(name) = &stats.name {
-            let path = format!("{}/{}", task.dir, torrent::disk_component(name));
-            task.files = vec![DownloadFile {
-                completed_length: stats.downloaded_bytes,
-                ..DownloadFile::only(path, stats.total_bytes, &[])
-            }];
-        }
-    } else if let Some(file) = task.files.first_mut() {
-        file.length = stats.total_bytes;
-        file.completed_length = stats.downloaded_bytes;
+pub(crate) fn sync_torrent_metadata(task: &mut DownloadTask, stats: &torrent::TorrentStats) {
+    let meta = &stats.meta;
+    task.piece_length = meta.info.piece_length;
+    task.num_pieces = meta.info.piece_count();
+    if task.bt_comment.is_none() {
+        task.bt_comment.clone_from(&meta.comment);
     }
-}
-
-fn adopt_torrent_details(task: &mut DownloadTask, stats: &torrent::TorrentStats) {
-    if let Some(meta) = &stats.metadata {
-        task.piece_length = meta.piece_length;
-        task.num_pieces = meta.num_pieces;
-        if task.bt_comment.is_none() {
-            task.bt_comment = meta.comment.clone();
-        }
-        task.bt_creation_date = task.bt_creation_date.or(meta.creation_date);
-        if task.bt_announce_list.is_empty() {
-            task.bt_announce_list = meta.announce_list.clone();
-        }
+    task.bt_creation_date = task.bt_creation_date.or(meta.creation_date);
+    if task.bt_announce_list.is_empty() {
+        task.bt_announce_list = torrent::announce_list(meta);
     }
     if task.bt_name.is_none() {
-        task.bt_name = stats.name.clone();
+        task.bt_name = Some(meta.info.name.clone());
     }
+    sync_listed_files(task, stats);
 }
 
-fn files_dir(
-    task: &DownloadTask,
-    stats: &torrent::TorrentStats,
-    subfolder_default: bool,
-) -> String {
-    if let Some(root) = stats.resolved_root.as_ref().filter(|s| !s.is_empty()) {
-        return root.clone();
-    }
-    let name = task.bt_name.as_deref().unwrap_or("");
-    let create_subfolder = task
-        .options
-        .get("bt-create-subfolder")
-        .and_then(json_bool)
-        .unwrap_or(subfolder_default);
-    if name.is_empty() || stats.single_file_mode || !create_subfolder {
-        task.dir.clone()
-    } else {
-        format!("{}/{}", task.dir, torrent::disk_component(name))
-    }
-}
-
-fn sync_listed_files(
-    task: &mut DownloadTask,
-    stats: &torrent::TorrentStats,
-    file_details: &[torrent::TorrentFileInfo],
-    subfolder_default: bool,
-) {
-    let base_dir = files_dir(task, stats, subfolder_default);
+fn sync_listed_files(task: &mut DownloadTask, stats: &torrent::TorrentStats) {
+    let (base_dir, file_details) = (&stats.root_dir, &stats.file_details);
     let select_file = task.options.get("select-file").and_then(Value::as_str);
-    let signature = torrent_files_signature(&base_dir, select_file, file_details.len());
+    let signature = torrent_files_signature(base_dir, select_file, file_details.len());
     // The paths are built once, then only the progress changes
     let cached = task
         .bt_files_cache
@@ -104,7 +56,7 @@ fn sync_listed_files(
                 &mut task.files,
                 file_details,
                 &stats.file_progress,
-                &base_dir,
+                base_dir,
                 selected.as_ref(),
             );
             task.bt_files_cache = Some((signature, selected.is_some()));
@@ -117,16 +69,11 @@ fn sync_listed_files(
     }
 }
 
-pub(crate) fn describe_new_torrent(
-    task: &mut DownloadTask,
-    stats: Option<torrent::TorrentStats>,
-    options: &Map<String, Value>,
-) {
-    let Some(stats) = stats.filter(|_| task.files.is_empty()) else {
-        return;
-    };
-    task.total_length = stats.total_bytes;
-    sync_torrent_metadata(task, &stats, torrent::in_subfolder(options));
+pub(crate) fn describe_new_torrent(task: &mut DownloadTask, stats: Option<torrent::TorrentStats>) {
+    if let Some(stats) = stats.filter(|_| task.files.is_empty()) {
+        task.total_length = stats.total_bytes;
+        sync_torrent_metadata(task, &stats);
+    }
 }
 
 pub(super) fn torrent_files_signature(

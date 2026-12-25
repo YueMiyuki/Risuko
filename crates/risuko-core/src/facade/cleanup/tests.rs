@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::fs;
-use std::path::Path;
 
 use risuko_engine::engine::{UsedPaths, CHUNK_META_SUFFIX, RESUME_META_SUFFIX};
 use serde_json::json;
@@ -88,10 +87,14 @@ fn remove_for_good(paths: &[PathBuf]) -> Result<(), String> {
 #[test]
 fn a_torrent_loses_only_its_own_files() {
     let files = ["Pack/a.bin", "Pack/c.bin", "Pack/theirs.bin", "Pack.part"];
-    let dir = Folder::new().with(&files);
-    let cleanup = dir.torrent(&["Pack/a.bin", "Pack/c.bin"]);
-    assert_eq!(dir.delete(cleanup, &["Pack/theirs.bin"]), None);
+    let parts = ["Pack/.risuko-parts/ab12/3", "Pack/.risuko-parts/cd34/0"];
+    let dir = Folder::new().with(&files).with(&parts);
+    let own = &files[..2];
+    let mut task = dir.task(TaskKind::Torrent, TaskStatus::Active, own);
+    task.info_hash = Some("ab12".into());
+    assert_eq!(dir.delete(plan(&task), &["Pack/theirs.bin"]), None);
     assert_eq!(files.map(|name| dir.has(name)), [false, false, true, true]);
+    assert_eq!(parts.map(|name| dir.has(name)), [false, true]);
 
     let dir = Folder::new().with(&["Release/keep.txt", "Release.part/a", "Release.part/b"]);
     let cleanup = dir.torrent(&["Release.part/a", "Release.part/b"]);

@@ -2,9 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::sidecar;
-use super::PART_SUFFIX;
 use crate::engine::resume_meta;
-use crate::engine::util::{is_cross_device_error, reserve_unique_path};
+use crate::engine::util::is_cross_device_error;
 
 pub(in crate::engine) fn relocate_partial(from: &Path, to: &Path) -> Result<bool, String> {
     let has_moved = move_part(from, to, sidecar::path)?;
@@ -125,27 +124,6 @@ pub(in crate::engine) fn relocate_file_pair(
             old_part.display()
         )),
     }
-}
-
-pub(super) fn finalize(
-    part_path: &Path,
-    filename: &str,
-    dir_path: &Path,
-    can_auto_rename: bool,
-) -> Result<PathBuf, String> {
-    let name = filename.strip_suffix(PART_SUFFIX).unwrap_or(filename);
-    let target = if can_auto_rename {
-        reserve_unique_path(dir_path, name)?
-    } else {
-        dir_path.join(name)
-    };
-    if let Err(e) = fs::rename(part_path, &target) {
-        if can_auto_rename {
-            let _ = fs::remove_file(&target);
-        }
-        return Err(format!("Failed to rename: {e}"));
-    }
-    Ok(target)
 }
 
 pub(super) fn apply_remote_file_time(path: &Path, last_modified_str: &str) {

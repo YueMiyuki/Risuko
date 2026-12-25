@@ -362,7 +362,7 @@ impl Actor {
                 self.cfg.pipeline_floor,
                 self.cfg.pipeline_cap,
                 false,
-                fast_bit(&reserved),
+                reserved_bits::has(&reserved, reserved_bits::FAST),
                 Some(peer_id),
             );
             peer.io_abort = Some(io_abort);

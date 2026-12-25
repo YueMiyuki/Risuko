@@ -13,6 +13,7 @@ mod transfer;
 use std::path::{Path, PathBuf};
 
 use super::job::Job;
+use super::part_file::part_path;
 use super::util::redact_url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +101,7 @@ pub(crate) async fn run_ftp_download(job: &Job) -> Result<PathBuf, String> {
 pub(crate) fn initial_part_path(dir: &str, out: &str, uri: &str) -> Option<PathBuf> {
     let uri = parse_ftp_uri(uri).ok()?;
     let name = output::filename(&uri.path, out);
-    Some(output::part_path(Path::new(dir), &name))
+    Some(part_path(Path::new(dir), &name))
 }
 
 #[cfg(test)]

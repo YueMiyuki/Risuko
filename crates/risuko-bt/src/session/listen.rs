@@ -1,14 +1,16 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use super::Session;
 use crate::api::TorrentIdOrHash;
-use crate::peer::{KnownInfoHash, PeerCommand, PeerEvent, PeerHandle};
+use crate::peer::{accept_deferred, KnownInfoHash, Link, PeerCommand, PeerEvent, PeerHandle};
 use crate::torrent::TorrentCommand;
+use crate::utp::slots::{IpSlot, IpSlots};
 use crate::utp::UtpSocket;
 
 impl Session {
@@ -37,17 +39,15 @@ impl Session {
         }
     }
 
-    pub(super) async fn utp_for_route(
+    pub async fn utp_for_route(
         &self,
         proxy: Option<risuko_http::ProxyConnector>,
         task_override: bool,
-    ) -> Option<Arc<crate::utp::UtpSocket>> {
+    ) -> Option<Arc<UtpSocket>> {
         if !task_override {
             return self.utp_socket();
         }
-        match crate::utp::UtpSocket::bind_with_proxy(SocketAddr::from(([0, 0, 0, 0], 0)), proxy)
-            .await
-        {
+        match UtpSocket::bind_with_proxy(SocketAddr::from(([0, 0, 0, 0], 0)), proxy).await {
             Ok(socket) => {
                 socket.refuse_inbound();
                 Some(socket)
@@ -64,7 +64,7 @@ impl Session {
     }
 
     async fn route_inbound_peer(
-        self: &Arc<Self>,
+        &self,
         addr: SocketAddr,
         mut handle: PeerHandle,
         mut event_rx: mpsc::Receiver<PeerEvent>,
@@ -160,12 +160,12 @@ pub(super) async fn bind_utp_v6(
     local_port: u16,
     utp4_port: Option<u16>,
     proxy: Option<risuko_http::ProxyConnector>,
-) -> Option<Arc<crate::utp::UtpSocket>> {
+) -> Option<Arc<UtpSocket>> {
     let mut ports = vec![local_port];
     ports.extend(utp4_port.filter(|port| *port != local_port));
     ports.push(0);
     let bound = match crate::net::bind_first_available("µTP v6: udp6", &ports, |port| {
-        crate::utp::UtpSocket::bind_v6_only_with_proxy(port, proxy.clone())
+        UtpSocket::bind_v6_only_with_proxy(port, proxy.clone())
     })
     .await
     {
@@ -198,18 +198,16 @@ fn known_infohashes(s: &Session) -> Vec<KnownInfoHash> {
         .torrents
         .values()
         .flat_map(|handle| {
-            let meta = handle.metadata.load();
-            let advertise_dht = meta.as_ref().is_none_or(|meta| !meta.info.private);
+            let meta = &handle.meta;
+            let advertise_dht = !meta.info.private;
             let mut hashes = vec![handle.info_hash];
-            if let Some(meta) = meta.as_ref() {
-                for hash in meta.announce_infohashes() {
-                    if !hashes.contains(&hash) {
-                        hashes.push(hash);
-                    }
+            for hash in meta.announce_infohashes() {
+                if !hashes.contains(&hash) {
+                    hashes.push(hash);
                 }
             }
             let serves_v2 = handle.advertise_v2.load(Ordering::Relaxed);
-            let v1_hash = meta.as_ref().and_then(|meta| meta.info_hashes().v1);
+            let v1_hash = meta.info_hashes().v1;
             hashes.into_iter().map(move |info_hash| KnownInfoHash {
                 info_hash,
                 advertise_v2: serves_v2 && Some(info_hash) != v1_hash,
@@ -222,43 +220,50 @@ fn known_infohashes(s: &Session) -> Vec<KnownInfoHash> {
 
 const MAX_INBOUND_HANDSHAKES: usize = 256;
 pub(super) const MAX_INBOUND_HANDSHAKES_PER_IP: usize = 8;
-const INBOUND_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub(super) struct HandshakeLimits {
-    pub(super) slots: Arc<crate::utp::slots::IpSlots>,
-    pub(super) timeout: std::time::Duration,
+    pub(super) slots: Arc<IpSlots>,
+    pub(super) timeout: Duration,
 }
 
 impl HandshakeLimits {
     pub(super) fn new() -> Self {
         Self {
-            slots: crate::utp::slots::IpSlots::new(
-                MAX_INBOUND_HANDSHAKES,
-                MAX_INBOUND_HANDSHAKES_PER_IP,
-            ),
+            slots: IpSlots::new(MAX_INBOUND_HANDSHAKES, MAX_INBOUND_HANDSHAKES_PER_IP),
             timeout: INBOUND_HANDSHAKE_TIMEOUT,
         }
     }
 }
 
-pub(super) async fn within_handshake_deadline<T>(
-    timeout: std::time::Duration,
-    handshake: impl std::future::Future<Output = std::io::Result<T>>,
-) -> std::io::Result<T> {
-    tokio::time::timeout(timeout, handshake)
-        .await
-        .unwrap_or_else(|_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "inbound handshake deadline",
-            ))
-        })
+impl Session {
+    // False when the peer never got through the handshake
+    async fn welcome(&self, link: Link, addr: SocketAddr, limit: Duration, slot: IpSlot) -> bool {
+        let known = known_infohashes(self);
+        let handshake = accept_deferred(link, addr, self.peer_id, known, self.opts.encryption);
+        let ended = tokio::time::timeout(limit, handshake).await;
+        drop(slot);
+        match ended {
+            Ok(Ok((handle, events))) => {
+                self.route_inbound_peer(addr, handle, events).await;
+                true
+            }
+            Ok(Err(e)) => {
+                tracing::debug!("handshake of inbound peer {addr} failed: {e}");
+                false
+            }
+            Err(_) => {
+                tracing::debug!("handshake of inbound peer {addr} timed out");
+                false
+            }
+        }
+    }
 }
 
 pub(super) async fn run_accept_loop(
     listener: TcpListener,
-    weak: std::sync::Weak<Session>,
+    weak: Weak<Session>,
     limits: HandshakeLimits,
 ) {
     loop {
@@ -274,24 +279,9 @@ pub(super) async fn run_accept_loop(
                 let Some(slot) = limits.slots.try_acquire(addr.ip()) else {
                     continue;
                 };
-                let deadline = limits.timeout;
+                let limit = limits.timeout;
                 tokio::spawn(async move {
-                    let allowed = known_infohashes(&s);
-                    let policy = s.opts.encryption;
-                    let res = within_handshake_deadline(
-                        deadline,
-                        crate::peer::accept_deferred(stream, s.peer_id, allowed, deadline, policy),
-                    )
-                    .await;
-                    drop(slot);
-                    match res {
-                        Ok((handle, rx)) => {
-                            s.route_inbound_peer(addr, handle, rx).await;
-                        }
-                        Err(e) => {
-                            tracing::debug!("inbound peer handshake failed: {e}")
-                        }
-                    }
+                    s.welcome(Link::tcp(stream), addr, limit, slot).await;
                 });
             }
             Err(e) => {
@@ -300,15 +290,15 @@ pub(super) async fn run_accept_loop(
                 } else {
                     tracing::debug!("accept failed: {e}");
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
     }
 }
 
 pub(super) async fn run_utp_accept_loop(
-    utp: Arc<crate::utp::UtpSocket>,
-    weak: std::sync::Weak<Session>,
+    utp: Arc<UtpSocket>,
+    weak: Weak<Session>,
     limits: HandshakeLimits,
 ) {
     loop {
@@ -329,34 +319,15 @@ pub(super) async fn run_utp_accept_loop(
             stream.abort();
             continue;
         };
-        let allowed = known_infohashes(&s);
-        if allowed.is_empty() {
+        if s.inner.lock().torrents.is_empty() {
             stream.abort();
             continue;
         }
-        let deadline = limits.timeout;
+        let limit = limits.timeout;
         let abort_arm = stream.arm_abort_on_drop();
         tokio::spawn(async move {
-            let res = within_handshake_deadline(
-                deadline,
-                crate::peer::accept_utp_deferred(
-                    stream,
-                    s.peer_id,
-                    allowed,
-                    deadline,
-                    s.opts.encryption,
-                ),
-            )
-            .await;
-            drop(slot);
-            match res {
-                Ok((handle, rx)) => {
-                    abort_arm.disarm();
-                    s.route_inbound_peer(addr, handle, rx).await;
-                }
-                Err(e) => {
-                    tracing::debug!("inbound µTP peer handshake failed: {e}");
-                }
+            if s.welcome(Link::utp(stream), addr, limit, slot).await {
+                abort_arm.disarm();
             }
         });
     }

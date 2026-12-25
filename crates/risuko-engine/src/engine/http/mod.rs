@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use super::job::Job;
+use super::part_file::part_path;
 use mirror::{Download, Turn};
 use settings::Settings;
 
@@ -40,7 +41,6 @@ pub(crate) use names::initial_part_path;
 pub use names::{filename_from_content_disposition, infer_filename_from_uri, sanitize_filename};
 pub(crate) use verify::verify_checksum_option;
 
-pub(super) const PART_SUFFIX: &str = ".part";
 pub const PIECE_SIZE: u64 = 1024 * 1024;
 const MAX_PIECE_SIZE: u64 = 16 * 1024 * 1024;
 
@@ -85,10 +85,7 @@ pub async fn run_http_download(
         // The next mirror goes on with the partial file of an earlier one
         let taken = job.taken_name.lock().clone().or_else(|| begun.clone());
         let taken = taken.filter(|name: &String| {
-            names::has_bytes(&names::part_path(
-                Path::new(&job.dir),
-                &sanitize_filename(name),
-            ))
+            names::has_bytes(&part_path(Path::new(&job.dir), &sanitize_filename(name)))
         });
         let turn = Turn {
             uri,

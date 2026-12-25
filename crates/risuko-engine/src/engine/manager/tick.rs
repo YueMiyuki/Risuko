@@ -1,5 +1,8 @@
 use super::*;
 
+pub(crate) const TICK: Duration = Duration::from_secs(1);
+const SCHEDULE_TICK: Duration = Duration::from_secs(30);
+
 impl TaskManager {
     pub async fn update_progress(&self) {
         self.enforce_result_cap().await;
@@ -21,16 +24,9 @@ impl TaskManager {
         };
 
         if needs_sync {
-            let (seed_goal, creates_subfolder) = {
-                let options = self.options.read().await;
-                (
-                    options.seed_goal(),
-                    options.get_bool("bt-create-subfolder").unwrap_or(true),
-                )
-            };
+            let seed_goal = self.options.read().await.seed_goal();
             let torrents = self.sync_workers(seed_goal).await;
-            self.sync_torrents(torrents, seed_goal, creates_subfolder)
-                .await;
+            self.sync_torrents(torrents, seed_goal).await;
         }
         self.ensure_active_magnet_resolvers().await;
         self.check_scheduled_tasks().await;
@@ -63,23 +59,27 @@ impl TaskManager {
         self.saved_rev.load(Ordering::Relaxed) != self.tasks.rev()
     }
 
-    pub(crate) async fn has_progress_work(&self) -> bool {
+    // How long the next look at the tasks can wait, None while none needs looking after
+    pub(crate) async fn next_tick(&self) -> Option<Duration> {
         let tasks = self.tasks.read().await;
         let mut stopped = 0usize;
-        for t in tasks.iter() {
-            if matches!(t.status, TaskStatus::Active | TaskStatus::Waiting)
-                || (t.status == TaskStatus::Scheduled && !t.schedule_missed)
-            {
-                return true;
-            }
-            if t.status.is_stopped() {
-                stopped += 1;
-                if stopped > Self::MAX_STOPPED_RESULTS {
-                    return true;
+        let mut due: Option<u64> = None;
+        for task in tasks.iter() {
+            match task.status {
+                TaskStatus::Active | TaskStatus::Waiting => return Some(TICK),
+                TaskStatus::Scheduled if !task.schedule_missed => {
+                    due = [due, task.start_at].into_iter().flatten().min();
                 }
+                status if status.is_stopped() => stopped += 1,
+                _ => {}
             }
         }
-        false
+        if stopped > Self::MAX_STOPPED_RESULTS {
+            return Some(TICK);
+        }
+        // The clock can be set, and time does not pass here while the computer sleeps
+        let wait = due?.saturating_sub(crate::engine::util::now_secs());
+        Some(Duration::from_secs(wait).clamp(TICK, SCHEDULE_TICK))
     }
 
     pub(crate) async fn wait_for_save_request(&self) {

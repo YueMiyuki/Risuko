@@ -163,7 +163,7 @@ impl Actor {
             initial_window,
             self.cfg.pipeline_cap,
             true,
-            fast_bit(&reserved),
+            reserved_bits::has(&reserved, reserved_bits::FAST),
             Some(peer_id),
         );
         peer.io_abort = lane.io_abort.take();

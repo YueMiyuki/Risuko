@@ -56,7 +56,7 @@ fn v2_file_offset_skips_empty_v1_entries() {
     let info = ValidatedTorrentMetaV1Info {
         name: "hybrid".into(),
         piece_length,
-        pieces: vec![0; 20 * 5],
+        pieces: vec![0; 20 * 5].into(),
         private: false,
         files: vec![
             file("a", 2 * piece_length as u64),
@@ -88,7 +88,7 @@ async fn leaf_hash_fixture(
     let info = ValidatedTorrentMetaV1Info {
         name: "leaf.bin".into(),
         piece_length,
-        pieces: vec![0; 20 * pieces as usize],
+        pieces: vec![0; 20 * pieces as usize].into(),
         private: false,
         files: vec![TorrentMetaInfo {
             path: vec!["leaf.bin".into()],

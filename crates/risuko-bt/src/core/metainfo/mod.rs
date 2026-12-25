@@ -7,6 +7,8 @@ mod v2;
 
 use std::net::SocketAddr;
 
+use bytes::Bytes;
+
 use super::hash::{Id20, Id32};
 
 pub use names::{dedupe_paths, fs_component, legacy_fs_component, sanitize_windows_component};
@@ -109,7 +111,7 @@ pub struct TorrentMeta {
     pub info_hash_v2: Option<Id32>,
     pub meta_version: MetaVersion,
     pub piece_layers: std::collections::BTreeMap<Id32, Vec<u8>>,
-    pub info_bytes: Vec<u8>,
+    pub info_bytes: Bytes,
 }
 
 impl TorrentMeta {
@@ -129,7 +131,7 @@ impl TorrentMeta {
 pub struct ValidatedTorrentMetaV1Info {
     pub name: String,
     pub piece_length: u32,
-    pub pieces: Vec<u8>,
+    pub pieces: Bytes,
     pub private: bool,
     pub files: Vec<TorrentMetaInfo>,
     pub single_file_mode: bool,

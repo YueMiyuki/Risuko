@@ -5,7 +5,7 @@ fn wanted_pieces_cover_selected_files_only() {
     let info = ValidatedTorrentMetaV1Info {
         name: "sel".into(),
         piece_length: 10,
-        pieces: vec![0u8; 3 * 20],
+        pieces: vec![0u8; 3 * 20].into(),
         private: false,
         files: vec![
             TorrentMetaInfo {
@@ -124,7 +124,7 @@ async fn only_a_failed_piece_makes_the_picker_rewalk_its_dead_prefix() {
     let info = ValidatedTorrentMetaV1Info {
         name: "d.bin".into(),
         piece_length: 4,
-        pieces: vec![0; 80],
+        pieces: vec![0; 80].into(),
         private: false,
         files: vec![TorrentMetaInfo {
             path: vec!["d.bin".into()],
@@ -180,7 +180,7 @@ async fn verified_piece_withdraws_interest_from_a_choking_peer_with_nothing_left
     let info = ValidatedTorrentMetaV1Info {
         name: "i.bin".into(),
         piece_length,
-        pieces: vec![0; 40],
+        pieces: vec![0; 40].into(),
         private: false,
         files: vec![TorrentMetaInfo {
             path: vec!["i.bin".into()],

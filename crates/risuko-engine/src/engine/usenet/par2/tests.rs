@@ -136,8 +136,7 @@ impl Case {
             parity_files: Vec::new(),
             required_incomplete_names: names.iter().map(|name| name.to_string()).collect(),
             limits,
-            active_started_at: None,
-            active_elapsed_before_repair: None,
+            started: Instant::now(),
         };
         Self {
             dir,
@@ -526,14 +525,13 @@ fn the_limits_hold() {
     let error = case.run().unwrap_err();
     assert!(error.to_string().contains("free space"), "{error}");
     assert_eq!(case.entries(), ["data.bin.part"]);
-    case.request.limits.free_space_reserve_bytes = 0;
+    case.request.limits = ArchiveLimits::platform_defaults();
 
-    case.request.active_elapsed_before_repair = Some(Duration::from_secs(
-        case.request.limits.max_active_seconds + 1,
-    ));
+    case.request.limits.max_active_seconds = 0;
     let error = case.run().unwrap_err();
     assert!(error.to_string().contains("active-time"), "{error}");
-    case.request.active_elapsed_before_repair = None;
+    case.request.limits = ArchiveLimits::platform_defaults();
+    case.request.limits.free_space_reserve_bytes = 0;
 
     let excess: Vec<u8> = (0..=4096)
         .flat_map(|exponent| recovery_packet([7; 16], exponent, &[]))
@@ -603,8 +601,7 @@ fn the_decode_matrix_is_inverted() {
     let watch = Watch {
         cancel: None,
         started: Instant::now(),
-        elapsed_before: Duration::ZERO,
-        max_seconds: 60,
+        limit: Duration::from_secs(60),
     };
     let mut rng = StdRng::seed_from_u64(1);
     for size in (1..=20).chain([64, 101]) {

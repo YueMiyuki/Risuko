@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use risuko_http::header::HeaderMap;
 
-use super::PART_SUFFIX;
+use crate::engine::part_file::{part_path, without_part_suffix, PART_SUFFIX};
 use crate::engine::CHUNK_META_SUFFIX;
 
 const MAX_FILENAME_BYTES: usize = 255 - PART_SUFFIX.len() - CHUNK_META_SUFFIX.len() - 8;
@@ -63,7 +63,7 @@ pub(super) fn link_name(dir: &Path, uri: &str) -> String {
 
 // A name we made up, which a better one from the server may replace
 pub(super) fn is_placeholder(name: &str) -> bool {
-    let name = name.strip_suffix(PART_SUFFIX).unwrap_or(name);
+    let name = without_part_suffix(name);
     name == "download"
         || name
             .strip_prefix("download-")
@@ -119,7 +119,7 @@ pub fn filename_from_content_disposition(headers: &HeaderMap) -> Option<String> 
 }
 
 fn has_extension(name: &str) -> bool {
-    let base = name.strip_suffix(PART_SUFFIX).unwrap_or(name);
+    let base = without_part_suffix(name);
     Path::new(base)
         .extension()
         .and_then(|extension| extension.to_str())
@@ -167,7 +167,7 @@ pub(super) fn with_extension_for(name: &str, mime: Option<&str>) -> Option<Strin
         return None;
     }
     let extension = extension_for(mime?)?;
-    let base = name.strip_suffix(PART_SUFFIX).unwrap_or(name);
+    let base = without_part_suffix(name);
     Some(format!("{base}.{extension}"))
 }
 
@@ -194,14 +194,6 @@ pub(super) fn better_name(
         }
     }
     (name != current).then_some((name, part))
-}
-
-pub(super) fn part_path(dir: &Path, name: &str) -> PathBuf {
-    if name.ends_with(PART_SUFFIX) {
-        dir.join(name)
-    } else {
-        dir.join(format!("{name}{PART_SUFFIX}"))
-    }
 }
 
 pub(super) fn has_bytes(path: &Path) -> bool {

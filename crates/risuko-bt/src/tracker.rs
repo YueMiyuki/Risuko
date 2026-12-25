@@ -92,7 +92,7 @@ impl TrackerError {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AddressFamily {
     V4,
     V6,
@@ -163,24 +163,22 @@ const FAMILY_ANNOUNCE_GRACE: Duration = Duration::from_secs(5);
 
 pub(crate) const STOPPED_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(7);
 
-pub async fn announce_with_proxy_and_source(
+pub async fn announce(
     url: &str,
     req: &AnnounceRequest,
     timeout: Duration,
     proxy: Option<&risuko_http::ProxyConnector>,
-    source: Option<SocketAddr>,
 ) -> Result<AnnounceResponse, TrackerError> {
-    let proxied = proxy.is_some_and(|proxy| routes_via_proxy(url, proxy));
-    if source.is_some() || proxied {
-        return announce_via(url, req, timeout, proxy, Via::Source(source)).await;
+    if let Some(proxy) = proxy.filter(|proxy| routes_via_proxy(url, proxy)) {
+        return announce_via(url, req, timeout, Some(proxy), Via::Proxy(proxy)).await;
     }
     let family = |family| announce_via(url, req, timeout, proxy, Via::Family(family));
     join_family_announces(family(AddressFamily::V4), family(AddressFamily::V6)).await
 }
 
 #[derive(Clone, Copy)]
-enum Via {
-    Source(Option<SocketAddr>),
+enum Via<'a> {
+    Proxy(&'a risuko_http::ProxyConnector),
     Family(AddressFamily),
 }
 
@@ -189,22 +187,21 @@ async fn announce_via(
     req: &AnnounceRequest,
     timeout: Duration,
     proxy: Option<&risuko_http::ProxyConnector>,
-    via: Via,
+    via: Via<'_>,
 ) -> Result<AnnounceResponse, TrackerError> {
     let attempt = async {
         if url.starts_with("http://") || url.starts_with("https://") {
-            let (proxy, source) = match via {
-                Via::Source(source) => (proxy, source.filter(|s| !s.ip().is_unspecified())),
-                Via::Family(family) => (
-                    proxy.filter(|proxy| proxy.proxy().is_some()),
-                    Some(family.unspecified()),
-                ),
+            let family = match via {
+                Via::Proxy(_) => None,
+                Via::Family(family) => Some(family),
             };
-            http::announce(url, req, proxy, source).await
+            // A tracker that is reached directly can still redirect to one that is not
+            let proxy = proxy.filter(|proxy| proxy.proxy().is_some());
+            http::announce(url, req, proxy, family).await
         } else if url.starts_with("udp://") {
             match via {
-                Via::Source(source) => udp::announce(url, req, proxy, source).await,
-                Via::Family(family) => udp::announce_for_family(url, req, family).await,
+                Via::Proxy(proxy) => udp::announce_through(url, req, proxy).await,
+                Via::Family(family) => udp::announce(url, req, family).await,
             }
         } else {
             Err(TrackerError::UnsupportedScheme(redacted_tracker_url(url)))
@@ -350,26 +347,15 @@ mod tests {
             format!("udp://t.example:0/{secret}?passkey={secret}"),
             format!("udp://:6969/{secret}?passkey={secret}"),
         ];
-        let sources = [None, Some(SocketAddr::from(([127, 0, 0, 1], 0)))];
         for obfuscate in [false, true] {
             req.obfuscate = obfuscate;
             for url in &urls {
-                for source in sources {
-                    let err = announce_with_proxy_and_source(
-                        url,
-                        &req,
-                        Duration::from_secs(5),
-                        None,
-                        source,
-                    )
-                    .await
-                    .unwrap_err();
-                    let shown = err.to_string();
-                    assert!(
-                        !shown.contains(secret) && !shown.contains("passkey"),
-                        "{url} leaked into: {shown}"
-                    );
-                }
+                let err = announce(url, &req, Duration::from_secs(5), None).await;
+                let shown = err.unwrap_err().to_string();
+                assert!(
+                    !shown.contains(secret) && !shown.contains("passkey"),
+                    "{url} leaked into: {shown}"
+                );
             }
         }
     }
@@ -430,10 +416,8 @@ mod tests {
             tracker_id: None,
         };
         let url = format!("http://localhost:{port}/announce");
-        let response =
-            announce_with_proxy_and_source(&url, &req, Duration::from_secs(10), None, None)
-                .await
-                .unwrap();
+        let response = announce(&url, &req, Duration::from_secs(10), None).await;
+        let response = response.unwrap();
         assert!(t4.await.unwrap(), "IPv4 announce carries the shared key");
         assert!(t6.await.unwrap(), "IPv6 announce carries the shared key");
         assert_eq!(response.peers.len(), 2);

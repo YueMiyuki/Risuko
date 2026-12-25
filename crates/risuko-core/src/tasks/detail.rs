@@ -82,7 +82,8 @@ impl TaskDetail {
     pub fn of(task: &DownloadTask, parts: DetailParts, have: Option<&[u8]>, cells: usize) -> Self {
         let view = TaskView::of(task);
         let has_failed = view.error.is_some();
-        let files = || task.files.iter().map(|file| FileView::of(file, has_failed));
+        let file = |file| FileView::of(file, task.kind, has_failed);
+        let files = || task.files.iter().map(file);
         Self {
             files: parts.files.then(|| files().collect()),
             mirrors: mirrors(task),
@@ -111,13 +112,18 @@ fn seeding_ms(task: &DownloadTask) -> u64 {
 }
 
 impl FileView {
-    fn of(file: &DownloadFile, task_failed: bool) -> Self {
+    fn of(file: &DownloadFile, kind: TaskKind, task_failed: bool) -> Self {
         let name = Path::new(&file.path).file_name();
         let name = name.map(|name| name.to_string_lossy()).unwrap_or_default();
+        // A torrent lists its files by their real names
+        let shown = match kind {
+            TaskKind::Torrent => &*name,
+            _ => without_part_suffix(&name),
+        };
         Self {
             index: file.index,
             path: file.path.clone(),
-            name: match without_part_suffix(&name) {
+            name: match shown {
                 "" => format!("#{}", file.index),
                 name => name.to_string(),
             },

@@ -5,7 +5,7 @@ async fn files_whose_part_file_data_cannot_move_stay_unselected() {
     let info = ValidatedTorrentMetaV1Info {
         name: "root".into(),
         piece_length: 10,
-        pieces: vec![0; 20 * 3],
+        pieces: vec![0; 20 * 3].into(),
         private: false,
         files: vec![
             TorrentMetaInfo {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine::ed2k::partial::final_path;
-use crate::engine::part_claim::{is_part_claimed, is_reserved, swarm_partial_path};
+use crate::engine::part_claim::{is_part_claimed, swarm_partial_path};
 use crate::engine::segmented::map_path_for;
 
 // Where a task's data is and what it is named after
@@ -76,7 +76,7 @@ impl TaskManager {
         let is_same_file = source.file_name() == target.file_name();
         if !is_same_file
             || is_part_claimed(&source)
-            || is_reserved(&reserved_part_paths(&self.tasks, gid, None).await, &source)
+            || is_partial_of_another(&self.tasks, gid, &source).await
         {
             return Ok(false);
         }

@@ -19,6 +19,7 @@ pub(crate) mod metalink;
 pub(crate) mod netrc;
 pub mod options;
 pub(crate) mod part_claim;
+pub(crate) mod part_file;
 pub mod policy;
 pub(crate) mod resume_meta;
 pub mod routing;

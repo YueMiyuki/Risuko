@@ -74,7 +74,6 @@ pub(super) struct TrackerCtx {
     pub(super) proxy: Option<risuko_http::ProxyConnector>,
     pub(super) lifecycle: Arc<Mutex<TrackerLifecycle>>,
     pub(super) tier_change_tx: Option<TierChangeTx>,
-    pub(super) source_addr: Option<SocketAddr>,
     pub(super) generation: GenerationToken,
     pub(super) obfuscated_tiers: usize,
     pub(super) ranker_for: RankerFor,
@@ -118,14 +117,7 @@ impl TrackerCtx {
         req: &AnnounceRequest,
         timeout: Duration,
     ) -> Result<AnnounceResponse, TrackerError> {
-        crate::tracker::announce_with_proxy_and_source(
-            url,
-            req,
-            timeout,
-            self.proxy.as_ref(),
-            self.source_addr,
-        )
-        .await
+        crate::tracker::announce(url, req, timeout, self.proxy.as_ref()).await
     }
 
     fn starved(&self) -> bool {

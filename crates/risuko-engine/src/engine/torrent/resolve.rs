@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -134,12 +133,8 @@ impl TorrentEngine {
             self.session
                 .get(bt::TorrentIdOrHash::Hash(magnet.info_hash()))
         });
-        if let Some(content) = managed.and_then(|handle| {
-            handle
-                .with_metadata(|meta| TorrentContent::of(&meta.info))
-                .ok()
-        }) {
-            return Ok(content);
+        if let Some(handle) = managed {
+            return Ok(TorrentContent::of(&handle.meta.info));
         }
 
         tracing::info!(
@@ -174,11 +169,10 @@ impl TorrentEngine {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let proxy = p2p_proxy_from_options(options)?;
-        let utp = if has_own_proxy {
-            own_utp_socket(proxy.clone()).await
-        } else {
-            self.session.utp_socket()
-        };
+        let utp = self
+            .session
+            .utp_for_route(proxy.clone(), has_own_proxy)
+            .await;
         let trackers = Self::listed_trackers(options);
         let listen_port = self.session.listen_port();
         let encryption = self.session.encryption_policy();
@@ -186,18 +180,14 @@ impl TorrentEngine {
         let uri = magnet_uri.to_string();
         let resolve = move || async move {
             let timeout = Duration::from_secs(timeout_secs);
-            let resolving = bt::magnet::resolve_with_conn_budget(
-                &uri,
-                &trackers,
-                &[],
+            let resolving = bt::magnet::resolve(bt::magnet::Lookup {
+                extra_trackers: &trackers,
                 listen_port,
-                timeout,
-                encryption,
                 utp,
                 proxy,
-                Some(budget),
-                None,
-            );
+                conn_budget: Some(budget),
+                ..bt::magnet::Lookup::new(&uri, timeout, encryption)
+            });
             let resolved = tokio::time::timeout(timeout, resolving)
                 .await
                 .map_err(|_| "Timed out resolving magnet metadata".to_string())?
@@ -235,22 +225,6 @@ fn metadata_of(resolved: bt::magnet::Resolved) -> ResolvedMagnetMeta {
         bytes: bytes.into(),
         peers: resolved.peers.into(),
         tracker_peers: resolved.tracker_peers.into(),
-    }
-}
-
-async fn own_utp_socket(
-    proxy: Option<risuko_http::ProxyConnector>,
-) -> Option<Arc<bt::utp::UtpSocket>> {
-    let any = SocketAddr::from(([0, 0, 0, 0], 0));
-    match bt::utp::UtpSocket::bind_with_proxy(any, proxy).await {
-        Ok(socket) => {
-            socket.refuse_inbound();
-            Some(socket)
-        }
-        Err(error) => {
-            tracing::warn!("task µTP route unavailable during magnet resolve: {error}");
-            None
-        }
     }
 }
 

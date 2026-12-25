@@ -4,14 +4,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use risuko_util::sync::Mutex;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::private::PrivateClaim;
-use super::{torrent_root, AddTorrent, AddTorrentOptions, AddTorrentResponse, Session};
+use super::{torrent_root, AddTorrentOptions, AddTorrentResponse, Session};
 use crate::api::TorrentIdOrHash;
-use crate::core::metainfo::parse_torrent;
 use crate::core::{Id20, Lengths};
-use crate::torrent::{spawn as spawn_torrent, ManagedTorrent, TorrentCommand, TorrentInit};
+use crate::torrent::{
+    spawn as spawn_torrent, ManagedTorrent, PeerCandidate, PeerSource, TorrentCommand, TorrentInit,
+};
 
 #[derive(Default)]
 pub(super) struct SessionInner {
@@ -54,17 +55,6 @@ impl Drop for InfoHashReleaseGuard<'_> {
 pub(super) const NOT_FOUND: &str = "not found";
 
 impl Session {
-    pub async fn add_torrent(
-        self: &Arc<Self>,
-        which: AddTorrent,
-        opts: Option<AddTorrentOptions>,
-    ) -> Result<AddTorrentResponse, String> {
-        let opts = opts.unwrap_or_default();
-        let AddTorrent::TorrentFileBytes(bytes) = which;
-        let meta = parse_torrent(&bytes).map_err(|e| format!("parse torrent: {e}"))?;
-        self.add_from_meta(meta, opts).await
-    }
-
     async fn existing_live_torrent(
         &self,
         info_hash: Id20,
@@ -87,7 +77,7 @@ impl Session {
             "dropping stale torrent id={id} ({}) to re-verify local files",
             info_hash.to_hex()
         );
-        match self.delete(TorrentIdOrHash::Id(id), false).await {
+        match self.delete(TorrentIdOrHash::Id(id)).await {
             Ok(()) => {}
             Err(e) if e == NOT_FOUND => {}
             Err(e) => return Err(e),
@@ -110,8 +100,7 @@ impl Session {
             .output_folder
             .map(PathBuf::from)
             .unwrap_or_else(|| self.output_dir.clone());
-        let create_subfolder = opts.create_subfolder;
-        let root_dir = torrent_root(&info, &root_dir, create_subfolder);
+        let root_dir = torrent_root(&info, &root_dir, opts.create_subfolder);
 
         let lengths = Lengths::new(info.total_length(), info.piece_length)
             .map_err(|e| format!("bad lengths: {e}"))?;
@@ -160,7 +149,6 @@ impl Session {
             encryption: self.opts.encryption,
             advertise_v2,
             verifier,
-            create_subfolder,
             utp: self
                 .utp_for_route(route_proxy.clone(), opts.p2p_proxy_is_task_override)
                 .await,
@@ -181,7 +169,6 @@ impl Session {
             },
             p2p_proxy: route_proxy,
             p2p_proxy_is_task_override: opts.p2p_proxy_is_task_override,
-            tracker_source_addr: self.tracker_source_addr,
             blocklist: self.blocklist.clone(),
             conn_budget: self.conn_budget.clone(),
             finished_signal: self.opts.finished_signal.clone(),
@@ -200,67 +187,44 @@ impl Session {
         reservation.keep();
         if !opts.initial_peers.is_empty() || !opts.initial_tracker_peers.is_empty() {
             let cmd_tx = handle.cmd_tx();
-            let peers = opts.initial_peers;
-            let tracker_peers = opts.initial_tracker_peers;
+            let (told, given) = (opts.initial_tracker_peers, opts.initial_peers);
             tracing::info!(
                 "Seeding torrent id={id} with {} tracker and {} manual peers",
-                tracker_peers.len(),
-                peers.len(),
+                told.len(),
+                given.len(),
             );
+            let told = told.into_iter().map(|addr| (addr, PeerSource::Tracker));
+            let given = given.into_iter().map(|addr| (addr, PeerSource::Manual));
             tokio::spawn(async move {
-                for addr in tracker_peers {
-                    if cmd_tx
-                        .send(crate::torrent::TorrentCommand::AddPeer(
-                            crate::torrent::PeerCandidate {
-                                addr,
-                                source: crate::torrent::PeerSource::Tracker,
-                            },
-                        ))
-                        .await
-                        .is_err()
-                    {
+                for (addr, source) in told.chain(given) {
+                    let peer = TorrentCommand::AddPeer(PeerCandidate { addr, source });
+                    if cmd_tx.send(peer).await.is_err() {
                         return;
-                    }
-                }
-                for addr in peers {
-                    if cmd_tx
-                        .send(crate::torrent::TorrentCommand::AddPeer(
-                            crate::torrent::PeerCandidate {
-                                addr,
-                                source: crate::torrent::PeerSource::Manual,
-                            },
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        break;
                     }
                 }
             });
         }
-        if !info.private {
-            if let Some(lsd) = self.lsd.lock().as_ref() {
-                for hash in meta.announce_infohashes() {
-                    lsd.add_infohash(hash);
-                }
-            }
-        }
+        self.list_in_lan(&handle, true);
         Ok(AddTorrentResponse::Added(id, handle))
     }
 
-    pub fn with_torrents<F, T>(&self, f: F) -> T
-    where
-        F: FnOnce(&mut dyn Iterator<Item = (usize, Arc<ManagedTorrent>)>) -> T,
-    {
-        let snapshot: Vec<(usize, Arc<ManagedTorrent>)> = self
-            .inner
-            .lock()
-            .torrents
-            .iter()
-            .map(|(id, h)| (*id, h.clone()))
-            .collect();
-        let mut iter = snapshot.into_iter();
-        f(&mut iter)
+    // Private and paused torrents are not announced in the local network
+    pub(super) fn list_in_lan(&self, handle: &ManagedTorrent, is_running: bool) {
+        let lsd = self.lsd.lock();
+        let Some(lsd) = lsd.as_ref().filter(|_| !handle.meta.info.private) else {
+            return;
+        };
+        for hash in handle.meta.announce_infohashes() {
+            if is_running {
+                lsd.add_infohash(hash);
+            } else {
+                lsd.remove_infohash(hash);
+            }
+        }
+    }
+
+    pub fn torrents(&self) -> Vec<Arc<ManagedTorrent>> {
+        self.inner.lock().torrents.values().cloned().collect()
     }
 
     pub fn get(&self, which: TorrentIdOrHash) -> Option<Arc<ManagedTorrent>> {
@@ -276,46 +240,25 @@ impl Session {
                     inner
                         .torrents
                         .values()
-                        .find(|handle| {
-                            handle
-                                .metadata
-                                .load()
-                                .as_ref()
-                                .is_some_and(|meta| meta.announce_infohashes().contains(&h))
-                        })
+                        .find(|handle| handle.meta.announce_infohashes().contains(&h))
                         .cloned()
                 }),
         }
     }
 
-    pub async fn pause(&self, handle: &Arc<ManagedTorrent>) -> Result<(), String> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        handle
-            .cmd_tx()
-            .send(TorrentCommand::Pause(tx))
-            .await
-            .map_err(|e| e.to_string())?;
-        rx.await.map_err(|e| e.to_string())
+    pub async fn pause(&self, handle: &ManagedTorrent) -> Result<(), String> {
+        self.list_in_lan(handle, false);
+        tell(handle, TorrentCommand::Pause).await
     }
 
-    pub async fn pause_if_halted(&self, handle: &Arc<ManagedTorrent>) -> Result<(), String> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        handle
-            .cmd_tx()
-            .send(TorrentCommand::PauseIfHalted(tx))
-            .await
-            .map_err(|e| e.to_string())?;
-        rx.await.map_err(|e| e.to_string())
+    pub async fn pause_if_halted(&self, handle: &ManagedTorrent) -> Result<(), String> {
+        tell(handle, TorrentCommand::PauseIfHalted).await
     }
 
-    pub async fn unpause(&self, handle: &Arc<ManagedTorrent>) -> Result<(), String> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        handle
-            .cmd_tx()
-            .send(TorrentCommand::Unpause(tx))
-            .await
-            .map_err(|e| e.to_string())?;
-        rx.await.map_err(|e| e.to_string())
+    pub async fn unpause(&self, handle: &ManagedTorrent) -> Result<(), String> {
+        tell(handle, TorrentCommand::Unpause).await?;
+        self.list_in_lan(handle, true);
+        Ok(())
     }
 
     pub async fn add_peer(&self, info_hash: Id20, addr: SocketAddr) -> Result<(), String> {
@@ -324,9 +267,9 @@ impl Session {
             .ok_or_else(|| "torrent not found".to_string())?;
         handle
             .cmd_tx()
-            .send(TorrentCommand::AddPeer(crate::torrent::PeerCandidate {
+            .send(TorrentCommand::AddPeer(PeerCandidate {
                 addr,
-                source: crate::torrent::PeerSource::Manual,
+                source: PeerSource::Manual,
             }))
             .await
             .map_err(|e| e.to_string())
@@ -336,7 +279,7 @@ impl Session {
         let handle = self
             .get(TorrentIdOrHash::Hash(info_hash))
             .ok_or_else(|| "torrent not found".to_string())?;
-        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let (ack_tx, ack_rx) = oneshot::channel();
         handle
             .cmd_tx()
             .send(TorrentCommand::AddTrackers { urls, ack: ack_tx })
@@ -344,6 +287,19 @@ impl Session {
             .map_err(|e| e.to_string())?;
         ack_rx.await.map_err(|e| e.to_string())
     }
+}
+
+async fn tell(
+    handle: &ManagedTorrent,
+    command: fn(oneshot::Sender<()>) -> TorrentCommand,
+) -> Result<(), String> {
+    let (tx, rx) = oneshot::channel();
+    handle
+        .cmd_tx()
+        .send(command(tx))
+        .await
+        .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())
 }
 
 async fn managed_needs_rescan(handle: &ManagedTorrent) -> bool {
@@ -354,12 +310,8 @@ async fn managed_needs_rescan(handle: &ManagedTorrent) -> bool {
     if stats.progress_bytes == 0 {
         return false;
     }
-    match handle
-        .with_metadata(|meta| crate::storage::FilesystemStorage::new(&meta.info, &handle.root_dir))
-    {
-        Ok(storage) => !storage.has_existing_payload_files().await,
-        Err(_) => false,
-    }
+    let storage = crate::storage::FilesystemStorage::new(&handle.meta.info, &handle.root_dir);
+    !storage.has_existing_payload_files().await
 }
 
 pub(super) fn append_extra_tracker_tier(

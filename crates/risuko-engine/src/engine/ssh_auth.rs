@@ -3,11 +3,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use risuko_http::ProxyConnector;
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PrivateKeyWithHashAlg};
 use russh::{cipher, client, Preferred};
 
 use super::ftp::is_pasted_private_key;
+use super::ssh_known_hosts::TofuHandler;
+use super::util::host_and_port;
 
+const GOODBYE_TIMEOUT: Duration = Duration::from_millis(200);
 const RSA_HASH_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -103,7 +107,7 @@ pub(crate) fn verify_host_signature_blob(blob: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn verify_kex_host_signature<H: client::Handler>(
+fn verify_kex_host_signature<H: client::Handler>(
     session: &client::Handle<H>,
 ) -> Result<(), String> {
     let Some(binding) = session.agent_session_binding() else {
@@ -112,7 +116,7 @@ pub fn verify_kex_host_signature<H: client::Handler>(
     verify_host_signature_blob(binding.signature())
 }
 
-pub(crate) fn preferred_algorithms() -> Preferred {
+fn preferred_algorithms() -> Preferred {
     let preferred = Preferred {
         key: Cow::Borrowed(HOST_KEYS),
         ..Preferred::DEFAULT
@@ -125,6 +129,79 @@ pub(crate) fn preferred_algorithms() -> Preferred {
     } else {
         preferred
     }
+}
+
+pub(crate) type Session = client::Handle<TofuHandler>;
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ConnectError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("{0}")]
+    Lost(String),
+}
+
+fn connect_error(error: russh::Error) -> ConnectError {
+    match error {
+        russh::Error::UnknownKey => {
+            ConnectError::Refused(format!("SSH host verification failed: {error}"))
+        }
+        russh::Error::NoCommonAlgo { .. } => {
+            ConnectError::Refused(format!("SSH handshake rejected: {error}"))
+        }
+        error => ConnectError::Lost(format!("SSH connect failed: {error}")),
+    }
+}
+
+fn inactivity_timeout(limit: Option<Duration>) -> Duration {
+    limit.map_or(Duration::from_secs(120), |limit| {
+        limit.max(Duration::from_secs(60))
+    })
+}
+
+pub(crate) async fn connect(
+    host: &str,
+    port: u16,
+    proxy: Option<&ProxyConnector>,
+    limit: Option<Duration>,
+) -> Result<Session, ConnectError> {
+    let host = host.trim_matches(['[', ']']);
+    let address = host_and_port(host, port);
+    let config = Arc::new(client::Config {
+        window_size: 16 * 1024 * 1024,
+        maximum_packet_size: 256 * 1024,
+        nodelay: true,
+        keepalive_interval: Some(Duration::from_secs(30)),
+        inactivity_timeout: Some(inactivity_timeout(limit)),
+        preferred: preferred_algorithms(),
+        ..Default::default()
+    });
+    let handler = TofuHandler::new(address.clone());
+    let connect = async {
+        match proxy {
+            Some(proxy) => {
+                let stream = proxy
+                    .connect_tcp(host, port)
+                    .await
+                    .map_err(|e| ConnectError::Lost(format!("SFTP proxy connect failed: {e}")))?;
+                client::connect_stream(config, stream, handler).await
+            }
+            None => client::connect(config, address, handler).await,
+        }
+        .map_err(connect_error)
+    };
+    let session = match limit {
+        Some(limit) => tokio::time::timeout(limit, connect)
+            .await
+            .map_err(|_| ConnectError::Lost("SSH connect failed: timed out".into()))??,
+        None => connect.await?,
+    };
+    if let Err(e) = verify_kex_host_signature(&session) {
+        let goodbye = session.disconnect(russh::Disconnect::HostKeyNotVerifiable, "", "");
+        let _ = tokio::time::timeout(GOODBYE_TIMEOUT, goodbye).await;
+        return Err(ConnectError::Refused(e));
+    }
+    Ok(session)
 }
 
 pub(crate) async fn authenticate<H: client::Handler>(
@@ -190,13 +267,17 @@ pub(crate) async fn load_private_key(
     };
     let passphrase = passphrase.map(str::to_string);
     let decoded = tokio::task::spawn_blocking(move || {
-        russh::keys::decode_secret_key(&pem, passphrase.as_deref()).map_err(|e| e.to_string())
+        russh::keys::decode_secret_key(&pem, passphrase.as_deref()).map_err(|e| {
+            match (&e, passphrase) {
+                (russh::keys::Error::KeyIsEncrypted, None) => {
+                    "The SSH key is locked with a passphrase".to_string()
+                }
+                (_, Some(_)) => format!("The passphrase does not open the SSH key: {e}"),
+                _ => format!("The SSH key cannot be read: {e}"),
+            }
+        })
     });
-    decoded
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|key| key)
-        .map_err(|e| format!("Failed to decode SSH key: {e}"))
+    decoded.await.map_err(|e| e.to_string())?
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]

@@ -7,7 +7,9 @@ use tokio::task::JoinSet;
 use tokio::time::{timeout, timeout_at, Instant};
 
 use super::{announce_on as announce, connect, Direct};
-use crate::tracker::{is_valid_endpoint, AnnounceRequest, AnnounceResponse, TrackerError};
+use crate::tracker::{
+    is_valid_endpoint, AddressFamily, AnnounceRequest, AnnounceResponse, TrackerError,
+};
 
 const MAX_ENDPOINTS_PER_FAMILY: usize = 4;
 pub(super) const ENDPOINT_STAGGER: Duration = Duration::from_millis(250);
@@ -17,7 +19,6 @@ pub(super) async fn race_endpoints(
     targets: Vec<SocketAddr>,
     host: &str,
     req: &AnnounceRequest,
-    source: Option<SocketAddr>,
     url_data: Vec<u8>,
     stagger: Duration,
     failover: Duration,
@@ -32,13 +33,13 @@ pub(super) async fn race_endpoints(
     loop {
         if attempts.is_empty() {
             let Some(target) = pending.next() else { break };
-            attempts.spawn(connect_endpoint(target, source));
+            attempts.spawn(connect_endpoint(target));
         }
         let result = tokio::select! {
             result = attempts.join_next() => result,
             _ = tokio::time::sleep(stagger), if !pending.as_slice().is_empty() => {
                 if let Some(target) = pending.next() {
-                    attempts.spawn(connect_endpoint(target, source));
+                    attempts.spawn(connect_endpoint(target));
                 }
                 continue;
             }
@@ -109,25 +110,14 @@ pub(super) fn dedupe_endpoints(endpoints: impl IntoIterator<Item = SocketAddr>) 
         .collect()
 }
 
-pub(super) async fn connect_endpoint(
-    target: SocketAddr,
-    source: Option<SocketAddr>,
-) -> Result<(UdpSocket, u64), TrackerError> {
-    let sock = UdpSocket::bind(direct_bind_addr(target, source)).await?;
+pub(super) async fn connect_endpoint(target: SocketAddr) -> Result<(UdpSocket, u64), TrackerError> {
+    let any = if target.is_ipv6() {
+        AddressFamily::V6
+    } else {
+        AddressFamily::V4
+    };
+    let sock = UdpSocket::bind(any.unspecified()).await?;
     sock.connect(target).await?;
     let conn_id = connect(&Direct(&sock)).await?;
     Ok((sock, conn_id))
-}
-
-pub(super) fn direct_bind_addr(target: SocketAddr, source: Option<SocketAddr>) -> SocketAddr {
-    let source = source
-        .filter(|source| !source.ip().is_unspecified() && source.is_ipv4() == target.is_ipv4());
-    match source {
-        Some(mut source) => {
-            source.set_port(0);
-            source
-        }
-        None if target.is_ipv6() => SocketAddr::from(([0u16; 8], 0)),
-        None => SocketAddr::from(([0, 0, 0, 0], 0)),
-    }
 }

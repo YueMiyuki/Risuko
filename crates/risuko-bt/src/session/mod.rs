@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use risuko_util::sync::{Mutex, RwLock as ParkingRwLock};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex as TokioMutex, RwLock};
@@ -119,10 +118,6 @@ pub fn split_initial_peer_sources(
     )
 }
 
-pub enum AddTorrent {
-    TorrentFileBytes(Bytes),
-}
-
 pub enum AddTorrentResponse {
     Added(usize, Arc<ManagedTorrent>),
     AlreadyManaged(usize, Arc<ManagedTorrent>),
@@ -134,7 +129,6 @@ pub struct Session {
     p2p_proxy: RwLock<Option<risuko_http::ProxyConnector>>,
     peer_id: Id20,
     listen_port: u16,
-    tracker_source_addr: Option<SocketAddr>,
     utp: Option<Arc<crate::utp::UtpSocket>>,
     download_limiter: Arc<crate::limiter::RateLimiter>,
     upload_limiter: Arc<crate::limiter::RateLimiter>,
@@ -183,9 +177,7 @@ impl Session {
             .and_then(|l| l.listen_addr)
             .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
         let listener = TcpListener::bind(listen_addr).await?;
-        let bound_listen_addr = listener.local_addr()?;
-        let local_port = bound_listen_addr.port();
-        let tracker_source_addr = direct_tracker_source_addr(listen_addr, bound_listen_addr);
+        let local_port = listener.local_addr()?.port();
         tracing::info!("session listening on port {local_port}");
 
         let listen_v6 = opts.listen.as_ref().is_some_and(|l| l.listen_ipv6);
@@ -213,7 +205,6 @@ impl Session {
             p2p_proxy: RwLock::new(initial_p2p_proxy),
             peer_id,
             listen_port: local_port,
-            tracker_source_addr,
             utp,
             download_limiter,
             upload_limiter,
@@ -281,9 +272,7 @@ impl Session {
         let _apply_guard = self.blocklist_apply.lock().await;
         let rules = crate::blocklist::PreparedRules::parse(&entries);
         let mut meta = self.blocklist.write().replace_prepared(rules);
-        let handles: Vec<Arc<ManagedTorrent>> =
-            self.with_torrents(|iter| iter.map(|(_, handle)| handle.clone()).collect());
-        for handle in handles {
+        for handle in self.torrents() {
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
             if handle
                 .cmd_tx()
@@ -300,15 +289,6 @@ impl Session {
         }
         meta
     }
-}
-
-fn direct_tracker_source_addr(configured: SocketAddr, bound: SocketAddr) -> Option<SocketAddr> {
-    let ip = if configured.ip().is_unspecified() {
-        return None;
-    } else {
-        bound.ip()
-    };
-    Some(SocketAddr::new(ip, 0))
 }
 
 fn raise_nofile_limit() {

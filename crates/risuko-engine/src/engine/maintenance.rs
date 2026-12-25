@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::events::AppEvent;
-use super::manager::TaskManager;
+use super::manager::{TaskManager, TICK};
 use crate::traits::EventSink;
 
 pub(crate) fn spawn_maintenance_loops(
@@ -15,18 +15,20 @@ pub(crate) fn spawn_maintenance_loops(
             let notified = mgr_for_progress.task_mutation_notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if !mgr_for_progress.has_progress_work().await {
+            let Some(wait) = mgr_for_progress.next_tick().await else {
                 next_tick = None;
                 notified.await;
                 continue;
-            }
-            let tick = *next_tick
-                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(1));
+            };
+            let latest = tokio::time::Instant::now() + wait;
+            let tick = next_tick.map_or(latest, |tick| latest.min(tick));
+            next_tick = Some(tick);
             let full_update = tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(tick) => true,
                 _ = mgr_for_progress.torrent_finished() => true,
                 _ = mgr_for_progress.slot_freed() => false,
+                () = notified, if wait > TICK => continue,
             };
             if full_update {
                 next_tick = None;
@@ -57,7 +59,7 @@ pub(crate) fn spawn_maintenance_loops(
             tokio::pin!(notified);
             notified.as_mut().enable();
             let has_work =
-                mgr_for_save.has_unsaved_session() || mgr_for_save.has_progress_work().await;
+                mgr_for_save.has_unsaved_session() || mgr_for_save.next_tick().await.is_some();
             tokio::select! {
                 () = mgr_for_save.wait_for_save_request() => {}
                 _ = events.recv() => {}

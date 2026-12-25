@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use risuko_core::parsers::batch_links::is_link;
 use serde::{Deserialize, Serialize};
 
 use super::{Command, Outside};
@@ -293,28 +294,16 @@ fn of_arg(arg: &str) -> Option<Command> {
 }
 
 fn is_deep_link(text: &str) -> bool {
-    const SCHEMES: [&str; 11] = [
-        "magnet:",
-        "thunder://",
-        "ed2k://",
-        "slsk://",
-        "adc://",
-        "adcs://",
-        "dchub://",
-        "nmdc://",
-        "gnutella:",
-        "gnet:",
-        "g2:",
-    ];
     let lower = text.to_ascii_lowercase();
     let app = ["risuko://", "mo://", "mo:"];
-    if let Some(rest) = app.iter().find_map(|scheme| lower.strip_prefix(scheme)) {
-        let action = rest.trim_start_matches('/');
-        return ["new-task", "auth", "share"]
-            .iter()
-            .any(|known| action.starts_with(known));
+    match app.iter().find_map(|scheme| lower.strip_prefix(scheme)) {
+        Some(rest) => {
+            let action = rest.trim_start_matches('/');
+            let known = ["new-task", "auth", "share"];
+            known.iter().any(|known| action.starts_with(known))
+        }
+        None => is_link(text),
     }
-    SCHEMES.iter().any(|scheme| lower.starts_with(scheme))
 }
 
 #[cfg(test)]

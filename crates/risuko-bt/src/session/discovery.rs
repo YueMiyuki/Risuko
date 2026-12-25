@@ -78,12 +78,7 @@ impl Session {
                         let Some(handle) = s.get(TorrentIdOrHash::Hash(ih)) else {
                             continue;
                         };
-                        let is_private = handle
-                            .metadata
-                            .load()
-                            .as_ref()
-                            .is_some_and(|meta| meta.info.private);
-                        if !is_private {
+                        if !handle.meta.info.private {
                             let _ = handle
                                 .cmd_tx()
                                 .send(crate::torrent::TorrentCommand::AddPeer(
@@ -205,8 +200,7 @@ impl Session {
     ) -> Result<(), String> {
         let old_proxy = self.p2p_proxy.read().await.clone();
         let old_dht = self.dht.lock().clone();
-        let handles: Vec<Arc<ManagedTorrent>> =
-            self.with_torrents(|iter| iter.map(|(_, handle)| handle).collect());
+        let handles = self.torrents();
         *self.p2p_proxy.write().await = proxy.clone();
         if let Some(utp) = self.utp.clone() {
             utp.reconfigure_proxy(proxy.clone()).await;

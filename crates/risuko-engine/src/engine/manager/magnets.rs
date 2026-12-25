@@ -117,6 +117,10 @@ impl TaskManager {
         mut options: Map<String, Value>,
     ) -> Result<String, String> {
         let _p2p_reload_guard = self.p2p_reload_lock.lock().await;
+        let inspected = torrent::inspect_magnet(magnet_uri);
+        if let Ok(info) = &inspected {
+            self.refuse_paused_copy(&info.info_hash).await?;
+        }
         let filename_hint = options
             .get("out")
             .and_then(Value::as_str)
@@ -127,7 +131,7 @@ impl TaskManager {
             .prepare_torrent_task(&mut options, &filename_hint)
             .await;
         task.uris = vec![magnet_uri.to_string()];
-        match torrent::inspect_magnet(magnet_uri) {
+        match inspected {
             Ok(info) => {
                 task.info_hash = Some(info.info_hash);
                 task.info_hash_v2 = info.info_hash_v2;

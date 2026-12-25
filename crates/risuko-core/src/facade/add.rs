@@ -13,6 +13,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{manager, RisukoCore};
 use crate::policies::lock;
+use crate::tasks::reason_of;
 use crate::utils::saved_login::saved_login_fits;
 
 const MAX_TORRENT_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -196,7 +197,7 @@ impl RisukoCore {
             }
             match add_link(&mgr, link, options).await {
                 Ok(gid) => gids.push(gid),
-                Err(e) => first_error = first_error.or(Some(e)),
+                Err(e) => first_error = first_error.or(Some(reason_of(&e))),
             }
         }
         self.policies.refresh();
@@ -221,7 +222,8 @@ impl RisukoCore {
             return Err(format!("{NOT_PLAIN}: {link}"));
         }
         keep_name(&links[0], &mut options);
-        let gid = mgr.add_http_task(links, options).await?;
+        let added = mgr.add_http_task(links, options).await;
+        let gid = added.map_err(|e| reason_of(&e))?;
         self.policies.refresh();
         let _ = mgr.save_session().await;
         Ok(gid)
@@ -240,7 +242,7 @@ impl RisukoCore {
         for path in paths {
             let (gid, error) = match add_file(&mgr, &path, options.clone()).await {
                 Ok(gid) => (Some(gid), None),
-                Err(e) => (None, Some(e)),
+                Err(e) => (None, Some(reason_of(&e))),
             };
             added.push(AddedFile { path, gid, error });
         }

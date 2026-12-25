@@ -104,13 +104,10 @@ pub(in crate::engine::manager) fn refresh_persisted_file_paths(task: &mut Downlo
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let from_path = current_name
-            .strip_suffix(".part")
-            .unwrap_or(current_name.as_str());
         let display_out = if file_count == 1 && !task_out.is_empty() {
-            task_out.strip_suffix(".part").unwrap_or(task_out.as_str())
+            without_part_suffix(&task_out)
         } else {
-            from_path
+            without_part_suffix(&current_name)
         };
         if display_out.is_empty() {
             continue;

@@ -22,43 +22,21 @@ pub struct PeerSnapshot {
     pub optimistic_unchoke: bool,
 }
 
-#[derive(Clone, Default)]
-pub struct SpeedSample {
-    pub mbps: f32,
-}
+// Bytes per second, smoothed over the last few ticks
+#[derive(Clone, Copy, Default)]
+pub struct Speed(pub(crate) f64);
 
-impl SpeedSample {
-    pub fn update(&mut self, bytes: u64, dt: f32) {
-        if dt <= 0.0 {
-            return;
+impl Speed {
+    const NEWEST: f64 = 0.3;
+
+    pub(crate) fn add(&mut self, bytes: u64, secs: f64) {
+        if secs > 0.0 {
+            self.0 += (bytes as f64 / secs - self.0) * Self::NEWEST;
         }
-        let instant = (bytes as f32 / dt) / 1_048_576.0;
-        let alpha = 0.3;
-        self.mbps = self.mbps * (1.0 - alpha) + instant * alpha;
     }
-}
 
-#[derive(Clone, Default)]
-pub struct AggregatedLiveStats {
-    pub live: u32,
-}
-
-#[derive(Clone, Default)]
-pub struct Snapshot {
-    pub peer_stats: AggregatedLiveStats,
-}
-
-#[derive(Clone, Default)]
-pub struct LiveStats {
-    pub snapshot: Snapshot,
-    pub download_speed: SpeedSample,
-    pub upload_speed: SpeedSample,
-}
-
-impl LiveStats {
-    pub fn update(&mut self, dl: u64, ul: u64, dt: f32) {
-        self.download_speed.update(dl, dt);
-        self.upload_speed.update(ul, dt);
+    pub fn per_second(self) -> u64 {
+        self.0 as u64
     }
 }
 
@@ -84,7 +62,9 @@ pub struct TorrentStats {
     pub error: Option<String>,
     pub storage_error: bool,
     pub flush_failed: bool,
-    pub live: Option<LiveStats>,
+    pub download_speed: Speed,
+    pub upload_speed: Speed,
+    pub peer_count: u32,
     pub peers: Arc<[PeerSnapshot]>,
     pub swarm_seeders: Option<u32>,
     pub swarm_leechers: Option<u32>,
@@ -107,7 +87,9 @@ impl TorrentStats {
             error: None,
             storage_error: false,
             flush_failed: false,
-            live: Some(LiveStats::default()),
+            download_speed: Speed::default(),
+            upload_speed: Speed::default(),
+            peer_count: 0,
             peers: Arc::from(Vec::new()),
             swarm_seeders: None,
             swarm_leechers: None,
@@ -129,14 +111,17 @@ impl TorrentStats {
         self.peers = peers.into();
     }
 
+    pub(crate) fn go_quiet(&mut self) {
+        self.download_speed = Speed::default();
+        self.upload_speed = Speed::default();
+        self.peer_count = 0;
+        self.clear_peers();
+    }
+
     pub(crate) fn clear_peers(&mut self) {
         if !self.peers.is_empty() {
             self.set_peers(Vec::new());
         }
-    }
-
-    pub(crate) fn live_mut(&mut self) -> &mut LiveStats {
-        self.live.get_or_insert_with(LiveStats::default)
     }
 }
 

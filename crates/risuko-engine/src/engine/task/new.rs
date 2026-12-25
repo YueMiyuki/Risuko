@@ -1,6 +1,7 @@
 use serde_json::{Map, Value};
 
 use super::{DownloadFile, DownloadTask, TaskKind, UsenetTaskData};
+use crate::engine::part_file::without_part_suffix;
 use crate::engine::util::now_ms;
 
 impl DownloadTask {
@@ -44,7 +45,7 @@ impl DownloadTask {
     }
 
     pub(crate) fn final_path_or_link(&self) -> String {
-        self.path_or_link(self.out.strip_suffix(".part").unwrap_or(&self.out))
+        self.path_or_link(without_part_suffix(&self.out))
     }
 
     pub fn new_http(

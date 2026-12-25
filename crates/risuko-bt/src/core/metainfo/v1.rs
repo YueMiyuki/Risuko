@@ -1,3 +1,5 @@
+use bytes::Bytes;
+
 use super::names::is_safe_component;
 use super::{check_piece_count, MetaError, TorrentMetaInfo, ValidatedTorrentMetaV1Info};
 use crate::bencode::Value;
@@ -165,7 +167,7 @@ pub(super) fn validate_info_v1(value: &Value) -> Result<ValidatedTorrentMetaV1In
     Ok(ValidatedTorrentMetaV1Info {
         name,
         piece_length,
-        pieces: pieces.to_vec(),
+        pieces: Bytes::copy_from_slice(pieces),
         private: info_private(value),
         files,
         single_file_mode: list.is_none(),

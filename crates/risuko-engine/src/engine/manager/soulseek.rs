@@ -142,7 +142,7 @@ impl TaskManager {
                 let hint = remote
                     .first()
                     .map(|file| file.name())
-                    .unwrap_or_else(|| strip_part_suffix(folder));
+                    .unwrap_or_else(|| without_part_suffix(folder));
                 let base = self.slsk_base_dir(&options, hint).await;
                 let items = crate::engine::slsk::folder_download_plan(user, folder, &remote, &base)
                     .into_iter()
@@ -188,7 +188,7 @@ impl TaskManager {
         let hint = files
             .first()
             .map(|file| file.name())
-            .unwrap_or_else(|| strip_part_suffix(folder));
+            .unwrap_or_else(|| without_part_suffix(folder));
         let base = self.slsk_base_dir(&options, hint).await;
         let plan = crate::engine::slsk::folder_download_plan(user, folder, &files, &base);
         if plan.is_empty() {

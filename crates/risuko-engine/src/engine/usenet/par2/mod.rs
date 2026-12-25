@@ -38,8 +38,7 @@ pub struct Par2RepairRequest {
     pub parity_files: Vec<PathBuf>,
     pub required_incomplete_names: BTreeSet<String>,
     pub limits: ArchiveLimits,
-    pub active_started_at: Option<Instant>,
-    pub active_elapsed_before_repair: Option<Duration>,
+    pub started: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,8 +83,7 @@ fn memory_limit() -> u64 {
 struct Watch<'a> {
     cancel: Option<&'a CancellationToken>,
     started: Instant,
-    elapsed_before: Duration,
-    max_seconds: u64,
+    limit: Duration,
 }
 
 impl Watch<'_> {
@@ -93,8 +91,7 @@ impl Watch<'_> {
         if self.cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(Par2Error::Cancelled);
         }
-        let active = self.elapsed_before.saturating_add(self.started.elapsed());
-        if active.as_secs() > self.max_seconds {
+        if self.started.elapsed() > self.limit {
             return Err(limit("PAR2 repair exceeded the active-time limit"));
         }
         Ok(())
@@ -161,9 +158,8 @@ pub fn verify_or_repair_with_cancel(
 ) -> Result<Par2RepairResult, Par2Error> {
     let watch = Watch {
         cancel,
-        started: request.active_started_at.unwrap_or_else(Instant::now),
-        elapsed_before: request.active_elapsed_before_repair.unwrap_or_default(),
-        max_seconds: request.limits.max_active_seconds,
+        started: request.started,
+        limit: Duration::from_secs(request.limits.max_active_seconds),
     };
     watch.check()?;
     if request.parity_files.is_empty() {

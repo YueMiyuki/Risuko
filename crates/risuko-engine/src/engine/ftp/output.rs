@@ -3,9 +3,8 @@ use std::path::{Path, PathBuf};
 
 use crate::engine::job::Job;
 use crate::engine::part_claim::{claim_or_rename, PartClaim};
-use crate::engine::util::{reserve_unique_path, safe_filename};
-
-const PART_SUFFIX: &str = ".part";
+use crate::engine::part_file::{finalize, part_path};
+use crate::engine::util::safe_filename;
 
 pub(super) struct Output {
     pub filename: String,
@@ -44,32 +43,7 @@ pub(super) async fn claim(job: &Job, remote_path: &str) -> Result<Output, String
 
 impl Output {
     pub fn finalize(&self, dir: &Path) -> Result<PathBuf, String> {
-        let name = self
-            .filename
-            .strip_suffix(PART_SUFFIX)
-            .unwrap_or(&self.filename);
-        let target = if self.auto_rename {
-            reserve_unique_path(dir, name)?
-        } else {
-            dir.join(name)
-        };
-        if self.part_path != target {
-            if let Err(e) = fs::rename(&self.part_path, &target) {
-                if self.auto_rename {
-                    let _ = fs::remove_file(&target);
-                }
-                return Err(format!("Failed to rename: {e}"));
-            }
-        }
-        Ok(target)
-    }
-}
-
-pub(super) fn part_path(dir: &Path, filename: &str) -> PathBuf {
-    if filename.ends_with(PART_SUFFIX) {
-        dir.join(filename)
-    } else {
-        dir.join(format!("{filename}{PART_SUFFIX}"))
+        finalize(&self.part_path, &self.filename, dir, self.auto_rename)
     }
 }
 

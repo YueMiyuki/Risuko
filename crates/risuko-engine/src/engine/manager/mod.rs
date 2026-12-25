@@ -13,7 +13,8 @@ use super::job::{Failure, Job, Progress};
 use super::media;
 use super::options::{json_bool, json_u64, parse_seed_ratio, EngineOptions, SeedGoal};
 use super::part_claim::{claim_part, DeletedTasks, PartClaim, UsedPaths};
-use super::routing::{resolve_routing, strip_part_suffix, TaskRoutingRule};
+use super::part_file::without_part_suffix;
+use super::routing::{resolve_routing, TaskRoutingRule};
 use super::session::SessionManager;
 use super::speed_limiter::SpeedLimiter;
 use super::task::{
@@ -84,6 +85,7 @@ mod workers;
 pub use link::{media_downloads_supported, uri_kind, UriKind};
 pub(super) use revlock::RevLock;
 pub use status::{Listed, Page};
+pub(crate) use tick::TICK;
 pub(super) use torrents::saved_torrent_path_in;
 pub use torrents::seeds_in_place;
 

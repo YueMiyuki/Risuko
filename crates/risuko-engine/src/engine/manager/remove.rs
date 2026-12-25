@@ -19,7 +19,7 @@ impl TaskManager {
 
         self.forget_saved_torrent_file(gid).await;
         if let Some((te, tid)) = self.torrent_target(gid).await {
-            te.remove(tid, false).await.ok();
+            te.remove(tid).await.ok();
         }
         self.torrent_ids.write().await.remove(gid);
         self.torrent_upload_bases.lock().remove(gid);

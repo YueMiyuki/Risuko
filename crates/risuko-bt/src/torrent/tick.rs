@@ -253,8 +253,9 @@ impl Actor {
         let uploaded = self.cfg.upload_tick.swap(0, Ordering::Relaxed);
         let downloaded = self.clock.downloaded;
         s.session_downloaded = s.session_downloaded.saturating_add(downloaded);
-        s.live_mut().update(downloaded, uploaded, dt);
-        s.live_mut().snapshot.peer_stats.live = self.swarm.peers.len() as u32;
+        s.download_speed.add(downloaded, f64::from(dt));
+        s.upload_speed.add(uploaded, f64::from(dt));
+        s.peer_count = self.swarm.peers.len() as u32;
         if let Some(snapshots) = snapshots {
             s.set_peers(snapshots);
         }
@@ -321,10 +322,7 @@ impl Actor {
         self.clock
             .tick
             .set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut s = self.cfg.stats.lock();
-        s.live = Some(LiveStats::default());
-        s.clear_peers();
-        drop(s);
+        self.cfg.stats.lock().go_quiet();
         if self.run.paused {
             self.cfg.storage.invalidate_read_cache();
         }

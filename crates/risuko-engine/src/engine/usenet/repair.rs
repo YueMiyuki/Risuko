@@ -130,8 +130,7 @@ impl Session<'_> {
             parity_files,
             required_incomplete_names,
             limits: self.limits,
-            active_started_at: Some(Instant::now()),
-            active_elapsed_before_repair: Some(started.elapsed()),
+            started,
         }
     }
 

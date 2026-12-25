@@ -5,6 +5,7 @@ use super::listen::*;
 use super::registry::*;
 use super::*;
 use crate::api::TorrentIdOrHash;
+use crate::core::metainfo::parse_torrent;
 use crate::test_util::ipv6_loopback_available;
 
 #[test]
@@ -47,7 +48,7 @@ fn announce_only_meta(announce: &str, announce_list: Vec<Vec<&str>>) -> crate::c
             Value::List(announce_list.iter().map(|t| tier(t)).collect()),
         ));
     }
-    crate::core::metainfo::parse_torrent(&encode_to_vec(&Value::Dict(top))).unwrap()
+    parse_torrent(&encode_to_vec(&Value::Dict(top))).unwrap()
 }
 
 #[test]
@@ -153,19 +154,6 @@ fn upnp_specs_map_tcp_and_actual_udp_ports() {
     );
 }
 
-#[test]
-fn tracker_source_uses_explicit_listener_ip_and_ignores_wildcards() {
-    let bound: SocketAddr = "192.0.2.7:43123".parse().unwrap();
-    assert_eq!(
-        direct_tracker_source_addr("192.0.2.7:0".parse().unwrap(), bound),
-        Some("192.0.2.7:0".parse().unwrap())
-    );
-    assert_eq!(
-        direct_tracker_source_addr("0.0.0.0:0".parse().unwrap(), bound),
-        None
-    );
-}
-
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -230,10 +218,7 @@ async fn host_torrent(session: &Arc<Session>) -> Id20 {
     ]);
     let bytes = encode_to_vec(&Value::Dict(vec![(b"info".to_vec(), info)]));
     match session
-        .add_torrent(
-            AddTorrent::TorrentFileBytes(bytes.into()),
-            Some(AddTorrentOptions::default()),
-        )
+        .add_from_meta(parse_torrent(&bytes).unwrap(), AddTorrentOptions::default())
         .await
         .unwrap()
     {
@@ -276,8 +261,7 @@ async fn a_dropped_delete_releases_the_info_hash() {
     let (_tmp, session) = quiet_session().await;
     let hash = host_torrent(&session).await;
     let id = *session.inner.lock().by_hash.get(&hash).unwrap();
-    let polled =
-        futures_util::FutureExt::now_or_never(session.delete(TorrentIdOrHash::Hash(hash), false));
+    let polled = futures_util::FutureExt::now_or_never(session.delete(TorrentIdOrHash::Hash(hash)));
     assert!(polled.is_none());
     let inner = session.inner.lock();
     assert!(!inner.by_hash.contains_key(&hash));
@@ -302,10 +286,7 @@ async fn a_removed_torrent_does_not_fail_a_route_change() {
     let (_tmp, session) = quiet_session().await;
     let hash = host_torrent(&session).await;
     let handle = session.get(TorrentIdOrHash::Hash(hash)).unwrap();
-    session
-        .delete(TorrentIdOrHash::Hash(hash), false)
-        .await
-        .unwrap();
+    session.delete(TorrentIdOrHash::Hash(hash)).await.unwrap();
     assert_eq!(session.apply_route(&handle, None, None).await, Ok(()));
 }
 

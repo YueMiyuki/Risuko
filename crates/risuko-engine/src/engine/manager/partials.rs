@@ -1,59 +1,87 @@
 use super::*;
-use crate::engine::part_claim::swarm_partial_path;
+use crate::engine::part_claim::{is_reserved, swarm_partial_path};
+use crate::engine::part_file::PART_SUFFIX;
 
 pub(super) fn resource_key(uri: &str) -> &str {
     uri.split('#').next().unwrap_or(uri)
 }
 
-pub(super) async fn reserved_part_paths(
-    tasks: &Arc<RevLock>,
-    gid: &str,
-    uri: Option<&str>,
-) -> Vec<String> {
-    reserved_part_paths_where(tasks, gid, uri, |_| true).await
+fn links(task: &DownloadTask) -> impl Iterator<Item = &str> {
+    let listed = task.files.iter().filter_map(|file| file.uris.first());
+    let listed = listed.map(|uri| uri.uri.as_str());
+    let own = task.uris.first().map(String::as_str);
+    own.into_iter().chain(listed).map(resource_key)
 }
 
-async fn reserved_part_paths_where(
-    tasks: &Arc<RevLock>,
-    gid: &str,
-    uri: Option<&str>,
-    counts: impl Fn(&DownloadTask) -> bool,
-) -> Vec<String> {
-    let own = uri.map(resource_key);
-    tasks
-        .read()
-        .await
-        .iter()
-        .filter(|task| {
-            let is_over = match task.status {
-                TaskStatus::Removed => true,
-                // The files of a finished torrent keep their names
-                TaskStatus::Complete => task.kind != TaskKind::Torrent,
-                TaskStatus::Active
-                | TaskStatus::Waiting
-                | TaskStatus::Paused
-                | TaskStatus::Error
-                | TaskStatus::Scheduled => false,
-            };
-            task.gid != gid && !is_over && counts(task)
-        })
-        .flat_map(|task| {
-            // A torrent may name files of its own like a partial, and has no address
-            if task.kind == TaskKind::Torrent {
-                let files = task.files.iter().map(|file| file.path.clone());
-                return files.filter(|path| path.ends_with(".part")).collect();
-            }
-            let other = task.uris.first().map(|other| resource_key(other));
-            let part = (other != own).then(|| partial_of(task)).flatten();
-            Vec::from_iter(part.map(|part| part.to_string_lossy().into_owned()))
-        })
+fn unfinished_others<'a>(
+    tasks: &'a [DownloadTask],
+    gid: &'a str,
+) -> impl Iterator<Item = &'a DownloadTask> {
+    tasks.iter().filter(move |task| {
+        let is_over = match task.status {
+            TaskStatus::Removed => true,
+            // The files of a finished torrent keep their names
+            TaskStatus::Complete => task.kind != TaskKind::Torrent,
+            TaskStatus::Active
+            | TaskStatus::Waiting
+            | TaskStatus::Paused
+            | TaskStatus::Error
+            | TaskStatus::Scheduled => false,
+        };
+        task.gid != gid && !is_over
+    })
+}
+
+// Each with the link it comes from
+fn partials(task: &DownloadTask) -> Vec<(&str, String)> {
+    fn link(file: &DownloadFile) -> &str {
+        file.uris.first().map_or("", |uri| resource_key(&uri.uri))
+    }
+    match task.kind {
+        // A torrent may name files of its own like a partial, and has no address
+        TaskKind::Torrent => {
+            let files = task.files.iter().map(|file| ("", file.path.clone()));
+            files
+                .filter(|(_, path)| path.ends_with(PART_SUFFIX))
+                .collect()
+        }
+        TaskKind::Metalink => {
+            let files = task.files.iter();
+            files
+                .filter(|file| file.completed_length > 0 && !file.has_all_bytes())
+                .map(|file| (link(file), format!("{}{PART_SUFFIX}", file.path)))
+                .collect()
+        }
+        _ => {
+            let part = partial_of(task).map(|part| part.to_string_lossy().into_owned());
+            let link = task.uris.first().map_or("", |uri| resource_key(uri));
+            part.map(|part| (link, part)).into_iter().collect()
+        }
+    }
+}
+
+// The same link may go on with what another task of it left
+pub(super) async fn reserved_part_paths(tasks: &RevLock, gid: &str) -> Vec<String> {
+    let tasks = tasks.read().await;
+    let mine = tasks.iter().filter(|task| task.gid == gid);
+    let own: HashSet<&str> = mine.flat_map(links).collect();
+    unfinished_others(&tasks, gid)
+        .flat_map(partials)
+        .filter(|(link, _)| !own.contains(link))
+        .map(|(_, path)| path)
         .collect()
+}
+
+pub(super) async fn is_partial_of_another(tasks: &RevLock, gid: &str, path: &Path) -> bool {
+    let tasks = tasks.read().await;
+    let others = unfinished_others(&tasks, gid).flat_map(partials);
+    is_reserved(&Vec::from_iter(others.map(|(_, path)| path)), path)
 }
 
 pub(super) fn partial_of(task: &DownloadTask) -> Option<PathBuf> {
     let uri = task.uris.first()?;
     match task.kind {
-        TaskKind::Http | TaskKind::Metalink if task.completed_length > 0 => {
+        TaskKind::Http if task.completed_length > 0 => {
             Some(http::initial_part_path(&task.dir, &task.out, uri))
         }
         TaskKind::Ftp if task.completed_length > 0 => {
@@ -75,7 +103,7 @@ fn recorded_ranges(map: &[u8], uri: &str) -> Option<crate::engine::segmented::Ra
     crate::engine::segmented::read_map(map, size, &urn)
 }
 
-async fn foreign_partial(tasks: &Arc<RevLock>, gid: &str, uri: &str, dir: &str) -> Option<PathBuf> {
+async fn foreign_partial(tasks: &RevLock, gid: &str, uri: &str, dir: &str) -> Option<PathBuf> {
     let path = swarm_partial_path(uri, dir)?;
     if !path.exists() {
         return None;
@@ -85,7 +113,7 @@ async fn foreign_partial(tasks: &Arc<RevLock>, gid: &str, uri: &str, dir: &str) 
         .ok();
     let map = map.as_deref();
     let mine = map.is_some_and(|map| recorded_ranges(map, uri).is_some());
-    let holds_data = |task: &DownloadTask| match map {
+    let holds_data = |task: &&DownloadTask| match map {
         Some(map) if matches!(task.kind, TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2) => {
             !mine
                 && task
@@ -101,8 +129,12 @@ async fn foreign_partial(tasks: &Arc<RevLock>, gid: &str, uri: &str, dir: &str) 
                     || task.kind == TaskKind::Ed2k && (!mine || task.status == TaskStatus::Active))
         }
     };
-    let reserved = reserved_part_paths_where(tasks, gid, Some(uri), holds_data).await;
-    crate::engine::part_claim::is_reserved(&reserved, &path).then_some(path)
+    let tasks = tasks.read().await;
+    let others = unfinished_others(&tasks, gid).filter(holds_data);
+    let foreign = others
+        .flat_map(partials)
+        .filter(|(link, _)| *link != resource_key(uri));
+    is_reserved(&Vec::from_iter(foreign.map(|(_, part)| part)), &path).then_some(path)
 }
 
 pub(super) async fn claim_swarm_part(

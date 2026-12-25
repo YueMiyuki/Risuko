@@ -356,7 +356,7 @@ pub(super) async fn add_pack(
 
 pub(super) async fn forget_torrent_like_a_restart(mgr: &TaskManager, gid: &str) {
     let (te, tid) = mgr.torrent_target(gid).await.unwrap();
-    te.remove(tid, false).await.unwrap();
+    te.remove(tid).await.unwrap();
     mgr.torrent_ids.write().await.remove(gid);
 }
 

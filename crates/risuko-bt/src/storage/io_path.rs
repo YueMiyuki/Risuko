@@ -38,6 +38,15 @@ fn read_jobs(jobs: &[Job], buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
+// `resize` fills byte by byte in the release build, which is optimized for size
+fn at_least(buf: Vec<u8>, len: usize) -> Vec<u8> {
+    if buf.len() < len {
+        vec![0; len]
+    } else {
+        buf
+    }
+}
+
 // What a write leaves to be done, run where the write runs so a dropped caller cannot skip it
 pub(super) struct AfterWrite {
     pool: Arc<HandlePool>,
@@ -284,9 +293,7 @@ impl FilesystemStorage {
         for group in groups {
             let (jobs, _) = self.open_spans(group, false).await?;
             buf = blocking(move || {
-                if buf.len() < len {
-                    buf.resize(len, 0);
-                }
+                buf = at_least(buf, len);
                 read_jobs(&jobs, &mut buf)?;
                 Ok(buf)
             })
@@ -298,8 +305,8 @@ impl FilesystemStorage {
 
     pub async fn read_owned(&self, offset: u64, len: usize) -> Result<Vec<u8>, StorageError> {
         let (spans, _) = self.spans(offset, len)?;
-        self.read_spans(&spans, len, Vec::new(), move |jobs, mut buf| {
-            buf.resize(len, 0);
+        self.read_spans(&spans, len, Vec::new(), move |jobs, buf| {
+            let mut buf = at_least(buf, len);
             read_jobs(jobs, &mut buf)?;
             Ok(buf)
         })
@@ -326,9 +333,7 @@ impl FilesystemStorage {
             if skip_holes && jobs.iter().all(is_unwritten) {
                 return Ok((false, buf));
             }
-            if buf.len() < len {
-                buf.resize(len, 0);
-            }
+            buf = at_least(buf, len);
             for at in padding {
                 buf[at].fill(0);
             }

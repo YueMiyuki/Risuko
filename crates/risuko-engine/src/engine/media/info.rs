@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::process::{self, last_lines, RunError};
+use super::process::{self, ytdlp_failure, RunError};
 use super::{command, is_http_media_url, yt_dlp_version};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -87,12 +87,7 @@ pub async fn get_media_info(url: &str, options: &Map<String, Value>) -> Result<M
             RunError::TooMuchOutput => "yt-dlp metadata output exceeded 8 MiB limit".to_string(),
         })?;
     if !done.status.success() {
-        return Err(match last_lines(&done.errors, 3) {
-            errors if errors.is_empty() => {
-                format!("yt-dlp failed with exit code {:?}", done.status.code())
-            }
-            errors => errors,
-        });
+        return Err(ytdlp_failure(&done.errors, done.status));
     }
     parse(&done.stdout, url)
 }

@@ -72,6 +72,11 @@ where
                 let _ = std::fs::remove_file(engine::usenet_resume_path(file));
             }
         }
+        for cleanup in &by_file {
+            if !self.shares_a_file(cleanup) {
+                remove_part_folders(&cleanup.part_folders);
+            }
+        }
         for folder in by_file.iter().flat_map(|cleanup| &cleanup.empty_subdirs) {
             let _ = std::fs::remove_dir(folder);
         }
@@ -198,6 +203,14 @@ where
             part.is_some_and(|part| self.is_used(&part))
                 || self.is_used(Path::new(target.clean_path()))
         })
+    }
+}
+
+fn remove_part_folders(folders: &[PathBuf]) {
+    for folder in folders {
+        if let (Ok(()), Some(parent)) = (std::fs::remove_dir_all(folder), folder.parent()) {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
 }
 

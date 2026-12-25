@@ -19,12 +19,12 @@ fn headers_come_from_text_or_a_list_and_the_options() {
             "header": header_option,
             "user-agent": "other",
             "referer": "https://from.test/",
-            "cookie": "a=1",
+            "cookie": "a=é",
         })));
         assert_eq!(header(&headers, "x-one"), Some("1"));
         assert_eq!(header(&headers, "user-agent"), Some("mine"));
         assert_eq!(header(&headers, "referer"), Some("https://from.test/"));
-        assert_eq!(header(&headers, "cookie"), Some("a=1"));
+        assert_eq!(headers["cookie"], "a=é".as_bytes());
         assert_eq!(headers.len(), 4);
     }
 }

@@ -101,11 +101,11 @@ impl TorrentEngine {
     }
 
     pub fn list_managed_torrents(&self) -> Vec<(usize, String)> {
-        self.session.with_torrents(|torrents| {
-            torrents
-                .map(|(id, handle)| (id, handle.info_hash().to_hex()))
-                .collect()
-        })
+        let torrents = self.session.torrents();
+        let ids = torrents
+            .iter()
+            .map(|handle| (handle.id, handle.info_hash.to_hex()));
+        ids.collect()
     }
 
     pub fn health_snapshot(&self) -> Option<BtHealthSnapshot> {
@@ -119,7 +119,7 @@ impl TorrentEngine {
             upnp_attempts: upnp.discovery_attempts,
             natpmp_mappings: upnp.natpmp_mapping_count,
             natpmp_attempts: upnp.natpmp_attempts,
-            torrents: session.with_torrents(|torrents| torrents.count()),
+            torrents: session.torrents().len(),
             dht_active: session.dht_active(),
             dht_port: session.dht_local_port(),
             dht_nodes: session.dht_routing_table_len(),
@@ -153,20 +153,19 @@ impl TorrentEngine {
     }
 
     pub async fn shutdown(&self, wants_record: impl Fn(usize) -> bool) -> StoppedTorrents {
-        let handles: Vec<(usize, Arc<bt::ManagedTorrent>)> =
-            self.session.with_torrents(|torrents| torrents.collect());
+        let handles = self.session.torrents();
         let resume = self.session.shutdown_with_records(wants_record).await;
         let mut stopped = StoppedTorrents {
             resume,
             ..Default::default()
         };
-        for (id, handle) in handles {
+        for handle in handles {
             let stats = handle.stats();
             if stats.flush_failed {
-                stopped.flush_failed.push(id);
+                stopped.flush_failed.push(handle.id);
             }
             if !stats.owned_files.is_empty() {
-                stopped.owned_files.push((id, stats.owned_files));
+                stopped.owned_files.push((handle.id, stats.owned_files));
             }
         }
         stopped

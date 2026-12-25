@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::part_file::finalize;
 use crate::engine::resume_meta::ResumeMeta;
 
 fn old_and_new_part(root: &Path) -> (PathBuf, PathBuf) {

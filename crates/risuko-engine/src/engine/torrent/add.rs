@@ -14,9 +14,9 @@ use crate::engine::torrent_paths::NewTorrentPaths;
 
 pub struct TorrentHandle {
     pub id: usize,
-    pub info_hash: Option<String>,
+    pub info_hash: String,
     pub info_hash_v2: Option<String>,
-    pub meta_version: Option<String>,
+    pub meta_version: String,
     pub select_file: Option<String>,
     pub already_managed: bool,
 }
@@ -114,13 +114,13 @@ impl TorrentEngine {
             bt::AddTorrentResponse::Added(id, handle) => (id, handle, false),
             bt::AddTorrentResponse::AlreadyManaged(id, handle) => (id, handle, true),
         };
-        let info_hash = handle.info_hash().to_hex();
+        let info_hash = handle.info_hash.to_hex();
         tracing::info!("Torrent added: id={id}, info_hash={info_hash}");
         Ok(TorrentHandle {
             id,
-            info_hash: Some(info_hash),
-            info_hash_v2: handle.info_hash_v2().map(|h| h.to_hex()),
-            meta_version: handle.meta_version().map(|s| s.to_string()),
+            info_hash,
+            info_hash_v2: handle.meta.info_hash_v2.map(|h| h.to_hex()),
+            meta_version: handle.meta.meta_version.as_str().to_string(),
             select_file: adopted_select_file.filter(|_| !already_managed),
             already_managed,
         })
@@ -148,7 +148,7 @@ impl TorrentEngine {
     pub(crate) fn loaded_metadata(&self, info_hash: &str) -> Option<Arc<bt::TorrentMeta>> {
         let hash = info_hash.parse().ok()?;
         let handle = self.session.get(bt::TorrentIdOrHash::Hash(hash))?;
-        handle.metadata.load_full()
+        Some(handle.meta.clone())
     }
 
     pub(crate) async fn check_paths(

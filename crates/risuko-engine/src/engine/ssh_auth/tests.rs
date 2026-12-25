@@ -153,6 +153,37 @@ async fn a_server_that_goes_silent_during_the_login_times_out() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_server_that_never_sends_its_banner_times_out() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connect = connect("127.0.0.1", port, None, Some(Duration::from_secs(60)));
+    let error = tokio::time::timeout(Duration::from_secs(600), connect);
+    let error = error.await.expect("the connect never gave up").err();
+    let timed_out = "SSH connect failed: timed out".to_string();
+    assert_eq!(error, Some(ConnectError::Lost(timed_out)));
+}
+
+#[test]
+fn a_rejection_is_final_and_inactivity_outlasts_the_keepalive() {
+    let no_common = russh::Error::NoCommonAlgo {
+        kind: russh::AlgorithmKind::Key,
+        ours: vec!["ssh-ed25519".into()],
+        theirs: vec!["ssh-rsa".into()],
+    };
+    for error in [russh::Error::UnknownKey, no_common] {
+        assert!(matches!(connect_error(error), ConnectError::Refused(_)));
+    }
+    let dropped = connect_error(russh::Error::Disconnect);
+    assert!(matches!(dropped, ConnectError::Lost(_)));
+
+    let keepalive = Duration::from_secs(30);
+    assert!(inactivity_timeout(None) > keepalive);
+    assert!(inactivity_timeout(Some(Duration::from_secs(5))) > keepalive);
+    let long = Duration::from_secs(180);
+    assert_eq!(inactivity_timeout(Some(long)), long);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_slow_login_outlasts_a_short_timeout() {
     let server = SlowServer {
         login: Duration::from_secs(30),

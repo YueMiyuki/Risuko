@@ -138,7 +138,7 @@ impl TaskManager {
             task.bt_paths_unchecked = false;
         }
         if !settle_torrent(engine, &self.torrent_ids, &self.tasks, gid, torrent_id).await {
-            engine.remove(torrent_id, false).await.ok();
+            engine.remove(torrent_id).await.ok();
         }
     }
 

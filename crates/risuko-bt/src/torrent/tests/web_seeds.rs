@@ -6,7 +6,7 @@ async fn failed_webseed_result_keeps_peer_progress_on_the_piece() {
     let info = ValidatedTorrentMetaV1Info {
         name: "w.bin".into(),
         piece_length,
-        pieces: vec![0; 20],
+        pieces: vec![0; 20].into(),
         private: false,
         files: vec![TorrentMetaInfo {
             path: vec!["w.bin".into()],
@@ -98,7 +98,7 @@ fn webseed_batch_maps_one_contiguous_range_across_files() {
     let info = ValidatedTorrentMetaV1Info {
         name: "bundle".into(),
         piece_length: 4,
-        pieces: vec![0; 60],
+        pieces: vec![0; 60].into(),
         private: false,
         files: vec![
             TorrentMetaInfo {
@@ -139,7 +139,7 @@ fn meta_of(info: &ValidatedTorrentMetaV1Info) -> Arc<TorrentMeta> {
         info_hash_v2: None,
         meta_version: crate::core::MetaVersion::V1,
         piece_layers: Default::default(),
-        info_bytes: Vec::new(),
+        info_bytes: Bytes::new(),
     })
 }
 
@@ -151,7 +151,7 @@ fn four_byte_piece_info(payload: &[u8]) -> (Arc<ValidatedTorrentMetaV1Info>, Vec
     let info = Arc::new(ValidatedTorrentMetaV1Info {
         name: "payload.bin".into(),
         piece_length: 4,
-        pieces: piece_hashes.clone(),
+        pieces: piece_hashes.clone().into(),
         private: false,
         files: vec![TorrentMetaInfo {
             path: vec!["payload.bin".into()],
@@ -201,7 +201,7 @@ async fn webseed_batch_fetches_adjacent_pieces_in_one_http_range() {
         meta_of(&info),
         Arc::clone(&storage),
         PieceVerifier::V1Sha1 {
-            pieces: Arc::new(piece_hashes),
+            pieces: piece_hashes.into(),
         },
         lengths,
         GenerationToken::new(),
@@ -249,7 +249,7 @@ async fn webseed_mirror_survives_a_changing_etag() {
                 socket.write_all(&payload[start..=end]).await.unwrap();
             }
         });
-        let ctx = WebSeedContext::new(build_webseed_client(None).unwrap(), vec![format!("http://{addr}/")], meta_of(&info), Arc::clone(&storage), PieceVerifier::V1Sha1 { pieces: Arc::new(piece_hashes) }, Lengths::new(payload.len() as u64, 4).unwrap(), GenerationToken::new(), Throttle::unlimited());
+        let ctx = WebSeedContext::new(build_webseed_client(None).unwrap(), vec![format!("http://{addr}/")], meta_of(&info), Arc::clone(&storage), PieceVerifier::V1Sha1 { pieces: piece_hashes.into() }, Lengths::new(payload.len() as u64, 4).unwrap(), GenerationToken::new(), Throttle::unlimited());
 
         let first = fetch_webseed_batch(ctx.clone(), vec![0]).await;
         let second = fetch_webseed_batch(ctx.clone(), vec![1]).await;
@@ -282,7 +282,7 @@ async fn mirror_missing_one_file_keeps_serving_the_others() {
     let info = Arc::new(ValidatedTorrentMetaV1Info {
         name: "root".into(),
         piece_length: 8,
-        pieces: piece_hashes.clone(),
+        pieces: piece_hashes.clone().into(),
         private: false,
         files: vec![file("a"), file("b")],
         single_file_mode: false,
@@ -310,7 +310,7 @@ async fn mirror_missing_one_file_keeps_serving_the_others() {
         meta_of(&info),
         Arc::clone(&storage),
         PieceVerifier::V1Sha1 {
-            pieces: Arc::new(piece_hashes),
+            pieces: piece_hashes.into(),
         },
         Lengths::new(16, 8).unwrap(),
         GenerationToken::new(),

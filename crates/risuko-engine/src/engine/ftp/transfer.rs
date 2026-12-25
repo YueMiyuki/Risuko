@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::output;
 use super::server::Server;
+use crate::engine::http::verify_checksum_option;
 use crate::engine::job::Job;
 use crate::engine::options::json_u64;
 use crate::engine::resume_meta::{self, ResumeMeta};
@@ -76,7 +77,7 @@ pub(super) async fn download<S: Source>(server: &Server<'_>, job: &Job) -> Resul
         .total
         .store(completed.load(Ordering::Relaxed), Ordering::Relaxed);
 
-    crate::engine::http::verify_checksum_option(&output.part_path, job.options()).await?;
+    verify_checksum_option(&output.part_path, job.options(), &job.cancel).await?;
     crate::engine::util::flush_file(&output.part_path)
         .await
         .map_err(|e| format!("Failed to flush output: {e}"))?;

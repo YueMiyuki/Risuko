@@ -110,6 +110,11 @@ impl Post {
             "usenet-profiles".into(),
             json!([profile("primary", server.port, 0)]),
         );
+        // The result must not depend on how full the disk is
+        options.insert(
+            "usenet-archive-limits".into(),
+            json!({ "freeSpaceReserveBytes": 0 }),
+        );
         let job = Job::new(Vec::new(), &dir.to_string_lossy(), options);
         let metadata = UsenetTaskData {
             files: self.files.clone(),

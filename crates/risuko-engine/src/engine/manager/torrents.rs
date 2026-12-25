@@ -96,15 +96,16 @@ impl TaskManager {
         known_files: KnownFiles,
     ) -> Result<String, String> {
         let _p2p_reload_guard = self.p2p_reload_lock.lock().await;
+        let meta = torrent::parse_torrent_file(&torrent_data);
         let given_name = options.get("out").and_then(Value::as_str);
         let filename_hint = given_name
             .filter(|name| !name.trim().is_empty())
-            .map(String::from)
             .or_else(|| {
-                let content = torrent::read_torrent(&torrent_data).ok()?;
-                content.is_single_file.then_some(content.name)
+                let info = &meta.as_ref().ok()?.info;
+                info.single_file_mode.then_some(info.name.as_str())
             })
-            .unwrap_or_else(|| "download.torrent".to_string());
+            .unwrap_or("download.torrent")
+            .to_string();
         let (mut task, merged) = self
             .prepare_torrent_task(&mut options, &filename_hint)
             .await;
@@ -120,7 +121,7 @@ impl TaskManager {
                     known_files,
                     owned_files: Vec::new(),
                 };
-                let added = match torrent::parse_torrent_file(&torrent_data) {
+                let added = match meta {
                     Ok(meta) => {
                         self.refuse_paused_copy(&meta.info_hash.to_hex()).await?;
                         let paths = Some(&mut paths);
@@ -130,8 +131,7 @@ impl TaskManager {
                 };
                 match added {
                     Ok(handle) => {
-                        self.adopt_new_torrent(&mut task, &engine, handle, &merged)
-                            .await?;
+                        self.adopt_new_torrent(&mut task, &engine, handle).await?;
                         let info_hash = task.info_hash.as_deref().unwrap_or_default();
                         persist_torrent_file_in(&self.config_dir, info_hash, &torrent_data).await;
                     }
@@ -155,7 +155,7 @@ impl TaskManager {
 
     // A paused torrent is not loaded after a restart, so the engine would take a second copy
     // and the first one could never be resumed
-    async fn refuse_paused_copy(&self, info_hash: &str) -> Result<(), String> {
+    pub(super) async fn refuse_paused_copy(&self, info_hash: &str) -> Result<(), String> {
         let tasks = self.tasks.read().await;
         let owner = tasks.iter().find(|t| {
             t.kind == TaskKind::Torrent
@@ -177,7 +177,6 @@ impl TaskManager {
         task: &mut DownloadTask,
         engine: &TorrentEngine,
         handle: torrent::TorrentHandle,
-        merged: &Map<String, Value>,
     ) -> Result<(), String> {
         let gid = task.gid.clone();
         tracing::info!("Torrent task {gid} added: id={}", handle.id);
@@ -186,13 +185,13 @@ impl TaskManager {
             if let Some(owner) = owner {
                 return Err(format!(
                     "InfoHash {} {ALREADY_REGISTERED} {owner}",
-                    handle.info_hash.as_deref().unwrap_or_default()
+                    handle.info_hash
                 ));
             }
         }
-        task.info_hash = handle.info_hash;
+        task.info_hash = Some(handle.info_hash);
         task.info_hash_v2 = handle.info_hash_v2;
-        task.meta_version = handle.meta_version;
+        task.meta_version = Some(handle.meta_version);
         remember_torrent_id(
             Some(engine),
             &self.torrent_ids,
@@ -201,7 +200,7 @@ impl TaskManager {
             handle.id,
         )
         .await;
-        describe_new_torrent(task, engine.get_torrent_stats(handle.id), merged);
+        describe_new_torrent(task, engine.get_torrent_stats(handle.id));
         task.status = TaskStatus::Active;
         if task_requests_pause(&task.options) {
             if let Err(e) = engine.pause(handle.id).await {
@@ -360,7 +359,7 @@ impl TaskManager {
 
         let te = self.torrent_engine.read().await.clone();
         if let Some(te) = te {
-            if let Err(e) = te.remove(tid, false).await {
+            if let Err(e) = te.remove(tid).await {
                 tracing::warn!(
                     "[task:{}] failed to drop torrent engine entry (id={}): {}",
                     gid,

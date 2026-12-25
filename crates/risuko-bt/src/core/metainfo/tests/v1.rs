@@ -27,6 +27,8 @@ fn parse_single_file() {
     assert!(meta.info.single_file_mode);
     assert_eq!(meta.announce.as_deref(), Some("http://tracker/announce"));
     assert_ne!(meta.info_hash.to_hex(), "0".repeat(40));
+    let pieces = meta.info.pieces.as_ptr();
+    assert!(meta.info_bytes.as_ptr_range().contains(&pieces));
 }
 
 #[test]

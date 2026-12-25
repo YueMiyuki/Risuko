@@ -45,7 +45,7 @@ impl TaskManager {
         drop(opts_guard);
 
         // The app hands over names with the suffix they carry while downloading
-        let filename = strip_part_suffix(filename_hint);
+        let filename = without_part_suffix(filename_hint);
         let decision = resolve_routing(&rules, filename, &raw_dir, &file_category_dirs);
         if picked {
             return (raw_dir, decision.tag);

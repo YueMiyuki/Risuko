@@ -53,7 +53,7 @@ async fn a_download_whose_server_is_gone_keeps_its_progress() {
         tokio::time::timeout(Duration::from_secs(20), failed)
             .await
             .unwrap();
-        let reserved = reserved_part_paths(&mgr.tasks, "other", Some("http://x/f.bin")).await;
+        let reserved = reserved_part_paths(&mgr.tasks, "other").await;
         assert_eq!(reserved, [part.to_string_lossy()], "{gid}");
     }
 }

@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use bytes::Bytes;
+
 use super::super::hash::Id32;
 use super::names::{dedupe_file_list, is_safe_component, numbered_name};
 use super::v1::{
@@ -247,7 +249,7 @@ pub(super) fn facade_of(v2: &ValidatedTorrentMetaV2Info) -> ValidatedTorrentMeta
     ValidatedTorrentMetaV1Info {
         name: v2.name.clone(),
         piece_length: v2.piece_length,
-        pieces: Vec::new(),
+        pieces: Bytes::new(),
         private: v2.private,
         files,
         single_file_mode,

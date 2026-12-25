@@ -34,6 +34,16 @@ async fn too_much_output_and_too_much_time_end_the_command() {
 }
 
 #[tokio::test]
+async fn a_failure_is_told_without_the_warnings_before_it() {
+    let failed = shell("exit 1").status().await.unwrap();
+    let told = |output: &str| ytdlp_failure(output.as_bytes(), failed);
+    let output = "WARNING: older than 90 days\nERROR: [x] 1: Video unavailable\n";
+    assert_eq!(told(output), "[x] 1: Video unavailable");
+    assert_eq!(told("no such option: --x\n"), "no such option: --x");
+    assert!(told("").contains("exit code"));
+}
+
+#[tokio::test]
 async fn cancelling_ends_the_whole_process_group_before_returning() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");

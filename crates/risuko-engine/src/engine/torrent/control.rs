@@ -19,12 +19,9 @@ impl TorrentEngine {
         raw: Option<&str>,
     ) -> Result<(), String> {
         let handle = self.handle(torrent_id)?;
-        let only_files = match raw.and_then(parse_select_file) {
-            None => None,
-            Some(display) => handle
-                .with_metadata(|meta| matching(&display, &meta.info.selectable_file_indices()))
-                .map_err(str::to_string)?,
-        };
+        let only_files = raw
+            .and_then(parse_select_file)
+            .and_then(|display| matching(&display, &handle.meta.info.selectable_file_indices()));
         handle.set_only_files(only_files).await
     }
 
@@ -57,7 +54,7 @@ impl TorrentEngine {
         torrent_id: usize,
         urls: Vec<String>,
     ) -> Result<usize, String> {
-        let info_hash = self.handle(torrent_id)?.info_hash();
+        let info_hash = self.handle(torrent_id)?.info_hash;
         self.session
             .add_trackers(info_hash, urls)
             .await
@@ -65,11 +62,8 @@ impl TorrentEngine {
     }
 
     pub fn private_tracker_tiers(&self, torrent_id: usize) -> Option<Vec<Vec<String>>> {
-        self.handle(torrent_id)
-            .ok()?
-            .with_metadata(|meta| meta.info.private.then(|| announce_list(meta)))
-            .ok()
-            .flatten()
+        let meta = &self.handle(torrent_id).ok()?.meta;
+        meta.info.private.then(|| announce_list(meta))
     }
 
     pub async fn complete_file_stamps(
@@ -87,10 +81,10 @@ impl TorrentEngine {
         Some(self.handle(torrent_id).ok()?.stats().peers)
     }
 
-    pub async fn remove(&self, torrent_id: usize, with_files: bool) -> Result<(), String> {
+    pub async fn remove(&self, torrent_id: usize) -> Result<(), String> {
         self.file_details_cache.lock().remove(&torrent_id);
         self.session
-            .delete(bt::TorrentIdOrHash::Id(torrent_id), with_files)
+            .delete(bt::TorrentIdOrHash::Id(torrent_id))
             .await
             .map_err(|e| format!("Failed to remove torrent: {e}"))
     }

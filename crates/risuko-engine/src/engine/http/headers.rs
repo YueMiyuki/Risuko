@@ -25,10 +25,15 @@ fn flag(options: &Map<String, Value>, name: &str) -> bool {
     options.get(name).and_then(json_bool).unwrap_or(false)
 }
 
+// Browsers send names and cookies in other scripts as UTF-8
+fn header_value(text: &str) -> Option<HeaderValue> {
+    HeaderValue::from_bytes(text.trim().as_bytes()).ok()
+}
+
 // An empty or unusable value removes the header
 fn set(headers: &mut HeaderMap, name: HeaderName, value: &str) {
-    match HeaderValue::from_str(value) {
-        Ok(value) if !value.is_empty() => {
+    match header_value(value) {
+        Some(value) if !value.is_empty() => {
             headers.insert(name, value);
         }
         _ => {
@@ -48,30 +53,20 @@ pub(crate) fn build_headers(options: &Map<String, Value>) -> HeaderMap {
         let Some((name, value)) = line.trim().split_once(':') else {
             continue;
         };
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(name.trim().as_bytes()),
-            HeaderValue::from_str(value.trim()),
-        ) {
+        let name = HeaderName::from_bytes(name.trim().as_bytes());
+        if let (Ok(name), Some(value)) = (name, header_value(value)) {
             headers.insert(name, value);
         }
     }
-    if let Some(referer) = text(options, "referer") {
-        if let Ok(value) = HeaderValue::from_str(referer) {
-            headers.insert(REFERER, value);
-        }
+    let option = |name| text(options, name).and_then(header_value);
+    if let Some(referer) = option("referer") {
+        headers.insert(REFERER, referer);
     }
-    if let Some(agent) = text(options, "user-agent") {
-        if let (false, Ok(value)) = (
-            headers.contains_key(USER_AGENT),
-            HeaderValue::from_str(agent),
-        ) {
-            headers.insert(USER_AGENT, value);
-        }
+    if let (false, Some(agent)) = (headers.contains_key(USER_AGENT), option("user-agent")) {
+        headers.insert(USER_AGENT, agent);
     }
-    if let Some(cookie) = text(options, "cookie") {
-        if let Ok(value) = HeaderValue::from_str(cookie) {
-            headers.insert(COOKIE, value);
-        }
+    if let Some(cookie) = option("cookie") {
+        headers.insert(COOKIE, cookie);
     }
     headers
 }
@@ -224,7 +219,7 @@ pub(super) fn has_cookie(client: &Client, headers: &HeaderMap, uri: &str, name: 
         .cloned()
         .or_else(from_jar)
         .is_some_and(|cookies| {
-            cookies.to_str().is_ok_and(|cookies| {
+            std::str::from_utf8(cookies.as_bytes()).is_ok_and(|cookies| {
                 cookies
                     .split(';')
                     .filter_map(|pair| pair.split('=').next())

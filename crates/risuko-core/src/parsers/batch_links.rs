@@ -120,98 +120,68 @@ fn parse_rename_directive(line: &str) -> Option<String> {
     is_safe_rename_filename(raw).then(|| raw.to_string())
 }
 
-// Whether a line is something New Task takes, to offer what is on the clipboard
-pub fn is_task_link(line: &str) -> bool {
-    const STARTS: &[&str] = &[
-        "http://",
-        "https://",
-        "ftp://",
-        "ftps://",
-        "sftp://",
-        "magnet:",
-        "thunder://",
-        "flashget://",
-        "qqdl://",
-        "ed2k://",
-        "slsk://",
-        "adc://",
-        "adcs://",
-        "dchub://",
-        "nmdc://",
-        "gnutella:",
-        "gnet:",
-        "g2:",
-        "curl ",
-    ];
-    let line = line.trim().to_ascii_lowercase();
-    STARTS.iter().any(|start| line.starts_with(start))
-}
-
+const DIRECT_CONNECT: &str = "ADC / Direct Connect";
 const SCHEMES: &[(&str, &str)] = &[
     ("magnet:", "Magnet"),
-    ("ed2k:", "ED2K"),
+    ("ed2k://", "ED2K"),
     ("slsk://", "Soulseek"),
-    ("adc:", "ADC / Direct Connect"),
-    ("adcs:", "ADC / Direct Connect"),
-    ("dchub:", "ADC / Direct Connect"),
-    ("nmdc:", "ADC / Direct Connect"),
+    ("adc://", DIRECT_CONNECT),
+    ("adcs://", DIRECT_CONNECT),
+    ("dchub://", DIRECT_CONNECT),
+    ("nmdc://", DIRECT_CONNECT),
     ("gnutella:", "Gnutella"),
     ("gnet:", "Gnutella"),
     ("g2:", "Gnutella2 (G2)"),
-    ("thunder:", "Thunder"),
-    ("flashget:", "Thunder"),
-    ("qqdl:", "Thunder"),
+    ("thunder://", "Thunder"),
+    ("flashget://", "Thunder"),
+    ("qqdl://", "Thunder"),
     ("sftp://", "SFTP"),
     ("ftps://", "FTPS"),
     ("ftp://", "FTP"),
 ];
+const WEB_SCHEMES: &[(&str, &str)] = &[("https://", "HTTPS"), ("http://", "HTTP")];
 
-pub fn detect_uri_protocol_opt(uri: &str) -> Option<&'static str> {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some((_, name)) = SCHEMES.iter().find(|(scheme, _)| lower.starts_with(scheme)) {
-        return Some(name);
-    }
-    if is_youtube_uri(trimmed) {
-        return Some("YouTube");
-    }
-    if is_media_uri(trimmed) {
-        return Some("Media (yt-dlp)");
-    }
-    if is_m3u8_uri(trimmed) {
-        return Some("M3U8 / HLS");
-    }
-    if lower.starts_with("https://") {
-        return Some("HTTPS");
-    }
-    if lower.starts_with("http://") {
-        return Some("HTTP");
-    }
-    None
+fn name_in(schemes: &[(&str, &'static str)], text: &str) -> Option<&'static str> {
+    let text = text.trim_start();
+    let starts_it = |scheme: &str| {
+        text.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    };
+    let mut names = schemes.iter();
+    names
+        .find(|(scheme, _)| starts_it(scheme))
+        .map(|(_, name)| *name)
 }
 
 // Links of these kinds are a download whatever they end in
-const WHOLE_LINK_PREFIXES: &[&str] = &[
-    "magnet:",
-    "ed2k://",
-    "slsk://",
-    "adc://",
-    "adcs://",
-    "dchub://",
-    "nmdc://",
-    "gnutella:",
-    "gnet:",
-    "g2:",
-    "thunder://",
-    "flashget://",
-    "qqdl://",
-    "ftp://",
-    "ftps://",
-    "sftp://",
-];
+pub fn is_download_link(text: &str) -> bool {
+    name_in(SCHEMES, text).is_some()
+}
+
+pub fn is_link(text: &str) -> bool {
+    is_download_link(text) || name_in(WEB_SCHEMES, text).is_some()
+}
+
+// Whether a line is something New Task takes, to offer what is on the clipboard
+pub fn is_task_link(line: &str) -> bool {
+    is_link(line) || name_in(&[("curl ", "")], line).is_some()
+}
+
+pub fn protocol_name(uri: &str) -> Option<&'static str> {
+    if let Some(name) = name_in(SCHEMES, uri) {
+        return Some(name);
+    }
+    let web = name_in(WEB_SCHEMES, uri)?;
+    Some(if is_youtube_uri(uri) {
+        "YouTube"
+    } else if is_media_uri(uri) {
+        "Media (yt-dlp)"
+    } else if is_m3u8_uri(uri) {
+        "M3U8 / HLS"
+    } else {
+        web
+    })
+}
 
 pub fn is_clipboard_download_candidate_with_config(
     text: &str,
@@ -221,17 +191,10 @@ pub fn is_clipboard_download_candidate_with_config(
     if trimmed.is_empty() || trimmed.contains('\n') || trimmed.len() > 8192 {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if WHOLE_LINK_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
-    {
+    if is_download_link(trimmed) {
         return true;
     }
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        return false;
-    }
-    if is_media_uri(trimmed) {
+    if !is_link(trimmed) || is_media_uri(trimmed) {
         return false;
     }
     if is_m3u8_uri(trimmed) {
@@ -275,42 +238,30 @@ mod tests {
 
     #[test]
     fn detects_protocols_and_clipboard_candidates() {
+        assert_eq!(protocol_name("magnet:?xt=urn:btih:abc"), Some("Magnet"));
         assert_eq!(
-            detect_uri_protocol_opt("magnet:?xt=urn:btih:abc"),
-            Some("Magnet")
-        );
-        assert_eq!(
-            detect_uri_protocol_opt("https://x.com/live.m3u8?a=1"),
+            protocol_name("https://x.com/live.m3u8?a=1"),
             Some("Media (yt-dlp)")
         );
         assert_eq!(
-            detect_uri_protocol_opt("https://cdn.example.com/live.m3u8?a=1"),
+            protocol_name("https://cdn.example.com/live.m3u8?a=1"),
             Some("M3U8 / HLS")
         );
+        assert_eq!(protocol_name("https://youtu.be/abc"), Some("YouTube"));
         assert_eq!(
-            detect_uri_protocol_opt("https://youtu.be/abc"),
+            protocol_name("https://www.youtube-nocookie.com/embed/abc"),
             Some("YouTube")
         );
         assert_eq!(
-            detect_uri_protocol_opt("https://www.youtube-nocookie.com/embed/abc"),
-            Some("YouTube")
-        );
-        assert_eq!(
-            detect_uri_protocol_opt("https://vimeo.com/12345"),
+            protocol_name("https://vimeo.com/12345"),
             Some("Media (yt-dlp)")
         );
         assert_eq!(
-            detect_uri_protocol_opt("adc://hub.example:1511"),
+            protocol_name("adc://hub.example:1511"),
             Some("ADC / Direct Connect")
         );
-        assert_eq!(
-            detect_uri_protocol_opt("slsk://bob/Music/a.mp3"),
-            Some("Soulseek")
-        );
-        assert_eq!(
-            detect_uri_protocol_opt("g2:?xt=urn:sha1:abc"),
-            Some("Gnutella2 (G2)")
-        );
+        assert_eq!(protocol_name("slsk://bob/Music/a.mp3"), Some("Soulseek"));
+        assert_eq!(protocol_name("g2:?xt=urn:sha1:abc"), Some("Gnutella2 (G2)"));
         assert!(is_clipboard_download_candidate_with_config(
             "https://example.com/release.tar.gz",
             None

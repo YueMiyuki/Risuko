@@ -511,13 +511,10 @@ async fn metadata_attempt_sends_stopped_with_the_tracker_id_to_trackers_it_annou
     });
 
     let magnet = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
-    let resolved = resolve_with_peers(
-        &magnet,
-        &[url],
-        &[],
-        Duration::from_secs(2),
-        crate::peer::EncryptionPolicy::PlaintextOnly,
-    )
+    let resolved = resolve(Lookup {
+        extra_trackers: &[url],
+        ..plain_lookup(&magnet, Duration::from_secs(2))
+    })
     .await;
     assert!(resolved.is_err(), "no peers, so nothing resolves");
 
@@ -538,39 +535,8 @@ async fn metadata_attempt_sends_stopped_with_the_tracker_id_to_trackers_it_annou
     assert!(seen.contains(&"stopped:t-42".to_string()), "{seen:?}");
 }
 
-async fn datagrams_reaching_udp_tracker(tracker_source: Option<SocketAddr>) -> usize {
-    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("udp://{}/announce", socket.local_addr().unwrap());
-    let magnet = format!("magnet:?xt=urn:btih:{}", "ef".repeat(20));
-    let resolved = resolve_with_conn_budget(
-        &magnet,
-        &[url],
-        &[],
-        6881,
-        Duration::from_millis(1500),
-        crate::peer::EncryptionPolicy::PlaintextOnly,
-        None,
-        None,
-        None,
-        tracker_source,
-    )
-    .await;
-    assert!(resolved.is_err(), "no peers, so nothing resolves");
-    let mut buf = [0u8; 64];
-    let mut count = 0;
-    while let Ok(Ok(_)) =
-        tokio::time::timeout(Duration::from_millis(100), socket.recv_from(&mut buf)).await
-    {
-        count += 1;
-    }
-    count
-}
-
-#[tokio::test]
-async fn magnet_tracker_announces_leave_from_the_configured_source_address() {
-    assert!(datagrams_reaching_udp_tracker(None).await > 0);
-    let unowned = SocketAddr::from(([192, 0, 2, 1], 0));
-    assert_eq!(datagrams_reaching_udp_tracker(Some(unowned)).await, 0);
+fn plain_lookup(magnet: &str, budget: Duration) -> Lookup<'_> {
+    Lookup::new(magnet, budget, crate::peer::EncryptionPolicy::PlaintextOnly)
 }
 
 #[tokio::test]
@@ -584,13 +550,10 @@ async fn magnet_peer_hints_never_dial_loopback() {
     );
     let extra = [supplied.local_addr().unwrap()];
     let resolving = tokio::spawn(async move {
-        resolve_with_peers(
-            &magnet,
-            &[],
-            &extra,
-            Duration::from_secs(5),
-            crate::peer::EncryptionPolicy::PlaintextOnly,
-        )
+        resolve(Lookup {
+            extra_peers: &extra,
+            ..plain_lookup(&magnet, Duration::from_secs(5))
+        })
         .await
     });
     let supplied_dial = tokio::time::timeout(Duration::from_secs(3), supplied.accept()).await;
@@ -609,18 +572,11 @@ fn spawn_resolve(
 ) -> tokio::task::JoinHandle<Result<Resolved, String>> {
     let magnet = format!("magnet:?xt=urn:btih:{}", "cd".repeat(20));
     tokio::spawn(async move {
-        resolve_with_conn_budget(
-            &magnet,
-            &[],
-            &[peer],
-            6881,
-            Duration::from_secs(20),
-            crate::peer::EncryptionPolicy::PlaintextOnly,
-            None,
-            None,
-            Some(budget),
-            None,
-        )
+        resolve(Lookup {
+            extra_peers: &[peer],
+            conn_budget: Some(budget),
+            ..plain_lookup(&magnet, Duration::from_secs(20))
+        })
         .await
     })
 }

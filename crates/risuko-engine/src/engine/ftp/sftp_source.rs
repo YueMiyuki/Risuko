@@ -1,22 +1,18 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use russh::client;
 use russh::keys::PrivateKey;
 
 use super::read_ahead::{Fetch, ReadAhead};
 use super::server::Server;
-use super::sftp_wire::{OpenFlags, RawSftpSession, SftpError, StatusCode, LIMITS_EXT};
+use super::sftp_wire::{OpenFlags, RawSftpSession, SftpError, StatusCode};
 use super::transfer::{Error, Remote, Source};
-use crate::engine::ssh_auth::{self, LoginError};
-use crate::engine::ssh_known_hosts::TofuHandler;
+use super::FtpUri;
+use crate::engine::ssh_auth::{self, ConnectError, LoginError, Session};
 use crate::engine::util::http_proxy_from_options;
 
 const DEFAULT_READ_LEN: usize = 64 * 1024;
 const MAX_READ_LEN: usize = 256 * 1024;
-const DISCONNECT_TIMEOUT: Duration = Duration::from_millis(200);
-
-type Session = client::Handle<TofuHandler>;
 
 pub(super) struct SftpSource {
     // the SSH connection lives as long as this does
@@ -37,59 +33,13 @@ fn classify(context: &str, error: &SftpError) -> Error {
     }
 }
 
-fn inactivity_timeout(timeout: Option<Duration>) -> Duration {
-    timeout.map_or(Duration::from_secs(120), |limit| {
-        limit.max(Duration::from_secs(60))
-    })
-}
-
-fn connect_error(error: russh::Error) -> Error {
-    match error {
-        russh::Error::UnknownKey => Error::Fatal(format!("SSH host verification failed: {error}")),
-        russh::Error::NoCommonAlgo { .. } => {
-            Error::Fatal(format!("SSH handshake rejected: {error}"))
+impl From<ConnectError> for Error {
+    fn from(error: ConnectError) -> Self {
+        match error {
+            ConnectError::Refused(message) => Self::Fatal(message),
+            ConnectError::Lost(message) => Self::Transient(message),
         }
-        error => Error::Transient(format!("SSH connect failed: {error}")),
     }
-}
-
-async fn handshake(server: &Server<'_>) -> Result<Session, Error> {
-    let config = Arc::new(client::Config {
-        window_size: 16 * 1024 * 1024,
-        maximum_packet_size: 256 * 1024,
-        nodelay: true,
-        keepalive_interval: Some(Duration::from_secs(30)),
-        inactivity_timeout: Some(inactivity_timeout(server.timeout)),
-        preferred: ssh_auth::preferred_algorithms(),
-        ..Default::default()
-    });
-    let proxy = http_proxy_from_options(server.options).map_err(Error::Fatal)?;
-    let handler = TofuHandler::new(server.address());
-    let connect = async {
-        match proxy {
-            Some(proxy) => {
-                let stream = proxy
-                    .connect_tcp(&server.uri.host, server.uri.port)
-                    .await
-                    .map_err(|e| Error::Transient(format!("SFTP proxy connect failed: {e}")))?;
-                client::connect_stream(config, stream, handler).await
-            }
-            None => client::connect(config, server.address(), handler).await,
-        }
-        .map_err(connect_error)
-    };
-    let session = match server.timeout {
-        Some(limit) => tokio::time::timeout(limit, connect)
-            .await
-            .map_err(|_| Error::Transient("SSH connect failed: timed out".into()))??,
-        None => connect.await?,
-    };
-    if let Err(e) = ssh_auth::verify_kex_host_signature(&session) {
-        let goodbye = session.disconnect(russh::Disconnect::HostKeyNotVerifiable, "", "");
-        let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, goodbye).await;
-        return Err(Error::Fatal(e));
-    }
-    Ok(session)
 }
 
 // A key that cannot be used is only passed over when there is a password to try
@@ -111,7 +61,9 @@ impl Source for SftpSource {
     const NAME: &'static str = "SFTP";
 
     async fn connect(server: &Server<'_>) -> Result<Self, Error> {
-        let mut session = handshake(server).await?;
+        let proxy = http_proxy_from_options(server.options).map_err(Error::Fatal)?;
+        let FtpUri { host, port, .. } = server.uri;
+        let mut session = ssh_auth::connect(host, *port, proxy.as_ref(), server.timeout).await?;
         let (key, key_error) = key_for(server).await?;
         let password = server.password.as_deref();
         let channel =
@@ -123,25 +75,12 @@ impl Source for SftpSource {
                     (e, None) => Error::Fatal(e.to_string()),
                 })?;
 
-        let sftp = RawSftpSession::new(channel.into_stream());
-        sftp.set_timeout(server.timeout.map_or(0, |limit| limit.as_secs().max(1)));
-        let version = sftp
-            .init()
+        let secs = server.timeout.map_or(0, |limit| limit.as_secs().max(1));
+        let sftp = RawSftpSession::start(channel.into_stream(), secs)
             .await
             .map_err(|e| classify("SFTP session init failed", &e))?;
-        let mut read_len = DEFAULT_READ_LEN;
-        if version.extensions.get(LIMITS_EXT).is_some_and(|v| v == "1") {
-            match sftp.limits().await {
-                Ok(limits) => {
-                    if limits.max_read_len > 0 {
-                        let most = usize::try_from(limits.max_read_len).unwrap_or(MAX_READ_LEN);
-                        read_len = most.min(MAX_READ_LEN);
-                    }
-                    sftp.set_limits(limits.into());
-                }
-                Err(e) => tracing::warn!("SFTP limits extension failed: {e}"),
-            }
-        }
+        let most = sftp.limits.read_len.map(|len| len.min(MAX_READ_LEN as u64));
+        let read_len = most.map_or(DEFAULT_READ_LEN, |len| len as usize);
         Ok(Self {
             _session: session,
             sftp: Arc::new(sftp),
@@ -154,9 +93,9 @@ impl Source for SftpSource {
 
     async fn stat(&mut self) -> Result<Remote, Error> {
         match self.sftp.stat(&self.path).await {
-            Ok(reply) => Ok(Remote {
-                size: reply.attrs.size.filter(|size| *size > 0),
-                mtime: reply.attrs.mtime.map(i64::from),
+            Ok(file) => Ok(Remote {
+                size: file.size.filter(|size| *size > 0),
+                mtime: file.mtime.map(i64::from),
             }),
             Err(e @ SftpError::Status(_)) => {
                 tracing::warn!("SFTP stat failed (continuing without size): {e}");
@@ -173,19 +112,14 @@ impl Source for SftpSource {
     async fn open(&mut self, offset: u64, size: Option<u64>) -> Result<u64, Error> {
         // without a size nothing says that the offset is inside the file
         let start = size.map_or(0, |_| offset);
-        let handle: Arc<[u8]> = self
-            .sftp
-            .open(&self.path, OpenFlags::READ)
-            .await
-            .map_err(|e| classify("SFTP open failed", &e))?
-            .handle
-            .into();
+        let opened = self.sftp.open(&self.path, OpenFlags::READ).await;
+        let handle = opened.map_err(|e| classify("SFTP open failed", &e))?;
         let (sftp, file) = (self.sftp.clone(), handle.clone());
         let fetch: Fetch = Box::new(move |offset, len| {
             let (sftp, file) = (sftp.clone(), file.clone());
             Box::pin(async move {
                 match sftp.read(&file, offset, len as u32).await {
-                    Ok(reply) => Ok(reply.data),
+                    Ok(data) => Ok(data),
                     Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
                         Ok(Default::default())
                     }

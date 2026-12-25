@@ -124,9 +124,10 @@ impl Integrity {
 pub(crate) async fn verify_checksum_option(
     path: &Path,
     options: &Map<String, Value>,
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
     Integrity::parse(options)?
-        .verify(path, &CancellationToken::new())
+        .verify(path, cancel)
         .await
         .map_err(|e| e.to_string())
 }

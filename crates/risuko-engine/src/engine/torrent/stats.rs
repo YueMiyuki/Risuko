@@ -4,8 +4,10 @@ use super::bt::{self, PeerSnapshot};
 use super::content::{file_details, TorrentFileInfo};
 use super::TorrentEngine;
 
-#[derive(Default)]
 pub struct TorrentStats {
+    pub meta: Arc<bt::TorrentMeta>,
+    pub root_dir: String,
+    pub file_details: Arc<Vec<TorrentFileInfo>>,
     pub total_bytes: u64,
     pub downloaded_bytes: u64,
     pub uploaded_bytes: u64,
@@ -16,31 +18,18 @@ pub struct TorrentStats {
     pub swarm_seeders: Option<u32>,
     pub swarm_leechers: Option<u32>,
     pub is_finished: bool,
-    pub name: Option<String>,
     pub file_progress: Arc<Vec<u64>>,
     pub owned_files: Vec<usize>,
     pub file_scan: bt::FileScan,
-    pub file_details: Option<Arc<Vec<TorrentFileInfo>>>,
-    pub resolved_root: Option<String>,
-    pub single_file_mode: bool,
     pub peers: Arc<[PeerSnapshot]>,
-    pub metadata: Option<TorrentMetadataInfo>,
     pub error: Option<String>,
     pub storage_error: bool,
     pub flush_failed: bool,
 }
 
-pub struct TorrentMetadataInfo {
-    pub piece_length: u32,
-    pub num_pieces: u32,
-    pub comment: Option<String>,
-    pub creation_date: Option<i64>,
-    pub announce_list: Vec<Vec<String>>,
-}
-
 pub(super) type FileDetails = (Arc<bt::TorrentMeta>, Arc<Vec<TorrentFileInfo>>);
 
-pub(super) fn announce_list(meta: &bt::TorrentMeta) -> Vec<Vec<String>> {
+pub(crate) fn announce_list(meta: &bt::TorrentMeta) -> Vec<Vec<String>> {
     if !meta.announce_list.is_empty() {
         return meta
             .announce_list
@@ -78,43 +67,28 @@ impl TorrentEngine {
         let stats = handle.stats();
         #[cfg(test)]
         let stats = with_forced_error(stats, &handle.root_dir);
-        let meta = handle.metadata.load_full();
-        let mut polled = TorrentStats {
+        Some(TorrentStats {
+            file_details: self.file_details_for(torrent_id, &handle.meta),
+            meta: handle.meta.clone(),
+            root_dir: handle.root_dir.to_string_lossy().into_owned(),
             total_bytes: stats.total_bytes,
             downloaded_bytes: stats.progress_bytes,
             uploaded_bytes: stats.uploaded_bytes,
             swarm_seeders: stats.swarm_seeders,
             swarm_leechers: stats.swarm_leechers,
             is_finished: stats.finished,
-            name: handle.name(),
+            download_speed: stats.download_speed.per_second(),
+            upload_speed: stats.upload_speed.per_second(),
+            num_peers: stats.peer_count,
+            num_seeders: stats.peers.iter().filter(|peer| peer.seeder).count() as u32,
+            peers: stats.peers,
             file_progress: stats.file_progress,
             owned_files: stats.owned_files,
             file_scan: stats.file_scan,
-            file_details: meta
-                .as_ref()
-                .map(|meta| self.file_details_for(torrent_id, meta)),
-            resolved_root: Some(handle.root_dir.to_string_lossy().into_owned()),
-            single_file_mode: meta.as_ref().is_some_and(|meta| meta.info.single_file_mode),
-            metadata: meta.as_ref().map(|meta| TorrentMetadataInfo {
-                piece_length: meta.info.piece_length,
-                num_pieces: meta.info.piece_count(),
-                comment: meta.comment.clone(),
-                creation_date: meta.creation_date,
-                announce_list: announce_list(meta),
-            }),
             error: stats.error,
             storage_error: stats.storage_error,
             flush_failed: stats.flush_failed,
-            ..Default::default()
-        };
-        if let Some(live) = &stats.live {
-            polled.download_speed = (live.download_speed.mbps * 1_048_576.0) as u64;
-            polled.upload_speed = (live.upload_speed.mbps * 1_048_576.0) as u64;
-            polled.num_peers = live.snapshot.peer_stats.live;
-            polled.num_seeders = stats.peers.iter().filter(|p| p.seeder).count() as u32;
-            polled.peers = stats.peers;
-        }
-        Some(polled)
+        })
     }
 }
 
@@ -161,12 +135,12 @@ mod tests {
 
         let first = engine.get_torrent_stats(handle.id).unwrap();
         let second = engine.get_torrent_stats(handle.id).unwrap();
-        let (a, b) = (first.file_details.unwrap(), second.file_details.unwrap());
+        let (a, b) = (first.file_details, second.file_details);
         assert_eq!(a.len(), 1);
         assert!(Arc::ptr_eq(&a, &b), "file list is rebuilt per poll");
         assert!(Arc::ptr_eq(&first.peers, &second.peers));
 
-        engine.remove(handle.id, false).await.unwrap();
+        engine.remove(handle.id).await.unwrap();
         assert!(engine.file_details_cache.lock().is_empty());
         engine.shutdown(|_| false).await;
     }

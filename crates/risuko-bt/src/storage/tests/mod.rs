@@ -18,7 +18,7 @@ fn torrent(piece_length: u32, files: &[(&str, u64, &str)]) -> ValidatedTorrentMe
     ValidatedTorrentMetaV1Info {
         name: "root".into(),
         piece_length,
-        pieces: vec![0; 20 * total.div_ceil(u64::from(piece_length)) as usize],
+        pieces: vec![0; 20 * total.div_ceil(u64::from(piece_length)) as usize].into(),
         private: false,
         files: files
             .iter()

@@ -1,15 +1,12 @@
 use std::io;
 use std::net::SocketAddr;
-use std::time::Duration;
 
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use super::connection::{self, Delivery, PeerEvent, PeerHandle};
 use super::link::Link;
 use super::negotiate::{self, EncryptionPolicy, ExtHandshakeBuilder};
 use crate::core::Id20;
-use crate::utp::UtpStream;
 use crate::wire::handshake::PROTOCOL;
 
 #[derive(Clone)]
@@ -31,39 +28,15 @@ impl From<Id20> for KnownInfoHash {
     }
 }
 
-pub async fn accept_deferred(
-    stream: TcpStream,
+// Nothing is read from the peer until a torrent takes it
+pub(crate) async fn accept_deferred(
+    link: Link,
+    addr: SocketAddr,
     our_peer_id: Id20,
     known: Vec<KnownInfoHash>,
-    deadline: Duration,
     policy: EncryptionPolicy,
 ) -> io::Result<(PeerHandle, mpsc::Receiver<PeerEvent>)> {
-    let addr = stream.peer_addr()?;
-    let link = Link::tcp(stream);
-    let accept = accept(link, addr, our_peer_id, known, policy, Delivery::Deferred);
-    within(deadline, accept).await
-}
-
-pub async fn accept_utp_deferred(
-    stream: UtpStream,
-    our_peer_id: Id20,
-    known: Vec<KnownInfoHash>,
-    deadline: Duration,
-    policy: EncryptionPolicy,
-) -> io::Result<(PeerHandle, mpsc::Receiver<PeerEvent>)> {
-    let addr = stream.peer_addr();
-    let link = Link::utp(stream);
-    let accept = accept(link, addr, our_peer_id, known, policy, Delivery::Deferred);
-    within(deadline, accept).await
-}
-
-async fn within<T>(
-    deadline: Duration,
-    handshake: impl std::future::Future<Output = io::Result<T>>,
-) -> io::Result<T> {
-    tokio::time::timeout(deadline, handshake)
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake timeout"))?
+    accept(link, addr, our_peer_id, known, policy, Delivery::Deferred).await
 }
 
 pub(super) async fn accept(
