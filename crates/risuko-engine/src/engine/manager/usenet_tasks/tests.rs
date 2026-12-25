@@ -55,15 +55,6 @@ fn a_completed_usenet_task_has_no_article_list() {
 }
 
 #[test]
-fn usenet_stage_updates_cannot_regress() {
-    assert!(should_update_usenet_stage(Some("assembling"), "repairing"));
-    assert!(!should_update_usenet_stage(Some("verifying"), "assembling"));
-    assert!(!should_update_usenet_stage(Some("complete"), "fetching"));
-    assert!(!should_update_usenet_stage(Some("error"), "complete"));
-    assert!(should_update_usenet_stage(None, "fetching"));
-}
-
-#[test]
 fn a_usenet_file_takes_the_name_and_the_state_it_has_on_disk() {
     let mut task = make_task("u", TaskStatus::Active);
     task.kind = TaskKind::Usenet;

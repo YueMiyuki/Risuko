@@ -21,17 +21,17 @@ use super::task::{
     StatusKeys, TaskFileStamp, TaskKind, TaskPatch, TaskResumeRecord, TaskStatus,
     UpdateTaskOutcome,
 };
-use super::task::{
-    UsenetRepairFailure, UsenetTaskData, UsenetTaskFile, UsenetTaskOptions, UsenetTaskSegment,
-};
+use super::task::{UsenetRepairFailure, UsenetTaskData, UsenetTaskOptions};
+#[cfg(test)]
+use super::task::{UsenetTaskFile, UsenetTaskSegment};
 use super::torrent::{self, TorrentEngine};
 use super::torrent_paths::{
     is_being_checked, known_metadata, NewTorrentPaths, ALREADY_REGISTERED, PATH_CONFLICT,
 };
 use super::upload::UploadFileSnapshot;
-use super::usenet::UsenetProviderProfile;
-use super::usenet_transport::{ProviderConnectionCapacityRegistry, ProviderConnectionLease};
-use super::usenet_worker::UsenetEvent;
+use super::usenet::{
+    ProviderConnectionCapacityRegistry, ProviderConnectionLease, UsenetEvent, UsenetProviderProfile,
+};
 use risuko_bt::{FileScan, KnownFiles};
 use risuko_util::limiter::Throttle;
 use serde_json::{Map, Value};

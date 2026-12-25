@@ -41,9 +41,7 @@ pub(super) fn complete_usenet_task(
 fn apply_usenet_event(task: &mut DownloadTask, event: UsenetEvent) {
     match event {
         UsenetEvent::Stage(stage) => {
-            if task.status == TaskStatus::Active
-                && should_update_usenet_stage(task.usenet_stage.as_deref(), stage)
-            {
+            if task.status == TaskStatus::Active {
                 task.usenet_stage = Some(stage.to_string());
             }
         }
@@ -58,27 +56,6 @@ fn apply_usenet_event(task: &mut DownloadTask, event: UsenetEvent) {
             }
         }
     }
-}
-
-fn usenet_stage_rank(stage: &str) -> u8 {
-    match stage {
-        "connecting" => 0,
-        "fetching" => 1,
-        "assembling" => 2,
-        "repairing" | "verifying" => 3,
-        "complete" => 4,
-        "error" => 5,
-        unknown => {
-            tracing::warn!(stage = unknown, "unrecognised Usenet progress stage");
-            0
-        }
-    }
-}
-
-fn should_update_usenet_stage(current: Option<&str>, next: &str) -> bool {
-    current
-        .map(|current| usenet_stage_rank(next) >= usenet_stage_rank(current))
-        .unwrap_or(true)
 }
 
 #[derive(Default)]
@@ -141,7 +118,7 @@ impl Runner for UsenetRunner {
                 job.cancel.clone(),
             );
             let (events, incoming) = tokio::sync::mpsc::unbounded_channel();
-            let download = crate::engine::usenet_worker::run_usenet_download(
+            let download = crate::engine::usenet::run_usenet_download(
                 &job,
                 data,
                 received,

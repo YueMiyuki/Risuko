@@ -1,6 +1,6 @@
 use super::*;
-use crate::engine::archive_safety::{validate_limits_override_value, ArchiveLimits};
-use crate::engine::usenet::{NzbDocument, NzbFile};
+use crate::engine::usenet::limits::{validate_limits_override_value, ArchiveLimits};
+use crate::engine::usenet::{self, Nzb};
 
 // The session file must never hold what signs in or opens an archive
 const SECRET_OPTIONS: [&str; 6] = [
@@ -18,7 +18,7 @@ impl TaskManager {
         nzb: Vec<u8>,
         mut options: Map<String, Value>,
     ) -> Result<String, String> {
-        let document = crate::engine::usenet::parse(&nzb)?;
+        let document = usenet::parse(&nzb)?;
         let filename_hint = document
             .title
             .clone()
@@ -30,15 +30,18 @@ impl TaskManager {
         let files = listed_files(&document.files, &dir)?;
         sanitize_options(&mut options)?;
         describe(&mut options, &document, nzb.len());
-        let metadata = task_data(&document.files, &options);
 
         let names: Vec<String> = document.files.iter().map(safe_name).collect();
-        let deferred = crate::engine::usenet::deferred_par2_volumes(&names);
-        let wanted = metadata.files.iter().enumerate();
+        let deferred = usenet::deferred_par2_volumes(&names);
+        let wanted = document.files.iter().enumerate();
         let initial_bytes = wanted
             .filter(|(index, _)| !deferred.contains(index))
             .flat_map(|(_, file)| file.segments.iter())
             .fold(0u64, |sum, segment| sum.saturating_add(segment.bytes));
+        let metadata = UsenetTaskData {
+            options: task_options(&options),
+            files: document.files,
+        };
         let gid = generate_gid();
         let mut task = DownloadTask::new_usenet(gid, dir, tag, document.title, options, files)
             .with_usenet_data(metadata);
@@ -47,11 +50,11 @@ impl TaskManager {
     }
 }
 
-fn safe_name(file: &NzbFile) -> String {
+fn safe_name(file: &UsenetTaskFile) -> String {
     crate::engine::util::safe_filename(&file.name, "download")
 }
 
-fn listed_files(files: &[NzbFile], dir: &str) -> Result<Vec<DownloadFile>, String> {
+fn listed_files(files: &[UsenetTaskFile], dir: &str) -> Result<Vec<DownloadFile>, String> {
     files
         .iter()
         .enumerate()
@@ -83,18 +86,13 @@ fn sanitize_options(options: &mut Map<String, Value>) -> Result<(), String> {
         }
     }
     if let Some(value) = options.get("usenet-archive-limits") {
-        let defaults = if cfg!(target_os = "android") {
-            ArchiveLimits::android_defaults()
-        } else {
-            ArchiveLimits::desktop_defaults()
-        };
-        validate_limits_override_value(defaults, value)
+        validate_limits_override_value(ArchiveLimits::platform_defaults(), value)
             .map_err(|error| format!("Invalid Usenet archive limits: {error:?}"))?;
     }
     Ok(())
 }
 
-fn describe(options: &mut Map<String, Value>, document: &NzbDocument, nzb_bytes: usize) {
+fn describe(options: &mut Map<String, Value>, document: &Nzb, nzb_bytes: usize) {
     let segments: u64 = document
         .files
         .iter()
@@ -106,28 +104,11 @@ fn describe(options: &mut Map<String, Value>, document: &NzbDocument, nzb_bytes:
     options.insert("usenet-segment-count".into(), segments.into());
 }
 
-fn task_data(files: &[NzbFile], options: &Map<String, Value>) -> UsenetTaskData {
+fn task_options(options: &Map<String, Value>) -> UsenetTaskOptions {
     let text = |key: &str| options.get(key).and_then(Value::as_str).map(str::to_string);
-    let file = |file: &NzbFile| UsenetTaskFile {
-        name: file.name.clone(),
-        subject: file.subject.clone(),
-        groups: file.groups.clone(),
-        segments: file
-            .segments
-            .iter()
-            .map(|segment| UsenetTaskSegment {
-                number: segment.number,
-                bytes: segment.bytes,
-                message_id: segment.message_id.clone(),
-            })
-            .collect(),
-    };
-    UsenetTaskData {
-        options: UsenetTaskOptions {
-            profile_id: text("usenet-profile-id"),
-            cleanup_mode: text("usenet-cleanup-mode"),
-            archive_limits: options.get("usenet-archive-limits").cloned(),
-        },
-        files: files.iter().map(file).collect(),
+    UsenetTaskOptions {
+        profile_id: text("usenet-profile-id"),
+        cleanup_mode: text("usenet-cleanup-mode"),
+        archive_limits: options.get("usenet-archive-limits").cloned(),
     }
 }

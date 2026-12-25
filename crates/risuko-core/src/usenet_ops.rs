@@ -5,9 +5,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use risuko_engine::config::ConfigManager;
 use risuko_engine::engine::options::EngineOptions;
 use risuko_engine::engine::usenet::{
-    UsenetCredentialResolver, UsenetCredentials, UsenetProviderProfile,
+    NntpConnection, UsenetCredentialResolver, UsenetCredentials, UsenetProviderProfile,
 };
-use risuko_engine::engine::usenet_transport::NntpConnection;
 use serde_json::{json, Map, Value};
 
 use crate::vault::VaultManager;
@@ -243,9 +242,8 @@ pub async fn test_profile(
         let cfg = config
             .lock()
             .map_err(|_| "Configuration lock poisoned".to_string())?;
-        let saved =
-            risuko_engine::engine::usenet_worker::profiles_from_options(cfg.get_user_config())
-                .unwrap_or_default();
+        let saved = risuko_engine::engine::usenet::profiles_from_options(cfg.get_user_config())
+            .unwrap_or_default();
         let options = EngineOptions::from_config(cfg.get_system_config(), cfg.get_user_config());
         let server = options.get_str("all-proxy").unwrap_or("").trim();
         let proxy = if server.is_empty() {
@@ -295,6 +293,6 @@ pub async fn test_profile(
     let mut conn = NntpConnection::connect_with_proxy(&profile, credentials, http_proxy.as_ref())
         .await
         .map_err(|e| e.to_string())?;
-    let _ = conn.capabilities().await.map_err(|e| e.to_string())?;
+    conn.capabilities().await.map_err(|e| e.to_string())?;
     Ok("ok".into())
 }

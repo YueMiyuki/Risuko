@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::{lexically_normalize, normalized_path_key, strip_part, PART_SUFFIX};
 use crate::engine::task::{DownloadFile, DownloadTask, TaskKind, TaskStatus};
-use crate::engine::{slsk, usenet_pipeline};
+use crate::engine::{slsk, usenet};
 
 pub struct PathClaims {
     paths: HashSet<PathBuf>,
@@ -165,7 +165,7 @@ impl DeletedTasks {
                     Hold::Finished => used.finished.push(path.to_string()),
                     Hold::Unfinished => used.unfinished.push(path.to_string()),
                     Hold::Part if task.kind == TaskKind::Usenet => {
-                        let part = usenet_pipeline::partial_path(Path::new(path));
+                        let part = usenet::partial_path(Path::new(path));
                         used.parts.push(part.to_string_lossy().into_owned());
                     }
                     Hold::Part => used.parts.push(path.to_string()),

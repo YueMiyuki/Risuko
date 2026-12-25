@@ -36,14 +36,9 @@ pub(crate) mod torrent_paths;
 pub mod upload;
 pub mod usenet;
 pub(crate) mod usenet_par2;
-pub(crate) mod usenet_pipeline;
-pub mod usenet_transport;
-pub mod usenet_worker;
 pub(crate) mod util;
 
 pub(crate) mod adc;
-pub(crate) mod archive_pipeline;
-pub(crate) mod archive_safety;
 mod blockcheck;
 pub(crate) mod g2;
 pub(crate) mod gnutella;
@@ -57,20 +52,29 @@ pub use part_claim::{
     is_part_claimed, is_part_claimed_within, DeletedDownload, DeletedTasks, PathClaims, UsedPaths,
 };
 pub use session::SESSION_FILENAME;
-pub use usenet_pipeline::{
+pub(crate) use usenet::set_file_usenet_credential_resolver;
+pub use usenet::{
     partial_path as usenet_partial_path, resume_sidecar_path as usenet_resume_path,
+    set_usenet_credential_resolver, usenet_credential_fallback_path, usenet_credential_resolver,
+    FileUsenetCredentialResolver,
 };
+
+// The names usenet_par2 imports
+pub(crate) use usenet::cleanup as archive_pipeline;
+pub(crate) use usenet::limits as archive_safety;
+#[cfg(test)]
+pub(crate) mod usenet_pipeline {
+    pub(crate) use crc32fast::hash as crc32;
+}
 
 pub const USER_AGENT: &str = concat!("Risuko/", env!("CARGO_PKG_VERSION"));
 
 pub const CHUNK_META_SUFFIX: &str = ".chunks";
 pub const RESUME_META_SUFFIX: &str = ".resume";
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use tokio::sync::RwLock;
 
 use crate::config::ConfigManager;
 use crate::traits::EventSink;
@@ -83,95 +87,6 @@ use self::upload::UploadSinkManager;
 
 static ENGINE_INSTANCE: std::sync::LazyLock<Mutex<Option<EngineInstance>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
-
-static USENET_CREDENTIAL_RESOLVER: std::sync::LazyLock<
-    RwLock<Option<std::sync::Arc<dyn usenet::UsenetCredentialResolver>>>,
-> = std::sync::LazyLock::new(|| RwLock::new(None));
-
-pub async fn set_usenet_credential_resolver(
-    resolver: std::sync::Arc<dyn usenet::UsenetCredentialResolver>,
-) {
-    *USENET_CREDENTIAL_RESOLVER.write().await = Some(resolver);
-}
-
-pub(crate) async fn set_file_usenet_credential_resolver(config_dir: impl Into<PathBuf>) {
-    set_usenet_credential_resolver(Arc::new(FileUsenetCredentialResolver::new(config_dir))).await;
-}
-
-async fn ensure_file_usenet_credential_resolver(config_dir: impl Into<PathBuf>) {
-    let mut guard = USENET_CREDENTIAL_RESOLVER.write().await;
-    if guard.is_none() {
-        *guard = Some(Arc::new(FileUsenetCredentialResolver::new(config_dir)));
-    }
-}
-
-pub fn usenet_credential_fallback_path(config_dir: &Path) -> PathBuf {
-    config_dir.join("usenet-credentials.json")
-}
-
-pub struct FileUsenetCredentialResolver {
-    path: PathBuf,
-}
-
-impl FileUsenetCredentialResolver {
-    pub fn new(config_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            path: usenet_credential_fallback_path(&config_dir.into()),
-        }
-    }
-}
-
-impl usenet::UsenetCredentialResolver for FileUsenetCredentialResolver {
-    fn resolve<'a>(&'a self, profile_id: &'a str) -> usenet::ResolveFuture<'a> {
-        Box::pin(async move {
-            let path = self.path.clone();
-            let text = match tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
-                .await
-                .map_err(|error| format!("Failed to read Usenet credentials: {error}"))?
-            {
-                Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(format!("Failed to read Usenet credentials: {error}")),
-            };
-            let root: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|error| format!("Failed to parse Usenet credentials: {error}"))?;
-            let Some(entry) = root.get(profile_id).and_then(serde_json::Value::as_object) else {
-                return Ok(None);
-            };
-            let username = entry
-                .get("username")
-                .and_then(serde_json::Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string);
-            let password = entry
-                .get("password")
-                .and_then(serde_json::Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string);
-            if username.is_none() && password.is_none() {
-                Ok(None)
-            } else {
-                Ok(Some(usenet::UsenetCredentials { username, password }))
-            }
-        })
-    }
-}
-
-pub(crate) struct EmptyUsenetCredentialResolver;
-
-impl usenet::UsenetCredentialResolver for EmptyUsenetCredentialResolver {
-    fn resolve<'a>(&'a self, _profile_id: &'a str) -> usenet::ResolveFuture<'a> {
-        Box::pin(async { Ok(None) })
-    }
-}
-
-pub async fn usenet_credential_resolver() -> std::sync::Arc<dyn usenet::UsenetCredentialResolver> {
-    USENET_CREDENTIAL_RESOLVER
-        .read()
-        .await
-        .clone()
-        .unwrap_or_else(|| std::sync::Arc::new(EmptyUsenetCredentialResolver))
-}
 
 static ENGINE_STARTED_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
@@ -222,7 +137,7 @@ pub async fn start_engine(
 
     let config_dir = config.config_dir().to_path_buf();
     slsk::ensure_file_credential_resolver(&config_dir);
-    ensure_file_usenet_credential_resolver(config_dir.clone()).await;
+    usenet::ensure_file_usenet_credential_resolver(config_dir.clone()).await;
     saved_login::set_sinks(upload_sinks.clone());
     let system = config.get_system_config();
     let user = config.get_user_config();
@@ -390,34 +305,6 @@ pub async fn reload_p2p_profile(config: &ConfigManager) -> Result<(), Box<dyn st
 pub async fn get_manager() -> Option<Arc<TaskManager>> {
     let guard = ENGINE_INSTANCE.lock().await;
     guard.as_ref().map(|i| i.manager.clone())
-}
-
-#[cfg(test)]
-mod credential_tests {
-    use super::*;
-    use crate::engine::usenet::UsenetCredentialResolver;
-    use serde_json::json;
-    use tempfile::TempDir;
-
-    #[tokio::test]
-    async fn file_resolver_reads_durable_credentials() {
-        let dir = TempDir::new().unwrap();
-        let path = usenet_credential_fallback_path(dir.path());
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&json!({
-                "primary": { "username": "alice", "password": "secret" }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let resolver = FileUsenetCredentialResolver::new(dir.path());
-        let credentials = resolver.resolve("primary").await.unwrap().unwrap();
-        assert_eq!(credentials.username.as_deref(), Some("alice"));
-        assert_eq!(credentials.password.as_deref(), Some("secret"));
-        assert!(resolver.resolve("missing").await.unwrap().is_none());
-    }
 }
 
 #[cfg(test)]
