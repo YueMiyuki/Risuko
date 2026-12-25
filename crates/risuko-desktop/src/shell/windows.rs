@@ -2,6 +2,12 @@ use gpui_kit::{
     point, px, size, AnyWindowHandle, App, AppContext as _, Bounds, Context, Global, Pixels,
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
+#[cfg(target_os = "macos")]
+use objc2_app_kit::NSView;
+#[cfg(target_os = "macos")]
+use objc2_quartz_core::CAMetalLayer;
+#[cfg(target_os = "macos")]
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 #[cfg(target_os = "linux")]
 use super::clipboard_watcher;
@@ -62,16 +68,26 @@ pub fn scale_factor(cx: &App) -> Option<f64> {
     cx.try_global::<MainWindow>()?.scale
 }
 
-pub fn note_scale(window: &Window, cx: &mut App) {
-    #[cfg(not(target_os = "macos"))]
-    {
-        let scale = f64::from(window.scale_factor());
-        if scale > 0. {
-            cx.default_global::<MainWindow>().scale = Some(scale);
+#[cfg(not(target_os = "macos"))]
+pub fn settle(window: &Window, cx: &mut App) {
+    let scale = f64::from(window.scale_factor());
+    if scale > 0. {
+        cx.default_global::<MainWindow>().scale = Some(scale);
+    }
+}
+
+// Two pictures the size of the window are enough here, gpui keeps three
+#[cfg(target_os = "macos")]
+pub fn settle(window: &Window, _: &App) {
+    let handle = HasWindowHandle::window_handle(window).map(|handle| handle.as_raw());
+    if let Ok(RawWindowHandle::AppKit(handle)) = handle {
+        // SAFETY: the view lives as long as the window borrowed here
+        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+        let layer = view.layer().map(|layer| layer.downcast::<CAMetalLayer>());
+        if let Some(Ok(layer)) = layer {
+            layer.setMaximumDrawableCount(2);
         }
     }
-    #[cfg(target_os = "macos")]
-    let _ = (window, cx);
 }
 
 pub fn open_main(cx: &mut App) {
@@ -117,7 +133,7 @@ pub fn make_main(bounds: Bounds<Pixels>, cx: &mut App) -> Option<AnyWindowHandle
         Command::OfferUpdate(update).send(cx);
     }
     let _ = cx.update_window(handle, |_, window, cx| {
-        note_scale(window, cx);
+        settle(window, cx);
         window.on_window_should_close(cx, |window, cx| {
             let may_close = prefs(cx).terms_accepted();
             if may_close {

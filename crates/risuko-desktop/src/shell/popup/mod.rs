@@ -108,7 +108,7 @@ fn open_popup<V: Render>(
     match opened {
         Ok(handle) => {
             let _ = cx.update_window(handle, |_, window, cx| {
-                windows::note_scale(window, cx);
+                windows::settle(window, cx);
                 window.activate_window();
             });
             Some(handle)
