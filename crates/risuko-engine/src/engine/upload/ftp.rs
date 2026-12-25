@@ -23,9 +23,7 @@ fn ftp_error(context: &str, error: &FtpError) -> UploadError {
         FtpError::UnexpectedResponse(_) | FtpError::ConnectionError(_) | FtpError::BadResponse => {
             UploadError::transient(message)
         }
-        FtpError::SecureError(_)
-        | FtpError::InvalidAddress(_)
-        | FtpError::DataConnectionAlreadyOpen => UploadError::fatal(message),
+        FtpError::SecureError(_) | FtpError::InvalidAddress(_) => UploadError::fatal(message),
     }
 }
 

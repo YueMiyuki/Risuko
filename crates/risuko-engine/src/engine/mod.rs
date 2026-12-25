@@ -26,6 +26,7 @@ pub(crate) mod rpc_paths;
 pub mod saved_login;
 pub(crate) mod session;
 pub mod speed_limiter;
+pub(crate) mod speed_meter;
 pub(crate) mod ssh_auth;
 pub(crate) mod ssh_known_hosts;
 pub mod stats;

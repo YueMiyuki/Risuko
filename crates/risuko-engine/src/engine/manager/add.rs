@@ -185,7 +185,7 @@ impl TaskManager {
         options: Map<String, Value>,
     ) -> Result<String, String> {
         let out = match text_option(&options, "out") {
-            "" => crate::engine::m3u8::infer_filename_from_uri(uri),
+            "" => crate::engine::m3u8::default_name(uri),
             out => out.to_string(),
         };
         self.add_named_task(TaskKind::M3u8, uri, out, 0, options)

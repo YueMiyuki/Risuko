@@ -32,7 +32,7 @@ pub use error::CLOUDFLARE_MARKER;
 pub use finish::relocate_partial;
 pub(super) use finish::{relocate_file_pair, sync_directory};
 pub(crate) use headers::{
-    apply_netrc_auth_with, build_headers, static_headers_for_uri, COOKIE_HOST_OPTION,
+    apply_netrc_auth, apply_netrc_auth_with, build_headers, static_headers_for_uri, COOKIE_HOST_OPTION,
     COOKIE_HTTP_OPTION, COOKIE_MIRRORS_OPTION,
 };
 pub(super) use meter::spawn_speed_tracker;
