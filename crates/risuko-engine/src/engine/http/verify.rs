@@ -1,255 +1,134 @@
-use super::*;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 
-pub(super) fn parse_whole_checksum_option(
-    options: &Map<String, Value>,
-) -> Result<Option<super::hasher::WholeChecksum>, String> {
-    match options.get("checksum").and_then(Value::as_str) {
-        Some(s) if !s.trim().is_empty() => super::hasher::WholeChecksum::parse(s.trim()).map(Some),
-        _ => Ok(None),
-    }
+use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
+
+use super::error::HttpError;
+use super::PIECE_SIZE;
+use crate::engine::hasher::{Hasher, PieceChecksums, WholeChecksum};
+
+#[derive(Clone, Default)]
+pub(super) struct Integrity {
+    whole: Option<WholeChecksum>,
+    pieces: Option<PieceChecksums>,
 }
 
-pub(super) fn parse_piece_checksums_option(
-    options: &Map<String, Value>,
-) -> Result<Option<super::hasher::PieceChecksums>, String> {
-    match options.get("piece-checksums").and_then(Value::as_str) {
-        Some(s) if !s.trim().is_empty() => super::hasher::PieceChecksums::parse(s.trim()).map(Some),
-        _ => Ok(None),
+impl Integrity {
+    pub(super) fn parse(options: &Map<String, Value>) -> Result<Self, String> {
+        let text = |name: &str| {
+            options
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        };
+        Ok(Self {
+            whole: text("checksum").map(WholeChecksum::parse).transpose()?,
+            pieces: text("piece-checksums")
+                .map(PieceChecksums::parse)
+                .transpose()?,
+        })
     }
-}
 
-async fn verify_whole_file(
-    path: &Path,
-    expected: &super::hasher::WholeChecksum,
-    cancel: &CancellationToken,
-) -> Result<(), String> {
-    let path = path.to_path_buf();
-    let expected = expected.clone();
-    let cancel = cancel.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        use std::io::Read;
-        let mut f = std::fs::File::open(&path).map_err(|e| format!("open for verify: {e}"))?;
-        let mut hasher = super::hasher::Hasher::new(expected.algo);
-        let mut buf = vec![0u8; 1024 * 1024];
-        loop {
-            if cancel.is_cancelled() {
-                return Err(VERIFY_CANCELLED.to_string());
+    pub(super) fn is_empty(&self) -> bool {
+        self.whole.is_none() && self.pieces.is_none()
+    }
+
+    // A file that does not match is removed, one whose check was cancelled stays
+    pub(super) async fn verify(
+        &self,
+        path: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<(), HttpError> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let (checks, file, token) = (self.clone(), path.to_path_buf(), cancel.clone());
+        let checked = tokio::task::spawn_blocking(move || checks.read(&file, &token))
+            .await
+            .map_err(|e| HttpError::Failed(format!("verify task panicked: {e}")))?;
+        match checked {
+            Err(e) if e != HttpError::Cancelled => {
+                tracing::warn!("Integrity check failed, deleting output: {e}");
+                let _ = std::fs::remove_file(path);
+                Err(e)
             }
-            let n = f
-                .read(&mut buf)
-                .map_err(|e| format!("read for verify: {e}"))?;
-            if n == 0 {
+            checked => checked,
+        }
+    }
+
+    fn read(&self, path: &Path, cancel: &CancellationToken) -> Result<(), HttpError> {
+        let mut file = File::open(path).map_err(|e| format!("open for verify: {e}"))?;
+        if let Some(pieces) = &self.pieces {
+            let length = file
+                .metadata()
+                .map_err(|e| format!("stat for verify: {e}"))?
+                .len();
+            let expected = length.div_ceil(PIECE_SIZE);
+            if pieces.hexes.len() as u64 != expected {
+                return Err(HttpError::Failed(format!(
+                    "piece-checksums count mismatch: got {} hashes for {expected} pieces",
+                    pieces.hexes.len(),
+                )));
+            }
+        }
+        let mut whole = self.whole.as_ref().map(|sum| Hasher::new(sum.algo));
+        let mut block = vec![0u8; PIECE_SIZE as usize];
+        for index in 0.. {
+            if cancel.is_cancelled() {
+                return Err(HttpError::Cancelled);
+            }
+            let mut filled = 0;
+            while filled < block.len() {
+                match file.read(&mut block[filled..]) {
+                    Ok(0) => break,
+                    Ok(read) => filled += read,
+                    Err(e) => return Err(format!("read for verify: {e}").into()),
+                }
+            }
+            if filled == 0 {
                 break;
             }
-            hasher.update(&buf[..n]);
-        }
-        let got = hasher.finalize_hex();
-        if expected.matches(&got) {
-            Ok(())
-        } else {
-            Err(format!(
-                "checksum mismatch ({}): expected {}, got {}",
-                expected.algo.name(),
-                expected.hex,
-                got
-            ))
-        }
-    })
-    .await
-    .map_err(|e| format!("verify task panicked: {e}"))?
-}
-
-async fn verify_piece_checksums(
-    path: &Path,
-    content_length: u64,
-    expected: &super::hasher::PieceChecksums,
-    cancel: &CancellationToken,
-) -> Result<(), String> {
-    let expected_count = content_length.div_ceil(PIECE_SIZE) as usize;
-    if expected.hexes.len() != expected_count {
-        return Err(format!(
-            "piece-checksums count mismatch: got {} hashes for {} pieces",
-            expected.hexes.len(),
-            expected_count
-        ));
-    }
-    let path = path.to_path_buf();
-    let expected = expected.clone();
-    let cancel = cancel.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        use std::io::Read;
-        let mut f = std::fs::File::open(&path).map_err(|e| format!("open for verify: {e}"))?;
-        let piece_size = PIECE_SIZE as usize;
-        let mut buf = vec![0u8; piece_size];
-        for (i, want) in expected.hexes.iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err(VERIFY_CANCELLED.to_string());
+            if let Some(whole) = &mut whole {
+                whole.update(&block[..filled]);
             }
-            let offset = i as u64 * PIECE_SIZE;
-            let remaining = content_length.saturating_sub(offset) as usize;
-            let take = remaining.min(piece_size);
-            f.read_exact(&mut buf[..take])
-                .map_err(|e| format!("read piece {i}: {e}"))?;
-            let mut hasher = super::hasher::Hasher::new(expected.algo);
-            hasher.update(&buf[..take]);
+            if let Some(pieces) = &self.pieces {
+                let mut hasher = Hasher::new(pieces.algo);
+                hasher.update(&block[..filled]);
+                let got = hasher.finalize_hex();
+                let want = pieces.hexes.get(index).map_or("", String::as_str);
+                if !want.eq_ignore_ascii_case(&got) {
+                    return Err(HttpError::Failed(format!(
+                        "piece {index} checksum mismatch ({}): expected {want}, got {got}",
+                        pieces.algo.name(),
+                    )));
+                }
+            }
+        }
+        if let (Some(hasher), Some(sum)) = (whole, &self.whole) {
             let got = hasher.finalize_hex();
-            if !want.eq_ignore_ascii_case(&got) {
-                return Err(format!(
-                    "piece {} checksum mismatch ({}): expected {}, got {}",
-                    i,
-                    expected.algo.name(),
-                    want,
-                    got
-                ));
+            if !sum.matches(&got) {
+                return Err(HttpError::Failed(format!(
+                    "checksum mismatch ({}): expected {}, got {got}",
+                    sum.algo.name(),
+                    sum.hex,
+                )));
             }
         }
         Ok(())
-    })
-    .await
-    .map_err(|e| format!("verify task panicked: {e}"))?
-}
-
-async fn verify_pieces_and_whole(
-    path: &Path,
-    content_length: u64,
-    piece_expected: &super::hasher::PieceChecksums,
-    whole_expected: &super::hasher::WholeChecksum,
-    cancel: &CancellationToken,
-) -> Result<(), String> {
-    let expected_count = content_length.div_ceil(PIECE_SIZE) as usize;
-    if piece_expected.hexes.len() != expected_count {
-        return Err(format!(
-            "piece-checksums count mismatch: got {} hashes for {} pieces",
-            piece_expected.hexes.len(),
-            expected_count
-        ));
     }
-    let path = path.to_path_buf();
-    let piece_expected = piece_expected.clone();
-    let whole_expected = whole_expected.clone();
-    let cancel = cancel.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        use std::io::Read;
-        let mut f = std::fs::File::open(&path).map_err(|e| format!("open for verify: {e}"))?;
-        let piece_size = PIECE_SIZE as usize;
-        let mut buf = vec![0u8; piece_size];
-        let mut whole_hasher = super::hasher::Hasher::new(whole_expected.algo);
-        for (i, want) in piece_expected.hexes.iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err(VERIFY_CANCELLED.to_string());
-            }
-            let offset = i as u64 * PIECE_SIZE;
-            let remaining = content_length.saturating_sub(offset) as usize;
-            let take = remaining.min(piece_size);
-            f.read_exact(&mut buf[..take])
-                .map_err(|e| format!("read piece {i}: {e}"))?;
-            whole_hasher.update(&buf[..take]);
-            let mut hasher = super::hasher::Hasher::new(piece_expected.algo);
-            hasher.update(&buf[..take]);
-            let got = hasher.finalize_hex();
-            if !want.eq_ignore_ascii_case(&got) {
-                return Err(format!(
-                    "piece {} checksum mismatch ({}): expected {}, got {}",
-                    i,
-                    piece_expected.algo.name(),
-                    want,
-                    got
-                ));
-            }
-        }
-        loop {
-            if cancel.is_cancelled() {
-                return Err(VERIFY_CANCELLED.to_string());
-            }
-            let n = f
-                .read(&mut buf)
-                .map_err(|e| format!("read for verify: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            whole_hasher.update(&buf[..n]);
-        }
-        let got = whole_hasher.finalize_hex();
-        if whole_expected.matches(&got) {
-            Ok(())
-        } else {
-            Err(format!(
-                "checksum mismatch ({}): expected {}, got {}",
-                whole_expected.algo.name(),
-                whole_expected.hex,
-                got
-            ))
-        }
-    })
-    .await
-    .map_err(|e| format!("verify task panicked: {e}"))?
-}
-
-pub(super) async fn verify_output(
-    path: &Path,
-    content_length: u64,
-    piece_checksums: &Option<super::hasher::PieceChecksums>,
-    whole_checksum: &Option<super::hasher::WholeChecksum>,
-    cancel: &CancellationToken,
-) -> Result<(), String> {
-    let discard = |what: &str, e: String| {
-        if e != VERIFY_CANCELLED {
-            tracing::warn!("{what} failed, deleting output: {e}");
-            let _ = fs::remove_file(path);
-        }
-        e
-    };
-    if let (Some(piece_expected), Some(whole_expected)) = (piece_checksums, whole_checksum) {
-        return verify_pieces_and_whole(
-            path,
-            content_length,
-            piece_expected,
-            whole_expected,
-            cancel,
-        )
-        .await
-        .map_err(|e| discard("integrity check", e));
-    }
-    if let Some(expected) = piece_checksums {
-        verify_piece_checksums(path, content_length, expected, cancel)
-            .await
-            .map_err(|e| discard("piece checksum", e))?;
-    }
-    if let Some(expected) = whole_checksum {
-        verify_whole_file(path, expected, cancel)
-            .await
-            .map_err(|e| discard("integrity check", e))?;
-    }
-    Ok(())
 }
 
 pub(crate) async fn verify_checksum_option(
     path: &Path,
     options: &Map<String, Value>,
 ) -> Result<(), String> {
-    let whole_checksum = parse_whole_checksum_option(options)?;
-    verify_output(path, 0, &None, &whole_checksum, &CancellationToken::new()).await
-}
-
-pub(super) async fn verify_part(
-    part_path: &Path,
-    integrity: (
-        &Option<super::hasher::PieceChecksums>,
-        &Option<super::hasher::WholeChecksum>,
-    ),
-    cancel: &CancellationToken,
-) -> Result<(), String> {
-    if integrity.0.is_none() && integrity.1.is_none() {
-        return Ok(());
-    }
-    let len = match fs::metadata(part_path) {
-        Ok(meta) => meta.len(),
-        Err(e) => {
-            let _ = fs::remove_file(part_path);
-            return Err(format!("stat for verify: {e}"));
-        }
-    };
-    verify_output(part_path, len, integrity.0, integrity.1, cancel).await
+    Integrity::parse(options)?
+        .verify(path, &CancellationToken::new())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

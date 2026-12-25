@@ -13,7 +13,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use risuko_engine::engine::http::{run_http_download, ClientCache, MirrorTracker, PIECE_SIZE};
+use risuko_engine::engine::http::{run_http_download, ClientCache, Monitor, PIECE_SIZE};
 use risuko_engine::engine::job::Job;
 use risuko_engine::engine::task::MirrorState;
 use risuko_engine::engine::{CHUNK_META_SUFFIX, RESUME_META_SUFFIX};
@@ -155,8 +155,7 @@ fn job_for(uris: &[String], dir: &str, out: &str, options: &Map<String, Value>) 
 }
 
 async fn download(job: &Job) -> Result<PathBuf, String> {
-    let mirrors = MirrorTracker::default();
-    run_http_download(job, &[], &mirrors, &ClientCache::default()).await
+    run_http_download(job, &Monitor::default(), &ClientCache::default()).await
 }
 
 #[tokio::test]
@@ -2104,14 +2103,14 @@ async fn each_mirror_reports_the_bytes_it_served() {
         format!("http://{addr_b}/file.bin"),
     ];
     let options = options_with(vec![]);
-    let tracker = MirrorTracker::default();
+    let tracker = Monitor::default();
     let job = job_for(&uris, &dir, "file.bin", &options);
-    let path = run_http_download(&job, &[], &tracker, &ClientCache::default())
+    let path = run_http_download(&job, &tracker, &ClientCache::default())
         .await
         .expect("download should succeed");
 
     assert_eq!(std::fs::read(&path).unwrap(), *payload);
-    let mirrors = tracker.snapshot();
+    let mirrors = tracker.mirrors();
     assert_eq!(
         mirrors.iter().map(|m| m.uri.as_str()).collect::<Vec<_>>(),
         uris.iter().map(String::as_str).collect::<Vec<_>>()
@@ -2570,7 +2569,7 @@ async fn downloads_from_one_server_share_a_connection() {
             name,
             &options_with(vec![]),
         );
-        let path = run_http_download(&job, &[], &MirrorTracker::default(), &clients)
+        let path = run_http_download(&job, &Monitor::default(), &clients)
             .await
             .unwrap();
         assert_eq!(std::fs::read(path).unwrap(), *payload);
@@ -3096,4 +3095,51 @@ async fn renamed_task_does_not_inherit_other_tasks_chunks_sidecar_on_probe_failu
     assert_eq!(std::fs::read(&saved).unwrap(), *payload);
     assert_eq!(std::fs::read(&theirs).unwrap(), b"task-a-bytes");
     assert!(their_chunks.exists());
+}
+
+#[tokio::test]
+async fn a_range_answer_that_stops_short_of_the_file_is_not_finished() {
+    let payload = Arc::new(small_payload(10_000));
+    let served = payload.clone();
+    let addr = serve_with(move |req| {
+        let len = served.len();
+        let range = req
+            .headers()
+            .get(hyper::header::RANGE)
+            .and_then(|v| v.to_str().ok());
+        // The first real request gets a complete answer for only a part of the file
+        let (start, end) = match range {
+            Some("bytes=0-0") => (0, 0),
+            Some("bytes=0-") => (0, 3_999),
+            range => {
+                let start = range
+                    .and_then(|r| {
+                        r.trim_start_matches("bytes=")
+                            .trim_end_matches('-')
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                (start, len - 1)
+            }
+        };
+        Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header("Content-Range", format!("bytes {start}-{end}/{len}"))
+            .header("ETag", "\"v1\"")
+            .body(Full::new(Bytes::from(served[start..=end].to_vec())))
+            .unwrap()
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    let uris = vec![format!("http://{addr}/file.bin")];
+    // Too small to be split, so one connection sends the range the probe used
+    let options = options_with(vec![("min-split-size", json!("1M"))]);
+    let saved = download(&job_for(&uris, &dir, "file.bin", &options))
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(saved).unwrap(), *payload);
 }

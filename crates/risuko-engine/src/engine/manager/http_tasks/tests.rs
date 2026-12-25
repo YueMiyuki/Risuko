@@ -11,11 +11,7 @@ fn a_download_shows_mirror_numbers_only_for_the_mirrors_it_started_with() {
     };
     let cookies = CookieStore::new(tempfile::tempdir().unwrap().path());
     let mut runner = HttpRunner::new(&job, Arc::default(), Arc::new(cookies));
-    let stats = uris.iter().map(|uri| crate::engine::task::MirrorStat {
-        uri: uri.clone(),
-        ..Default::default()
-    });
-    runner.mirrors = http::MirrorTracker::with_stats(stats.collect());
+    runner.monitor = http::Monitor::watching(&uris);
 
     let mut task = make_task("m2", TaskStatus::Paused);
     task.uris = uris;
@@ -135,7 +131,7 @@ fn mirror_stored_cookies_are_scoped_independently_per_mirror_uri() {
 
     let base = http::build_headers(&merged);
     let cookie_for = |uri: &str| {
-        http::headers_for_uri(&base, uri, &uris[0], &merged)
+        http::static_headers_for_uri(&base, uri, &uris[0], &merged)
             .get(risuko_http::header::COOKIE)
             .map(|v| v.to_str().unwrap().to_string())
     };

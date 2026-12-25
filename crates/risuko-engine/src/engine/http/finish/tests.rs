@@ -1,4 +1,6 @@
 use super::*;
+use crate::engine::resume_meta::ResumeMeta;
+use crate::engine::CHUNK_META_SUFFIX;
 
 #[test]
 fn relocate_partial_moves_part_and_chunks_sidecar() {
@@ -145,14 +147,14 @@ fn detects_cross_device_rename_errors() {
 }
 
 #[test]
-fn finalize_download_dedups_when_target_exists() {
+fn finalize_dedups_when_target_exists() {
     let dir = tempfile::tempdir().unwrap();
     let dir_path = dir.path();
     std::fs::write(dir_path.join("Report.pdf"), b"original").unwrap();
     let part = dir_path.join("Report.pdf.part");
     std::fs::write(&part, b"second download").unwrap();
 
-    let final_path = finalize_download(&part, "Report.pdf", dir_path, true).unwrap();
+    let final_path = finalize(&part, "Report.pdf", dir_path, true).unwrap();
 
     assert_eq!(final_path, dir_path.join("Report.1.pdf"));
     assert_eq!(
@@ -163,14 +165,14 @@ fn finalize_download_dedups_when_target_exists() {
 }
 
 #[test]
-fn finalize_download_overwrites_when_renaming_disabled() {
+fn finalize_overwrites_when_renaming_disabled() {
     let dir = tempfile::tempdir().unwrap();
     let dir_path = dir.path();
     std::fs::write(dir_path.join("Report.pdf"), b"original").unwrap();
     let part = dir_path.join("Report.pdf.part");
     std::fs::write(&part, b"second download").unwrap();
 
-    let final_path = finalize_download(&part, "Report.pdf", dir_path, false).unwrap();
+    let final_path = finalize(&part, "Report.pdf", dir_path, false).unwrap();
 
     assert_eq!(final_path, dir_path.join("Report.pdf"));
     assert_eq!(std::fs::read(&final_path).unwrap(), b"second download");

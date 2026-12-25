@@ -17,9 +17,9 @@ use super::routing::{resolve_routing, strip_part_suffix, TaskRoutingRule};
 use super::session::SessionManager;
 use super::speed_limiter::SpeedLimiter;
 use super::task::{
-    generate_gid, BeforeCheck, ChunkProgress, DownloadFile, DownloadTask, Ed2kKadTaskStatus,
-    FileUri, PeerInfo, StatusKeys, TaskFileStamp, TaskKind, TaskPatch, TaskResumeRecord,
-    TaskStatus, UpdateTaskOutcome,
+    generate_gid, BeforeCheck, DownloadFile, DownloadTask, Ed2kKadTaskStatus, FileUri, PeerInfo,
+    StatusKeys, TaskFileStamp, TaskKind, TaskPatch, TaskResumeRecord, TaskStatus,
+    UpdateTaskOutcome,
 };
 use super::task::{
     UsenetRepairFailure, UsenetTaskData, UsenetTaskFile, UsenetTaskOptions, UsenetTaskSegment,

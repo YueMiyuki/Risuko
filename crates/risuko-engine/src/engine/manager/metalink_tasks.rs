@@ -11,7 +11,6 @@ struct FileFailure {
 struct MetalinkFile {
     index: usize,
     job: Job,
-    chunks: Vec<Arc<AtomicU64>>,
     saved: OnceLock<PathBuf>,
 }
 
@@ -29,8 +28,7 @@ impl MetalinkFile {
         let ended = if is_file_transfer {
             crate::engine::ftp::run_ftp_download(&job).await
         } else {
-            let mirrors = http::MirrorTracker::default();
-            http::run_http_download(&job, &self.chunks, &mirrors, clients).await
+            http::run_http_download(&job, &http::Monitor::default(), clients).await
         };
         match ended {
             Ok(path) => {
@@ -93,7 +91,6 @@ impl MetalinkRunner {
                 let job = job_for_file(job, file, checksum, cookies);
                 MetalinkFile {
                     index,
-                    chunks: chunk_counters(&job.options),
                     job,
                     saved: OnceLock::new(),
                 }

@@ -1,4 +1,11 @@
-use super::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::names::{part_path, sanitize_filename};
+use super::sidecar;
+use super::PART_SUFFIX;
+use crate::engine::resume_meta;
+use crate::engine::util::{is_cross_device_error, reserve_unique_path};
 
 pub fn relocate_partial(
     old_dir: &str,
@@ -12,16 +19,16 @@ pub fn relocate_partial(
     if old_dir == new_dir && old_out == new_out {
         return Ok(false);
     }
-    let old_part = part_file_path(Path::new(old_dir), old_out);
-    let new_part = part_file_path(Path::new(new_dir), new_out);
+    let old_part = part_path(Path::new(old_dir), &sanitize_filename(old_out));
+    let new_part = part_path(Path::new(new_dir), &sanitize_filename(new_out));
     if !old_part.exists() {
         return Ok(false);
     }
     if old_part == new_part {
         return Ok(true);
     }
-    let old_meta = chunk_meta_path(&old_part);
-    let new_meta = chunk_meta_path(&new_part);
+    let old_meta = sidecar::path(&old_part);
+    let new_meta = sidecar::path(&new_part);
     if new_part.exists() || new_meta.exists() {
         let dest = if new_part.exists() {
             new_part.display().to_string()
@@ -130,29 +137,25 @@ pub(in crate::engine) fn relocate_file_pair(
     }
 }
 
-pub(super) fn finalize_download(
+pub(super) fn finalize(
     part_path: &Path,
     filename: &str,
     dir_path: &Path,
-    auto_rename: bool,
+    can_auto_rename: bool,
 ) -> Result<PathBuf, String> {
-    let final_name = if let Some(stripped) = filename.strip_suffix(PART_SUFFIX) {
-        stripped.to_string()
+    let name = filename.strip_suffix(PART_SUFFIX).unwrap_or(filename);
+    let target = if can_auto_rename {
+        reserve_unique_path(dir_path, name)?
     } else {
-        filename.to_string()
+        dir_path.join(name)
     };
-    let final_path = if auto_rename {
-        super::util::dedup_path(dir_path, &final_name)
-    } else {
-        dir_path.join(&final_name)
-    };
-    tracing::debug!(
-        "finalize_download: part_path={part_path:?}, filename={filename:?}, final_path={final_path:?}"
-    );
-    if part_path != final_path {
-        fs::rename(part_path, &final_path).map_err(|e| format!("Failed to rename: {e}"))?;
+    if let Err(e) = fs::rename(part_path, &target) {
+        if can_auto_rename {
+            let _ = fs::remove_file(&target);
+        }
+        return Err(format!("Failed to rename: {e}"));
     }
-    Ok(final_path)
+    Ok(target)
 }
 
 pub(super) fn apply_remote_file_time(path: &Path, last_modified_str: &str) {

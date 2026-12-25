@@ -1,19 +1,21 @@
-use super::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
-pub(super) fn parse_duration_secs_option(v: Option<&Value>, default: u64) -> std::time::Duration {
-    let secs = v
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-        })
-        .unwrap_or(default);
-    std::time::Duration::from_secs(secs)
-}
+use futures_util::StreamExt;
+use risuko_http::{Client, Jar};
+use risuko_util::sync::Mutex;
+use serde_json::{Map, Value};
+
+use super::headers::{apply_netrc_auth, build_headers};
+use super::settings::seconds;
+
+const MAX_SHARED_CLIENTS: usize = 8;
+const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_NZB_BODY_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Default)]
-pub struct ClientCache(
-    risuko_util::sync::Mutex<std::collections::HashMap<[Option<String>; 4], Client>>,
-);
+pub struct ClientCache(Mutex<HashMap<[Option<String>; 4], Client>>);
 
 impl ClientCache {
     pub(crate) fn range_client(&self, options: &Map<String, Value>) -> Result<Client, String> {
@@ -41,528 +43,160 @@ impl ClientCache {
     }
 }
 
+fn text<'a>(options: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
+    options
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
 pub(super) fn build_client(
     options: &Map<String, Value>,
     decompress: bool,
     http1_only: bool,
-    cookie_jar: Option<std::sync::Arc<risuko_http::Jar>>,
+    cookie_jar: Option<Arc<Jar>>,
 ) -> Result<Client, String> {
-    let ua = options
+    let user_agent = options
         .get("user-agent")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("Mozilla/5.0");
-
-    let connect_timeout =
-        parse_duration_secs_option(options.get("connect-timeout"), DEFAULT_CONNECT_TIMEOUT_SECS);
-
+    // Shared between tasks, so a connection the network dropped must not linger
+    let is_shared = http1_only && cookie_jar.is_none();
     let mut builder = Client::builder()
-        .user_agent(ua)
+        .user_agent(user_agent)
         .redirect(risuko_http::redirect::Policy::limited(10))
-        .connect_timeout(connect_timeout)
+        .connect_timeout(seconds(
+            options,
+            "connect-timeout",
+            DEFAULT_CONNECT_TIMEOUT_SECS,
+        ))
         .tcp_nodelay(true)
         .http1_only(http1_only)
-        .tcp_keepalive(std::time::Duration::from_secs(60))
-        .pool_idle_timeout(std::time::Duration::from_secs(
-            // Shared between tasks, so a connection the network dropped must not linger
-            if http1_only && cookie_jar.is_none() {
-                5
-            } else {
-                90
-            },
-        ))
+        .tcp_keepalive(Duration::from_secs(60))
+        .pool_idle_timeout(Duration::from_secs(if is_shared { 5 } else { 90 }))
         .pool_max_idle_per_host(64);
-
     if decompress {
         builder = builder.gzip(true).deflate(true);
     }
-
-    if let Some(proxy_url) = options
-        .get("all-proxy")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let proxy = risuko_http::Proxy::all(proxy_url)
-            .map_err(|e| format!("Invalid configured proxy: {e}"))?;
+    if let Some(url) = text(options, "all-proxy") {
+        let proxy =
+            risuko_http::Proxy::all(url).map_err(|e| format!("Invalid configured proxy: {e}"))?;
         builder = builder.proxy(proxy);
     }
-
-    if let Some(no_proxy) = options
-        .get("no-proxy")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let matcher = risuko_http::NoProxy::parse(no_proxy);
+    if let Some(hosts) = text(options, "no-proxy") {
+        let matcher = risuko_http::NoProxy::parse(hosts);
         if !matcher.is_empty() {
             builder = builder.no_proxy(matcher);
         }
     }
-
     if let Some(jar) = cookie_jar {
         builder = builder.cookie_provider(jar);
     }
-
     builder
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {e}"))
 }
 
-pub(crate) fn load_cookie_jar(
-    options: &Map<String, Value>,
-) -> Option<std::sync::Arc<risuko_http::Jar>> {
-    let cookies_path = options
+pub(crate) fn load_cookie_jar(options: &Map<String, Value>) -> Option<Arc<Jar>> {
+    let path = options
         .get("load-cookies")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())?;
-    let f = match std::fs::File::open(cookies_path) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!("Failed to open cookie file {cookies_path}: {e}");
-            return None;
-        }
-    };
-    let jar = std::sync::Arc::new(risuko_http::Jar::new());
-    match jar.load_netscape(f) {
-        Ok(n) => {
-            tracing::info!("Loaded {n} cookies from {cookies_path}");
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())?;
+    let jar = Arc::new(Jar::new());
+    let loaded = std::fs::File::open(path).and_then(|file| jar.load_netscape(file));
+    match loaded {
+        Ok(count) => {
+            tracing::info!("Loaded {count} cookies from {path}");
             Some(jar)
         }
         Err(e) => {
-            tracing::warn!("Failed to parse cookie file {cookies_path}: {e}");
+            tracing::warn!("Failed to load cookie file {path}: {e}");
             None
         }
     }
 }
 
-pub(crate) fn build_headers(options: &Map<String, Value>) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-
-    if let Some(header_val) = options.get("header") {
-        let lines: Vec<&str> = if let Some(s) = header_val.as_str() {
-            s.split('\n').collect()
-        } else if let Some(arr) = header_val.as_array() {
-            arr.iter().filter_map(|v| v.as_str()).collect()
-        } else {
-            Vec::new()
-        };
-        for h in lines {
-            let trimmed = h.trim();
-            if let Some(colon) = trimmed.find(':') {
-                let name = trimmed[..colon].trim();
-                let value = trimmed[colon + 1..].trim();
-                if let (Ok(n), Ok(v)) = (
-                    HeaderName::from_bytes(name.as_bytes()),
-                    HeaderValue::from_str(value),
-                ) {
-                    headers.insert(n, v);
-                }
-            }
-        }
-    }
-
-    if let Some(referer) = options
-        .get("referer")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        if let Ok(v) = HeaderValue::from_str(referer) {
-            headers.insert(risuko_http::header::REFERER, v);
-        }
-    }
-
-    if !headers.contains_key(risuko_http::header::USER_AGENT) {
-        if let Some(user_agent) = options
-            .get("user-agent")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            if let Ok(v) = HeaderValue::from_str(user_agent) {
-                headers.insert(risuko_http::header::USER_AGENT, v);
-            }
-        }
-    }
-
-    if let Some(cookie) = options
-        .get("cookie")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        if let Ok(v) = HeaderValue::from_str(cookie) {
-            headers.insert(risuko_http::header::COOKIE, v);
-        }
-    }
-
-    headers
-}
-
-pub(crate) fn apply_netrc_auth(headers: &mut HeaderMap, uri: &str, options: &Map<String, Value>) {
-    apply_netrc_auth_with(headers, uri, options, |path| {
-        super::netrc::Netrc::from_path(path).ok().map(Arc::new)
-    });
-}
-
-pub(crate) fn apply_netrc_auth_with<F>(
-    headers: &mut HeaderMap,
+pub async fn fetch_for_metalink_probe(
     uri: &str,
     options: &Map<String, Value>,
-    load_netrc: F,
-) where
-    F: FnOnce(&std::path::Path) -> Option<Arc<super::netrc::Netrc>>,
-{
-    if headers.contains_key(risuko_http::header::AUTHORIZATION) {
-        return;
-    }
-    if options.get("no-netrc").and_then(json_bool).unwrap_or(false)
-        || options
-            .get("risuko-rpc-untrusted")
-            .and_then(json_bool)
-            .unwrap_or(false)
-    {
-        return;
-    }
-    let parsed = match url::Url::parse(uri) {
-        Ok(u) => u,
-        Err(_) => return,
-    };
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        let user = percent_encoding::percent_decode_str(parsed.username()).decode_utf8_lossy();
-        let pass = percent_encoding::percent_decode_str(parsed.password().unwrap_or_default())
-            .decode_utf8_lossy();
-        insert_basic_auth(headers, &user, &pass);
-        return;
-    }
-    let host = match parsed.host_str() {
-        Some(h) => h.to_ascii_lowercase(),
-        None => return,
-    };
-    let path = options
-        .get("netrc-path")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(super::netrc::default_netrc_path);
-    let Some(path) = path else { return };
-    let Some(netrc) = load_netrc(&path) else {
-        return;
-    };
-    let allow_default = parsed.scheme().eq_ignore_ascii_case("https");
-    let Some(entry) = netrc.lookup_for_scheme(&host, allow_default) else {
-        return;
-    };
-    let user = entry.login.as_deref().unwrap_or("");
-    let pass = entry.password.as_deref().unwrap_or("");
-    if user.is_empty() && pass.is_empty() {
-        return;
-    }
-    if insert_basic_auth(headers, user, pass) {
-        tracing::debug!("Applied netrc credentials for {host}");
-    }
+) -> Result<Vec<u8>, String> {
+    const CAP: u64 = 4 << 20;
+    const LIMIT: Duration = Duration::from_secs(30);
+    tokio::time::timeout(
+        LIMIT,
+        fetch_capped(uri, options, CAP, "metalink probe", LIMIT),
+    )
+    .await
+    .map_err(|_| "metalink probe timed out".to_string())?
 }
 
-fn insert_basic_auth(headers: &mut HeaderMap, user: &str, pass: &str) -> bool {
-    use base64::Engine as _;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-    match HeaderValue::from_str(&format!("Basic {encoded}")) {
-        Ok(value) => {
-            headers.insert(risuko_http::header::AUTHORIZATION, value);
-            true
-        }
-        Err(_) => false,
-    }
+pub async fn fetch_for_nzb(uri: &str, options: &Map<String, Value>) -> Result<Vec<u8>, String> {
+    const CAP: u64 = 16 << 20;
+    let body_timeout = seconds(options, "nzb-body-timeout", DEFAULT_NZB_BODY_TIMEOUT_SECS);
+    fetch_capped(uri, options, CAP, "NZB URL", body_timeout).await
 }
 
-pub(super) fn build_mirror_headers(
-    all_uris: &[String],
-    base_headers: &HeaderMap,
-    options: &Map<String, Value>,
-) -> Vec<HeaderMap> {
-    all_uris
-        .iter()
-        .map(|u| headers_for_uri(base_headers, u, primary_uri(all_uris, u), options))
-        .collect()
-}
-
-pub(crate) const COOKIE_HOST_OPTION: &str = "risuko-cookie-host";
-pub(crate) const COOKIE_HTTP_OPTION: &str = "risuko-cookie-http";
-pub(crate) const COOKIE_MIRRORS_OPTION: &str = "risuko-cookie-mirrors";
-
-pub(super) fn primary_uri<'a>(all_uris: &'a [String], fallback: &'a str) -> &'a str {
-    all_uris.first().map_or(fallback, String::as_str)
-}
-
-fn is_https_uri(uri: &str) -> bool {
-    uri.split_once("://")
-        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
-}
-
-pub(in crate::engine) fn static_headers_for_uri(
-    base_headers: &HeaderMap,
+async fn fetch_capped(
     uri: &str,
-    primary: &str,
     options: &Map<String, Value>,
-) -> HeaderMap {
-    let mut headers = base_headers.clone();
-    let shared_auth = options
-        .get("send-auth-to-all-mirrors")
-        .and_then(json_bool)
-        .unwrap_or(false);
-    if uri != primary && !same_origin(uri, primary) && !(shared_auth && is_https_uri(uri)) {
-        headers.remove(risuko_http::header::AUTHORIZATION);
-    }
-    if let Some(mirrors) = options
-        .get(COOKIE_MIRRORS_OPTION)
-        .and_then(Value::as_object)
-    {
-        if let Some(cookie_str) = mirrors.get(uri).and_then(Value::as_str) {
-            match HeaderValue::from_str(cookie_str) {
-                Ok(value) if !cookie_str.is_empty() => {
-                    headers.insert(risuko_http::header::COOKIE, value);
-                }
-                _ => {
-                    headers.remove(risuko_http::header::COOKIE);
-                }
-            }
-            return headers;
-        }
-    }
-    if let Some(scope) = options.get(COOKIE_HOST_OPTION).and_then(Value::as_str) {
-        let in_scope = super::cookie_store::host_of(uri)
-            .is_some_and(|host| super::cookie_store::host_matches(&host, scope));
-        if !in_scope {
-            headers.remove(risuko_http::header::COOKIE);
-        } else if !is_https_uri(uri) {
-            if let Some(plain) = options.get(COOKIE_HTTP_OPTION).and_then(Value::as_str) {
-                match HeaderValue::from_str(plain) {
-                    Ok(value) if !plain.is_empty() => {
-                        headers.insert(risuko_http::header::COOKIE, value);
-                    }
-                    _ => {
-                        headers.remove(risuko_http::header::COOKIE);
-                    }
-                }
-            }
-        }
-    }
-    headers
-}
-
-pub(in crate::engine) fn headers_for_uri(
-    base_headers: &HeaderMap,
-    uri: &str,
-    primary: &str,
-    options: &Map<String, Value>,
-) -> HeaderMap {
-    let mut headers = static_headers_for_uri(base_headers, uri, primary, options);
+    cap: u64,
+    what: &str,
+    body_timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let client = build_client(options, true, false, load_cookie_jar(options))?;
+    let mut headers = build_headers(options);
     apply_netrc_auth(&mut headers, uri, options);
-    headers
-}
+    let header_timeout = seconds(options, "connect-timeout", DEFAULT_CONNECT_TIMEOUT_SECS);
+    let response = tokio::time::timeout(header_timeout, client.get(uri).headers(headers).send())
+        .await
+        .map_err(|_| format!("{what} response timed out"))?
+        .map_err(|e| format!("{what} fetch failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("{what} returned an error: {e}"))?;
 
-pub const CLOUDFLARE_MARKER: &str = "[cloudflare-challenge]";
-
-pub(super) fn looks_like_cloudflare_block(headers: &HeaderMap, status: u16) -> bool {
-    if !matches!(status, 403 | 429 | 503) {
-        return false;
+    let too_large = || format!("{what} payload too large");
+    let announced = response.content_length();
+    if announced.is_some_and(|length| length > cap) {
+        return Err(too_large());
     }
-    let header_str = |name: &str| -> Option<String> {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_ascii_lowercase())
-    };
-
-    if headers.get("cf-ray").is_some() {
-        return true;
-    }
-    if let Some(server) = header_str("server") {
-        if server.contains("cloudflare") {
-            return true;
+    let mut body = Vec::with_capacity(announced.unwrap_or(0) as usize);
+    let mut stream = std::pin::pin!(response.bytes_stream());
+    loop {
+        let item = tokio::time::timeout(body_timeout, stream.next())
+            .await
+            .map_err(|_| format!("{what} response body timed out"))?;
+        let Some(item) = item else { break };
+        let chunk = item.map_err(|e| format!("{what} body read failed: {e}"))?;
+        if body.len() as u64 + chunk.len() as u64 > cap {
+            return Err(too_large());
         }
+        body.extend_from_slice(&chunk);
     }
-    if let Some(mitigated) = header_str("cf-mitigated") {
-        if mitigated.contains("challenge") {
-            return true;
-        }
-    }
-    false
-}
-
-fn headers_have_cookie_name(headers: &HeaderMap, name: &str) -> bool {
-    headers
-        .get(risuko_http::header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|raw| cookie_header_has_name(raw, name))
-}
-
-fn cookie_header_has_name(raw: &str, name: &str) -> bool {
-    raw.split(';')
-        .filter_map(|kv| kv.split('=').next())
-        .map(str::trim)
-        .any(|cookie_name| cookie_name.eq_ignore_ascii_case(name))
-}
-
-pub(super) fn effective_cookies_have_name(
-    client: &Client,
-    headers: &HeaderMap,
-    uri: &str,
-    name: &str,
-) -> bool {
-    if headers.contains_key(risuko_http::header::COOKIE) {
-        return headers_have_cookie_name(headers, name);
-    }
-    url::Url::parse(uri)
-        .ok()
-        .and_then(|u| client.jar_cookies(&u))
-        .and_then(|v| v.to_str().ok().map(|raw| cookie_header_has_name(raw, name)))
-        .unwrap_or(false)
-}
-
-pub(super) fn log_cloudflare_diagnostic(
-    client: &Client,
-    req_headers: &HeaderMap,
-    resp_headers: &HeaderMap,
-    uri: &str,
-) {
-    use risuko_http::header::{COOKIE, USER_AGENT};
-
-    let sanitized_uri = match url::Url::parse(uri) {
-        Ok(mut u) => {
-            u.set_query(None);
-            u.set_fragment(None);
-            let _ = u.set_username("");
-            let _ = u.set_password(None);
-            u.to_string()
-        }
-        Err(_) => {
-            let mut s = uri;
-            if let Some(pos) = s.find('?') {
-                s = &s[..pos];
-            }
-            if let Some(pos) = s.find('#') {
-                s = &s[..pos];
-            }
-            s.to_string()
-        }
-    };
-
-    let manual_cookie = req_headers
-        .get(COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let effective_cookie = manual_cookie.or_else(|| {
-        url::Url::parse(uri)
-            .ok()
-            .and_then(|u| client.jar_cookies(&u))
-            .and_then(|v| v.to_str().ok().map(str::to_owned))
-    });
-
-    let (cookie_names, cookie_len, has_cf_clearance) = match effective_cookie {
-        Some(raw) => {
-            let names: Vec<&str> = raw
-                .split(';')
-                .filter_map(|kv| kv.split('=').next())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            let has_clearance = names.iter().any(|n| n.eq_ignore_ascii_case("cf_clearance"));
-            (names.join(","), raw.len(), has_clearance)
-        }
-        None => ("<none>".to_string(), 0, false),
-    };
-
-    let sent_ua = req_headers
-        .get(USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("<client-level>");
-
-    let resp_str = |name: &str| -> String {
-        resp_headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("<absent>")
-            .to_string()
-    };
-
-    tracing::warn!(
-        "cloudflare-diagnostic uri={sanitized_uri} \
-         sent[cf_clearance={has_cf_clearance} cookie_names={cookie_names} \
-         cookie_len={cookie_len} req_ua={sent_ua}] \
-         resp[cf-ray={} cf-mitigated={} cf-cache-status={} server={}]",
-        resp_str("cf-ray"),
-        resp_str("cf-mitigated"),
-        resp_str("cf-cache-status"),
-        resp_str("server"),
-    );
-}
-
-pub(super) fn cloudflare_error(uri: &str, status: u16) -> String {
-    let host = url::Url::parse(uri)
-        .ok()
-        .and_then(|u| u.host_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| "unknown".to_string());
-    format!("{CLOUDFLARE_MARKER} host={host} status={status}")
-}
-
-pub(super) fn loggable_headers(headers: &HeaderMap) -> String {
-    headers
-        .iter()
-        .filter_map(|(name, value)| {
-            let name_str = name.as_str();
-            if matches!(
-                name_str.to_lowercase().as_str(),
-                "authorization" | "set-cookie" | "cookie" | "proxy-authorization"
-            ) {
-                None
-            } else {
-                Some(format!("{}: {:?}", name_str, value))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-pub(super) fn same_origin(a: &str, b: &str) -> bool {
-    match (url::Url::parse(a), url::Url::parse(b)) {
-        (Ok(a), Ok(b)) => {
-            a.scheme() == b.scheme()
-                && a.host_str().map(str::to_ascii_lowercase)
-                    == b.host_str().map(str::to_ascii_lowercase)
-                && a.port_or_known_default() == b.port_or_known_default()
-        }
-        _ => false,
-    }
-}
-
-pub(super) fn cross_origin_headers(headers: &HeaderMap) -> HeaderMap {
-    let mut out = HeaderMap::new();
-    for name in [
-        risuko_http::header::USER_AGENT,
-        risuko_http::header::REFERER,
-    ] {
-        if let Some(v) = headers.get(&name) {
-            out.insert(name, v.clone());
-        }
-    }
-    out
-}
-
-pub(super) fn parse_size_option(value: Option<&Value>) -> Option<u64> {
-    let v = value?;
-    if let Some(n) = v.as_u64() {
-        return Some(n);
-    }
-    let s = v.as_str()?.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let (num, mult): (&str, u64) = match s.as_bytes().last() {
-        Some(b'K') | Some(b'k') => (&s[..s.len() - 1], 1024),
-        Some(b'M') | Some(b'm') => (&s[..s.len() - 1], 1024 * 1024),
-        Some(b'G') | Some(b'g') => (&s[..s.len() - 1], 1024 * 1024 * 1024),
-        _ => (s, 1),
-    };
-    num.trim().parse::<u64>().ok()?.checked_mul(mult)
+    Ok(body)
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_fetched_document_has_a_size_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut head).await;
+                let reply = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789";
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, reply).await;
+            }
+        });
+        let uri = format!("http://{address}/list");
+        let options = Map::new();
+        let fetch = |cap| fetch_capped(&uri, &options, cap, "list", Duration::from_secs(5));
+
+        assert_eq!(fetch(10).await.unwrap(), b"0123456789");
+        assert_eq!(fetch(9).await.unwrap_err(), "list payload too large");
+    }
+}

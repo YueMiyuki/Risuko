@@ -33,7 +33,6 @@ pub mod task;
 pub mod torrent;
 pub(crate) mod torrent_paths;
 pub mod upload;
-pub(crate) mod uri_selector;
 pub mod usenet;
 pub(crate) mod usenet_par2;
 pub(crate) mod usenet_pipeline;

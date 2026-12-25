@@ -1,11 +1,12 @@
 use super::*;
+use crate::engine::cookie_store::{cookies_to_header_for, CookieEntry};
 use futures_util::future::BoxFuture;
 
 pub(super) struct HttpRunner {
     clients: Arc<http::ClientCache>,
     cookies: Arc<CookieStore>,
-    chunks: Vec<Arc<AtomicU64>>,
-    mirrors: http::MirrorTracker,
+    segments: usize,
+    monitor: http::Monitor,
 }
 
 impl HttpRunner {
@@ -17,8 +18,12 @@ impl HttpRunner {
         Self {
             clients,
             cookies,
-            chunks: chunk_counters(&job.options),
-            mirrors: http::MirrorTracker::default(),
+            segments: job
+                .options()
+                .get("split")
+                .and_then(json_u64)
+                .map_or(1, |split| split as usize),
+            monitor: http::Monitor::default(),
         }
     }
 
@@ -47,26 +52,20 @@ impl Runner for HttpRunner {
     }
 
     fn run(self: Arc<Self>, job: Job) -> BoxFuture<'static, Ended> {
-        Box::pin(async move {
-            let path =
-                http::run_http_download(&job, &self.chunks, &self.mirrors, &self.clients).await?;
-            Ok(path)
-        })
+        Box::pin(
+            async move { Ok(http::run_http_download(&job, &self.monitor, &self.clients).await?) },
+        )
     }
 
     fn show(&self, job: &Job, task: &mut DownloadTask) {
         show_numbers(&job.progress, task);
         show_file(job, task);
-        if task.total_length > 0 && task.connections > 1 {
-            task.chunk_progress = chunk_progress(&self.chunks, task.total_length);
-        } else {
-            task.chunk_progress.clear();
-        }
+        task.chunk_progress = self.monitor.segments(self.segments);
         // After an edit the statistics belong to the mirrors the task had before
         if task.uris == job.uris {
             task.mirror_progress = match task.uris.len() {
                 0 | 1 => Vec::new(),
-                _ => self.mirrors.snapshot(),
+                _ => self.monitor.mirrors(),
             };
         }
     }
@@ -94,33 +93,11 @@ impl Runner for FtpRunner {
     }
 }
 
-pub(super) fn chunk_counters(options: &EngineOptions) -> Vec<Arc<AtomicU64>> {
-    let split = options.global.get("split").and_then(json_u64).unwrap_or(1);
-    (0..split.max(1)).map(|_| Arc::default()).collect()
-}
-
-fn chunk_progress(chunks: &[Arc<AtomicU64>], total: u64) -> Vec<ChunkProgress> {
-    if chunks.is_empty() {
-        return Vec::new();
-    }
-    let split_count = chunks.len() as u64;
-    let chunk_size = total / split_count;
-    chunks
-        .iter()
-        .enumerate()
-        .map(|(i, cc)| {
-            let baseline = if i as u64 == split_count - 1 {
-                total - chunk_size * (split_count - 1)
-            } else {
-                chunk_size
-            };
-            let completed = cc.load(Ordering::Relaxed);
-            ChunkProgress {
-                completed,
-                total: completed.max(baseline),
-            }
-        })
-        .collect()
+fn text<'a>(options: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
+    options
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
 }
 
 pub(super) fn apply_stored_cookies(
@@ -135,108 +112,60 @@ pub(super) fn apply_stored_cookies(
     {
         return;
     }
-    let Some(primary) = uris.first() else {
-        return;
+    let has_own_cookie = text(merged, "cookie").is_some()
+        || merged.get("header").is_some_and(header_contains_cookie);
+    let found: Vec<_> = uris
+        .iter()
+        .map(|uri| {
+            (
+                uri,
+                store.find_for_url(uri).filter(|e| !e.cookies.is_empty()),
+            )
+        })
+        .collect();
+    let header = |uri: &str, entry: &CookieEntry| {
+        let is_https = uri
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
+        cookies_to_header_for(&entry.cookies, is_https)
     };
-    let has_cookie = merged
-        .get("cookie")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.is_empty())
-        || merged
-            .get("header")
-            .map(header_contains_cookie)
-            .unwrap_or(false);
 
-    let mut matched_hosts: Vec<String> = Vec::new();
-    let mut primary_entry: Option<crate::engine::cookie_store::CookieEntry> = None;
-    let mut per_uri = Map::new();
-    let mut any_uri_cookie = false;
-
-    for (idx, uri) in uris.iter().enumerate() {
-        let entry = store.find_for_url(uri).filter(|e| !e.cookies.is_empty());
-        if let Some(entry) = entry {
-            if !matched_hosts.iter().any(|h| h == &entry.host) {
-                matched_hosts.push(entry.host.clone());
-            }
-            if !has_cookie {
-                let is_https = uri
-                    .split_once("://")
-                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
-                let header =
-                    crate::engine::cookie_store::cookies_to_header_for(&entry.cookies, is_https);
-                if !header.is_empty() {
-                    any_uri_cookie = true;
-                }
-                per_uri.insert(uri.clone(), Value::String(header));
-            }
-            if idx == 0 {
-                primary_entry = Some(entry);
-            }
-        } else if !has_cookie {
-            per_uri.insert(uri.clone(), Value::String(String::new()));
-        }
-    }
-
-    if let Some(entry) = primary_entry.as_ref() {
+    if let Some((uri, Some(entry))) = found.first() {
         tracing::debug!(
-            "apply_stored_cookies: matched stored entry (browser={}, {} cookie(s))",
-            entry.browser_id,
+            "Using {} stored cookie(s) from {}",
             entry.cookies.len(),
+            entry.browser_id
         );
-        if !has_cookie {
-            let is_https = primary
-                .split_once("://")
-                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
-            let cookie_header =
-                crate::engine::cookie_store::cookies_to_header_for(&entry.cookies, is_https);
-            if !cookie_header.is_empty() {
-                tracing::debug!(
-                    "apply_stored_cookies: injecting cookie header ({} bytes)",
-                    cookie_header.len(),
-                );
-                if is_https {
-                    let plain =
-                        crate::engine::cookie_store::cookies_to_header_for(&entry.cookies, false);
-                    if plain != cookie_header {
-                        merged.insert(http::COOKIE_HTTP_OPTION.to_string(), Value::String(plain));
-                    }
-                }
-                merged.insert("cookie".to_string(), Value::String(cookie_header));
-                merged.insert(
-                    http::COOKIE_HOST_OPTION.to_string(),
-                    Value::String(entry.host.clone()),
-                );
+        let cookie = header(uri, entry);
+        if !has_own_cookie && !cookie.is_empty() {
+            let plain = cookies_to_header_for(&entry.cookies, false);
+            // Plain HTTP links of an HTTPS task must not get the secure cookies
+            if plain != cookie {
+                merged.insert(http::COOKIE_HTTP_OPTION.into(), plain.into());
             }
-        } else {
-            tracing::debug!(
-                "apply_stored_cookies: cookie already set on task, leaving stored entry untouched"
-            );
+            merged.insert("cookie".into(), cookie.into());
+            merged.insert(http::COOKIE_HOST_OPTION.into(), entry.host.clone().into());
         }
-
-        let has_ua = merged
-            .get("user-agent")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.is_empty());
-        if !has_ua && !entry.user_agent.is_empty() {
-            merged.insert(
-                "user-agent".to_string(),
-                Value::String(entry.user_agent.clone()),
-            );
+        if text(merged, "user-agent").is_none() && !entry.user_agent.is_empty() {
+            merged.insert("user-agent".into(), entry.user_agent.clone().into());
         }
-    } else if !any_uri_cookie {
-        tracing::debug!("apply_stored_cookies: no entry for uri={primary}");
-        return;
     }
 
-    if !has_cookie && uris.len() > 1 && any_uri_cookie {
-        merged.insert(
-            http::COOKIE_MIRRORS_OPTION.to_string(),
-            Value::Object(per_uri),
-        );
+    if !has_own_cookie && uris.len() > 1 {
+        let per_uri: Map<String, Value> = found
+            .iter()
+            .map(|(uri, entry)| {
+                let cookie = entry.as_ref().map(|entry| header(uri, entry));
+                ((*uri).clone(), cookie.unwrap_or_default().into())
+            })
+            .collect();
+        if per_uri.values().any(|cookie| cookie != "") {
+            merged.insert(http::COOKIE_MIRRORS_OPTION.into(), per_uri.into());
+        }
     }
 
-    for host in matched_hosts {
-        store.touch(&host);
+    for entry in found.iter().filter_map(|(_, entry)| entry.as_ref()) {
+        store.touch(&entry.host);
     }
 }
 

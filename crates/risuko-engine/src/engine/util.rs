@@ -45,12 +45,6 @@ pub(crate) fn reserve_unique_path(dir: &Path, name: &str) -> Result<PathBuf, Str
     Err("Failed to reserve output filename".to_string())
 }
 
-pub(crate) fn dedup_path(dir: &Path, name: &str) -> PathBuf {
-    numbered_paths(dir, name)
-        .find(|path| !path.exists())
-        .unwrap_or_else(|| dir.join(name))
-}
-
 pub(crate) fn is_cross_device_error(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::CrossesDevices
 }

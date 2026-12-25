@@ -1,188 +1,188 @@
-use super::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::error::HttpError;
+use super::plan::Plan;
+use super::reply::is_strong_etag;
+use super::{MAX_PIECE_SIZE, PIECE_SIZE};
+use crate::engine::CHUNK_META_SUFFIX;
+
+const VERSION: u32 = 2;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct PieceProgress {
-    pub(super) i: u32,
-    pub(super) c: u32,
+    pub i: u32,
+    pub c: u32,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ChunkMeta {
-    pub(super) version: u32,
-    pub(super) content_length: u64,
-    pub(super) piece_size: u32,
-    pub(super) etag: Option<String>,
+    pub version: u32,
+    pub content_length: u64,
+    pub piece_size: u32,
+    pub etag: Option<String>,
     #[serde(default)]
-    pub(super) last_modified: Option<String>,
+    pub last_modified: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) origin: Option<String>,
-    pub(super) pieces: Vec<PieceProgress>,
+    pub origin: Option<String>,
+    pub pieces: Vec<PieceProgress>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Validators {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub origin: Option<String>,
+}
+
+impl Validators {
+    pub(super) fn can_resume(&self) -> bool {
+        self.etag.as_deref().is_some_and(is_strong_etag) || self.last_modified.is_some()
+    }
+
+    // Another server's validators say nothing about ours
+    fn is_from_elsewhere(&self, origin: &Option<String>) -> bool {
+        self.can_resume()
+            && matches!((&self.origin, origin), (Some(saved), Some(now)) if saved != now)
+    }
+
+    fn matches(&self, current: &Validators) -> bool {
+        let strong = |tag: &Option<String>| tag.clone().filter(|tag| is_strong_etag(tag));
+        match (strong(&self.etag), strong(&current.etag)) {
+            (Some(saved), Some(now)) => saved == now,
+            (None, None) => {
+                self.last_modified.is_some() && self.last_modified == current.last_modified
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn path(part: &Path) -> PathBuf {
+    let mut path = part.as_os_str().to_owned();
+    path.push(CHUNK_META_SUFFIX);
+    path.into()
+}
+
+fn parse(part: &Path) -> Option<ChunkMeta> {
+    serde_json::from_slice(&fs::read(path(part)).ok()?).ok()
+}
+
+pub(super) fn delete(part: &Path) {
+    let record = path(part);
+    let _ = fs::remove_file(&record);
+    let mut temporary = record.into_os_string();
+    temporary.push(".tmp");
+    let _ = fs::remove_file(temporary);
 }
 
 impl ChunkMeta {
-    pub(super) fn validated_elsewhere(&self, origin: &Option<String>) -> bool {
-        has_resume_validator(&self.etag, &self.last_modified)
-            && matches!((&self.origin, origin), (Some(saved), Some(current)) if saved != current)
-    }
-}
-
-pub(super) fn chunk_meta_path(part_path: &Path) -> PathBuf {
-    let mut p = part_path.as_os_str().to_owned();
-    p.push(CHUNK_META_SUFFIX);
-    PathBuf::from(p)
-}
-
-#[cfg(test)]
-fn save_piece_meta(
-    part_path: &Path,
-    queue: &PieceQueue,
-    content_length: u64,
-    etag: &Option<String>,
-    last_modified: &Option<String>,
-    origin: &Option<String>,
-) {
-    let meta = snapshot_piece_meta(queue, content_length, etag, last_modified, origin);
-    write_piece_meta(part_path, &meta).unwrap();
-}
-
-pub(super) fn snapshot_piece_meta(
-    queue: &PieceQueue,
-    content_length: u64,
-    etag: &Option<String>,
-    last_modified: &Option<String>,
-    origin: &Option<String>,
-) -> ChunkMeta {
-    let pieces: Vec<PieceProgress> = if has_resume_validator(etag, last_modified) {
-        queue
-            .pieces
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| {
-                let c = p.completed.load(Ordering::Relaxed);
-                if c == 0 {
-                    None
-                } else {
-                    Some(PieceProgress { i: i as u32, c })
-                }
+    pub(super) fn capture(plan: &Plan, validators: &Validators) -> Self {
+        let pieces = (0..plan.piece_count())
+            .filter(|_| validators.can_resume())
+            .map(|piece| PieceProgress {
+                i: piece as u32,
+                c: plan.written(piece),
             })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    ChunkMeta {
-        version: META_VERSION,
-        content_length,
-        piece_size: queue.piece_size as u32,
-        etag: etag.clone(),
-        last_modified: last_modified.clone(),
-        origin: origin.clone(),
-        pieces,
-    }
-}
-
-pub(super) fn write_piece_meta(part_path: &Path, meta: &ChunkMeta) -> std::io::Result<()> {
-    let path = chunk_meta_path(part_path);
-    if !has_resume_validator(&meta.etag, &meta.last_modified) && path.exists() {
-        return Ok(());
-    }
-    let json = serde_json::to_string(meta).map_err(std::io::Error::other)?;
-    crate::traits::write_file_atomically(&path, json.as_bytes()).map_err(std::io::Error::other)
-}
-
-pub(super) fn load_piece_meta(
-    part_path: &Path,
-    content_length: u64,
-    etag: &Option<String>,
-    last_modified: &Option<String>,
-    origin: &Option<String>,
-) -> Option<ChunkMeta> {
-    let path = chunk_meta_path(part_path);
-    let data = fs::read_to_string(&path).ok()?;
-    let mut meta: ChunkMeta = serde_json::from_str(&data).ok()?;
-    if meta.version != META_VERSION
-        || meta.content_length != content_length
-        || !(PIECE_SIZE..=MAX_PIECE_SIZE).contains(&u64::from(meta.piece_size))
-    {
-        let _ = fs::remove_file(&path);
-        return None;
+            .filter(|piece| piece.c > 0)
+            .collect();
+        Self {
+            version: VERSION,
+            content_length: plan.length,
+            piece_size: plan.piece_size as u32,
+            etag: validators.etag.clone(),
+            last_modified: validators.last_modified.clone(),
+            origin: validators.origin.clone(),
+            pieces,
+        }
     }
 
-    let file_len = match fs::metadata(part_path) {
-        Ok(m) if m.len() <= content_length => m.len(),
-        _ => {
-            let _ = fs::remove_file(&path);
+    pub(super) fn validators(&self) -> Validators {
+        Validators {
+            etag: self.etag.clone(),
+            last_modified: self.last_modified.clone(),
+            origin: self.origin.clone(),
+        }
+    }
+
+    // A record without validators never replaces one that has them
+    pub(super) fn write(&self, part: &Path) -> std::io::Result<()> {
+        let record = path(part);
+        if !self.validators().can_resume() && record.exists() {
+            return Ok(());
+        }
+        let json = serde_json::to_vec(self).map_err(std::io::Error::other)?;
+        crate::traits::write_file_atomically(&record, &json).map_err(std::io::Error::other)
+    }
+
+    pub(super) fn load(part: &Path, length: u64, current: &Validators) -> Option<Self> {
+        let mut meta = parse(part)?;
+        let on_disk = fs::metadata(part).map(|file| file.len()).ok();
+        let is_usable = meta.version == VERSION
+            && meta.content_length == length
+            && (PIECE_SIZE..=MAX_PIECE_SIZE).contains(&u64::from(meta.piece_size))
+            && on_disk.is_some_and(|on_disk| on_disk <= length)
+            && (meta.validators().matches(current)
+                || meta.validators().is_from_elsewhere(&current.origin));
+        if !is_usable {
+            let _ = fs::remove_file(path(part));
             return None;
         }
-    };
-
-    let saved_strong = meta.etag.as_deref().is_some_and(is_strong_etag);
-    let current_strong = etag.as_deref().is_some_and(is_strong_etag);
-    let validators_match = match (saved_strong, current_strong) {
-        (true, true) => matches!(
-            (&meta.etag, etag),
-            (Some(saved), Some(current)) if etags_strongly_equal(saved, current)
-        ),
-        (false, false) => {
-            matches!((&meta.last_modified, last_modified), (Some(a), Some(b)) if a == b)
+        let on_disk = on_disk.unwrap_or(0);
+        for piece in &mut meta.pieces {
+            let offset = u64::from(piece.i) * u64::from(meta.piece_size);
+            let kept = on_disk.saturating_sub(offset).min(u64::from(u32::MAX));
+            piece.c = piece.c.min(kept as u32);
         }
-        _ => false,
-    };
-    if !validators_match && !meta.validated_elsewhere(origin) {
-        let _ = fs::remove_file(&path);
-        return None;
+        Some(meta)
     }
 
-    let piece_size = u64::from(meta.piece_size);
-    for pp in &mut meta.pieces {
-        let offset = u64::from(pp.i) * piece_size;
-        let on_disk = file_len.saturating_sub(offset).min(u64::from(u32::MAX)) as u32;
-        pp.c = pp.c.min(on_disk);
+    pub(super) fn was_saved_by_another_server(&self, origin: &Option<String>) -> bool {
+        self.validators().is_from_elsewhere(origin)
     }
-    meta.pieces.retain(|pp| pp.c > 0);
-
-    Some(meta)
 }
 
-pub(super) fn delete_chunk_meta(part_path: &Path) {
-    let path = chunk_meta_path(part_path);
-    let _ = fs::remove_file(&path);
-    let mut tmp = path.into_os_string();
-    tmp.push(".tmp");
-    let _ = fs::remove_file(tmp);
+pub(super) fn saved_file(part: &Path) -> Option<(u64, Validators)> {
+    let meta = parse(part)?;
+    let on_disk = fs::metadata(part).ok()?.len();
+    let is_usable = meta.version == VERSION
+        && meta.content_length > 0
+        && on_disk <= meta.content_length
+        && meta.validators().can_resume();
+    is_usable.then(|| (meta.content_length, meta.validators()))
 }
 
-fn truncate_oversized_part(file: &fs::File, content_length: u64) -> std::io::Result<()> {
-    if file.metadata()?.len() > content_length {
-        file.set_len(content_length)?;
-    }
-    Ok(())
-}
-
-// The sidecar goes first: a full-length part without one looks complete to a single-connection resume
-pub(super) fn preallocate_part(
+// The record goes first: a full-length part without one looks complete to a single connection
+pub(super) fn preallocate(
     file: &fs::File,
-    part_path: &Path,
+    part: &Path,
     meta: &ChunkMeta,
-    pieced: bool,
+    had_pieces: bool,
     allocate: impl FnOnce(&fs::File) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    truncate_oversized_part(file, meta.content_length)?;
-    let before = file.metadata()?.len();
-    let had_sidecar = chunk_meta_path(part_path).exists();
-    if let Err(e) = write_piece_meta(part_path, meta) {
-        if !had_sidecar {
-            // Only a single-connection part may stay, any other could have holes
-            if pieced || before >= meta.content_length {
+) -> Result<(), HttpError> {
+    let failed =
+        |e: std::io::Error| HttpError::Storage(format!("Failed to pre-allocate file: {e}"));
+    if file.metadata().map_err(failed)?.len() > meta.content_length {
+        file.set_len(meta.content_length).map_err(failed)?;
+    }
+    let before = file.metadata().map_err(failed)?.len();
+    let had_record = path(part).exists();
+    if let Err(e) = meta.write(part) {
+        if !had_record {
+            // Only a part written by one connection may stay, any other could have holes
+            if had_pieces || before >= meta.content_length {
                 let _ = file.set_len(0);
             }
-            return Err(std::io::Error::other(format!("{NO_PIECE_RECORD}: {e}")));
+            return Err(HttpError::NoRecord(e.to_string()));
         }
     }
-    allocate(file).inspect_err(|_| {
-        if !had_sidecar && file.set_len(before).is_ok() {
-            delete_chunk_meta(part_path);
-        }
-    })
+    allocate(file)
+        .inspect_err(|_| {
+            if !had_record && file.set_len(before).is_ok() {
+                delete(part);
+            }
+        })
+        .map_err(failed)
 }
 
 #[cfg(test)]

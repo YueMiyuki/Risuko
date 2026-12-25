@@ -1,50 +1,46 @@
 use super::*;
+use serde_json::json;
+
+const HELLO_SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+fn integrity(options: Value) -> Integrity {
+    Integrity::parse(options.as_object().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_mismatch_removes_the_file_and_a_match_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hello.bin");
+    std::fs::write(&path, b"hello").unwrap();
+    let never = CancellationToken::new();
+
+    let right = integrity(json!({
+        "checksum": format!("sha-256={HELLO_SHA256}"),
+        "piece-checksums": format!("sha-256={HELLO_SHA256}"),
+    }));
+    right.verify(&path, &never).await.unwrap();
+
+    let wrong = integrity(json!({ "piece-checksums": format!("md5={}", "0".repeat(32)) }));
+    let error = wrong.verify(&path, &never).await.unwrap_err();
+
+    assert!(
+        error.to_string().contains("piece 0 checksum mismatch"),
+        "{error}"
+    );
+    assert!(!path.exists());
+}
 
 #[tokio::test]
 async fn a_cancelled_verification_keeps_the_file() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("f.part");
-    fs::write(&path, b"abc").unwrap();
-    let whole = Some(
-        super::super::hasher::WholeChecksum::parse(&format!("sha-256={}", "0".repeat(64))).unwrap(),
-    );
-    let pieces = Some(
-        super::super::hasher::PieceChecksums::parse(&format!("sha-256={}", "0".repeat(64)))
-            .unwrap(),
-    );
+    let path = dir.path().join("hello.bin");
+    std::fs::write(&path, b"hello").unwrap();
     let cancel = CancellationToken::new();
     cancel.cancel();
+    let wrong = integrity(json!({ "checksum": format!("sha-256={}", "0".repeat(64)) }));
 
-    for (pieces, whole) in [(&None, &whole), (&pieces, &None), (&pieces, &whole)] {
-        let result = verify_output(&path, 3, pieces, whole, &cancel).await;
-        assert_eq!(result, Err(VERIFY_CANCELLED.to_string()));
-        assert!(path.exists());
-    }
-}
+    let result = wrong.verify(&path, &cancel).await;
 
-#[tokio::test]
-async fn a_checksum_option_is_verified_and_a_mismatch_removes_the_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("file.bin");
-    std::fs::write(&path, b"abc").unwrap();
-    let mut options = Map::new();
-    assert!(verify_checksum_option(&path, &options).await.is_ok());
-
-    options.insert(
-        "checksum".into(),
-        Value::String(
-            "sha-256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
-        ),
-    );
-    assert!(verify_checksum_option(&path, &options).await.is_ok());
+    assert_eq!(result, Err(HttpError::Cancelled));
     assert!(path.exists());
-
-    options.insert(
-        "checksum".into(),
-        Value::String(
-            "sha-256=0000000000000000000000000000000000000000000000000000000000000000".into(),
-        ),
-    );
-    assert!(verify_checksum_option(&path, &options).await.is_err());
-    assert!(!path.exists());
 }
