@@ -143,6 +143,15 @@ pub fn is_open(window: &Window, cx: &App) -> bool {
     part_of_window::<Modals>(window, cx).is_some_and(|modals| modals.read(cx).is_open())
 }
 
+// A dialog of this kind is shown or waits for its turn
+pub fn holds<D: Dialog>(window: &Window, cx: &App) -> bool {
+    part_of_window::<Modals>(window, cx).is_some_and(|modals| {
+        let modals = modals.read(cx);
+        let mut all = modals.stack.iter().chain(&modals.waiting);
+        all.any(|open| open.view.clone().downcast::<D>().is_ok())
+    })
+}
+
 // The open dialog of this kind, brought to the front
 pub fn raise<D: Dialog>(window: &mut Window, cx: &mut App) -> Option<Entity<D>> {
     let modals = part_of_window::<Modals>(window, cx)?;

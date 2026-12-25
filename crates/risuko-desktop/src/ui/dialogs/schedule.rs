@@ -9,7 +9,7 @@ use risuko_core::policies::MissedTask;
 use risuko_core::utils::format::{format_local_datetime, next_two_am_epoch};
 
 use crate::ui::kit::modal::{self, Dialog, Leave};
-use crate::ui::kit::{problem, toast, Btn, DateTimeField, Row, Sheet, TimeChosen};
+use crate::ui::kit::{problem, toast, Btn, DateTimeField, Group, Row, Sheet, TimeChosen};
 use crate::ui::shared::{tr, AskCore as _};
 
 pub struct Schedule {
@@ -184,8 +184,9 @@ impl Render for Missed {
         let list = v_flex()
             .id("missed-tasks")
             .max_h(px(320.))
+            .min_h_0()
             .overflow_y_scroll()
-            .children(rows);
+            .child(Group::new().children(rows));
         let later = Btn::new("missed-dismiss", tr("task.missed-schedule-dismiss", cx))
             .on_click(cx.listener(|dialog, _, window, cx| dialog.leave(Leave::Escape, window, cx)));
         let start = Btn::new("missed-start-all", tr("task.missed-schedule-start-all", cx))

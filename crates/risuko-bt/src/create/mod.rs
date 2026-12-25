@@ -208,6 +208,10 @@ fn padding_after(length: u64, piece_length: u32) -> u64 {
 }
 
 impl Plan {
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
     pub fn hybrid_padding(&self) -> u64 {
         self.hybrid_padding_with(self.piece_length)
     }

@@ -57,6 +57,7 @@ pub struct CreateTorrentProgress {
 #[serde(rename_all = "camelCase")]
 pub struct TorrentSourceInfo {
     pub total_length: u64,
+    pub file_count: usize,
     pub auto_piece_length: u32,
     pub hybrid_padding: BTreeMap<u32, u64>,
 }
@@ -197,6 +198,7 @@ pub async fn inspect_torrent_source(path: String) -> Result<TorrentSourceInfo, S
         .collect();
     Ok(TorrentSourceInfo {
         total_length: planned.total_length,
+        file_count: planned.file_count(),
         auto_piece_length: planned.piece_length,
         hybrid_padding,
     })
