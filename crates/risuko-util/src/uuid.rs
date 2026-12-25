@@ -1,36 +1,22 @@
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-fn stamp_v4(bytes: &mut [u8; 16]) {
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-}
-
-pub fn format_uuid_v4(mut bytes: [u8; 16]) -> String {
-    stamp_v4(&mut bytes);
-    let mut out = [0u8; 36];
-    let mut pos = 0usize;
-    for (idx, b) in bytes.into_iter().enumerate() {
-        if matches!(idx, 4 | 6 | 8 | 10) {
-            out[pos] = b'-';
-            pos += 1;
-        }
-        out[pos] = HEX[(b >> 4) as usize];
-        out[pos + 1] = HEX[(b & 0x0f) as usize];
-        pos += 2;
+pub fn format_uuid_v4(bytes: [u8; 16]) -> String {
+    let mut out = format_uuid_v4_simple(bytes);
+    for at in [8, 13, 18, 23] {
+        out.insert(at, '-');
     }
-    // SAFETY: out contains only ASCII hex digits and '-'
-    unsafe { String::from_utf8_unchecked(out.to_vec()) }
+    out
 }
 
 pub fn format_uuid_v4_simple(mut bytes: [u8; 16]) -> String {
-    stamp_v4(&mut bytes);
-    let mut out = [0u8; 32];
-    for (idx, b) in bytes.into_iter().enumerate() {
-        out[idx * 2] = HEX[(b >> 4) as usize];
-        out[idx * 2 + 1] = HEX[(b & 0x0f) as usize];
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut out = String::with_capacity(36);
+    for byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
-    // SAFETY: out contains only ASCII hex digits
-    unsafe { String::from_utf8_unchecked(out.to_vec()) }
+    out
 }
 
 #[cfg(test)]

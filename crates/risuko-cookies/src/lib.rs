@@ -1,9 +1,17 @@
 #[cfg(not(target_os = "android"))]
-mod browser;
+mod browsers;
+#[cfg(not(target_os = "android"))]
+mod chromium;
+#[cfg(not(target_os = "android"))]
+mod firefox;
+#[cfg(not(target_os = "android"))]
+mod host;
 #[cfg(not(target_os = "android"))]
 mod platform;
+#[cfg(target_os = "macos")]
+mod safari;
 #[cfg(not(target_os = "android"))]
-mod utils;
+mod snapshot;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -45,120 +53,24 @@ pub async fn list_browsers() -> Vec<BrowserInfo> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        tokio::task::spawn_blocking(list_browsers_sync)
+        tokio::task::spawn_blocking(browsers::list)
             .await
             .unwrap_or_default()
     }
 }
 
-#[cfg(not(target_os = "android"))]
-enum CookieSource {
-    Chromium(fn() -> browser::chromium::BrowserConfig),
-    Firefox(fn() -> browser::firefox::BrowserConfig),
-    #[cfg(target_os = "macos")]
-    Safari,
-}
-
-#[cfg(not(target_os = "android"))]
-struct KnownBrowser {
-    id: &'static str,
-    name: &'static str,
-    source: CookieSource,
-}
-
-#[cfg(not(target_os = "android"))]
-const BROWSERS: &[KnownBrowser] = &[
-    KnownBrowser {
-        id: "chrome",
-        name: "Google Chrome",
-        source: CookieSource::Chromium(browser::chromium::BrowserConfig::chrome),
-    },
-    KnownBrowser {
-        id: "edge",
-        name: "Microsoft Edge",
-        source: CookieSource::Chromium(browser::chromium::BrowserConfig::edge),
-    },
-    KnownBrowser {
-        id: "brave",
-        name: "Brave",
-        source: CookieSource::Chromium(browser::chromium::BrowserConfig::brave),
-    },
-    KnownBrowser {
-        id: "chromium",
-        name: "Chromium",
-        source: CookieSource::Chromium(browser::chromium::BrowserConfig::chromium),
-    },
-    KnownBrowser {
-        id: "vivaldi",
-        name: "Vivaldi",
-        source: CookieSource::Chromium(browser::chromium::BrowserConfig::vivaldi),
-    },
-    KnownBrowser {
-        id: "opera",
-        name: "Opera",
-        source: CookieSource::Chromium(browser::chromium::BrowserConfig::opera),
-    },
-    #[cfg(target_os = "macos")]
-    KnownBrowser {
-        id: "arc",
-        name: "Arc",
-        source: CookieSource::Chromium(browser::chromium::BrowserConfig::arc),
-    },
-    KnownBrowser {
-        id: "firefox",
-        name: "Firefox",
-        source: CookieSource::Firefox(browser::firefox::BrowserConfig::firefox),
-    },
-    KnownBrowser {
-        id: "librewolf",
-        name: "LibreWolf",
-        source: CookieSource::Firefox(browser::firefox::BrowserConfig::librewolf),
-    },
-    KnownBrowser {
-        id: "zen",
-        name: "Zen Browser",
-        source: CookieSource::Firefox(browser::firefox::BrowserConfig::zen),
-    },
-    #[cfg(target_os = "macos")]
-    KnownBrowser {
-        id: "safari",
-        name: "Safari",
-        source: CookieSource::Safari,
-    },
-];
-
-#[cfg(not(target_os = "android"))]
-impl CookieSource {
-    fn is_available(&self) -> bool {
-        match self {
-            Self::Chromium(config) => browser::chromium::is_available(&config()),
-            Self::Firefox(config) => browser::firefox::is_available(&config()),
-            #[cfg(target_os = "macos")]
-            Self::Safari => browser::safari::is_available(),
-        }
-    }
-
-    fn extract(&self, host: &str) -> Result<Vec<Cookie>, String> {
-        match self {
-            Self::Chromium(config) => browser::chromium::extract_cookies(&config(), host),
-            Self::Firefox(config) => browser::firefox::extract_cookies(&config(), host),
-            #[cfg(target_os = "macos")]
-            Self::Safari => browser::safari::extract_cookies(host),
-        }
-    }
-}
-
-#[cfg(not(target_os = "android"))]
-fn list_browsers_sync() -> Vec<BrowserInfo> {
-    BROWSERS
-        .iter()
-        .map(|known| BrowserInfo {
-            id: known.id.into(),
-            name: known.name.into(),
-            available: known.source.is_available(),
-            user_agent: default_ua(known.id),
-        })
-        .collect()
+pub async fn cookies_for_url(browser: &str, target: &str) -> Result<HostCookies, String> {
+    let url = Url::parse(target)
+        .or_else(|_| Url::parse(&format!("https://{target}")))
+        .map_err(|e| e.to_string())?;
+    let host = url.host_str().ok_or("invalid url")?.to_string();
+    let cookies = cookies_for_host(browser, &host).await?;
+    tracing::debug!("{browser}: {} cookies for {host}", cookies.len());
+    Ok(HostCookies {
+        host,
+        user_agent: default_user_agent(browser),
+        cookies,
+    })
 }
 
 async fn cookies_for_host(browser: &str, host: &str) -> Result<Vec<Cookie>, String> {
@@ -169,65 +81,24 @@ async fn cookies_for_host(browser: &str, host: &str) -> Result<Vec<Cookie>, Stri
     }
     #[cfg(not(target_os = "android"))]
     {
-        let browser = browser.to_string();
-        let host = host.to_string();
-        tokio::task::spawn_blocking(move || cookies_for_host_sync(&browser, &host))
+        let (browser, host) = (browser.to_string(), host.to_string());
+        tokio::task::spawn_blocking(move || browsers::cookies(&browser, &host))
             .await
             .map_err(|e| e.to_string())?
     }
 }
 
-#[cfg(not(target_os = "android"))]
-fn cookies_for_host_sync(browser: &str, host: &str) -> Result<Vec<Cookie>, String> {
-    tracing::debug!(target: "risuko_cookies", "cookies_for_host_sync: browser={} host={}", browser, host);
-
-    let result = match BROWSERS.iter().find(|known| known.id == browser) {
-        Some(known) => known.source.extract(host),
-        None if matches!(browser, "arc" | "safari") => {
-            Err(format!("{browser} only available on macos"))
-        }
-        None => Err(format!("unsupported browser: {}", browser)),
-    };
-
-    match &result {
-        Ok(cookies) => {
-            tracing::debug!(target: "risuko_cookies", "cookies_for_host_sync: browser={} host={} -> {} cookies", browser, host, cookies.len())
-        }
-        Err(e) => {
-            tracing::debug!(target: "risuko_cookies", "cookies_for_host_sync: browser={} host={} -> error: {}", browser, host, e)
-        }
-    }
-
-    result
-}
-
-pub async fn cookies_for_url(browser: &str, target: &str) -> Result<HostCookies, String> {
-    let url = Url::parse(target)
-        .or_else(|_| Url::parse(&format!("https://{}", target)))
-        .map_err(|e| e.to_string())?;
-    let host = url.host_str().ok_or("invalid url")?;
-    tracing::debug!(target: "risuko_cookies", "cookies_for_url: browser={} target={} -> host={}", browser, target, host);
-
-    let cookies = cookies_for_host(browser, host).await?;
-    let user_agent = default_ua(browser);
-
-    Ok(HostCookies {
-        host: host.to_string(),
-        user_agent,
-        cookies,
-    })
-}
-
-fn default_ua(browser: &str) -> String {
+fn default_user_agent(browser: &str) -> String {
     match browser {
         "firefox" | "librewolf" | "zen" => {
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0".into()
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0"
         }
         "safari" => {
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15".into()
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
         }
         _ => {
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".into()
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         }
     }
+    .into()
 }

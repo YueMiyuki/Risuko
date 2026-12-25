@@ -1,47 +1,27 @@
-use crate::utils::host::cookie_covers_host;
-use crate::utils::{paths, time};
+use std::path::PathBuf;
+
+use crate::browsers::expand;
+use crate::host::cookie_covers_host;
 use crate::Cookie;
 
-pub fn is_available() -> bool {
-    find_cookie_file().is_some()
-}
+// Seconds between 1970 and 2001, where Apple counts from
+const APPLE_EPOCH_OFFSET: f64 = 978_307_200.0;
 
-fn find_cookie_file() -> Option<std::path::PathBuf> {
-    paths::find_first_existing(&[
+pub(crate) fn cookie_file() -> Option<PathBuf> {
+    [
         "~/Library/Cookies/Cookies.binarycookies",
         "~/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
-    ])
+    ]
+    .into_iter()
+    .map(expand)
+    .find(|path| path.exists())
 }
 
-pub fn extract_cookies(host: &str) -> Result<Vec<Cookie>, String> {
-    let Some(cookie_db) = find_cookie_file() else {
-        return Err("safari cookie file not found".to_string());
-    };
-    tracing::debug!(target: "risuko_cookies", "safari: using db path {}", cookie_db.display());
-
-    let data = std::fs::read(&cookie_db).map_err(|e| e.to_string())?;
-    let raw_cookies = parse_binary_cookies(&data)?;
-
-    tracing::debug!(target: "risuko_cookies", "safari: total cookies parsed = {}", raw_cookies.len());
-
-    let mut cookies = Vec::new();
-    let mut skipped_domain = 0usize;
-
-    for raw in raw_cookies {
-        if !cookie_covers_host(host, &raw.domain) {
-            tracing::trace!(target: "risuko_cookies", "safari: skip cookie '{}' domain={} (does not cover {})", raw.name, raw.domain, host);
-            skipped_domain += 1;
-            continue;
-        }
-        tracing::trace!(target: "risuko_cookies", "safari: keep cookie '{}' domain={} value_len={}", raw.name, raw.domain, raw.value.len());
-        cookies.push(raw);
-    }
-
-    tracing::debug!(target: "risuko_cookies",
-        "safari: host_filter={:?} -> kept={} skipped_domain={}",
-        host, cookies.len(), skipped_domain
-    );
-
+pub(crate) fn cookies(host: &str) -> Result<Vec<Cookie>, String> {
+    let file = cookie_file().ok_or("safari cookie file not found")?;
+    let data = std::fs::read(&file).map_err(|e| e.to_string())?;
+    let mut cookies = parse_binary_cookies(&data)?;
+    cookies.retain(|cookie| cookie_covers_host(host, &cookie.domain));
     Ok(cookies)
 }
 
@@ -119,7 +99,7 @@ fn parse_page(page: &[u8], cookies: &mut Vec<Cookie>) -> Result<(), String> {
             continue;
         }
         if let Err(e) = parse_cookie(&page[cookie_offset..], cookies) {
-            tracing::debug!(target: "risuko_cookies", "safari: skipping cookie record: {}", e);
+            tracing::debug!("safari: skipping cookie record: {}", e);
         }
     }
 
@@ -159,7 +139,8 @@ fn parse_cookie(cookie: &[u8], cookies: &mut Vec<Cookie>) -> Result<(), String> 
         path,
         secure: (flags & 0x01) != 0,
         http_only: (flags & 0x04) != 0,
-        expires: time::safari_to_unix(expiry),
+        expires: (expiry > 0.0 && expiry.is_finite())
+            .then_some((expiry + APPLE_EPOCH_OFFSET) as u64),
     });
 
     Ok(())
