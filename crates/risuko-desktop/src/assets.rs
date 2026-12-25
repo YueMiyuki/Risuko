@@ -14,6 +14,7 @@ gpui_kit::assets::icon_assets!(
         CalendarClock,
         ChartColumn,
         ChevronsDownUp,
+        CircleDashed,
         Clock,
         CloudUpload,
         Dices,

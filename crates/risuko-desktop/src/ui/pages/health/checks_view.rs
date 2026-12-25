@@ -1,0 +1,197 @@
+use gpui_kit::assets::IconName;
+use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, px, AnyElement, App, Context, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window,
+};
+use risuko_core::health::{HealthCheck, HealthStatus};
+
+use super::checks::{Checks, Section};
+use super::report::{status_label, Fix, Run};
+use crate::ui::kit::{icon, keep_activation_key, problem, Btn, Group, TextStyle as _};
+use crate::ui::paragraph::paragraph;
+use crate::ui::shared::{i18n, tr};
+use crate::ui::spacing::{gap, inset, page_inset};
+use crate::ui::theme::{focus_ring, sp, Palette};
+
+const CONTENT_WIDTH: f32 = 760.;
+// Check rows start under the name of their group
+const INDENT: f32 = 22.;
+
+fn mark(status: HealthStatus, side: f32, cx: &App) -> gpui_kit::component::Icon {
+    let p = Palette::current(cx);
+    let (name, color): (IconName, Hsla) = match status {
+        HealthStatus::Ok => (IconName::CircleCheck, p.success),
+        HealthStatus::Warn => (IconName::TriangleAlert, p.warning),
+        HealthStatus::Fail => (IconName::CircleX, p.danger),
+        HealthStatus::Skipped => (IconName::CircleDashed, p.text_3),
+    };
+    icon(name, side, cx).text_color(color)
+}
+
+impl Checks {
+    fn head(&self, index: usize, section: &Section, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::current(cx);
+        let id = section.group.id();
+        let name = tr(&format!("health.categories.{id}"), cx);
+        let is_open = section.is_open == Some(true);
+        let counts = [
+            HealthStatus::Fail,
+            HealthStatus::Warn,
+            HealthStatus::Skipped,
+            HealthStatus::Ok,
+        ]
+        .into_iter()
+        .filter_map(|status| {
+            let count = section.answer.count(status);
+            let label = tr(status_label(status), cx);
+            (count > 0).then(|| {
+                h_flex()
+                    .id(SharedString::from(format!("health-count-{id}-{status:?}")))
+                    .aria_label(format!("{count} {label}"))
+                    .flex_row_dir(cx)
+                    .gap(gap::BOUND)
+                    .note(&p)
+                    .child(mark(status, 12., cx))
+                    .child(count.to_string())
+                    .test_support()
+            })
+        })
+        .collect::<Vec<_>>();
+        let toggle = h_flex()
+            .id(SharedString::from(format!("health-grp-{id}")))
+            .role(Role::Button)
+            .aria_label(name.clone())
+            .aria_expanded(is_open)
+            .flex_row_dir(cx)
+            .flex_1()
+            .min_w_0()
+            .h(px(28.))
+            .gap(gap::PEER)
+            .rounded(px(6.))
+            .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| focus_ring(s, &p))
+            .on_key_down(keep_activation_key)
+            .on_click(cx.listener(move |checks, _, _, cx| checks.toggle(index, cx)))
+            .child(
+                icon(
+                    if is_open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    },
+                    14.,
+                    cx,
+                )
+                .text_color(p.text_3),
+            )
+            .child(div().min_w_0().truncate().heading(&p).child(name))
+            .child(div().flex_1())
+            .child(h_flex().flex_row_dir(cx).gap(gap::GROUP).children(counts))
+            .test_support();
+        let run = Btn::icon(
+            SharedString::from(format!("health-run-{id}")),
+            IconName::RefreshCw,
+            tr("health.run-group", cx),
+        )
+        .busy(section.is_busy())
+        .on_click(cx.listener(move |checks, _, window, cx| {
+            checks.run(index, Run::Quick, window, cx);
+        }));
+        h_flex()
+            .flex_row_dir(cx)
+            .px(inset::WELL)
+            .py(inset::CHIP)
+            .gap(gap::PEER)
+            .child(toggle)
+            .child(run)
+            .into_any_element()
+    }
+
+    fn line(&self, check: &HealthCheck, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::current(cx);
+        let status = tr(status_label(check.status), cx);
+        let fix = Fix::of(check).map(|fix| {
+            let id = SharedString::from(format!("fix-{}", check.id));
+            Btn::new(id, tr(fix.label(), cx))
+                .small()
+                .busy(fix == Fix::RestartEngine && self.is_restarting)
+                .on_click(cx.listener(move |checks, _, window, cx| {
+                    checks.apply(fix, window, cx);
+                }))
+        });
+        h_flex()
+            .id(SharedString::from(format!("health-check-{}", check.id)))
+            .aria_label(format!("{status}: {}", check.message))
+            .flex_row_dir(cx)
+            .flex_wrap()
+            .justify_end()
+            .ps(inset::WELL + px(INDENT), cx)
+            .pe(inset::WELL, cx)
+            .py(inset::CONTROL)
+            .gap(gap::PEER)
+            .child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .flex_1()
+                    .min_w(px(220.))
+                    .items_start()
+                    .gap(gap::PEER)
+                    .child(
+                        h_flex()
+                            .h(sp(18.))
+                            .flex_shrink_0()
+                            .child(mark(check.status, 14., cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .body(&p)
+                            .line_height(sp(18.))
+                            .child(paragraph(check.message.clone())),
+                    ),
+            )
+            .children(fix)
+            .test_support()
+            .into_any_element()
+    }
+}
+
+impl Render for Checks {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let error = self.error.as_ref().map(|error| {
+            let text = i18n(cx).t_args("health.error", &[("error", error)]);
+            problem(text, cx)
+        });
+        let mut rows = Vec::new();
+        for (index, section) in self.sections.iter().enumerate() {
+            rows.push(self.head(index, section, cx));
+            if section.is_open == Some(true) {
+                let checks = section.answer.checks.iter();
+                rows.extend(checks.map(|check| self.line(check, cx)));
+            }
+        }
+        div()
+            .id("health-view")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .px(page_inset(window))
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .pb(inset::PAGE)
+                    .gap(gap::GROUP)
+                    .when_some(error, |el, error| el.child(error))
+                    .child(Group::new().children(rows)),
+            )
+            .test_support()
+    }
+}

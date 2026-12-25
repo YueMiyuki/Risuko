@@ -1,5 +1,7 @@
 {
 	"title": "健康检查",
+	"checks": "检查",
+	"copy-report": "复制报告",
 	"subtitle": "检查引擎、网络和系统状态",
 	"run-all": "运行全部检查",
 	"inspect-logs": "检查日志",
@@ -21,6 +23,7 @@
 	"logs-search": "搜索日志",
 	"logs-search-placeholder": "筛选消息...",
 	"logs-refresh": "刷新日志",
+	"logs-newest": "跳到最新",
 	"logs-loading": "正在加载日志...",
 	"logs-no-files": "未找到日志文件",
 	"logs-empty": "没有符合当前筛选条件的日志条目",

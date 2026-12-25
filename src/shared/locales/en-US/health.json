@@ -1,5 +1,7 @@
 {
 	"title": "Health Checks",
+	"checks": "Checks",
+	"copy-report": "Copy report",
 	"subtitle": "Inspect engine, network, and system status",
 	"run-all": "Run all checks",
 	"inspect-logs": "Inspect logs",
@@ -21,6 +23,7 @@
 	"logs-search": "Search logs",
 	"logs-search-placeholder": "Filter messages...",
 	"logs-refresh": "Refresh logs",
+	"logs-newest": "Jump to newest",
 	"logs-loading": "Loading logs...",
 	"logs-no-files": "No log files found",
 	"logs-empty": "No log entries match the current filters",
