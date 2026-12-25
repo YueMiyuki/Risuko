@@ -21,10 +21,11 @@ impl TaskManager {
         let (busy, mut free_slots) = self.busy_gids(&tasks, options.max_concurrent_downloads());
         for task in tasks.iter_mut() {
             let holds_slot = task.holds_download_slot();
-            if busy.contains(&task.gid)
-                || task.status != TaskStatus::Waiting
-                || !task.can_be_started()
+            // Hashing the gid comes late, a long queue passes here for every task that ends
+            if task.status != TaskStatus::Waiting
                 || (holds_slot && free_slots == 0)
+                || !task.can_be_started()
+                || busy.contains(&task.gid)
                 || finish_seeding_if_due(task, options.seed_goal(), &self.events)
             {
                 continue;
@@ -41,16 +42,16 @@ impl TaskManager {
         let (busy, free_slots) = self.busy_gids(&tasks, max_concurrent);
         tasks.iter().any(|task| {
             task.status == TaskStatus::Waiting
-                && !busy.contains(&task.gid)
-                && task.can_be_started()
                 && (free_slots > 0 || !task.holds_download_slot())
+                && task.can_be_started()
+                && !busy.contains(&task.gid)
         })
     }
 
     fn busy_gids(&self, tasks: &[DownloadTask], max_concurrent: usize) -> (HashSet<String>, usize) {
         let mut busy = self.workers.gids();
         let is_seeder =
-            |task: &&DownloadTask| busy.contains(&task.gid) && !task.holds_download_slot();
+            |task: &&DownloadTask| !task.holds_download_slot() && busy.contains(&task.gid);
         let seeders = tasks.iter().filter(is_seeder).count();
         let free_slots = (max_concurrent + seeders).saturating_sub(busy.len());
         busy.extend(self.updating_tasks.lock().iter().cloned());

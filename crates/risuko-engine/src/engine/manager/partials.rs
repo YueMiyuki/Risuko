@@ -53,9 +53,11 @@ fn partials(task: &DownloadTask) -> Vec<(&str, String)> {
                 .collect()
         }
         _ => {
-            let part = partial_of(task).map(|part| part.to_string_lossy().into_owned());
+            let Some(part) = partial_of(task) else {
+                return Vec::new();
+            };
             let link = task.uris.first().map_or("", |uri| resource_key(uri));
-            part.map(|part| (link, part)).into_iter().collect()
+            vec![(link, part.to_string_lossy().into_owned())]
         }
     }
 }
