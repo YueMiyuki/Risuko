@@ -17,9 +17,8 @@ use super::routing::{resolve_routing, strip_part_suffix, TaskRoutingRule};
 use super::session::SessionManager;
 use super::speed_limiter::SpeedLimiter;
 use super::task::{
-    generate_gid, BeforeCheck, DownloadFile, DownloadTask, Ed2kKadTaskStatus, FileUri, PeerInfo,
-    StatusKeys, TaskFileStamp, TaskKind, TaskPatch, TaskResumeRecord, TaskStatus,
-    UpdateTaskOutcome,
+    generate_gid, Audience, BeforeCheck, DownloadFile, DownloadTask, Ed2kKadTaskStatus, FileUri,
+    PeerInfo, TaskFileStamp, TaskKind, TaskPatch, TaskResumeRecord, TaskStatus, UpdateTaskOutcome,
 };
 use super::task::{UsenetRepairFailure, UsenetTaskData, UsenetTaskOptions};
 #[cfg(test)]
@@ -84,6 +83,7 @@ mod workers;
 
 pub use link::{media_downloads_supported, uri_kind, UriKind};
 pub(super) use revlock::RevLock;
+pub use status::{Listed, Page};
 pub(super) use torrents::saved_torrent_path_in;
 pub use torrents::seeds_in_place;
 

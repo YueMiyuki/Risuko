@@ -81,7 +81,8 @@ async fn serve(state: RpcState, mut socket: Socket) {
                         uses_aria2 = uses_aria2 || uses_aria2_names(message);
                         is_authorized = is_authorized || auth::carries_secret(&state.secret, message);
                     }
-                    protocol::answer_text(&state, parsed).await
+                    let answer = protocol::answer(&state, parsed).await;
+                    answer.map(|answer| protocol::to_text(&answer))
                 }
                 Some(Ok(WsMessage::Ping(payload))) => {
                     if socket.send_pong(&payload).await.is_err() {
@@ -93,7 +94,10 @@ async fn serve(state: RpcState, mut socket: Socket) {
                 Some(Ok(WsMessage::Binary(_) | WsMessage::Pong(_))) => None,
             },
             event = events.recv() => match event {
-                Ok(event) if is_authorized => event.to_notification(uses_aria2),
+                Ok(event) if is_authorized => {
+                    let notification = event.to_notification(uses_aria2);
+                    notification.map(|event| protocol::to_text(&event))
+                }
                 Ok(_) => None,
                 Err(RecvError::Lagged(missed)) => {
                     tracing::warn!("WebSocket client lagged, dropped {missed} event(s)");
@@ -103,11 +107,7 @@ async fn serve(state: RpcState, mut socket: Socket) {
             },
         };
         if let Some(outgoing) = outgoing {
-            if socket
-                .send_text(&protocol::to_text(&outgoing))
-                .await
-                .is_err()
-            {
+            if socket.send_text(&outgoing).await.is_err() {
                 break;
             }
         }

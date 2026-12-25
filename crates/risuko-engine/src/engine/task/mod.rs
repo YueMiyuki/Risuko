@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+mod audience;
 mod bt;
 mod files;
 mod naming;
@@ -9,12 +10,13 @@ mod peer;
 mod status;
 mod usenet;
 
+pub use audience::Audience;
 pub use bt::{BeforeCheck, TaskFileStamp, TaskResumeRecord};
 pub use files::{ChunkProgress, DownloadFile, FileUri, MirrorStat, MirrorState, UriStatus};
 pub use naming::without_part_suffix;
 pub use new::generate_gid;
 pub use peer::PeerInfo;
-pub use status::StatusKeys;
+pub use status::{StatusKeys, StatusView};
 pub use usenet::{
     UsenetRepairFailure, UsenetTaskData, UsenetTaskFile, UsenetTaskOptions, UsenetTaskSegment,
 };

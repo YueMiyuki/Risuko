@@ -1,8 +1,10 @@
 use std::fmt::Display;
 
-use serde::Serialize;
-use serde_json::{Map, Value};
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
+use serde_json::Value;
 
+use super::audience::Audience;
 use super::{DownloadTask, TaskKind, TaskStatus};
 use crate::engine::torrent::disk_component;
 use crate::engine::util::now_ms;
@@ -21,33 +23,36 @@ impl<'a> StatusKeys<'a> {
     }
 }
 
-struct Fields<'a> {
+struct AsText<T>(T);
+
+impl<T: Display> Serialize for AsText<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
+    }
+}
+
+struct Fields<'a, M> {
     keys: &'a StatusKeys<'a>,
-    map: Map<String, Value>,
+    audience: Audience,
+    map: M,
 }
 
-impl Fields<'_> {
-    fn text(&mut self, key: &str, value: Option<impl Display>) {
-        if let Some(value) = value.filter(|_| self.keys.wants(key)) {
-            self.map.insert(key.into(), value.to_string().into());
+impl<M: SerializeMap> Fields<'_, M> {
+    fn put(&mut self, key: &'static str, value: Option<impl Serialize>) -> Result<(), M::Error> {
+        match value {
+            Some(value) if self.keys.wants(key) && self.audience.may_read(key) => {
+                self.map.serialize_entry(key, &value)
+            }
+            _ => Ok(()),
         }
     }
 
-    fn flag(&mut self, key: &str, is_set: bool) {
-        if is_set && self.keys.wants(key) {
-            self.map.insert(key.into(), true.into());
-        }
-    }
-
-    fn json<T: Serialize>(&mut self, key: &str, value: Option<T>) {
-        if let Some(value) = value.filter(|_| self.keys.wants(key)) {
-            let value = serde_json::to_value(value).unwrap_or_default();
-            self.map.insert(key.into(), value);
-        }
+    fn text(&mut self, key: &'static str, value: Option<impl Display>) -> Result<(), M::Error> {
+        self.put(key, value.map(AsText))
     }
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Bittorrent<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,91 +79,127 @@ struct BittorrentInfo<'a> {
     dir_name: Option<String>,
 }
 
-impl DownloadTask {
-    pub fn to_rpc_status(&self, keys: &[String]) -> Value {
-        self.status_fields(&StatusKeys::new(keys))
-    }
+// A task as aria2 clients read it, with every number written as text
+pub struct StatusView<'a> {
+    pub task: &'a DownloadTask,
+    pub keys: &'a StatusKeys<'a>,
+    pub audience: Audience,
+}
 
-    pub fn status_fields(&self, keys: &StatusKeys<'_>) -> Value {
+impl Serialize for StatusView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            task,
+            keys,
+            audience,
+        } = *self;
         let mut out = Fields {
             keys,
-            map: Map::new(),
+            audience,
+            map: serializer.serialize_map(None)?,
         };
-        out.text("gid", Some(&self.gid));
-        out.text("status", Some(self.status));
-        out.text("kind", Some(self.kind.as_str()));
-        out.text("totalLength", Some(self.total_length));
-        out.text("completedLength", Some(self.completed_length));
-        out.text("downloadSpeed", Some(self.download_speed));
-        out.text("uploadSpeed", Some(self.upload_speed));
-        out.text("uploadLength", Some(self.upload_length));
-        out.text("connections", Some(self.connections));
-        out.text("dir", Some(&self.dir));
-        out.text("tag", self.tag.as_ref());
-        out.json("files", Some(&self.files));
-        out.text("errorCode", self.error_code.as_ref());
-        out.text("errorMessage", self.error_message.as_ref());
-        out.flag("missingParts", self.missing_parts);
-        out.text("createdAt", Some(self.created_at));
-        out.text("startAt", self.start_at);
-        out.flag("scheduleMissed", self.schedule_missed);
-        out.json(
+        out.put("gid", Some(&task.gid))?;
+        out.put("status", Some(task.status))?;
+        out.put("kind", Some(task.kind.as_str()))?;
+        out.text("totalLength", Some(task.total_length))?;
+        out.text("completedLength", Some(task.completed_length))?;
+        out.text("downloadSpeed", Some(task.download_speed))?;
+        out.text("uploadSpeed", Some(task.upload_speed))?;
+        out.text("uploadLength", Some(task.upload_length))?;
+        out.text("connections", Some(task.connections))?;
+        out.put("dir", Some(&task.dir))?;
+        out.put("tag", task.tag.as_ref())?;
+        out.put("files", Some(audience.files(&task.files)))?;
+        out.put("errorCode", task.error_code.as_ref())?;
+        out.put("errorMessage", task.error_message.as_ref())?;
+        out.put("missingParts", task.missing_parts.then_some(true))?;
+        out.text("createdAt", Some(task.created_at))?;
+        out.text("startAt", task.start_at)?;
+        out.put("scheduleMissed", task.schedule_missed.then_some(true))?;
+        out.put(
             "chunkProgress",
-            Some(&self.chunk_progress).filter(|chunks| !chunks.is_empty()),
-        );
-        out.json(
+            Some(&task.chunk_progress).filter(|chunks| !chunks.is_empty()),
+        )?;
+        out.put(
             "mirrors",
-            Some(&self.mirror_progress).filter(|mirrors| !mirrors.is_empty()),
-        );
-        if matches!(self.kind, TaskKind::Torrent | TaskKind::Ed2k) {
-            out.text("seeder", Some(self.seeder));
-            out.text("seedingTime", Some(self.seeding_total_ms(now_ms())));
+            Some(audience.mirrors(&task.mirror_progress)).filter(|mirrors| !mirrors.is_empty()),
+        )?;
+        if matches!(task.kind, TaskKind::Torrent | TaskKind::Ed2k) {
+            out.text("seeder", Some(task.seeder))?;
+            out.text("seedingTime", Some(task.seeding_total_ms(now_ms())))?;
         }
-        match self.kind {
-            TaskKind::Torrent => self.torrent_fields(&mut out),
+        match task.kind {
+            TaskKind::Torrent => task.torrent_fields(&mut out)?,
             TaskKind::Ed2k => {
-                out.text("ed2kLink", self.uris.first());
-                out.text("numPeers", Some(self.connections));
-                out.json("ed2kKad", self.ed2k_kad.as_ref());
+                out.put("ed2kLink", task.uris.first())?;
+                out.text("numPeers", Some(task.connections))?;
+                out.put("ed2kKad", task.ed2k_kad.as_ref())?;
             }
-            TaskKind::M3u8 => out.text("m3u8Link", self.uris.first()),
+            TaskKind::M3u8 => {
+                let link = task.uris.first().map(|link| audience.link(link));
+                out.put("m3u8Link", link)?;
+            }
             TaskKind::Usenet => {
-                out.json("usenet", self.usenet.as_ref());
-                out.text("usenetStage", self.usenet_stage.as_ref());
-                out.text("usenetWarning", self.usenet_warning.as_ref());
-                out.json("usenetRepairFailure", self.usenet_repair_failure.as_ref());
+                out.put("usenet", task.usenet.as_ref())?;
+                out.put("usenetStage", task.usenet_stage.as_ref())?;
+                out.put("usenetWarning", task.usenet_warning.as_ref())?;
+                out.put("usenetRepairFailure", task.usenet_repair_failure.as_ref())?;
             }
             _ => {}
         }
-        Value::Object(out.map)
+        out.map.end()
+    }
+}
+
+impl DownloadTask {
+    pub fn to_rpc_status(&self, keys: &[String]) -> Value {
+        let keys = StatusKeys::new(keys);
+        let view = StatusView {
+            task: self,
+            keys: &keys,
+            audience: Audience::App,
+        };
+        serde_json::to_value(view).unwrap_or_default()
     }
 
-    fn torrent_fields(&self, out: &mut Fields<'_>) {
-        out.text("infoHash", self.info_hash.as_ref());
-        out.text("infoHashV2", self.info_hash_v2.as_ref());
-        out.text("metaVersion", self.meta_version.as_ref());
-        out.json(
-            "bittorrent",
-            Some(Bittorrent {
-                info_hash: self.info_hash.as_deref(),
-                info_hash_v2: self.info_hash_v2.as_deref(),
-                meta_version: self.meta_version.as_deref(),
-                info: self.bt_name.as_deref().map(|name| BittorrentInfo {
+    fn bittorrent(&self, audience: Audience) -> Bittorrent<'_> {
+        let name = self.bt_name.as_deref();
+        if audience == Audience::PeerBanHelper {
+            return Bittorrent {
+                info: name.map(|name| BittorrentInfo {
                     name,
-                    dir_name: Some(disk_component(name)).filter(|dir| dir != name),
+                    dir_name: None,
                 }),
-                comment: self.bt_comment.as_deref(),
-                creation_date: self.bt_creation_date,
-                announce_list: &self.bt_announce_list,
-            }),
-        );
-        out.text("numSeeders", Some(self.num_seeders));
-        out.text("pieceLength", Some(self.piece_length).filter(|n| *n > 0));
-        out.text("numPieces", Some(self.num_pieces).filter(|n| *n > 0));
-        if self.status == TaskStatus::Active {
-            out.text("verifiedLength", self.checked_length());
-            out.text("swarmSeeders", self.swarm_seeders);
-            out.text("swarmLeechers", self.swarm_leechers);
+                ..Bittorrent::default()
+            };
         }
+        Bittorrent {
+            info_hash: self.info_hash.as_deref(),
+            info_hash_v2: self.info_hash_v2.as_deref(),
+            meta_version: self.meta_version.as_deref(),
+            info: name.map(|name| BittorrentInfo {
+                name,
+                dir_name: Some(disk_component(name)).filter(|dir| dir != name),
+            }),
+            comment: self.bt_comment.as_deref(),
+            creation_date: self.bt_creation_date,
+            announce_list: &self.bt_announce_list,
+        }
+    }
+
+    fn torrent_fields<M: SerializeMap>(&self, out: &mut Fields<'_, M>) -> Result<(), M::Error> {
+        out.put("infoHash", self.info_hash.as_ref())?;
+        out.put("infoHashV2", self.info_hash_v2.as_ref())?;
+        out.put("metaVersion", self.meta_version.as_ref())?;
+        out.put("bittorrent", Some(self.bittorrent(out.audience)))?;
+        out.text("numSeeders", Some(self.num_seeders))?;
+        out.text("pieceLength", Some(self.piece_length).filter(|n| *n > 0))?;
+        out.text("numPieces", Some(self.num_pieces).filter(|n| *n > 0))?;
+        if self.status == TaskStatus::Active {
+            out.text("verifiedLength", self.checked_length())?;
+            out.text("swarmSeeders", self.swarm_seeders)?;
+            out.text("swarmLeechers", self.swarm_leechers)?;
+        }
+        Ok(())
     }
 }

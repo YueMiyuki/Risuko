@@ -50,7 +50,7 @@ async fn pbh_listener_refuses_multicall() {
             "params": ["token:secret", ["http://127.0.0.1:1/a"]]
         }]]
     });
-    let response = protocol::answer_request(&state, request).await.unwrap();
+    let response = answered(&state, request).await;
     assert_eq!(response["error"]["code"], METHOD_NOT_FOUND, "{response}");
 }
 
@@ -61,7 +61,7 @@ async fn pbh_listener_checks_every_batch_item() {
         authed_call("aria2.getVersion", vec![]),
         authed_call("aria2.addUri", vec![json!(["http://127.0.0.1:1/a"])]),
     ]);
-    let response = protocol::answer(&state, batch).await.unwrap();
+    let response = answered(&state, batch).await;
     let items = response.as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert!(items[0].get("result").is_some(), "{response}");

@@ -6,9 +6,10 @@ use bytes::Bytes;
 use http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
+use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::protocol::{self, RpcError};
+use super::protocol::{self, Answer, Envelope, RpcError};
 use super::{socket, Connection, Listener, RpcState};
 
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -143,7 +144,7 @@ async fn post(state: RpcState, request: Request<Incoming>) -> HttpResponse {
         );
     };
     let parsed = serde_json::from_slice::<Value>(&body.to_bytes());
-    match protocol::answer_text(&state, parsed).await {
+    match protocol::answer(&state, parsed).await {
         Some(answer) => json_response(&answer),
         None => text_response(StatusCode::NO_CONTENT, ""),
     }
@@ -166,7 +167,7 @@ async fn get(state: RpcState, query: &str) -> HttpResponse {
         if is_read_only_only && !protocol::is_read_only(&request) {
             let id = request.get("id").cloned().unwrap_or(Value::Null);
             let refusal = RpcError::failed("State-changing methods over GET need an rpc-secret");
-            return Some(protocol::error_envelope(id, &refusal));
+            return Some(Envelope::refused(id, refusal));
         }
         protocol::answer_request(&state, request).await
     };
@@ -174,17 +175,20 @@ async fn get(state: RpcState, query: &str) -> HttpResponse {
     let answer = match params {
         Value::Array(batch) if method.is_empty() && id.is_null() => {
             if batch.is_empty() {
-                return json_response(&protocol::invalid_request(Value::Null));
+                return json_response(&Envelope::invalid_request(Value::Null));
             }
             let mut answers = Vec::with_capacity(batch.len());
             for request in batch {
                 answers.extend(answer_one(request).await);
             }
-            Value::Array(answers)
+            Answer::Batch(answers)
         }
         params => {
             let request = json!({ "jsonrpc": "2.0", "method": method, "params": params, "id": id });
-            answer_one(request).await.unwrap_or_default()
+            match answer_one(request).await {
+                Some(answer) => Answer::One(answer),
+                None => return text_response(StatusCode::NO_CONTENT, ""),
+            }
         }
     };
     jsonp_response(&answer, callback)
@@ -207,11 +211,11 @@ fn typed_response(content_type: &'static str, body: impl Into<Bytes>) -> HttpRes
     response
 }
 
-fn json_response(body: &Value) -> HttpResponse {
+fn json_response(body: &impl Serialize) -> HttpResponse {
     typed_response("application/json-rpc", protocol::to_text(body))
 }
 
-fn jsonp_response(body: &Value, callback: Option<String>) -> HttpResponse {
+fn jsonp_response(body: &Answer, callback: Option<String>) -> HttpResponse {
     let callback: String = callback
         .unwrap_or_default()
         .chars()

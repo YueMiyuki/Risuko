@@ -352,7 +352,7 @@ async fn multicall_checks_every_entry() {
             }
         ]]
     });
-    let response = protocol::answer_request(&state, request).await.unwrap();
+    let response = answered(&state, request).await;
     let results = response["result"].as_array().unwrap();
     assert_eq!(results.len(), 3, "{response}");
     assert_eq!(results[0]["code"], INVALID_PARAMS, "{response}");

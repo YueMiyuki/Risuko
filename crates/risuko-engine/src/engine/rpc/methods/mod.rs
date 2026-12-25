@@ -5,7 +5,7 @@ mod tasks;
 
 use serde_json::{Map, Value};
 
-use super::protocol::{self, Reply, RpcError};
+use super::protocol::{self, Body, Reply, RpcError};
 use super::{pbh, Listener, RpcState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,8 +229,8 @@ fn notifications() -> Value {
         .collect()
 }
 
-pub(super) async fn call(state: &RpcState, call: Call, params: Params) -> Reply {
-    match call {
+pub(super) async fn call(state: &RpcState, call: Call, params: Params) -> Result<Body, RpcError> {
+    let reply = match call {
         Call::AddUri => add::uri(state, params).await,
         Call::AddMedia => add::media(state, params).await,
         Call::AddTorrent => add::torrent(state, params).await,
@@ -242,10 +242,10 @@ pub(super) async fn call(state: &RpcState, call: Call, params: Params) -> Reply 
         Call::PauseAll => tasks::pause_all(state).await,
         Call::Unpause => tasks::unpause(state, params).await,
         Call::UnpauseAll => tasks::unpause_all(state).await,
-        Call::TellStatus => tasks::tell_status(state, params).await,
-        Call::TellActive => tasks::tell_active(state, params).await,
-        Call::TellWaiting => tasks::tell_waiting(state, params).await,
-        Call::TellStopped => tasks::tell_stopped(state, params).await,
+        Call::TellStatus => return tasks::tell_status(state, params).await,
+        Call::TellActive => return tasks::tell_active(state, params).await,
+        Call::TellWaiting => return tasks::tell_waiting(state, params).await,
+        Call::TellStopped => return tasks::tell_stopped(state, params).await,
         Call::GetGlobalStat => Ok(state.manager.get_global_stat().await),
         Call::ChangeOption => tasks::change_option(state, params).await,
         Call::UpdateTask => tasks::update(state, params).await,
@@ -280,11 +280,12 @@ pub(super) async fn call(state: &RpcState, call: Call, params: Params) -> Reply 
         Call::AddSlsk => slsk::add(state, params).await,
         Call::SlskDownloadFolder => slsk::download_folder(state, params).await,
         Call::SlskCancelUpload => slsk::cancel_upload(state, params).await,
-        Call::Multicall => Box::pin(protocol::multicall(state, params.0)).await,
+        Call::Multicall => return Ok(Box::pin(protocol::multicall(state, params.0)).await),
         Call::ListMethods => Ok(match state.listener {
             Listener::Standard => list_names(METHODS.iter().map(|m| m.name)),
             Listener::PeerBanHelper => list_names(pbh::method_names()),
         }),
         Call::ListNotifications => Ok(notifications()),
-    }
+    };
+    reply.map(Body::Value)
 }

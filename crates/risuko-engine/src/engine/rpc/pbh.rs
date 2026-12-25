@@ -19,25 +19,6 @@ const CALLS: [Call; 10] = [
     Call::GetGlobalStat,
     Call::ListMethods,
 ];
-const TASK_FIELDS: [&str; 17] = [
-    "gid",
-    "status",
-    "totalLength",
-    "completedLength",
-    "uploadLength",
-    "downloadSpeed",
-    "uploadSpeed",
-    "connections",
-    "numSeeders",
-    "seeder",
-    "infoHash",
-    "pieceLength",
-    "numPieces",
-    "bitfield",
-    "errorCode",
-    "errorMessage",
-    "bittorrent",
-];
 pub(super) const READABLE_OPTIONS: [&str; 5] = [
     "max-download-limit",
     "max-upload-limit",
@@ -89,22 +70,6 @@ pub(super) fn check_writable(options: &Map<String, Value>) -> Result<(), RpcErro
         ))),
         None => Ok(()),
     }
-}
-
-pub(super) fn filter_tasks(mut tasks: Value) -> Value {
-    for task in tasks.as_array_mut().into_iter().flatten() {
-        let Some(task) = task.as_object_mut() else {
-            continue;
-        };
-        task.retain(|key, _| TASK_FIELDS.contains(&key.as_str()));
-        if let Some(Value::Object(torrent)) = task.get_mut("bittorrent") {
-            torrent.retain(|key, _| key == "info");
-            if let Some(Value::Object(info)) = torrent.get_mut("info") {
-                info.retain(|key, _| key == "name");
-            }
-        }
-    }
-    tasks
 }
 
 pub(super) fn stringify_peer_speeds(mut peers: Value) -> Value {

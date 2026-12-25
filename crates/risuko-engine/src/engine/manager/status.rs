@@ -1,5 +1,34 @@
 use super::*;
 
+const MAX_PAGE: usize = 10_000;
+
+// A positive offset leaves out that many of the newest tasks, a negative one starts that far from the end
+#[derive(Clone, Copy)]
+pub struct Page {
+    pub offset: i64,
+    pub count: usize,
+}
+
+impl Page {
+    fn of<T>(self, items: &[T]) -> &[T] {
+        let distance = usize::try_from(self.offset.unsigned_abs()).unwrap_or(usize::MAX);
+        let count = self.count.min(MAX_PAGE);
+        let rest = items.len().saturating_sub(distance);
+        if self.offset >= 0 {
+            &items[rest.saturating_sub(count)..rest]
+        } else {
+            &items[rest..rest.saturating_add(count).min(items.len())]
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Listed {
+    Active,
+    Waiting(Page),
+    Stopped(Page),
+}
+
 impl TaskManager {
     pub async fn read_tasks<R>(&self, read: impl FnOnce(&[DownloadTask]) -> R) -> R {
         read(&self.tasks.read().await)
@@ -22,56 +51,51 @@ impl TaskManager {
         .await
     }
 
+    pub async fn read_listed<R>(
+        &self,
+        listed: Listed,
+        read: impl FnOnce(&[&DownloadTask]) -> R,
+    ) -> R {
+        let belongs = |task: &&DownloadTask| match listed {
+            Listed::Active => task.status == TaskStatus::Active,
+            Listed::Waiting(_) => matches!(task.status, TaskStatus::Waiting | TaskStatus::Paused),
+            Listed::Stopped(_) => task.status.is_stopped(),
+        };
+        self.read_tasks(|tasks| {
+            let found: Vec<&DownloadTask> = tasks.iter().filter(belongs).collect();
+            read(match listed {
+                Listed::Active => &found,
+                Listed::Waiting(page) | Listed::Stopped(page) => page.of(&found),
+            })
+        })
+        .await
+    }
+
     pub async fn tell_status(&self, gid: &str, keys: &[String]) -> Result<Value, String> {
         self.read_task(gid, |task| task.to_rpc_status(keys))
             .await
             .ok_or_else(|| format!("GID {gid} not found"))
     }
 
-    pub async fn tell_active(&self, keys: &[String]) -> Value {
-        let keys = StatusKeys::new(keys);
-        self.read_tasks(|tasks| {
-            let active = tasks.iter().filter(|t| t.status == TaskStatus::Active);
-            active.map(|t| t.status_fields(&keys)).collect()
+    async fn tell(&self, listed: Listed, keys: &[String]) -> Value {
+        self.read_listed(listed, |tasks| {
+            tasks.iter().map(|task| task.to_rpc_status(keys)).collect()
         })
         .await
     }
 
-    pub async fn tell_waiting(&self, offset: i64, num: usize, keys: &[String]) -> Value {
-        let waits = |t: &DownloadTask| matches!(t.status, TaskStatus::Waiting | TaskStatus::Paused);
-        self.tell_newest_first(waits, offset, num, keys).await
+    pub async fn tell_active(&self, keys: &[String]) -> Value {
+        self.tell(Listed::Active, keys).await
     }
 
-    pub async fn tell_stopped(&self, offset: i64, num: usize, keys: &[String]) -> Value {
-        self.tell_newest_first(|t| t.status.is_stopped(), offset, num, keys)
+    pub async fn tell_waiting(&self, offset: i64, count: usize, keys: &[String]) -> Value {
+        self.tell(Listed::Waiting(Page { offset, count }), keys)
             .await
     }
 
-    async fn tell_newest_first(
-        &self,
-        belongs: impl Fn(&DownloadTask) -> bool,
-        offset: i64,
-        num: usize,
-        keys: &[String],
-    ) -> Value {
-        let keys = StatusKeys::new(keys);
-        let num = num.min(10_000);
-        self.read_tasks(|tasks| {
-            let listed: Vec<&DownloadTask> = tasks.iter().filter(|t| belongs(t)).collect();
-            let distance = usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX);
-            let (start, end) = if offset >= 0 {
-                let end = listed.len().saturating_sub(distance);
-                (end.saturating_sub(num), end)
-            } else {
-                let start = listed.len().saturating_sub(distance);
-                (start, start.saturating_add(num).min(listed.len()))
-            };
-            listed[start..end]
-                .iter()
-                .map(|t| t.status_fields(&keys))
-                .collect()
-        })
-        .await
+    pub async fn tell_stopped(&self, offset: i64, count: usize, keys: &[String]) -> Value {
+        self.tell(Listed::Stopped(Page { offset, count }), keys)
+            .await
     }
 
     pub fn stat_of(&self, tasks: &[DownloadTask]) -> GlobalStat {
@@ -183,19 +207,18 @@ impl TaskManager {
         engine.set_peer_blocklist(entries).await
     }
 
-    pub async fn get_uris(&self, gid: &str) -> Result<Value, String> {
+    pub async fn get_uris(&self, gid: &str, audience: Audience) -> Result<Value, String> {
         self.read_task(gid, |task| {
-            if let Some(file) = task.files.first().filter(|f| !f.uris.is_empty()) {
-                return serde_json::json!(file.uris);
-            }
-            serde_json::json!(FileUri::list(&task.uris))
+            let file = task.files.first().filter(|file| !file.uris.is_empty());
+            let links = file.map_or_else(|| FileUri::list(&task.uris), |file| file.uris.clone());
+            serde_json::json!(audience.links(links))
         })
         .await
         .ok_or_else(|| format!("GID {gid} not found"))
     }
 
-    pub async fn get_files(&self, gid: &str) -> Result<Value, String> {
-        self.read_task(gid, |task| serde_json::json!(task.files))
+    pub async fn get_files(&self, gid: &str, audience: Audience) -> Result<Value, String> {
+        self.read_task(gid, |task| serde_json::json!(audience.files(&task.files)))
             .await
             .ok_or_else(|| format!("GID {gid} not found"))
     }
@@ -249,13 +272,14 @@ impl TaskManager {
         Some((snapshots, kind))
     }
 
-    pub async fn get_servers(&self, gid: &str) -> Result<Value, String> {
+    pub async fn get_servers(&self, gid: &str, audience: Audience) -> Result<Value, String> {
         self.read_task(gid, |task| {
             let server = |link: &FileUri| {
                 let mirror = task.mirror_progress.iter().find(|m| m.uri == link.uri);
+                let shown = audience.link(&link.uri);
                 serde_json::json!({
-                    "uri": link.uri,
-                    "currentUri": link.uri,
+                    "uri": shown,
+                    "currentUri": shown,
                     "downloadSpeed": mirror.map_or(0, |m| m.speed).to_string(),
                 })
             };

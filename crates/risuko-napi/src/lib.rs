@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 
 use risuko_engine::engine::events::EngineEvent;
 use risuko_engine::engine::manager::TaskManager;
-use risuko_engine::engine::task::TaskPatch;
+use risuko_engine::engine::task::{Audience, TaskPatch};
 use risuko_engine::standalone::{standalone_config_dir, StandaloneConfig, StandaloneEngine};
 
 struct Running {
@@ -242,13 +242,13 @@ pub async fn get_peers(gid: String) -> Result<Value> {
 
 #[napi]
 pub async fn get_files(gid: String) -> Result<Value> {
-    let found = manager().await?.get_files(&gid).await;
+    let found = manager().await?.get_files(&gid, Audience::App).await;
     found.map_err(Error::from_reason)
 }
 
 #[napi]
 pub async fn get_uris(gid: String) -> Result<Value> {
-    let found = manager().await?.get_uris(&gid).await;
+    let found = manager().await?.get_uris(&gid, Audience::App).await;
     found.map_err(Error::from_reason)
 }
 

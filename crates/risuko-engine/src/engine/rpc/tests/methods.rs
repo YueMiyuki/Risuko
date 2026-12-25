@@ -5,9 +5,9 @@ use super::*;
 #[tokio::test]
 async fn empty_batch_is_an_invalid_request() {
     let (state, _dir) = make_rpc_state("").await;
-    let response = protocol::answer(&state, json!([])).await.unwrap();
+    let response = answered(&state, json!([])).await;
     assert_eq!(response["error"]["code"], INVALID_REQUEST);
-    let response = protocol::answer(&state, json!(7)).await.unwrap();
+    let response = answered(&state, json!(7)).await;
     assert_eq!(response["error"]["code"], INVALID_REQUEST);
 }
 
@@ -30,7 +30,7 @@ async fn multicall_mixed_nested_auth_standard_shape_keeps_processing() {
         ]]
     });
 
-    let response = protocol::answer_request(&state, request).await.unwrap();
+    let response = answered(&state, request).await;
     let results = response.get("result").and_then(|v| v.as_array()).unwrap();
 
     assert_eq!(results.len(), 2);
@@ -70,7 +70,7 @@ async fn multicall_mixed_nested_auth_legacy_shape_keeps_processing() {
         ]
     });
 
-    let response = protocol::answer_request(&state, request).await.unwrap();
+    let response = answered(&state, request).await;
     let results = response.get("result").and_then(|v| v.as_array()).unwrap();
 
     assert_eq!(results.len(), 2);
@@ -98,7 +98,7 @@ async fn get_version_aria2next_reports_product() {
         "method": "aria2.getVersion",
         "params": ["token:secret"]
     });
-    let response = protocol::answer_request(&state, request).await.unwrap();
+    let response = answered(&state, request).await;
     let result = response.get("result").and_then(|v| v.as_object()).unwrap();
     assert_eq!(
         result.get("product").and_then(|v| v.as_str()),
@@ -119,7 +119,7 @@ async fn set_bt_peer_blocklist_returns_counters() {
         "method": "aria2.setBtPeerBlocklist",
         "params": ["token:secret", ["1.2.3.4", "10.0.0.0/8"]]
     });
-    let response = protocol::answer_request(&state, request).await.unwrap();
+    let response = answered(&state, request).await;
     let result = response
         .get("result")
         .unwrap_or_else(|| panic!("expected result, got {response}"));
@@ -144,7 +144,7 @@ async fn set_bt_peer_blocklist_rejects_missing_array() {
         "method": "aria2.setBtPeerBlocklist",
         "params": ["token:secret"]
     });
-    let response = protocol::answer_request(&state, request).await.unwrap();
+    let response = answered(&state, request).await;
     let error = response.get("error").expect("expected parameter error");
     assert_eq!(
         error.get("code").and_then(|v| v.as_i64()),

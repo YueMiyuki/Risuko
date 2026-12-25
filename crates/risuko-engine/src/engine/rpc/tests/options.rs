@@ -116,7 +116,7 @@ async fn per_task_rpc_methods_enforce_network_and_no_secret_guards() {
             "method": method,
             "params": params,
         });
-        protocol::answer_request(&no_secret, req)
+        answered(&no_secret, req)
     };
 
     let proxy_opt = json!({"all-proxy": "http://127.0.0.1:8080", "pause": "true"});
@@ -148,7 +148,7 @@ async fn per_task_rpc_methods_enforce_network_and_no_secret_guards() {
         ("risuko.addNzb", vec![json!("AAAA"), proxy_opt.clone()]),
     ];
     for (method, params) in open_calls {
-        let resp = call_open(method, params).await.unwrap();
+        let resp = call_open(method, params).await;
         assert!(refused(&resp), "{method}: {resp}");
     }
 
@@ -159,8 +159,7 @@ async fn per_task_rpc_methods_enforce_network_and_no_secret_guards() {
             json!({"pause": "true"}),
         ],
     )
-    .await
-    .unwrap();
+    .await;
     let gid = added["result"].as_str().unwrap().to_string();
     for (method, params) in [
         ("aria2.changeOption", vec![json!(gid), proxy_opt.clone()]),
@@ -169,7 +168,7 @@ async fn per_task_rpc_methods_enforce_network_and_no_secret_guards() {
             vec![json!(gid), json!({"options": ed2k_opt})],
         ),
     ] {
-        let resp = call_open(method, params).await.unwrap();
+        let resp = call_open(method, params).await;
         assert!(refused(&resp), "{method}: {resp}");
     }
 

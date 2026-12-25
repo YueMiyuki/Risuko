@@ -1,8 +1,9 @@
 use serde_json::{Map, Value};
 
-use super::{ok, Params, Reply, RpcError, RpcState};
+use super::{ok, Body, Params, Reply, RpcError, RpcState};
+use crate::engine::manager::{Listed, Page};
 use crate::engine::rpc::{guard, pbh, redact, Listener};
-use crate::engine::task::{TaskKind, TaskPatch};
+use crate::engine::task::{Audience, DownloadTask, StatusKeys, StatusView, TaskKind, TaskPatch};
 
 const DEFAULT_PAGE: u64 = 5000;
 
@@ -46,42 +47,61 @@ pub(super) async fn unpause_all(state: &RpcState) -> Reply {
     ok()
 }
 
-fn shown_list(state: &RpcState, tasks: Value) -> Reply {
-    let tasks = redact::task(tasks);
-    Ok(match state.listener {
-        Listener::PeerBanHelper => pbh::filter_tasks(tasks),
-        Listener::Standard => tasks,
-    })
-}
+type Shown = Result<Body, RpcError>;
 
-pub(super) async fn tell_status(state: &RpcState, params: Params) -> Reply {
+pub(super) async fn tell_status(state: &RpcState, params: Params) -> Shown {
     let gid = params.gid(state).await?;
-    let status = state.manager.tell_status(&gid, &params.strings(1)).await?;
-    Ok(redact::task(status))
+    let keys = params.strings(1);
+    let shown = state.manager.read_task(&gid, |task| {
+        Body::text(&StatusView {
+            task,
+            keys: &StatusKeys::new(&keys),
+            audience: Audience::RpcClient,
+        })
+    });
+    shown
+        .await
+        .ok_or_else(|| RpcError::failed(format!("GID {gid} not found")))?
 }
 
-pub(super) async fn tell_active(state: &RpcState, params: Params) -> Reply {
-    let tasks = state.manager.tell_active(&params.strings(0)).await;
-    shown_list(state, tasks)
+async fn list(state: &RpcState, listed: Listed, keys: Vec<String>) -> Shown {
+    let keys = StatusKeys::new(&keys);
+    let audience = match state.listener {
+        Listener::PeerBanHelper => Audience::PeerBanHelper,
+        Listener::Standard => Audience::RpcClient,
+    };
+    let write = |tasks: &[&DownloadTask]| {
+        let views: Vec<_> = tasks
+            .iter()
+            .map(|task| StatusView {
+                task,
+                keys: &keys,
+                audience,
+            })
+            .collect();
+        Body::text(&views)
+    };
+    state.manager.read_listed(listed, write).await
 }
 
-fn page(params: &Params) -> (i64, usize, Vec<String>) {
-    let offset = params.i64(0).unwrap_or(0);
+pub(super) async fn tell_active(state: &RpcState, params: Params) -> Shown {
+    list(state, Listed::Active, params.strings(0)).await
+}
+
+fn page(params: &Params) -> Page {
     let count = params.u64(1).unwrap_or(DEFAULT_PAGE);
-    let count = usize::try_from(count).unwrap_or(usize::MAX);
-    (offset, count, params.strings(2))
+    Page {
+        offset: params.i64(0).unwrap_or(0),
+        count: usize::try_from(count).unwrap_or(usize::MAX),
+    }
 }
 
-pub(super) async fn tell_waiting(state: &RpcState, params: Params) -> Reply {
-    let (offset, count, keys) = page(&params);
-    let tasks = state.manager.tell_waiting(offset, count, &keys).await;
-    shown_list(state, tasks)
+pub(super) async fn tell_waiting(state: &RpcState, params: Params) -> Shown {
+    list(state, Listed::Waiting(page(&params)), params.strings(2)).await
 }
 
-pub(super) async fn tell_stopped(state: &RpcState, params: Params) -> Reply {
-    let (offset, count, keys) = page(&params);
-    let tasks = state.manager.tell_stopped(offset, count, &keys).await;
-    shown_list(state, tasks)
+pub(super) async fn tell_stopped(state: &RpcState, params: Params) -> Shown {
+    list(state, Listed::Stopped(page(&params)), params.strings(2)).await
 }
 
 pub(super) async fn options(state: &RpcState, params: Params) -> Reply {
@@ -128,17 +148,18 @@ pub(super) async fn peers(state: &RpcState, params: Params) -> Reply {
 
 pub(super) async fn uris(state: &RpcState, params: Params) -> Reply {
     let gid = params.gid(state).await?;
-    Ok(redact::task(state.manager.get_uris(&gid).await?))
+    Ok(state.manager.get_uris(&gid, Audience::RpcClient).await?)
 }
 
 pub(super) async fn files(state: &RpcState, params: Params) -> Reply {
     let gid = params.gid(state).await?;
-    Ok(redact::task(state.manager.get_files(&gid).await?))
+    Ok(state.manager.get_files(&gid, Audience::RpcClient).await?)
 }
 
 pub(super) async fn servers(state: &RpcState, params: Params) -> Reply {
     let gid = params.gid(state).await?;
-    Ok(redact::task(state.manager.get_servers(&gid).await?))
+    let audience = Audience::RpcClient;
+    Ok(state.manager.get_servers(&gid, audience).await?)
 }
 
 pub(super) async fn purge_results(state: &RpcState) -> Reply {

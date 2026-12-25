@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 
-use serde_json::{json, Map, Value};
+use serde::Serialize;
+use serde_json::value::{to_raw_value, RawValue};
+use serde_json::Value;
 
 use super::methods::{self, Needs, Params};
 use super::{auth, pbh, Listener, RpcState};
@@ -11,7 +13,7 @@ pub(super) const METHOD_NOT_FOUND: i64 = -32601;
 pub(super) const INVALID_PARAMS: i64 = -32602;
 pub(super) const MULTICALL: &str = "system.multicall";
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub(super) struct RpcError {
     code: i64,
     message: String,
@@ -42,10 +44,6 @@ impl RpcError {
     fn unauthorized() -> Self {
         Self::failed("Unauthorized")
     }
-
-    fn to_value(&self) -> Value {
-        json!({ "code": self.code, "message": self.message })
-    }
 }
 
 impl From<String> for RpcError {
@@ -54,64 +52,92 @@ impl From<String> for RpcError {
     }
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum Body {
+    Value(Value),
+    // Long lists are written as text at once
+    Text(Box<RawValue>),
+    Calls(Vec<Body>),
+    Failed(RpcError),
+}
+
+impl Body {
+    pub(super) fn text(shown: &impl Serialize) -> Result<Self, RpcError> {
+        let text = to_raw_value(shown).map_err(|e| RpcError::failed(e.to_string()))?;
+        Ok(Self::Text(text))
+    }
+}
+
 pub(super) type Reply = Result<Value, RpcError>;
 
-pub(super) fn to_text(value: &Value) -> String {
-    serde_json::to_string(value).unwrap_or_default()
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Outcome {
+    Result(Body),
+    Error(RpcError),
 }
 
-// json! would deep copy the result, which can be very large
-fn envelope(id: Value, key: &str, body: Value) -> Value {
-    Value::Object(Map::from_iter([
-        ("jsonrpc".to_string(), Value::String("2.0".to_string())),
-        ("id".to_string(), id),
-        (key.to_string(), body),
-    ]))
+#[derive(Serialize)]
+pub(super) struct Envelope {
+    jsonrpc: &'static str,
+    id: Value,
+    #[serde(flatten)]
+    outcome: Outcome,
 }
 
-pub(super) fn error_envelope(id: Value, error: &RpcError) -> Value {
-    envelope(id, "error", error.to_value())
-}
+impl Envelope {
+    pub(super) fn refused(id: Value, error: RpcError) -> Self {
+        Self::new(id, Err(error))
+    }
 
-pub(super) fn invalid_request(id: Value) -> Value {
-    let error = RpcError {
-        code: INVALID_REQUEST,
-        message: "Invalid Request".to_string(),
-    };
-    error_envelope(id, &error)
-}
+    pub(super) fn invalid_request(id: Value) -> Self {
+        let message = "Invalid Request".to_string();
+        let code = INVALID_REQUEST;
+        Self::refused(id, RpcError { code, message })
+    }
 
-pub(super) async fn answer_text(
-    state: &RpcState,
-    parsed: serde_json::Result<Value>,
-) -> Option<Value> {
-    match parsed {
-        Ok(message) => answer(state, message).await,
-        Err(_) => {
-            let error = RpcError {
-                code: PARSE_ERROR,
-                message: "Parse error".to_string(),
-            };
-            Some(error_envelope(Value::Null, &error))
+    fn new(id: Value, reply: Result<Body, RpcError>) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            outcome: reply.map_or_else(Outcome::Error, Outcome::Result),
         }
     }
 }
 
-pub(super) async fn answer(state: &RpcState, message: Value) -> Option<Value> {
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum Answer {
+    One(Envelope),
+    Batch(Vec<Envelope>),
+}
+
+pub(super) fn to_text(answer: &impl Serialize) -> String {
+    serde_json::to_string(answer).unwrap_or_default()
+}
+
+pub(super) async fn answer(state: &RpcState, message: serde_json::Result<Value>) -> Option<Answer> {
+    let Ok(message) = message else {
+        let message = "Parse error".to_string();
+        let code = PARSE_ERROR;
+        let refused = Envelope::refused(Value::Null, RpcError { code, message });
+        return Some(Answer::One(refused));
+    };
     match message {
         Value::Array(batch) if !batch.is_empty() => {
             let mut answers = Vec::with_capacity(batch.len());
             for request in batch {
                 answers.extend(answer_request(state, request).await);
             }
-            (!answers.is_empty()).then_some(Value::Array(answers))
+            (!answers.is_empty()).then_some(Answer::Batch(answers))
         }
-        Value::Object(_) => answer_request(state, message).await,
-        _ => Some(invalid_request(Value::Null)),
+        Value::Object(_) => answer_request(state, message).await.map(Answer::One),
+        _ => Some(Answer::One(Envelope::invalid_request(Value::Null))),
     }
 }
 
-pub(super) async fn answer_request(state: &RpcState, mut request: Value) -> Option<Value> {
+pub(super) async fn answer_request(state: &RpcState, mut request: Value) -> Option<Envelope> {
     let id = request.get_mut("id").map(Value::take);
     let params = request.get_mut("params").map(Value::take);
     let Some(method) = request
@@ -119,7 +145,7 @@ pub(super) async fn answer_request(state: &RpcState, mut request: Value) -> Opti
         .and_then(Value::as_str)
         .filter(|method| !method.is_empty())
     else {
-        return Some(invalid_request(id.unwrap_or_default()));
+        return Some(Envelope::invalid_request(id.unwrap_or_default()));
     };
 
     let mut params = match params {
@@ -127,7 +153,7 @@ pub(super) async fn answer_request(state: &RpcState, mut request: Value) -> Opti
         Some(Value::Array(params)) => params,
         Some(Value::Object(_)) => {
             let error = RpcError::invalid_params("Named params not supported");
-            return Some(error_envelope(id.unwrap_or_default(), &error));
+            return Some(Envelope::refused(id.unwrap_or_default(), error));
         }
         Some(single) => vec![single],
     };
@@ -135,18 +161,14 @@ pub(super) async fn answer_request(state: &RpcState, mut request: Value) -> Opti
     // Each call inside a multicall carries its own token
     if method != MULTICALL && !auth::authorize(&state.secret, &mut params) {
         let error = RpcError::unauthorized();
-        return Some(error_envelope(id.unwrap_or_default(), &error));
+        return Some(Envelope::refused(id.unwrap_or_default(), error));
     }
 
     let reply = run(state, &canonical(method), params).await;
-    let id = id?;
-    Some(match reply {
-        Ok(result) => envelope(id, "result", result),
-        Err(error) => error_envelope(id, &error),
-    })
+    Some(Envelope::new(id?, reply))
 }
 
-async fn run(state: &RpcState, name: &str, params: Vec<Value>) -> Reply {
+async fn run(state: &RpcState, name: &str, params: Vec<Value>) -> Result<Body, RpcError> {
     let method = methods::find(name);
     if state.listener == Listener::PeerBanHelper && !method.is_some_and(|m| pbh::serves(m.call)) {
         return Err(RpcError::method_not_found(format!(
@@ -166,7 +188,7 @@ async fn run(state: &RpcState, name: &str, params: Vec<Value>) -> Reply {
     methods::call(state, method.call, Params(params)).await
 }
 
-pub(super) async fn multicall(state: &RpcState, mut params: Vec<Value>) -> Reply {
+pub(super) async fn multicall(state: &RpcState, mut params: Vec<Value>) -> Body {
     let calls = match multicall_index(&params).map(|index| params.swap_remove(index)) {
         Some(Value::Array(calls)) => calls,
         _ => Vec::new(),
@@ -184,11 +206,11 @@ pub(super) async fn multicall(state: &RpcState, mut params: Vec<Value>) -> Reply
             Err(RpcError::unauthorized())
         };
         replies.push(match reply {
-            Ok(result) => Value::Array(vec![result]),
-            Err(error) => error.to_value(),
+            Ok(result) => Body::Calls(vec![result]),
+            Err(error) => Body::Failed(error),
         });
     }
-    Ok(Value::Array(replies))
+    Body::Calls(replies)
 }
 
 fn multicall_index(params: &[Value]) -> Option<usize> {
@@ -235,6 +257,8 @@ fn canonical(method: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]

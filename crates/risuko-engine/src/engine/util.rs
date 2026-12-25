@@ -72,6 +72,36 @@ pub(crate) fn http_proxy_from_options(
     ))
 }
 
+// None when there is nothing to take out
+pub(crate) fn link_without_login(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    // An ed2k link names no login, and an @ in it belongs to the file name
+    if !trimmed.contains('@') || trimmed.starts_with("ed2k:") {
+        return None;
+    }
+    if url::Url::parse(trimmed).is_ok() {
+        return url_without_login(trimmed);
+    }
+    let start = trimmed.find("://").map_or(0, |i| i + 3);
+    let rest = &trimmed[start..];
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let at = authority.rfind('@')?;
+    Some(format!("{}{}", &trimmed[..start], &rest[at + 1..]))
+}
+
+pub(crate) fn url_without_login(raw: &str) -> Option<String> {
+    if !raw.contains('@') {
+        return None;
+    }
+    let mut url = url::Url::parse(raw.trim()).ok()?;
+    if url.username().is_empty() && url.password().is_none() {
+        return None;
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    Some(url.to_string())
+}
+
 pub(crate) fn redact_url(raw: &str) -> String {
     let trimmed = raw.trim_start();
     if trimmed
@@ -119,7 +149,17 @@ pub(crate) fn redact_urls(raw: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_url, redact_urls};
+    use super::{link_without_login, redact_url, redact_urls};
+
+    #[test]
+    fn an_at_sign_in_an_ed2k_name_is_not_a_login() {
+        let link = "ed2k://|file|me@you.mkv|1|0123456789abcdef0123456789abcdef|/";
+        assert_eq!(link_without_login(link), None);
+        assert_eq!(
+            link_without_login("http://u:p@[bad/x").as_deref(),
+            Some("http://[bad/x")
+        );
+    }
 
     #[test]
     fn redact_url_strips_user_info_query_and_fragment() {

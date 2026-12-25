@@ -258,7 +258,7 @@ async fn multicall_refuses_an_add_that_names_a_cookie_file() {
             }
         ]]
     });
-    let response = protocol::answer_request(&state, request).await.unwrap();
+    let response = answered(&state, request).await;
     let results = response["result"].as_array().unwrap();
     assert_eq!(results.len(), 2, "{response}");
     assert_eq!(results[0]["code"], INVALID_PARAMS, "{response}");

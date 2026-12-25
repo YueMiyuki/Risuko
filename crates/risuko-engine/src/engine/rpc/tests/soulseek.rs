@@ -69,20 +69,18 @@ async fn soulseek_methods_are_refused_to_websites_without_a_secret() {
         "risuko.slskCancelUpload",
         "risuko.slskStatus",
     ] {
-        let response = protocol::answer_request(
+        let response = answered(
             &state,
             json!({"jsonrpc":"2.0","id":1,"method":method,"params":["x","y"]}),
         )
-        .await
-        .unwrap();
+        .await;
         assert!(response.get("error").is_some(), "{method}: {response}");
     }
-    let response = protocol::answer_request(
+    let response = answered(
         &state,
         json!({"jsonrpc":"2.0","id":1,"method":"risuko.addUri","params":[["slsk://bob/a.mp3"]]}),
     )
-    .await
-    .unwrap();
+    .await;
     assert!(response.get("error").is_some(), "{response}");
 
     let paused = Map::from_iter([("pause".to_string(), json!("true"))]);
@@ -95,12 +93,11 @@ async fn soulseek_methods_are_refused_to_websites_without_a_secret() {
         ("risuko.unpause", json!([gid])),
         ("risuko.unpauseAll", json!([])),
     ] {
-        protocol::answer_request(
+        answered(
             &state,
             json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
         )
-        .await
-        .unwrap();
+        .await;
         let status = state.manager.tell_status(&gid, &[]).await.unwrap();
         assert_eq!(status["status"], "paused", "{method}");
     }
@@ -108,12 +105,11 @@ async fn soulseek_methods_are_refused_to_websites_without_a_secret() {
         ("risuko.updateTask", json!({"uris": ["slsk://eve/b.mp3"]})),
         ("risuko.changeOption", json!({"out": "b.mp3"})),
     ] {
-        let response = protocol::answer_request(
+        let response = answered(
             &state,
             json!({"jsonrpc":"2.0","id":1,"method":method,"params":[gid, change]}),
         )
-        .await
-        .unwrap();
+        .await;
         assert!(response.get("error").is_some(), "{method}: {response}");
     }
 }

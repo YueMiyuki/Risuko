@@ -68,10 +68,13 @@ fn authed_call(method: &str, params: Vec<Value>) -> Value {
     })
 }
 
+async fn answered(state: &RpcState, message: Value) -> Value {
+    let answer = protocol::answer(state, Ok(message)).await.unwrap();
+    serde_json::to_value(answer).unwrap()
+}
+
 async fn call(state: &RpcState, method: &str, params: Vec<Value>) -> Value {
-    protocol::answer_request(state, authed_call(method, params))
-        .await
-        .unwrap()
+    answered(state, authed_call(method, params)).await
 }
 
 fn text(path: &std::path::Path) -> String {
