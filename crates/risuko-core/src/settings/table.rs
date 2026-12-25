@@ -938,8 +938,7 @@ pub const SECTIONS: &[Section] = &[
                         ("0.0.0.0", "preferences.rpc-host-all"),
                     ],
                 },
-            )
-            .hint("preferences.rpc-host-exposed-tips"),
+            ),
             set(
                 "rpc-listen-port",
                 "preferences.rpc-listen-port",

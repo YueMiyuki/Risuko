@@ -6,8 +6,8 @@ use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::{
-    div, px, AnyElement, AppContext as _, Context, ElementId, Entity, Focusable as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
+    div, px, AnyElement, App, AppContext as _, Context, ElementId, Entity, Focusable as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
 };
 use risuko_core::i18n::AVAILABLE_LOCALES;
 use risuko_core::preferences::{random_port_in_range, random_secret_token};
@@ -50,6 +50,8 @@ pub struct SettingRow {
 
 impl SettingRow {
     pub fn new(setting: &'static Setting, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Another tab drops the field before it can lose the focus
+        cx.on_release(Self::keep_typed).detach();
         let text = setting.text(prefs(cx).all());
         let (control, changed) = control_for(setting, &text, window, cx);
         Self {
@@ -63,7 +65,7 @@ impl SettingRow {
         }
     }
 
-    fn typed(&self, cx: &Context<Self>) -> Option<String> {
+    fn typed(&self, cx: &App) -> Option<String> {
         let text = match &self.control {
             Control::Line(state) => state.read(cx).value(),
             Control::Area(state) => state.read(cx).value(),
@@ -105,20 +107,34 @@ impl SettingRow {
         }
     }
 
-    fn commit_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(typed) = self.typed(cx) else {
-            return;
-        };
+    // What the user typed over the shown value, as the setting reads it
+    fn entered(&self, cx: &App) -> Option<String> {
+        let typed = self.typed(cx)?;
         if typed == field_text(self.setting.kind, &self.known) {
-            self.problem = None;
-            return cx.notify();
+            return None;
         }
-        let text = if self.setting.kind == Kind::Speed {
+        Some(if self.setting.kind == Kind::Speed {
             format!("{typed}{}", self.speed_unit)
         } else {
             typed
-        };
-        self.commit(&text, window, cx);
+        })
+    }
+
+    fn commit_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.entered(cx) {
+            self.commit(&text, window, cx);
+        } else if !matches!(self.control, Control::None | Control::Picker(_)) {
+            self.problem = None;
+            cx.notify();
+        }
+    }
+
+    fn keep_typed(&mut self, cx: &mut App) {
+        let value = self.entered(cx).map(|text| self.setting.parse(&text));
+        if let Some(Ok(value)) = value {
+            let patch = self.setting.patch(value);
+            cx.defer(move |cx| change(patch, cx));
+        }
     }
 
     fn commit(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -437,5 +453,28 @@ impl Render for SettingRow {
             Some(key) => row.below(problem(tr(key, cx), cx)),
             None => row,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use serde_json::json;
+
+    use crate::ui::stage::Stage;
+
+    #[gpui_kit::test]
+    fn text_typed_before_switching_the_tab_is_saved(cx: &mut TestAppContext) {
+        let mut stage = Stage::new(&json!({ "slsk-enable": true }), 1100., cx);
+        stage.click("nav-preferences");
+        stage.click("pref-tab-P2p");
+        stage.click("pref-search");
+        stage.input("slsk-username");
+        stage.click("pref-slsk-username");
+        stage.input("typed-and-left");
+        stage.click("pref-tab-Downloads");
+        stage.until("saved name", |stage| {
+            stage.setting("slsk-username") == json!("typed-and-left")
+        });
     }
 }

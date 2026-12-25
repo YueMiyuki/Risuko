@@ -3,6 +3,7 @@ mod category_folders;
 mod download_folder;
 mod engine_overrides;
 mod font;
+mod parts;
 mod protocols;
 mod proxy;
 mod reset;

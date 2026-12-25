@@ -11,6 +11,8 @@ use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, Palette};
 
+const LEAST_LABEL: f32 = 180.;
+
 #[derive(IntoElement, Default)]
 pub struct Group {
     title: Option<SharedString>,
@@ -106,6 +108,7 @@ impl Row {
 impl RenderOnce for Row {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
+        let is_named = !self.label.is_empty() || self.hint.is_some();
         v_flex()
             .w_full()
             .px(inset::WELL)
@@ -114,25 +117,38 @@ impl RenderOnce for Row {
             .child(
                 h_flex()
                     .flex_row_dir(cx)
+                    .flex_wrap()
                     .min_h(px(28.))
                     .items_center()
-                    .justify_between()
-                    .gap(gap::SECTION)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(sp(13.))
-                                    .text_color(p.text_1)
-                                    .child(paragraph(self.label)),
-                            )
-                            .when_some(self.hint, |el, hint| {
-                                el.child(div().note(&p).child(paragraph(hint)))
-                            }),
-                    )
-                    .children(self.control),
+                    .gap_x(gap::SECTION)
+                    .gap_y(gap::PEER)
+                    .when(is_named, |head| {
+                        head.child(
+                            v_flex()
+                                // Takes nearly all the room, and moves a wide control to its own line
+                                .flex_grow(1000.)
+                                .flex_basis(px(LEAST_LABEL))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(sp(13.))
+                                        .text_color(p.text_1)
+                                        .child(paragraph(self.label)),
+                                )
+                                .when_some(self.hint, |el, hint| {
+                                    el.child(div().note(&p).child(paragraph(hint)))
+                                }),
+                        )
+                    })
+                    .when_some(self.control, |head, control| {
+                        head.child(
+                            h_flex()
+                                .flex_row_dir(cx)
+                                .flex_grow(1.)
+                                .justify_flex_end()
+                                .child(control),
+                        )
+                    }),
             )
             .children(self.below)
     }
