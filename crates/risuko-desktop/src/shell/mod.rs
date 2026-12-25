@@ -2,7 +2,7 @@ mod app;
 pub mod app_menu;
 pub(crate) mod clipboard_watcher;
 mod commands;
-mod events;
+pub(crate) mod events;
 pub(crate) mod os_services;
 pub(crate) mod popup;
 pub(crate) mod protocol_handlers;

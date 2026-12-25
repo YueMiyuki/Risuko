@@ -207,7 +207,10 @@ impl DetailPanel {
         match self.tab {
             Tab::Files => self.file_list(cx).into_any_element(),
             Tab::Peers => self.peer_list(cx).into_any_element(),
-            Tab::Overview => self.scrolled(overview::overview(detail, cx)),
+            Tab::Overview => {
+                let width = self.size.width.min(WIDEST) - inset::WELL * 2.;
+                self.scrolled(overview::overview(detail, f32::from(width), cx))
+            }
             Tab::Trackers => self.scrolled(people::trackers(detail, cx)),
         }
     }

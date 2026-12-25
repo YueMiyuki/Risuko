@@ -2,6 +2,7 @@ pub mod clip_prompt;
 pub mod dialogs;
 pub mod files;
 pub mod flyout;
+pub mod folder;
 pub mod frame;
 pub mod kit;
 pub mod pages;
@@ -10,6 +11,109 @@ pub mod prefs;
 pub mod settings;
 pub mod shared;
 pub mod spacing;
+#[cfg(test)]
+pub mod stage;
 pub mod system;
 pub mod tasks;
 pub mod theme;
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use gpui_kit::TestAppContext;
+    use risuko_core::i18n::I18n;
+    use serde_json::json;
+
+    use super::stage::Stage;
+    use crate::shell::{Command, TaskAct};
+
+    fn text_keys(dir: &Path, spaces: &[String], found: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).expect("read sources") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                text_keys(&path, spaces, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let source = fs::read_to_string(&path).expect("read source");
+                let words = source.split('"').filter(|word| {
+                    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '.';
+                    word.chars().all(is_word) && !word.ends_with(['.', '-'])
+                });
+                let keys = words.filter(|word| {
+                    let space = word.split_once('.').map(|(space, _)| space);
+                    space.is_some_and(|space| spaces.iter().any(|known| known == space))
+                });
+                found.extend(keys.map(str::to_string));
+            }
+        }
+    }
+
+    #[test]
+    fn every_text_the_sources_name_is_translated() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let files = fs::read_dir(root.join("../../src/shared/locales/en-US")).expect("locale");
+        let names = files.map(|file| file.expect("file").path());
+        let spaces: Vec<String> = names
+            .filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()))
+            .collect();
+        let mut keys = Vec::new();
+        text_keys(&root.join("src"), &spaces, &mut keys);
+        text_keys(&root.join("../risuko-core/src"), &spaces, &mut keys);
+        assert!(keys.len() > 500);
+        keys.retain(|key| !key.starts_with("app.risuko") && key != "app.tar.gz");
+        for locale in ["en-US", "zh-CN", "zh-TW"] {
+            let texts = I18n::new(locale);
+            let missing: Vec<_> = keys.iter().filter(|key| texts.raw(key).is_none()).collect();
+            assert!(missing.is_empty(), "{locale}: {missing:?}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_terms_come_before_everything(cx: &mut TestAppContext) {
+        let mut stage = Stage::new(&json!({ "legal-accepted": false }), 1100., cx);
+        stage.click("legal-accept");
+        stage.until("saved terms", |stage| {
+            stage.setting("legal-accepted") == json!(true)
+        });
+        stage.until("closed terms", |stage| stage.find("legal-accept").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn every_page_opens_and_arabic_mirrors_the_window(cx: &mut TestAppContext) {
+        let mut stage = Stage::new(&json!({ "locale": "ar" }), 1100., cx);
+        for page in ["share", "soulseek", "stats", "health", "preferences"] {
+            stage.click(&format!("nav-{page}"));
+            stage.wait_for("page-title");
+        }
+        let sidebar = stage.wait_for("sidebar-add-task");
+        let title = stage.wait_for("page-title");
+        assert!(sidebar.left() > title.right());
+    }
+
+    #[gpui_kit::test]
+    fn a_row_opens_its_details_and_escape_closes_them(cx: &mut TestAppContext) {
+        let mut stage = Stage::new(&json!({}), 1200., cx);
+        let gids = stage.add_paused(&["one.iso", "two.iso"]);
+        let gid = gids[0].clone();
+        stage.wait_for(&format!("task-row-{gid}"));
+        stage.app(|cx| Command::Task(TaskAct::Details, gid).send(cx));
+        stage.wait_for("detail-gid");
+        stage.press("escape");
+        stage.until("closed details", |stage| stage.find("detail-gid").is_none());
+        assert!(stage.find(&format!("task-row-{}", gids[1])).is_some());
+    }
+
+    #[gpui_kit::test]
+    fn a_changed_setting_shows_at_once_and_is_saved(cx: &mut TestAppContext) {
+        let mut stage = Stage::new(&json!({}), 1100., cx);
+        stage.click("nav-preferences");
+        stage.click("pref-tab-Downloads");
+        stage.click("pref-auto-retry");
+        assert!(stage.find("pref-auto-retry-interval").is_some());
+        stage.until("saved setting", |stage| {
+            stage.setting("auto-retry") == json!(true)
+        });
+        stage.until("told", |stage| stage.last_toast().is_some());
+    }
+}

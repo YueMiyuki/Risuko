@@ -34,10 +34,12 @@ impl TaskFeed {
             is_stale: false,
             _watched: [
                 cx.subscribe_in(&events, window, |feed, _, event, window, cx| {
-                    let may_read = match event {
-                        CoreEvent::TaskListChanged => window.is_visible(),
-                        CoreEvent::StatUpdated(_) => may_follow(window, cx),
-                        _ => return,
+                    let may_read = if matches!(event, CoreEvent::TaskListChanged) {
+                        window.is_visible()
+                    } else if matches!(event, CoreEvent::StatUpdated(_)) {
+                        may_follow(window, cx)
+                    } else {
+                        return;
                     };
                     feed.is_stale = true;
                     if may_read && feed.is_shown {

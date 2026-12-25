@@ -2,12 +2,11 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, Selectable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, App, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
-    WindowControlArea,
+    StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
 };
 use risuko_core::engine::counts::TaskCounts;
 use risuko_core::tasks::TaskFilter;
@@ -74,6 +73,8 @@ fn count_of(filter: TaskFilter, counts: &TaskCounts) -> usize {
     }
 }
 
+type OnFilter = Rc<dyn Fn(TaskFilter, &mut Window, &mut App)>;
+
 #[derive(IntoElement)]
 pub struct Sidebar {
     pub place: Place,
@@ -82,7 +83,7 @@ pub struct Sidebar {
     pub download_speed: u64,
     pub upload_speed: u64,
     pub is_rail: bool,
-    pub on_filter: Rc<dyn Fn(TaskFilter, &mut Window, &mut App)>,
+    pub on_filter: OnFilter,
 }
 
 impl Sidebar {

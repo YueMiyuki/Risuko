@@ -60,7 +60,7 @@ impl Selection {
             .retain(|gid| tasks.iter().any(|task| task.gid == *gid));
     }
 
-    pub fn click(&mut self, gid: &str, keys: &Modifiers, tasks: &[TaskView], cx: &App) {
+    pub fn click(&mut self, gid: &str, keys: Modifiers, tasks: &[TaskView], cx: &App) {
         let place = tasks.iter().position(|task| task.gid == gid);
         match (place_of(self.anchor.as_ref(), tasks), place) {
             (Some(anchor), Some(place)) if keys.shift => {

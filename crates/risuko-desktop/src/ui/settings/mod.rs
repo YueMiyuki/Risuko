@@ -21,7 +21,7 @@ pub use save::{change, change_one, take_unsaved};
 use super::frame::Page;
 use super::kit::{empty, search_field, Group, Header, NavItem};
 use super::shared::{i18n, prefs, tr};
-use super::spacing::{gap, inset};
+use super::spacing::{gap, inset, page_inset};
 
 const TABS_WIDTH: f32 = 192.;
 const CONTENT_WIDTH: f32 = 680.;
@@ -109,11 +109,11 @@ impl SettingsPage {
         let mut found: Vec<&'static Setting> = Vec::new();
         for hit in search(query, &i18n(cx)) {
             // A setting that waits for another one is offered through that one
-            let waits_for = hit.when.iter().filter_map(|(key, _)| Setting::find(key));
+            let mut waits_for = hit.when.iter().filter_map(|(key, _)| Setting::find(key));
             let shown = if hit.is_shown(prefs.all()) {
                 Some(hit)
             } else {
-                waits_for.last()
+                waits_for.next_back()
             };
             if let Some(shown) =
                 shown.filter(|shown| found.iter().all(|other| other.key != shown.key))
@@ -151,13 +151,13 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyView {
-        let row = self
-            .rows
-            .entry(setting.key)
-            .or_insert_with(|| match setting.kind {
-                Kind::Own { own } => own::view(own, setting, window, cx),
-                _ => cx.new(|cx| SettingRow::new(setting, window, cx)).into(),
-            });
+        let row = self.rows.entry(setting.key).or_insert_with(|| {
+            if let Kind::Own { own } = setting.kind {
+                own::view(own, setting, window, cx)
+            } else {
+                cx.new(|cx| SettingRow::new(setting, window, cx)).into()
+            }
+        });
         row.clone()
     }
 
@@ -242,7 +242,7 @@ impl Render for SettingsPage {
                             .h_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
-                            .px(inset::PAGE)
+                            .px(page_inset(window))
                             .child(content),
                     ),
             )

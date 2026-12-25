@@ -51,7 +51,7 @@
 	"file-extension": "扩展名",
 	"file-size": "大小",
 	"file-completed-size": "已完成",
-	"selected-files-sum": "已选：{{selectedFilesCount}}个文件，共 {{selectedFilesTotalSize}}",
+	"selected-files-sum": "已选 {{selectedFilesCount}} 个文件 · {{selectedFilesTotalSize}}",
 	"filter-video": "选择 视频文件",
 	"filter-audio": "选择 音频文件",
 	"filter-image": "选择 图片文件",

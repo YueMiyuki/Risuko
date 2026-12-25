@@ -29,12 +29,15 @@ pub trait Dialog: Render + Focusable + EventEmitter<DismissEvent> + Sized {
     fn confirm(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 
+type OnLeave = Rc<dyn Fn(Leave, &mut Window, &mut App)>;
+type OnConfirm = Rc<dyn Fn(&mut Window, &mut App)>;
+
 struct Open {
     view: AnyView,
     focus: FocusHandle,
     before: Option<WeakFocusHandle>,
-    leave: Rc<dyn Fn(Leave, &mut Window, &mut App)>,
-    confirm: Rc<dyn Fn(&mut Window, &mut App)>,
+    leave: OnLeave,
+    confirm: OnConfirm,
     _dismissed: Subscription,
 }
 

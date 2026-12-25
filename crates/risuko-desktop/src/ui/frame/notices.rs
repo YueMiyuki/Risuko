@@ -19,6 +19,13 @@ const ERROR_CODES: &str = "https://risuko.app/docs/reference/error-codes";
 pub fn show(event: &CoreEvent, window: &mut Window, cx: &mut App) {
     let t = i18n(cx);
     let about = |key: &str, name: &str| t.t_args(key, &[("taskName", name)]);
+    // News about the queue replaces the last news, results stay
+    let is_passing = matches!(
+        event,
+        CoreEvent::DownloadStarted { .. }
+            | CoreEvent::DownloadStopped { .. }
+            | CoreEvent::DownloadPaused { .. }
+    );
     let (kind, text) = match event {
         CoreEvent::DownloadStarted { name, .. } => {
             (Kind::Info, about("task.download-start-message", name))
@@ -110,7 +117,13 @@ pub fn show(event: &CoreEvent, window: &mut Window, cx: &mut App) {
         | CoreEvent::ShutdownTriggered
         | CoreEvent::KeepAwake { .. } => return,
     };
-    Toast::new(kind, text).show(window, cx);
+    let toast = Toast::new(kind, text);
+    let toast = if is_passing {
+        toast.replacing("queue")
+    } else {
+        toast
+    };
+    toast.show(window, cx);
 }
 
 fn show_failure(name: &str, error: &TaskError, window: &Window, cx: &mut App) {

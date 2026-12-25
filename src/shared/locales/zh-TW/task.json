@@ -51,7 +51,7 @@
 	"file-extension": "副檔名",
 	"file-size": "大小",
 	"file-completed-size": "已下載",
-	"selected-files-sum": "已選取：{{selectedFilesCount}}個檔案，總計 {{selectedFilesTotalSize}}",
+	"selected-files-sum": "已選取 {{selectedFilesCount}} 個檔案 · {{selectedFilesTotalSize}}",
 	"filter-video": "選取 影片檔案",
 	"filter-audio": "選取 音訊檔案",
 	"filter-image": "選取 圖片檔案",

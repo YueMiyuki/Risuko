@@ -113,9 +113,10 @@ impl SettingRow {
             self.problem = None;
             return cx.notify();
         }
-        let text = match self.setting.kind {
-            Kind::Speed => format!("{typed}{}", self.speed_unit),
-            _ => typed,
+        let text = if self.setting.kind == Kind::Speed {
+            format!("{typed}{}", self.speed_unit)
+        } else {
+            typed
         };
         self.commit(&text, window, cx);
     }
@@ -136,14 +137,14 @@ impl SettingRow {
     }
 
     fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let made = match self.setting.kind {
-            Kind::Port { random, .. } | Kind::Ports { random, .. } => {
-                random_port_in_range(random.0, random.1).to_string()
-            }
-            _ => random_secret_token(),
+        let kind = self.setting.kind;
+        let made = if let Kind::Port { random, .. } | Kind::Ports { random, .. } = kind {
+            random_port_in_range(random.0, random.1).to_string()
+        } else {
+            random_secret_token()
         };
         self.commit(&made, window, cx);
-        if let (Kind::Secret { .. }, Control::Line(state)) = (self.setting.kind, &self.control) {
+        if let (Kind::Secret { .. }, Control::Line(state)) = (kind, &self.control) {
             let state = state.clone();
             state.update(cx, |state, cx| state.set_masked(false, window, cx));
             self.hiding = Some(cx.spawn_in(window, async move |_, cx| {
@@ -301,12 +302,14 @@ fn with_unit(
 
 // The amount of a speed stands in the field and its unit next to it
 fn field_text(kind: Kind, text: &str) -> String {
-    match kind {
-        Kind::Speed => match split_speed(text).0 {
-            0 => String::new(),
-            amount => amount.to_string(),
-        },
-        _ => text.to_string(),
+    if kind != Kind::Speed {
+        return text.to_string();
+    }
+    let (amount, _) = split_speed(text);
+    if amount == 0 {
+        String::new()
+    } else {
+        amount.to_string()
     }
 }
 
@@ -332,12 +335,15 @@ fn choices_of(setting: &Setting, text: &str, cx: &Context<SettingRow>) -> Vec<Ch
 }
 
 fn placeholder_of(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Text { placeholder }
-        | Kind::Url { placeholder, .. }
-        | Kind::Path { placeholder, .. } => placeholder,
-        Kind::Speed => "∞",
-        _ => "",
+    if let Kind::Text { placeholder }
+    | Kind::Url { placeholder, .. }
+    | Kind::Path { placeholder, .. } = kind
+    {
+        placeholder
+    } else if kind == Kind::Speed {
+        "∞"
+    } else {
+        ""
     }
 }
 

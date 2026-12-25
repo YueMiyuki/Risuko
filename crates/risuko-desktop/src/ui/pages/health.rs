@@ -1,6 +1,8 @@
-use gpui_kit::{div, Context, IntoElement, Render, Window};
+use gpui_kit::{Context, IntoElement, Render, Window};
 
 use crate::ui::frame::Page;
+use crate::ui::kit::Header;
+use crate::ui::shared::tr;
 
 pub struct HealthPage {}
 
@@ -13,7 +15,7 @@ impl HealthPage {
 impl Page for HealthPage {}
 
 impl Render for HealthPage {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Header::new(tr("app.nav-health", cx))
     }
 }

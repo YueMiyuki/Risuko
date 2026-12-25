@@ -108,7 +108,7 @@ fn caption(task: &TaskView, t: &I18n) -> (String, bool) {
     if let Some(error) = task.error.as_ref().and_then(|error| error_text(error, t)) {
         return (error, true);
     }
-    let ltr = |text: &str| ltr_value(t.locale(), text).to_string();
+    let ltr = |text: &str| ltr_value(t.locale(), text);
     let mut parts = Vec::new();
     match task.state {
         TaskState::Active => {
@@ -154,7 +154,12 @@ fn tile(task: &TaskView, side: f32, cx: &App) -> impl IntoElement {
     let color = match task.state {
         TaskState::Error => p.danger,
         TaskState::Complete | TaskState::Removed => p.text_3,
-        _ => p.text_2,
+        TaskState::Active
+        | TaskState::Seeding
+        | TaskState::Checking
+        | TaskState::Waiting
+        | TaskState::Paused
+        | TaskState::Scheduled => p.text_2,
     };
     div()
         .id(SharedString::from(format!("toggle-{gid}")))
@@ -287,7 +292,7 @@ fn actions(task: &TaskView, cx: &App) -> impl IntoElement {
 
 fn trailing(task: &TaskView, cx: &App) -> Div {
     let p = Palette::current(cx);
-    let speed = speed_text(task).map(|speed| ltr_value(i18n(cx).locale(), &speed).to_string());
+    let speed = speed_text(task).map(|speed| ltr_value(i18n(cx).locale(), &speed));
     div()
         .relative()
         .flex_shrink_0()
@@ -317,7 +322,7 @@ fn trailing(task: &TaskView, cx: &App) -> Div {
         )
 }
 
-pub fn row(task: &TaskView, style: RowStyle, is_selected: bool, cx: &App) -> Div {
+pub fn row(task: &TaskView, style: RowStyle, is_selected: bool, is_tight: bool, cx: &App) -> Div {
     let p = Palette::current(cx);
     let base = h_flex()
         .flex_row_dir(cx)
@@ -338,7 +343,9 @@ pub fn row(task: &TaskView, style: RowStyle, is_selected: bool, cx: &App) -> Div
         RowStyle::Compact => base
             .child(tile(task, 26., cx))
             .child(div().flex_1().min_w_0().child(name(task, cx)))
-            .child(caption_line(task, cx).max_w(gpui_kit::relative(0.5)))
+            .when(!is_tight, |el| {
+                el.child(caption_line(task, cx).max_w(gpui_kit::relative(0.5)))
+            })
             .when(is_unfinished(task), |el| {
                 el.child(
                     div()

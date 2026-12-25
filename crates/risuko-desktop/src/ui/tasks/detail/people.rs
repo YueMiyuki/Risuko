@@ -48,7 +48,7 @@ pub fn trackers(detail: &TaskDetail, cx: &App) -> impl IntoElement {
 fn peer(index: usize, peer: &PeerInfo, cx: &App) -> impl IntoElement {
     let p = Palette::current(cx);
     let locale = i18n(cx);
-    let ltr = |text: String| ltr_value(locale.locale(), &text).to_string();
+    let ltr = |text: String| ltr_value(locale.locale(), &text);
     let place = if peer.ip.contains(':') {
         format!("[{}]:{}", peer.ip, peer.port)
     } else {

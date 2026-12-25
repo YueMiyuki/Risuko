@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 
 use super::text::TextStyle as _;
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, page_inset};
 use crate::ui::theme::Palette;
 
 pub const HEADER_HEIGHT: Pixels = px(52.);
@@ -43,8 +43,9 @@ impl ParentElement for Header {
 }
 
 impl RenderOnce for Header {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
+        let side = page_inset(window);
         h_flex()
             .id("page-header")
             .flex_row_dir(cx)
@@ -52,8 +53,8 @@ impl RenderOnce for Header {
             .w_full()
             .h(HEADER_HEIGHT)
             .flex_shrink_0()
-            .ps(inset::PAGE, cx)
-            .pe(inset::PAGE + px(WINDOW_BUTTONS), cx)
+            .ps(side, cx)
+            .pe(side + px(WINDOW_BUTTONS), cx)
             .gap(gap::PEER)
             .child(
                 h_flex()

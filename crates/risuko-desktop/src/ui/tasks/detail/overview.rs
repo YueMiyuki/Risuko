@@ -63,7 +63,7 @@ impl Fact {
         self
     }
 
-    fn draw(self, cx: &App) -> impl IntoElement {
+    fn draw(self, label_width: f32, cx: &App) -> impl IntoElement {
         let p = Palette::current(cx);
         let can_click = self.act.is_some();
         h_flex()
@@ -71,15 +71,20 @@ impl Fact {
             .flex_row_dir(cx)
             .w_full()
             .items_start()
-            .gap(gap::SECTION)
+            .gap(gap::GROUP)
             .py(px(5.))
             .text_size(sp(12.))
-            .child(div().flex_shrink_0().text_color(p.text_3).child(self.label))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(label_width))
+                    .text_color(p.text_3)
+                    .child(paragraph(self.label)),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_end(cx)
                     .text_color(p.text_1)
                     .font_features(tabular_nums())
                     .when(self.is_code, |el| {
@@ -154,7 +159,7 @@ fn speeds(detail: &TaskDetail, cx: &App) -> Option<impl IntoElement> {
     )
 }
 
-fn pieces(percents: &[u8], cx: &App) -> Option<impl IntoElement> {
+fn pieces(percents: &[u8], width: f32, cx: &App) -> Option<impl IntoElement> {
     if percents.is_empty() {
         return None;
     }
@@ -168,7 +173,13 @@ fn pieces(percents: &[u8], cx: &App) -> Option<impl IntoElement> {
         .collect();
     let step = CELL + CELL_GAP;
     let count = colors.len();
-    let columns_in = move |width: f32| (((width + CELL_GAP) / step) as usize).max(1);
+    let columns = (((width + CELL_GAP) / step) as usize).max(1);
+    // A single line fills the width
+    let across = if count <= columns {
+        (width + CELL_GAP) / count as f32
+    } else {
+        step
+    };
     Some(
         div()
             .id("detail-pieces")
@@ -177,18 +188,17 @@ fn pieces(percents: &[u8], cx: &App) -> Option<impl IntoElement> {
                 canvas(
                     |_, _, _| {},
                     move |area, (), window, _| {
-                        let columns = columns_in(f32::from(area.size.width));
                         for (index, color) in colors.iter().enumerate() {
                             let (column, line) = (index % columns, index / columns);
                             let at = area.origin
-                                + point(px(column as f32 * step), px(line as f32 * step));
-                            let cell = Bounds::new(at, size(px(CELL), px(CELL)));
+                                + point(px(column as f32 * across), px(line as f32 * step));
+                            let cell = Bounds::new(at, size(px(across - CELL_GAP), px(CELL)));
                             window.paint_quad(fill(cell, *color).corner_radii(px(2.)));
                         }
                     },
                 )
                 .w_full()
-                .h(px(count.div_ceil(columns_in(348.)) as f32 * step - CELL_GAP)),
+                .h(px(count.div_ceil(columns) as f32 * step - CELL_GAP)),
             )
             .test_support(),
     )
@@ -383,7 +393,7 @@ fn section(title: String, cx: &App) -> Div {
         .child(div().heading(&p).pb(gap::BOUND).child(title))
 }
 
-pub fn overview(detail: &TaskDetail, cx: &App) -> impl IntoElement {
+pub fn overview(detail: &TaskDetail, width: f32, cx: &App) -> impl IntoElement {
     let t = i18n(cx);
     let task = &detail.task;
     let mut facts = progress_facts(task, &t);
@@ -391,6 +401,7 @@ pub fn overview(detail: &TaskDetail, cx: &App) -> impl IntoElement {
     if let Some(torrent) = &detail.torrent {
         facts.extend(torrent_facts(torrent, &t));
     }
+    let label_width = (width * 0.3).clamp(96., 160.);
     let mirrors = (detail.mirrors.len() > 1).then(|| {
         let rows = detail.mirrors.iter().enumerate();
         section(t.t("task.edit-mirrors"), cx)
@@ -402,11 +413,11 @@ pub fn overview(detail: &TaskDetail, cx: &App) -> impl IntoElement {
         .gap(gap::SECTION)
         .children(problem(task, &t, cx))
         .children(speeds(detail, cx))
-        .children(pieces(&detail.pieces, cx))
+        .children(pieces(&detail.pieces, width, cx))
         .children(mirrors)
         .child(
             v_flex()
                 .w_full()
-                .children(facts.into_iter().map(|fact| fact.draw(cx))),
+                .children(facts.into_iter().map(|fact| fact.draw(label_width, cx))),
         )
 }

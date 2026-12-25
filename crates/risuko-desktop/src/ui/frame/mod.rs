@@ -31,7 +31,7 @@ use super::pages::soulseek::SoulseekPage;
 use super::pages::stats::StatsPage;
 use super::settings::SettingsPage;
 use super::shared::{core, core_events, i18n, prefs, run_on_core, tr, AskCore as _};
-use super::spacing::{gap, inset};
+use super::spacing::{gap, inset, page_inset};
 use super::tasks::{may_follow, SavedList, TasksPage};
 use super::theme::{self, tabular_nums, Palette};
 use crate::shell::{app_menu, single_instance, update, Command, ListAct, Place, TaskAct};
@@ -57,10 +57,12 @@ enum Ask {
     SelectAll,
 }
 
+type AskPage = Rc<dyn Fn(Ask, &mut Window, &mut App)>;
+
 #[derive(Clone)]
 struct OpenPage {
     view: AnyView,
-    ask: Rc<dyn Fn(Ask, &mut Window, &mut App)>,
+    ask: AskPage,
 }
 
 impl OpenPage {
@@ -157,22 +159,20 @@ impl Workspace {
     }
 
     fn told(&mut self, event: &CoreEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match event {
-            CoreEvent::StatUpdated(_) => self.stay_awake(window, cx),
-            CoreEvent::ShutdownCountdown { seconds_left } => {
-                self.shutdown_in = *seconds_left;
-                cx.notify();
+        if let CoreEvent::StatUpdated(_) = event {
+            self.stay_awake(window, cx);
+        } else if let CoreEvent::ShutdownCountdown { seconds_left } = event {
+            self.shutdown_in = *seconds_left;
+            cx.notify();
+        } else if let CoreEvent::PreferencesChanged = event {
+            let is_accepted = prefs(cx).terms_accepted();
+            if let Some(held) = self.held.take_if(|_| is_accepted) {
+                explain_clipboard(window, cx);
+                held.into_iter().for_each(|command| command.send(cx));
             }
-            CoreEvent::PreferencesChanged if prefs(cx).terms_accepted() => {
-                if let Some(held) = self.held.take() {
-                    explain_clipboard(window, cx);
-                    held.into_iter().for_each(|command| command.send(cx));
-                }
-            }
-            _ => window.defer(cx, {
-                let event = event.clone();
-                move |window, cx| notices::show(&event, window, cx)
-            }),
+        } else {
+            let event = event.clone();
+            window.defer(cx, move |window, cx| notices::show(&event, window, cx));
         }
     }
 
@@ -190,9 +190,10 @@ impl Workspace {
 
     pub fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(held) = &mut self.held {
-            match command {
-                Command::Quit => Command::QuitNow.send(cx),
-                other => held.push(other),
+            if command == Command::Quit {
+                Command::QuitNow.send(cx);
+            } else {
+                held.push(command);
             }
             return;
         }
@@ -248,7 +249,21 @@ impl Workspace {
             Command::List(act) => self.run_list(act, window, cx),
             Command::PickTag(tag) => self.tasks.update(cx, |tasks, cx| tasks.pick_tag(tag, cx)),
             Command::Task(act, gid) => self.act(act, gid, window, cx),
-            _ => {}
+            Command::ShowMain
+            | Command::CloseMain
+            | Command::Minimize
+            | Command::Zoom
+            | Command::Fullscreen
+            | Command::HideApp
+            | Command::HideOthers
+            | Command::ShowOthers
+            | Command::ToggleFlyout
+            | Command::CloseFlyout
+            | Command::AskAboutLink(_)
+            | Command::ForgetLink
+            | Command::QuitNow
+            | Command::Restart
+            | Command::Visit(_) => {}
         }
     }
 
@@ -431,7 +446,7 @@ impl Workspace {
         }
     }
 
-    fn shutdown_notice(&self, cx: &App) -> Option<impl IntoElement> {
+    fn shutdown_notice(&self, window: &Window, cx: &App) -> Option<impl IntoElement> {
         let p = Palette::current(cx);
         let seconds = self.shutdown_in?.to_string();
         let title = "preferences.shutdown-countdown-title";
@@ -444,7 +459,7 @@ impl Workspace {
                 .flex_shrink_0()
                 .justify_between()
                 .gap(gap::GROUP)
-                .px(inset::PAGE)
+                .px(page_inset(window))
                 .py(inset::CONTROL)
                 .bg(p.danger_soft)
                 .child(div().min_w_0().truncate().body(&p).child(title))
@@ -514,7 +529,7 @@ impl Render for Workspace {
             .flex_1()
             .min_w_0()
             .h_full()
-            .children(self.shutdown_notice(cx))
+            .children(self.shutdown_notice(window, cx))
             .child(div().flex_1().min_h_0().w_full().child(page));
         let frame = div()
             .id("workspace")

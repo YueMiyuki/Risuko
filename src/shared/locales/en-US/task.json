@@ -51,7 +51,7 @@
 	"file-extension": "Extension",
 	"file-size": "Size",
 	"file-completed-size": "Completed",
-	"selected-files-sum": "Selected: {{selectedFilesCount}} files, total size {{selectedFilesTotalSize}}",
+	"selected-files-sum": "{{selectedFilesCount}} files selected · {{selectedFilesTotalSize}}",
 	"filter-video": "Select video files",
 	"filter-audio": "Select audio files",
 	"filter-image": "Select image files",

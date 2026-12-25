@@ -72,9 +72,13 @@ pub fn open_main(cx: &mut App) {
         return;
     }
 
-    let main = cx.default_global::<MainWindow>();
-    let (bounds, saved) = (main.bounds, main.saved.take());
+    let bounds = cx.default_global::<MainWindow>().bounds;
     let bounds = bounds.unwrap_or_else(|| Bounds::centered(None, size(px(1024.), px(768.)), cx));
+    make_main(bounds, cx);
+}
+
+pub fn make_main(bounds: Bounds<Pixels>, cx: &mut App) -> Option<AnyWindowHandle> {
+    let saved = cx.default_global::<MainWindow>().saved.take();
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(478.), px(420.))),
@@ -93,7 +97,7 @@ pub fn open_main(cx: &mut App) {
         Ok(opened) => opened,
         Err(err) => {
             tracing::error!("Could not open the main window: {err}");
-            return;
+            return None;
         }
     };
     let main = cx.default_global::<MainWindow>();
@@ -118,6 +122,7 @@ pub fn open_main(cx: &mut App) {
         let text = cx.read_from_clipboard().and_then(|item| item.text());
         clipboard_watcher::check_on_focus(&core(cx), cx.global::<Outside>(), text);
     }
+    Some(handle)
 }
 
 fn forget_main(window: &Window, cx: &mut App) {

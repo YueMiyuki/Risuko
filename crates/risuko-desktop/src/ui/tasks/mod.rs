@@ -44,6 +44,8 @@ use row::{row, row_height};
 use selection::Selection;
 
 const LIST_INSET: Pixels = inset::DIALOG;
+// Narrower lists show only name and speed in one-line rows
+const TIGHT: Pixels = px(560.);
 
 pub struct TasksPage {
     feed: Entity<TaskFeed>,
@@ -293,7 +295,10 @@ impl TasksPage {
             },
         )
         .detach();
-        if !flight::is_beside(window) {
+        // Escape closes the details from either place
+        if flight::is_beside(window) {
+            self.focus.focus(window, cx);
+        } else {
             panel.focus_handle(cx).focus(window, cx);
         }
         self.flight = Some(Flight::start(panel, from, window, cx));
@@ -354,13 +359,18 @@ impl TasksPage {
             let act = match task.state {
                 TaskState::Complete => TaskAct::Open,
                 TaskState::Waiting | TaskState::Paused => TaskAct::Toggle,
-                _ => TaskAct::Details,
+                TaskState::Active
+                | TaskState::Seeding
+                | TaskState::Checking
+                | TaskState::Scheduled
+                | TaskState::Error
+                | TaskState::Removed => TaskAct::Details,
             };
             self.act(act, gid, window, cx);
             return;
         }
         self.selection
-            .click(gid, &event.modifiers(), self.feed.read(cx).tasks(), cx);
+            .click(gid, event.modifiers(), self.feed.read(cx).tasks(), cx);
         self.follow_in_detail(window, cx);
         cx.notify();
     }
@@ -532,6 +542,8 @@ impl TasksPage {
         let height = self.height(window, cx);
         let style = prefs(cx).row_style();
         let away = self.flight.as_ref().and_then(|flight| flight.row_away(cx));
+        let width = self.rows.0.borrow().base_handle.bounds().size.width;
+        let is_tight = width > px(0.) && width < TIGHT;
         let can_move = self.can_move(cx);
         let tasks = self.feed.read(cx).tasks();
         let tasks: Vec<TaskView> = tasks.get(range).unwrap_or_default().to_vec();
@@ -561,7 +573,7 @@ impl TasksPage {
                         page.open_row_menu(&pressed, event.position, window, cx);
                     }),
                 )
-                .child(row(&task, style, is_selected, cx))
+                .child(row(&task, style, is_selected, is_tight, cx))
                 .children(grip)
                 .test_support()
                 .into_any_element()

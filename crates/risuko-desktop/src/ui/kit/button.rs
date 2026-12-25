@@ -3,7 +3,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, StyledExt as _};
+use gpui_kit::component::{h_flex, Selectable, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, transparent_black, App, ClickEvent, ElementId, Hsla, InteractiveElement as _,
@@ -165,11 +165,6 @@ impl Btn {
         self
     }
 
-    pub fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
     pub fn disabled(mut self, disabled: bool) -> Self {
         if disabled {
             self.state = State::Off;
@@ -192,6 +187,16 @@ impl Btn {
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Box::new(f));
         self
+    }
+}
+
+impl Selectable for Btn {
+    fn selected(self, selected: bool) -> Self {
+        Self { selected, ..self }
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
     }
 }
 
