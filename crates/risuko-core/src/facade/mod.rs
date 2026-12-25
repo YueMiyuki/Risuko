@@ -141,8 +141,8 @@ impl RisukoCore {
             .build()
             .map_err(|e| format!("Failed to build Tokio runtime: {e}"))?;
 
-        let provider = paths.config_provider();
-        let config_mgr = ConfigManager::new(&provider).map_err(|e| e.to_string())?;
+        let config_mgr =
+            ConfigManager::with_dir(paths.config_dir.clone()).map_err(|e| e.to_string())?;
         let (log_dir, log_guard) = if init_log {
             logging::init_logging(&config_mgr, &paths.log_dir)
         } else {

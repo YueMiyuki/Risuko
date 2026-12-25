@@ -462,7 +462,10 @@ async fn a_finished_magnet_is_checked_with_or_without_its_saved_details() {
     let hash = task_of(&mgr, &gid).await.info_hash.unwrap();
     let saved = downloads.join(format!("{hash}.torrent"));
     let persisted = mgr.saved_torrent_path(&hash).unwrap();
-    assert!(persisted.exists());
+    wait_for("the lookup to finish", async || {
+        persisted.exists() && !mgr.pending_magnets.read().await.contains_key(&gid)
+    })
+    .await;
 
     for (loaded, is_saved) in [(true, false), (false, true)] {
         if is_saved {

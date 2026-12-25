@@ -229,10 +229,6 @@ pub fn write_file_atomically_with(
     Ok(())
 }
 
-pub trait ConfigDirProvider: Send + Sync {
-    fn config_dir(&self) -> PathBuf;
-}
-
 pub trait EventSink: Send + Sync {
     fn emit(&self, event: AppEvent);
 }

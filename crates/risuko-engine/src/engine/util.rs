@@ -1,10 +1,12 @@
+use std::path::{Path, PathBuf};
+
 pub(crate) use risuko_util::{now_ms, now_secs, safe_filename};
 
 pub(crate) const ERROR_SNIPPET_BYTES: usize = 512;
 
 pub(crate) const RESPONSE_BODY_LIMIT: usize = 64 * 1024;
 
-pub(crate) async fn flush_file(path: &std::path::Path) -> std::io::Result<()> {
+pub(crate) async fn flush_file(path: &Path) -> std::io::Result<()> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || risuko_util::sync_path(&path))
         .await
@@ -13,31 +15,23 @@ pub(crate) async fn flush_file(path: &std::path::Path) -> std::io::Result<()> {
 
 pub(crate) fn atomic_saturating_sub(counter: &std::sync::atomic::AtomicU64, amount: u64) {
     use std::sync::atomic::Ordering;
-    let mut current = counter.load(Ordering::Relaxed);
-    while let Err(actual) = counter.compare_exchange_weak(
-        current,
-        current.saturating_sub(amount),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    ) {
-        current = actual;
-    }
+    counter.update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        current.saturating_sub(amount)
+    });
 }
 
-pub(crate) fn reserve_unique_path(
-    dir: &std::path::Path,
-    name: &str,
-) -> Result<std::path::PathBuf, String> {
+// The name itself, then name.1.ext, name.2.ext and so on
+fn numbered_paths<'a>(dir: &'a Path, name: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
     let (stem, ext) = match name.rfind('.') {
-        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
+        Some(dot) if dot > 0 => name.split_at(dot),
         _ => (name, ""),
     };
-    for n in 0u32.. {
-        let candidate = if n == 0 {
-            dir.join(name)
-        } else {
-            dir.join(format!("{stem}.{n}{ext}"))
-        };
+    std::iter::once(dir.join(name))
+        .chain((1u32..).map(move |n| dir.join(format!("{stem}.{n}{ext}"))))
+}
+
+pub(crate) fn reserve_unique_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    for candidate in numbered_paths(dir, name) {
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -51,42 +45,14 @@ pub(crate) fn reserve_unique_path(
     Err("Failed to reserve output filename".to_string())
 }
 
-pub(crate) fn dedup_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
-    let candidate = dir.join(name);
-    if !candidate.exists() {
-        return candidate;
-    }
-
-    let (stem, ext) = match name.rfind('.') {
-        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
-        _ => (name, ""),
-    };
-
-    for n in 1u32.. {
-        let numbered = if ext.is_empty() {
-            format!("{stem}.{n}")
-        } else {
-            format!("{stem}.{n}{ext}")
-        };
-        let path = dir.join(&numbered);
-        if !path.exists() {
-            return path;
-        }
-    }
-    candidate
+pub(crate) fn dedup_path(dir: &Path, name: &str) -> PathBuf {
+    numbered_paths(dir, name)
+        .find(|path| !path.exists())
+        .unwrap_or_else(|| dir.join(name))
 }
 
 pub(crate) fn is_cross_device_error(e: &std::io::Error) -> bool {
-    if e.kind() == std::io::ErrorKind::CrossesDevices {
-        return true;
-    }
-    match e.raw_os_error() {
-        #[cfg(unix)]
-        Some(18) => true,
-        #[cfg(windows)]
-        Some(17) => true,
-        _ => false,
-    }
+    e.kind() == std::io::ErrorKind::CrossesDevices
 }
 
 pub(crate) fn http_proxy_from_options(

@@ -10,6 +10,7 @@ use crate::engine::task::DownloadTask;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_BYTES: usize = 8 * 1024;
+const PIPE_GRACE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptRules {
@@ -65,9 +66,11 @@ impl ScriptRules {
         self.enabled && !self.command.is_empty()
     }
 
+    // No shell in between: the command gets the arguments exactly as they are filled in
     pub async fn run(&self, subject: &ScriptSubject) -> ScriptOutcome {
         let start = Instant::now();
-        let spawned = tokio::process::Command::new(&self.command)
+        let mut command = tokio::process::Command::new(&self.command);
+        command
             .args(subject.fill_in(&self.args))
             .env("RISUKO_PATH", &subject.path)
             .env("RISUKO_HASH", &subject.hash)
@@ -75,24 +78,46 @@ impl ScriptRules {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn();
-        let mut child = match spawned {
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => return ScriptOutcome::refused(format!("spawn failed: {e}")),
         };
+        let mut tree = ProcessTree(child.id());
         let (out, err) = (child.stdout.take(), child.stderr.take());
         let (mut stdout, mut stderr) = (CappedOutput::default(), CappedOutput::default());
-        let waited = tokio::time::timeout(self.timeout, async {
-            tokio::join!(stdout.drain(out), stderr.drain(err), child.wait()).2
-        })
-        .await;
+        let waited = {
+            let drain = async { tokio::join!(stdout.drain(out), stderr.drain(err)) };
+            tokio::pin!(drain);
+            let mut is_drained = false;
+            let waited = tokio::time::timeout(self.timeout, async {
+                loop {
+                    tokio::select! {
+                        status = child.wait() => break status,
+                        _ = &mut drain, if !is_drained => is_drained = true,
+                    }
+                }
+            })
+            .await;
+            if waited.is_err() {
+                tree.kill();
+                let _ = child.kill().await;
+            } else {
+                tree.release();
+            }
+            // What the script left running may hold the pipes open for good
+            if !is_drained {
+                let _ = tokio::time::timeout(PIPE_GRACE, drain).await;
+            }
+            waited
+        };
         let timed_out = waited.is_err();
         let (status, message) = match waited {
             Ok(Ok(status)) => (Some(status), None),
             Ok(Err(e)) => (None, Some(format!("wait failed: {e}"))),
             Err(_) => {
-                let _ = child.kill().await;
                 let limit = self.timeout.as_millis();
                 (None, Some(format!("script timed out after {limit}ms")))
             }
@@ -106,6 +131,43 @@ impl ScriptRules {
             stderr: stderr.into_string(),
             duration_ms: start.elapsed().as_millis(),
         }
+    }
+}
+
+// The script and whatever it started, killed when it overruns or the run is given up
+struct ProcessTree(Option<u32>);
+
+impl ProcessTree {
+    fn release(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill(&mut self) {
+        let Some(pid) = self.0.take() else {
+            return;
+        };
+        #[cfg(unix)]
+        if let Ok(group) = libc::pid_t::try_from(pid) {
+            // SAFETY: kill takes plain numbers, a negative one names the group the script leads
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -349,11 +411,20 @@ mod tests {
     async fn a_script_that_outlives_its_timeout_is_killed() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("late");
-        let script = format!("sleep 2; touch '{}'", marker.display());
+        let script = format!("(sleep 2; touch '{}') & wait", marker.display());
         let outcome = run(&script, Duration::from_secs(1)).await;
         assert!(!outcome.success && outcome.timed_out);
         assert!(outcome.duration_ms < 1900, "{outcome:?}");
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_left_running_does_not_count_against_the_script() {
+        let outcome = run("echo started; sleep 3 & exit 0", Duration::from_secs(2)).await;
+        assert!(outcome.success && !outcome.timed_out, "{outcome:?}");
+        assert_eq!(outcome.stdout, "started\n");
+        assert!(outcome.duration_ms < 1900, "{outcome:?}");
     }
 }

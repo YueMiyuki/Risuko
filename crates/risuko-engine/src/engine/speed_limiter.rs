@@ -2,7 +2,9 @@ pub use risuko_bt::limiter::RateLimiter as SpeedLimiter;
 
 pub fn parse_speed_limit(value: &serde_json::Value) -> u64 {
     match value {
-        serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .unwrap_or_else(|| n.as_f64().map_or(0, |rate| rate as u64)),
         serde_json::Value::String(s) => parse_speed_limit_str(s),
         _ => 0,
     }
@@ -85,6 +87,8 @@ mod tests {
     #[test]
     fn parse_limits() {
         assert_eq!(parse_speed_limit(&json!(0)), 0);
+        assert_eq!(parse_speed_limit(&json!(1536.0)), 1536);
+        assert_eq!(parse_speed_limit(&json!(-5)), 0);
         assert_eq!(parse_speed_limit(&json!("0")), 0);
         assert_eq!(parse_speed_limit(&json!("10K")), 10 * 1024);
         assert_eq!(parse_speed_limit(&json!("10k")), 10 * 1024);
@@ -97,32 +101,5 @@ mod tests {
         assert_eq!(parse_speed_limit(&json!("abc")), 0);
         assert_eq!(parse_speed_limit(&json!("")), 0);
         assert_eq!(parse_speed_limit(&json!(null)), 0);
-    }
-
-    #[tokio::test]
-    async fn unlimited_returns_immediately() {
-        let lim = SpeedLimiter::new(0);
-        let start = std::time::Instant::now();
-        lim.acquire(10 * 1024 * 1024).await;
-        assert!(start.elapsed() < std::time::Duration::from_millis(100));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn oversized_acquire_eventually_completes() {
-        let lim = SpeedLimiter::new(1024);
-        tokio::time::timeout(std::time::Duration::from_secs(60), lim.acquire(8 * 1024))
-            .await
-            .expect("oversized acquire must not hang");
-    }
-
-    #[tokio::test]
-    async fn limited_throttles_then_refills() {
-        let lim = SpeedLimiter::new(4 * 1024 * 1024);
-        lim.acquire(4 * 1024 * 1024).await;
-        let start = std::time::Instant::now();
-        lim.acquire(1024 * 1024).await;
-        let elapsed = start.elapsed();
-        assert!(elapsed >= std::time::Duration::from_millis(150));
-        assert!(elapsed < std::time::Duration::from_millis(800));
     }
 }

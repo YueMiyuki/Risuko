@@ -1249,7 +1249,9 @@ mod tests {
 
         assert_eq!(ts, 1_700_000_500);
         assert_eq!(rev, 4);
-        let exported = stats.export().await;
+        let exported = stats
+            .with_store(|store| serde_json::to_value(store).unwrap())
+            .await;
         assert_eq!(exported["monthly"]["2026-12"]["http"], json!(1000));
         assert_eq!(exported["monthly"]["2026-11"]["bt"], json!(2500));
         assert!(req2.contains("2026-11"));

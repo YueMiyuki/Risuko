@@ -5,16 +5,13 @@ use serde_json::{Map, Value};
 use tokio::time::Instant;
 
 use super::{number, text};
+use crate::engine::error_code::ErrorCode;
 use crate::engine::options::json_bool;
 
 const MAX_DELAY: Duration = Duration::from_secs(15 * 60);
-const PERMANENT_ERROR_CODES: &[&str] = &[
-    "300", "301", "302", "400", "401", "502", "504", "505", "530", "531", "533", "534", "540",
-    "541", "542", "550", "551", "552", "553", "554", "560", "570", "571", "572", "315",
-];
-
 pub fn is_permanent_error(code: Option<&str>) -> bool {
-    code.is_some_and(|code| PERMANENT_ERROR_CODES.contains(&code.trim()))
+    code.and_then(|code| code.trim().parse().ok())
+        .is_some_and(|code| ErrorCode(code).is_permanent())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,7 +181,7 @@ mod tests {
             assert!(twice.allows(code, 1), "{code:?}");
         }
         assert!(!twice.allows(Some("2"), 2));
-        for code in PERMANENT_ERROR_CODES.iter().chain(&[" 401 "]) {
+        for code in ["315", "400", "505", " 401 ", "572"] {
             assert!(!twice.allows(Some(code), 0), "{code}");
         }
         assert!(!rules(json!({})).allows(Some("2"), 0));

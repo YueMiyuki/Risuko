@@ -65,6 +65,40 @@ impl ErrorCode {
     pub const ENGINE_NOT_RUNNING: Self = Self(900);
 }
 
+impl ErrorCode {
+    // Trying again cannot help with these
+    const PERMANENT: [Self; 24] = [
+        Self::HTTP_UNAUTHORIZED,
+        Self::HTTP_FORBIDDEN,
+        Self::HTTP_NOT_FOUND,
+        Self::CLOUDFLARE_CHALLENGE,
+        Self::DISK_FULL,
+        Self::PERMISSION_DENIED,
+        Self::TORRENT_INVALID_FILE,
+        Self::TORRENT_PATH_CONFLICT,
+        Self::TORRENT_FILES_CHANGED,
+        Self::FTP_LOGIN_FAILED,
+        Self::FTP_FILE_NOT_FOUND,
+        Self::SFTP_AUTH_FAILED,
+        Self::SFTP_HOST_KEY_FAILED,
+        Self::MEDIA_TOOL_NOT_FOUND,
+        Self::MEDIA_AUTH_REQUIRED,
+        Self::MEDIA_FORMAT_UNAVAILABLE,
+        Self::USENET_AUTH_FAILED,
+        Self::USENET_ARTICLE_UNAVAILABLE,
+        Self::USENET_ARCHIVE_UNSAFE,
+        Self::USENET_ARCHIVE_LIMIT,
+        Self::P2P_HUB_STAY_AWAY,
+        Self::SLSK_DISABLED,
+        Self::SLSK_AUTH_FAILED,
+        Self::SLSK_DENIED,
+    ];
+
+    pub fn is_permanent(self) -> bool {
+        Self::PERMANENT.contains(&self)
+    }
+}
+
 impl fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
@@ -72,6 +106,260 @@ impl fmt::Display for ErrorCode {
 }
 
 pub(crate) const HUB_STAY_AWAY: &str = "the hub asks to stay away";
+
+enum Needle {
+    Text(&'static str),
+    // A whole word, for short ones that turn up inside file and host names
+    Word(&'static str),
+    Status(&'static str),
+    HttpStatus(&'static str),
+}
+
+use Needle::{HttpStatus, Status, Text, Word};
+
+// The first rule with a needle in the message wins, so the order matters
+type Rules = &'static [(ErrorCode, &'static [Needle])];
+
+const CONNECTION: Rules = &[
+    (ErrorCode::CONNECTION_REFUSED, &[Text("connection refused")]),
+    (
+        ErrorCode::CONNECTION_RESET,
+        &[Text("connection reset"), Text("broken pipe")],
+    ),
+    (
+        ErrorCode::CONNECTION_TIMEOUT,
+        &[Text("timed out"), Text("timeout")],
+    ),
+];
+
+const DNS: Rules = &[(
+    ErrorCode::DNS_RESOLUTION_FAILED,
+    &[Word("dns"), Text("name resolution"), Text("resolve host")],
+)];
+
+const ROUTE: Rules = &[
+    (
+        ErrorCode::NETWORK_UNREACHABLE,
+        &[Text("network unreachable"), Text("no route")],
+    ),
+    (
+        ErrorCode::TLS_HANDSHAKE_FAILED,
+        &[Word("tls"), Word("ssl"), Text("certificate")],
+    ),
+    (ErrorCode::PROXY_CONNECTION_FAILED, &[Text("proxy")]),
+];
+
+// Cloudflare must come before the plain 403, 429 and 503
+const HTTP_REFUSED: Rules = &[
+    (
+        ErrorCode::CLOUDFLARE_CHALLENGE,
+        &[
+            Text("[cloudflare-challenge]"),
+            Text("cloudflare challenge"),
+            Text("cf_clearance required"),
+        ],
+    ),
+    (
+        ErrorCode::HTTP_UNAUTHORIZED,
+        &[Status("401"), Text("unauthorized")],
+    ),
+    (
+        ErrorCode::HTTP_FORBIDDEN,
+        &[Status("403"), Text("forbidden")],
+    ),
+];
+
+// Only where a URL was asked for, elsewhere "not found" means something else
+const WEB_NOT_FOUND: Rules = &[(
+    ErrorCode::HTTP_NOT_FOUND,
+    &[Status("404"), Text("not found")],
+)];
+
+const HTTP_STATUS: Rules = &[
+    (
+        ErrorCode::HTTP_RANGE_NOT_SATISFIABLE,
+        &[Status("416"), Text("range not satisfiable")],
+    ),
+    (
+        ErrorCode::HTTP_TOO_MANY_REQUESTS,
+        &[Status("429"), Text("too many requests")],
+    ),
+    (
+        ErrorCode::HTTP_SERVICE_UNAVAILABLE,
+        &[Status("503"), Text("service unavailable")],
+    ),
+    (
+        ErrorCode::HTTP_SERVER_ERROR,
+        &[
+            Text("5xx"),
+            Status("500"),
+            Status("502"),
+            Text("server error"),
+        ],
+    ),
+    (ErrorCode::HTTP_REDIRECT_LOOP, &[Text("redirect")]),
+];
+
+const STORAGE: Rules = &[
+    (
+        ErrorCode::DISK_FULL,
+        &[
+            Text("no space"),
+            Text("disk full"),
+            Text("quota"),
+            Text("not enough space"),
+        ],
+    ),
+    (
+        ErrorCode::PERMISSION_DENIED,
+        &[
+            Text("permission denied"),
+            Text("access denied"),
+            Text("access is denied"),
+        ],
+    ),
+];
+
+const SLSK: Rules = &[
+    (
+        ErrorCode::SLSK_DISABLED,
+        &[
+            Text("turned off"),
+            Text("one shared connection"),
+            Text("not a slsk://"),
+            Text("invalid soulseek"),
+            Text("needs a user and a file path"),
+        ],
+    ),
+    (
+        ErrorCode::SLSK_AUTH_FAILED,
+        &[
+            Text("login rejected"),
+            Text("username and password"),
+            Text("soulseek password"),
+        ],
+    ),
+    (
+        ErrorCode::SLSK_DENIED,
+        &[Text("file not shared"), Text("keeps failing the upload")],
+    ),
+];
+
+// Narrower than STORAGE: a peer's refusal may name a quota, and that can be tried again
+const SLSK_STORAGE: Rules = &[
+    (
+        ErrorCode::DISK_FULL,
+        &[
+            Text("no space left"),
+            Text("disk full"),
+            Text("not enough space"),
+        ],
+    ),
+    (
+        ErrorCode::PERMISSION_DENIED,
+        &[Text("permission denied"), Text("access is denied")],
+    ),
+];
+
+const TORRENT: Rules = &[
+    (
+        ErrorCode::TORRENT_PIECE_LAYERS_UNAVAILABLE,
+        &[Text("piece layers unavailable")],
+    ),
+    (ErrorCode::TORRENT_METADATA_FAILED, &[Text("metadata")]),
+    (
+        ErrorCode::TORRENT_NO_SEEDS,
+        &[Text("no seeds"), Text("no peers")],
+    ),
+    (
+        ErrorCode::TORRENT_INVALID_FILE,
+        &[Text("invalid"), Text("corrupt")],
+    ),
+];
+
+const ED2K: Rules = &[
+    (ErrorCode::ED2K_FILE_NOT_FOUND, &[Text("not found")]),
+    (
+        ErrorCode::ED2K_SERVER_UNREACHABLE,
+        &[Text("unreachable"), Text("server")],
+    ),
+];
+
+const M3U8: Rules = &[
+    (
+        ErrorCode::M3U8_PARSE_FAILED,
+        &[Text("parse"), Text("playlist")],
+    ),
+    (
+        ErrorCode::M3U8_DECRYPT_FAILED,
+        &[Text("decrypt"), Word("aes")],
+    ),
+    (ErrorCode::M3U8_SEGMENT_FAILED, &[Text("segment")]),
+];
+
+const USENET: Rules = &[
+    (
+        ErrorCode::USENET_AUTH_FAILED,
+        &[Text("auth"), Text("credential")],
+    ),
+    (
+        ErrorCode::USENET_ARCHIVE_UNSAFE,
+        &[
+            Text("unsafe archive"),
+            Text("unsafe path"),
+            Text("unsafe par2"),
+        ],
+    ),
+    (
+        ErrorCode::USENET_ARCHIVE_LIMIT,
+        &[
+            Text("archive limit"),
+            Text("archive bomb"),
+            Text("par2 safety limit"),
+        ],
+    ),
+    (
+        ErrorCode::USENET_REPAIR_FAILED,
+        &[Text("par2"), Text("repair")],
+    ),
+    (
+        ErrorCode::USENET_ARTICLE_UNAVAILABLE,
+        &[Text("article"), Text("message id")],
+    ),
+];
+
+const FTP: Rules = &[
+    (ErrorCode::FTP_LOGIN_FAILED, &[Text("login"), Status("530")]),
+    (ErrorCode::SFTP_AUTH_FAILED, &[Text("auth")]),
+    (ErrorCode::SFTP_HOST_KEY_FAILED, &[Text("host key")]),
+    (
+        ErrorCode::FTP_FILE_NOT_FOUND,
+        &[Text("not found"), Status("550")],
+    ),
+    (ErrorCode::FTP_TRANSFER_FAILED, &[Text("transfer")]),
+];
+
+const MEDIA: Rules = &[
+    (
+        ErrorCode::MEDIA_TOOL_NOT_FOUND,
+        &[Text("yt-dlp is not available"), Text("command not found")],
+    ),
+    (
+        ErrorCode::MEDIA_AUTH_REQUIRED,
+        &[
+            Text("sign in"),
+            Text("login"),
+            Text("authentication"),
+            Text("members-only"),
+            Text("age-restricted"),
+        ],
+    ),
+    (
+        ErrorCode::MEDIA_FORMAT_UNAVAILABLE,
+        &[Text("requested format"), Text("format is not available")],
+    ),
+    (ErrorCode::HTTP_NOT_FOUND, &[HttpStatus("404")]),
+];
 
 const COUNTER_WORDS: [&str; 11] = [
     "piece", "pieces", "segment", "segments", "block", "blocks", "chunk", "chunks", "part",
@@ -120,10 +408,17 @@ fn keyword_text(msg: &str) -> String {
         .to_lowercase()
 }
 
-fn has_word(haystack: &str, word: &str) -> bool {
-    haystack
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|token| token == word)
+impl Needle {
+    fn is_in(&self, message: &str) -> bool {
+        match *self {
+            Text(text) => message.contains(text),
+            Word(word) => message
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|token| token == word),
+            Status(code) => contains_status(message, code),
+            HttpStatus(code) => message.contains("http") && contains_status(message, code),
+        }
+    }
 }
 
 pub fn classify_error(msg: &str, protocol: &str) -> ErrorCode {
@@ -135,229 +430,50 @@ pub fn classify_error(msg: &str, protocol: &str) -> ErrorCode {
         return ErrorCode::TORRENT_FILES_CHANGED;
     }
 
-    let lower = keyword_text(msg);
-
+    let message = keyword_text(msg);
     // The hub's own words come first in the message and may hold any of those below
-    if protocol == "adc" && lower.contains(HUB_STAY_AWAY) {
+    if protocol == "adc" && message.contains(HUB_STAY_AWAY) {
         return ErrorCode::P2P_HUB_STAY_AWAY;
     }
 
-    if protocol == "slsk" {
-        if lower.contains("turned off")
-            || lower.contains("one shared connection")
-            || lower.contains("not a slsk://")
-            || lower.contains("invalid soulseek")
-            || lower.contains("needs a user and a file path")
-        {
-            return ErrorCode::SLSK_DISABLED;
-        }
-        if lower.contains("login rejected")
-            || lower.contains("username and password")
-            || lower.contains("soulseek password")
-        {
-            return ErrorCode::SLSK_AUTH_FAILED;
-        }
-        if lower.contains("file not shared") || lower.contains("keeps failing the upload") {
-            return ErrorCode::SLSK_DENIED;
-        }
-        if lower.contains("timed out") || lower.contains("timeout") {
-            return ErrorCode::CONNECTION_TIMEOUT;
-        }
-        if lower.contains("connection refused") {
-            return ErrorCode::CONNECTION_REFUSED;
-        }
-        if lower.contains("connection reset") || lower.contains("broken pipe") {
-            return ErrorCode::CONNECTION_RESET;
-        }
-        if lower.contains("no space left")
-            || lower.contains("disk full")
-            || lower.contains("not enough space")
-        {
-            return ErrorCode::DISK_FULL;
-        }
-        if lower.contains("permission denied") || lower.contains("access is denied") {
-            return ErrorCode::PERMISSION_DENIED;
-        }
-        return ErrorCode::UNKNOWN;
-    }
-
-    if has_word(&lower, "dns")
-        || lower.contains("name resolution")
-        || lower.contains("resolve host")
-    {
-        return ErrorCode::DNS_RESOLUTION_FAILED;
-    }
-    if lower.contains("connection refused") {
-        return ErrorCode::CONNECTION_REFUSED;
-    }
-    if lower.contains("connection reset") || lower.contains("broken pipe") {
-        return ErrorCode::CONNECTION_RESET;
-    }
-    if lower.contains("timed out") || lower.contains("timeout") {
-        return ErrorCode::CONNECTION_TIMEOUT;
-    }
-    if lower.contains("network unreachable") || lower.contains("no route") {
-        return ErrorCode::NETWORK_UNREACHABLE;
-    }
-    if has_word(&lower, "tls") || has_word(&lower, "ssl") || lower.contains("certificate") {
-        return ErrorCode::TLS_HANDSHAKE_FAILED;
-    }
-    if lower.contains("proxy") {
-        return ErrorCode::PROXY_CONNECTION_FAILED;
-    }
-
-    if protocol != "media" {
-        // Cloudflare must beat the generic 403/503/429 arms
-        if lower.contains("[cloudflare-challenge]")
-            || lower.contains("cloudflare challenge")
-            || lower.contains("cf_clearance required")
-        {
-            return ErrorCode::CLOUDFLARE_CHALLENGE;
-        }
-        if contains_status(&lower, "401") || lower.contains("unauthorized") {
-            return ErrorCode::HTTP_UNAUTHORIZED;
-        }
-        if contains_status(&lower, "403") || lower.contains("forbidden") {
-            return ErrorCode::HTTP_FORBIDDEN;
-        }
-        if (contains_status(&lower, "404") || lower.contains("not found"))
-            && (protocol == "http" || protocol == "m3u8")
-        {
-            return ErrorCode::HTTP_NOT_FOUND;
-        }
-        if contains_status(&lower, "416") || lower.contains("range not satisfiable") {
-            return ErrorCode::HTTP_RANGE_NOT_SATISFIABLE;
-        }
-        if contains_status(&lower, "429") || lower.contains("too many requests") {
-            return ErrorCode::HTTP_TOO_MANY_REQUESTS;
-        }
-        if contains_status(&lower, "503") || lower.contains("service unavailable") {
-            return ErrorCode::HTTP_SERVICE_UNAVAILABLE;
-        }
-        if lower.contains("5xx")
-            || contains_status(&lower, "500")
-            || contains_status(&lower, "502")
-            || lower.contains("server error")
-        {
-            return ErrorCode::HTTP_SERVER_ERROR;
-        }
-        if lower.contains("redirect") {
-            return ErrorCode::HTTP_REDIRECT_LOOP;
-        }
-    }
-
-    if lower.contains("no space") || lower.contains("disk full") || lower.contains("quota") {
-        return ErrorCode::DISK_FULL;
-    }
-    if lower.contains("permission denied") || lower.contains("access denied") {
-        return ErrorCode::PERMISSION_DENIED;
-    }
-
-    match protocol {
-        "torrent" => {
-            if lower.contains("piece layers unavailable") {
-                return ErrorCode::TORRENT_PIECE_LAYERS_UNAVAILABLE;
+    let is_web = matches!(protocol, "http" | "m3u8");
+    let not_found = if is_web { WEB_NOT_FOUND } else { &[] };
+    let own = match protocol {
+        "torrent" => TORRENT,
+        "ed2k" => ED2K,
+        "m3u8" => M3U8,
+        "usenet" => USENET,
+        "ftp" | "sftp" => FTP,
+        "media" => MEDIA,
+        _ => &[],
+    };
+    // Soulseek messages hold user and file names, so only few general words count there
+    let order: &[Rules] = match protocol {
+        "slsk" => &[SLSK, CONNECTION, SLSK_STORAGE],
+        "media" => &[DNS, CONNECTION, ROUTE, STORAGE, own],
+        _ => &[
+            DNS,
+            CONNECTION,
+            ROUTE,
+            HTTP_REFUSED,
+            not_found,
+            HTTP_STATUS,
+            STORAGE,
+            own,
+        ],
+    };
+    order
+        .iter()
+        .flat_map(|rules| rules.iter())
+        .find(|(_, needles)| needles.iter().any(|needle| needle.is_in(&message)))
+        .map(|(code, _)| *code)
+        .unwrap_or_else(|| {
+            if is_web && (message.contains("status") || message.contains("http")) {
+                ErrorCode::HTTP_RESPONSE_ERROR
+            } else {
+                ErrorCode::UNKNOWN
             }
-            if lower.contains("metadata") {
-                return ErrorCode::TORRENT_METADATA_FAILED;
-            }
-            if lower.contains("no seeds") || lower.contains("no peers") {
-                return ErrorCode::TORRENT_NO_SEEDS;
-            }
-            if lower.contains("invalid") || lower.contains("corrupt") {
-                return ErrorCode::TORRENT_INVALID_FILE;
-            }
-        }
-        "ed2k" => {
-            if lower.contains("not found") {
-                return ErrorCode::ED2K_FILE_NOT_FOUND;
-            }
-            if lower.contains("unreachable") || lower.contains("server") {
-                return ErrorCode::ED2K_SERVER_UNREACHABLE;
-            }
-        }
-        "m3u8" => {
-            if lower.contains("parse") || lower.contains("playlist") {
-                return ErrorCode::M3U8_PARSE_FAILED;
-            }
-            if lower.contains("decrypt") || has_word(&lower, "aes") {
-                return ErrorCode::M3U8_DECRYPT_FAILED;
-            }
-            if lower.contains("segment") {
-                return ErrorCode::M3U8_SEGMENT_FAILED;
-            }
-        }
-        "usenet" => {
-            if lower.contains("auth") || lower.contains("credential") {
-                return ErrorCode::USENET_AUTH_FAILED;
-            }
-            if lower.contains("unsafe archive")
-                || lower.contains("unsafe path")
-                || lower.contains("unsafe par2")
-            {
-                return ErrorCode::USENET_ARCHIVE_UNSAFE;
-            }
-            if lower.contains("archive limit")
-                || lower.contains("archive bomb")
-                || lower.contains("par2 safety limit")
-            {
-                return ErrorCode::USENET_ARCHIVE_LIMIT;
-            }
-            if lower.contains("par2") || lower.contains("repair") {
-                return ErrorCode::USENET_REPAIR_FAILED;
-            }
-            if lower.contains("article") || lower.contains("message id") {
-                return ErrorCode::USENET_ARTICLE_UNAVAILABLE;
-            }
-        }
-        "ftp" | "sftp" => {
-            if lower.contains("login") || contains_status(&lower, "530") {
-                return ErrorCode::FTP_LOGIN_FAILED;
-            }
-            if lower.contains("auth") {
-                return ErrorCode::SFTP_AUTH_FAILED;
-            }
-            if lower.contains("host key") {
-                return ErrorCode::SFTP_HOST_KEY_FAILED;
-            }
-            if lower.contains("not found") || contains_status(&lower, "550") {
-                return ErrorCode::FTP_FILE_NOT_FOUND;
-            }
-            if lower.contains("transfer") {
-                return ErrorCode::FTP_TRANSFER_FAILED;
-            }
-        }
-        "media" => {
-            if lower.contains("yt-dlp is not available") || lower.contains("command not found") {
-                return ErrorCode::MEDIA_TOOL_NOT_FOUND;
-            }
-            if lower.contains("sign in")
-                || lower.contains("login")
-                || lower.contains("authentication")
-                || lower.contains("members-only")
-                || lower.contains("age-restricted")
-            {
-                return ErrorCode::MEDIA_AUTH_REQUIRED;
-            }
-            if lower.contains("requested format") || lower.contains("format is not available") {
-                return ErrorCode::MEDIA_FORMAT_UNAVAILABLE;
-            }
-            if lower.contains("http error 404")
-                || (contains_status(&lower, "404") && lower.contains("http"))
-            {
-                return ErrorCode::HTTP_NOT_FOUND;
-            }
-        }
-        _ => {}
-    }
-
-    if (protocol == "http" || protocol == "m3u8")
-        && (lower.contains("status") || lower.contains("http"))
-    {
-        return ErrorCode::HTTP_RESPONSE_ERROR;
-    }
-
-    ErrorCode::UNKNOWN
+        })
 }
 
 #[cfg(test)]

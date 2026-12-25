@@ -322,7 +322,10 @@ async fn sync_now_merges_and_pushes_stats_when_local_differs_from_remote() {
     assert_eq!(report.merged, vec!["stats"]);
     assert!(put_req.contains("2026-10"));
     assert!(put_req.contains("2026-12"));
-    let exported = core.stats.export().await;
+    let exported = core
+        .stats
+        .with_store(|store| serde_json::to_value(store).unwrap())
+        .await;
     assert_eq!(exported["monthly"]["2026-10"]["http"], json!(500));
     assert_eq!(exported["monthly"]["2026-12"]["bt"], json!(900));
     let cfg = core.get_config().unwrap();

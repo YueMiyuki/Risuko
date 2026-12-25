@@ -325,7 +325,8 @@ async fn resolved_magnet_persists_metadata_for_conflict_checks_after_unload() {
     tick_until(&mgr, &gid, (TaskStatus::Complete, false)).await;
 
     let hash = task_of(&mgr, &gid).await.info_hash.unwrap();
-    assert!(mgr.saved_torrent_path(&hash).unwrap().exists());
+    let saved = mgr.saved_torrent_path(&hash).unwrap();
+    wait_for("the saved details", async || saved.exists()).await;
 
     forget_torrent_like_a_restart(&mgr, &gid).await;
     let same_copy = torrent_of(&[("setup.bin", &data)], "same-copy");
