@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum WsMessage {
+pub(super) enum WsMessage {
     Text(String),
     Binary(Vec<u8>),
     Ping(Vec<u8>),
@@ -14,7 +14,7 @@ pub(crate) enum WsMessage {
     Close(Option<u16>),
 }
 
-pub(crate) struct ServerWebSocket<S> {
+pub(super) struct ServerWebSocket<S> {
     io: S,
     read_buf: BytesMut,
     frag_opcode: Option<u8>,
@@ -23,7 +23,7 @@ pub(crate) struct ServerWebSocket<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ServerWebSocket<S> {
-    pub(crate) fn new(io: S) -> Self {
+    pub(super) fn new(io: S) -> Self {
         Self {
             io,
             read_buf: BytesMut::with_capacity(4096),
@@ -33,7 +33,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWebSocket<S> {
         }
     }
 
-    pub(crate) async fn next_message(&mut self) -> Option<io::Result<WsMessage>> {
+    pub(super) async fn next_message(&mut self) -> Option<io::Result<WsMessage>> {
         if self.closed {
             return None;
         }
@@ -194,16 +194,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerWebSocket<S> {
         }
     }
 
-    pub(crate) async fn send_text(&mut self, text: &str) -> io::Result<()> {
+    pub(super) async fn send_text(&mut self, text: &str) -> io::Result<()> {
         self.write_frame(0x1, text.as_bytes()).await
     }
 
-    pub(crate) async fn send_pong(&mut self, payload: &[u8]) -> io::Result<()> {
+    pub(super) async fn send_pong(&mut self, payload: &[u8]) -> io::Result<()> {
         let len = payload.len().min(125);
         self.write_frame(0xA, &payload[..len]).await
     }
 
-    pub(crate) async fn send_close(&mut self, code: Option<u16>) -> io::Result<()> {
+    pub(super) async fn send_close(&mut self, code: Option<u16>) -> io::Result<()> {
         let payload;
         let slice: &[u8] = match code {
             Some(c) => {

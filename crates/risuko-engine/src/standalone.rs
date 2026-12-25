@@ -10,7 +10,7 @@ use crate::engine::events::EventBroadcaster;
 use crate::engine::manager::TaskManager;
 use crate::engine::options::EngineOptions;
 use crate::engine::policy::PolicyTask;
-use crate::engine::rpc::{RpcCompatMode, RpcServer};
+use crate::engine::rpc::{RpcEndpoints, RpcListeners};
 
 const APP_CONFIG_DIR_NAME: &str = "app.risuko.Risuko";
 const LEGACY_CONFIG_DIR_NAME: &str = "dev.risuko.app";
@@ -47,17 +47,20 @@ fn pick_config_dir(base: &Path) -> PathBuf {
 }
 
 pub fn load_config(path: &Path, defaults: Map<String, Value>) -> Map<String, Value> {
-    if let Ok(data) = std::fs::read_to_string(path) {
-        if let Ok(Value::Object(mut map)) = serde_json::from_str(&data) {
-            for (k, v) in &defaults {
-                if !map.contains_key(k) {
-                    map.insert(k.clone(), v.clone());
-                }
-            }
-            return map;
-        }
+    let Ok(data) = std::fs::read_to_string(path) else {
+        return defaults;
+    };
+    let Ok(Value::Object(mut map)) = serde_json::from_str(&data) else {
+        tracing::warn!(
+            "{} is not a JSON object; using the default settings",
+            path.display()
+        );
+        return defaults;
+    };
+    for (key, value) in defaults {
+        map.entry(key).or_insert(value);
     }
-    defaults
+    map
 }
 
 pub fn load_engine_options(config_dir: &Path) -> EngineOptions {
@@ -107,8 +110,7 @@ pub struct StandaloneEngine {
     pub events: EventBroadcaster,
     pub rpc_secret: Option<String>,
     shutdown_notify: Arc<Notify>,
-    rpc_server: RpcServer,
-    pbh_rpc_server: Option<RpcServer>,
+    rpc: Option<RpcListeners>,
     progress_task: JoinHandle<()>,
     auto_save_task: JoinHandle<()>,
     policy_task: Option<PolicyTask>,
@@ -140,14 +142,11 @@ impl StandaloneEngine {
         }
 
         let events = EventBroadcaster::default();
-        let rpc_host = options.rpc_host();
-        let rpc_port = options.rpc_listen_port();
         let rpc_secret = options.rpc_secret();
-        let pbh_config = if cfg.enable_rpc {
-            options.pbh_rpc_config(rpc_port)?
-        } else {
-            None
-        };
+        let endpoints = cfg
+            .enable_rpc
+            .then(|| RpcEndpoints::from_options(&options))
+            .transpose()?;
 
         let manager = Arc::new(
             TaskManager::new(&config_dir, options, events.clone())
@@ -162,67 +161,36 @@ impl StandaloneEngine {
             crate::engine::policy::spawn(manager.clone(), &events, &config_dir)
         });
 
-        let (rpc_shutdown_tx, mut rpc_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
-
-        let mut rpc_server = RpcServer::new(
-            rpc_host.clone(),
-            rpc_port,
-            rpc_secret.clone(),
-            manager.clone(),
-            events.clone(),
-            rpc_shutdown_tx.clone(),
-        );
-        let mut pbh_rpc_server = None;
-        if cfg.enable_rpc {
-            if let Err(e) = rpc_server.start().await {
-                abort_start(policy_task, &manager).await;
-                return Err(format!("Failed to start RPC server: {e}"));
-            }
-            tracing::info!("RPC server listening on {}:{}", rpc_host, rpc_port);
-            if let Some(pbh) = pbh_config {
-                let mut server = RpcServer::new_with_compat(
-                    rpc_host.clone(),
-                    pbh.port,
-                    pbh.secret,
-                    manager.clone(),
-                    events.clone(),
-                    rpc_shutdown_tx.clone(),
-                    RpcCompatMode::Aria2Next,
-                );
-                if let Err(e) = server.start().await {
-                    rpc_server.stop();
-                    abort_start(policy_task, &manager).await;
-                    return Err(format!("Failed to start PeerBanHelper RPC server: {e}"));
-                }
-                tracing::info!(
-                    "PeerBanHelper Aria2Next RPC listening on {}:{}",
-                    rpc_host,
-                    pbh.port
-                );
-                pbh_rpc_server = Some(server);
-            }
-        }
-        drop(rpc_shutdown_tx);
-
-        let (progress_task, auto_save_task) = crate::engine::spawn_maintenance_loops(&manager);
-
         // notify_one stores a permit so a late waiter still wakes
         let shutdown_notify = Arc::new(Notify::new());
-        let notify = shutdown_notify.clone();
-        tokio::spawn(async move {
-            if rpc_shutdown_rx.recv().await.is_some() {
-                tracing::info!("Shutdown requested via RPC");
-                notify.notify_one();
-            }
-        });
+        let rpc = match endpoints {
+            Some(endpoints) => match RpcListeners::start(endpoints, &manager, &events).await {
+                Ok((rpc, mut shutdown_requests)) => {
+                    let notify = shutdown_notify.clone();
+                    tokio::spawn(async move {
+                        if shutdown_requests.recv().await.is_some() {
+                            tracing::info!("Shutdown requested via RPC");
+                            notify.notify_one();
+                        }
+                    });
+                    Some(rpc)
+                }
+                Err(e) => {
+                    abort_start(policy_task, &manager).await;
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
+
+        let (progress_task, auto_save_task) = crate::engine::spawn_maintenance_loops(&manager);
 
         Ok(Self {
             manager,
             events,
             rpc_secret: Some(rpc_secret).filter(|s| !s.is_empty()),
             shutdown_notify,
-            rpc_server,
-            pbh_rpc_server,
+            rpc,
             progress_task,
             auto_save_task,
             policy_task,
@@ -236,9 +204,8 @@ impl StandaloneEngine {
     pub async fn stop(mut self) {
         self.progress_task.abort();
         self.auto_save_task.abort();
-        self.rpc_server.stop();
-        if let Some(mut pbh) = self.pbh_rpc_server.take() {
-            pbh.stop();
+        if let Some(rpc) = self.rpc.take() {
+            rpc.stop().await;
         }
         if let Some(policy) = self.policy_task.take() {
             policy.stop().await;

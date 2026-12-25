@@ -40,7 +40,6 @@ pub(crate) mod usenet_pipeline;
 pub mod usenet_transport;
 pub mod usenet_worker;
 pub(crate) mod util;
-pub(crate) mod ws;
 
 pub(crate) mod adc;
 pub(crate) mod archive_pipeline;
@@ -79,7 +78,7 @@ use crate::traits::EventSink;
 use self::events::{AppEvent, EventBroadcaster};
 use self::manager::TaskManager;
 use self::options::EngineOptions;
-use self::rpc::{RpcCompatMode, RpcServer};
+use self::rpc::{RpcEndpoints, RpcListeners};
 use self::upload::UploadSinkManager;
 
 static ENGINE_INSTANCE: std::sync::LazyLock<Mutex<Option<EngineInstance>>> =
@@ -193,8 +192,7 @@ pub fn startup_snapshot() -> Option<std::collections::HashMap<String, serde_json
 
 struct EngineInstance {
     manager: Arc<TaskManager>,
-    rpc_server: RpcServer,
-    pbh_rpc_server: Option<RpcServer>,
+    rpc: RpcListeners,
     progress_task: tokio::task::JoinHandle<()>,
     auto_save_task: tokio::task::JoinHandle<()>,
     event_bridge_task: tokio::task::JoinHandle<()>,
@@ -238,10 +236,8 @@ pub async fn start_engine(
     }
 
     let events = EventBroadcaster::default();
-    let rpc_host = options.rpc_host();
     let rpc_port = options.rpc_listen_port();
-    let rpc_secret = options.rpc_secret();
-    let pbh_config = options.pbh_rpc_config(rpc_port)?;
+    let endpoints = RpcEndpoints::from_options(&options)?;
 
     tracing::info!("Starting Risuko engine (in-process)");
 
@@ -251,45 +247,13 @@ pub async fn start_engine(
             .map_err(|e| format!("Failed to create task manager: {}", e))?,
     );
 
-    let (rpc_shutdown_tx, mut rpc_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
-
-    let mut rpc_server = RpcServer::new(
-        rpc_host.clone(),
-        rpc_port,
-        rpc_secret,
-        manager.clone(),
-        events.clone(),
-        rpc_shutdown_tx.clone(),
-    );
-    if let Err(e) = rpc_server.start().await {
-        manager.shutdown().await;
-        return Err(format!("Failed to start RPC server: {e}").into());
-    }
-
-    let pbh_rpc_server = if let Some(pbh) = pbh_config {
-        let pbh_listen_port = pbh.port;
-        let mut server = RpcServer::new_with_compat(
-            rpc_host,
-            pbh.port,
-            pbh.secret,
-            manager.clone(),
-            events.clone(),
-            rpc_shutdown_tx,
-            RpcCompatMode::Aria2Next,
-        );
-        if let Err(e) = server.start().await {
-            rpc_server.stop();
+    let (rpc, mut shutdown_requests) = match RpcListeners::start(endpoints, &manager, &events).await
+    {
+        Ok(started) => started,
+        Err(e) => {
             manager.shutdown().await;
-            return Err(format!("Failed to start PeerBanHelper RPC server: {e}").into());
+            return Err(e.into());
         }
-        tracing::info!(
-            "PeerBanHelper Aria2Next RPC listening on port {}",
-            pbh_listen_port
-        );
-        Some(server)
-    } else {
-        drop(rpc_shutdown_tx);
-        None
     };
 
     let (progress_task, auto_save_task) = spawn_maintenance_loops(&manager);
@@ -346,8 +310,7 @@ pub async fn start_engine(
     let own_manager = Arc::downgrade(&manager);
     let instance = EngineInstance {
         manager,
-        rpc_server,
-        pbh_rpc_server,
+        rpc,
         progress_task,
         auto_save_task,
         event_bridge_task,
@@ -373,7 +336,7 @@ pub async fn start_engine(
     }
 
     tokio::spawn(async move {
-        if rpc_shutdown_rx.recv().await.is_some() {
+        if shutdown_requests.recv().await.is_some() {
             tracing::info!("Shutdown requested via RPC");
             stop_engine_if(|manager| own_manager.as_ptr() == Arc::as_ptr(manager)).await;
         }
@@ -397,16 +360,13 @@ async fn stop_engine_if(is_target: impl Fn(&Arc<TaskManager>) -> bool) {
     if let Ok(mut g) = ENGINE_STARTED_AT.lock() {
         *g = None;
     }
-    if let Some(mut instance) = instance {
+    if let Some(instance) = instance {
         instance.progress_task.abort();
         instance.auto_save_task.abort();
         instance.event_bridge_task.abort();
         instance.task_list_task.abort();
 
-        instance.rpc_server.stop();
-        if let Some(mut pbh) = instance.pbh_rpc_server {
-            pbh.stop();
-        }
+        instance.rpc.stop().await;
 
         instance.manager.shutdown().await;
     }

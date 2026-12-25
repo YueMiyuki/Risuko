@@ -833,7 +833,7 @@ mod tests {
             "saved {} bytes that differ from the served ones",
             saved.len()
         );
-        server.stop();
+        server.stop().await;
     }
 
     #[tokio::test]
@@ -850,7 +850,7 @@ mod tests {
             .unwrap();
 
         assert!(gid.as_str().is_some_and(|gid| !gid.is_empty()), "{gid}");
-        server.stop();
+        server.stop().await;
     }
 
     #[tokio::test]
@@ -864,6 +864,6 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("Method not found"), "{error}");
-        server.stop();
+        server.stop().await;
     }
 }

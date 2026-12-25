@@ -182,6 +182,6 @@ mod tests {
             EngineStatus::AuthFailed(_)
         ));
         assert_eq!(right.engine_status().await, EngineStatus::Running);
-        server.stop();
+        server.stop().await;
     }
 }
