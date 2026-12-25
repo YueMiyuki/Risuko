@@ -3,6 +3,8 @@ use gpui_kit::{
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
 #[cfg(target_os = "macos")]
+use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSView;
 #[cfg(target_os = "macos")]
 use objc2_quartz_core::CAMetalLayer;
@@ -76,17 +78,31 @@ pub fn settle(window: &Window, cx: &mut App) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn layer(window: &Window) -> Option<Retained<CAMetalLayer>> {
+    let handle = HasWindowHandle::window_handle(window).ok()?.as_raw();
+    let RawWindowHandle::AppKit(handle) = handle else {
+        return None;
+    };
+    // SAFETY: the view lives as long as the window borrowed here
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    view.layer()?.downcast::<CAMetalLayer>().ok()
+}
+
 // Two pictures the size of the window are enough here, gpui keeps three
 #[cfg(target_os = "macos")]
 pub fn settle(window: &Window, _: &App) {
-    let handle = HasWindowHandle::window_handle(window).map(|handle| handle.as_raw());
-    if let Ok(RawWindowHandle::AppKit(handle)) = handle {
-        // SAFETY: the view lives as long as the window borrowed here
-        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-        let layer = view.layer().map(|layer| layer.downcast::<CAMetalLayer>());
-        if let Some(Ok(layer)) = layer {
-            layer.setMaximumDrawableCount(2);
-        }
+    if let Some(layer) = layer(window) {
+        layer.setMaximumDrawableCount(2);
+    }
+}
+
+// The layer drops every picture that is not on screen when this setting changes
+#[cfg(target_os = "macos")]
+pub fn release_spare_picture(window: &Window) {
+    if let Some(layer) = layer(window) {
+        layer.setFramebufferOnly(true);
+        layer.setFramebufferOnly(false);
     }
 }
 

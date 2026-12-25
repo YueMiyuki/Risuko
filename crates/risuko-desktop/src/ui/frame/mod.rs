@@ -1,4 +1,6 @@
 mod notices;
+#[cfg(target_os = "macos")]
+mod rest;
 mod sidebar;
 #[cfg(not(target_os = "macos"))]
 mod window_buttons;
@@ -109,6 +111,8 @@ pub struct Workspace {
     held: Option<Vec<Command>>,
     shutdown_in: Option<u32>,
     stays_awake: Option<ActivityGuard>,
+    #[cfg(target_os = "macos")]
+    rest: rest::Rest,
     _watched: [Subscription; 5],
 }
 
@@ -143,6 +147,8 @@ impl Workspace {
             held: (!prefs(cx).terms_accepted()).then(Vec::new),
             shutdown_in: None,
             stays_awake: None,
+            #[cfg(target_os = "macos")]
+            rest: rest::Rest::default(),
             _watched: watched,
         };
         if saved.place != Place::Tasks {
@@ -548,6 +554,8 @@ fn finish_login(link: &str, window: &Window, cx: &mut Context<Workspace>) {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::sync_window_rem_size(window, cx);
+        #[cfg(target_os = "macos")]
+        self.drawn(window, cx);
         let p = Palette::current(cx);
         let page = match self.page(self.place, window, cx) {
             Some(page) => page.view,
