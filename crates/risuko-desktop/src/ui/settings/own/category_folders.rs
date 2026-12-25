@@ -89,15 +89,10 @@ impl CategoryFolders {
                 });
             }),
         );
-        // Hidden and still in place, so that the browse buttons line up
-        let clear = Btn::icon(id("clear"), IconName::X, tr("app.reset", cx))
-            .on_click(cx.listener(move |view, _, _, cx| view.set(category, None, cx)));
-        let clear = div().child(clear);
-        let clear = if folder.is_some() {
-            clear
-        } else {
-            clear.invisible()
-        };
+        let clear = folder.map(|_| {
+            Btn::icon(id("clear"), IconName::X, tr("app.reset", cx))
+                .on_click(cx.listener(move |view, _, _, cx| view.set(category, None, cx)))
+        });
         let control = h_flex()
             .flex_row_dir(cx)
             .flex_1()
@@ -105,8 +100,8 @@ impl CategoryFolders {
             .justify_flex_end()
             .gap(gap::BOUND)
             .child(path)
-            .child(browse)
-            .child(clear);
+            .children(clear)
+            .child(browse);
         let label = tr(&format!("preferences.file-category-{category}"), cx);
         Row::new(label).control(control)
     }

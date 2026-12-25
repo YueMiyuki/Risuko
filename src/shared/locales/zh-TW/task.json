@@ -176,7 +176,6 @@
 	"file-not-exist": "目標檔案不存在或已刪除",
 	"opening-task-message": "正在打開 \"{{taskName}}\" ...",
 	"get-task-name": "取得任務名稱中...",
-	"remaining-prefix": "剩下",
 	"torrent-preview-selected-count": "已選檔案：{{count}} / {{total}}",
 	"task-detail-title": "任務詳細資訊",
 	"download-start-message": "開始下載 {{taskName}}",

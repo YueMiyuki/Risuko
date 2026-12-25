@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 use std::path::Path;
 
@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use risuko_core::utils::format::bytes_to_size;
 
-use super::kit::{icon, Btn, TextStyle as _, TIP_DELAY};
+use super::kit::{fold_mark, icon, Btn, TextStyle as _, TIP_DELAY};
 use super::shared::i18n;
 use super::spacing::{gap, inset};
 use super::theme::{sp, tabular_nums, Palette};
@@ -22,9 +22,10 @@ use super::theme::{sp, tabular_nums, Palette};
 const LINE_HEIGHT: f32 = 30.;
 const INDENT: f32 = 18.;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Video,
+    Subtitles,
     Audio,
     Image,
     Document,
@@ -33,12 +34,18 @@ pub enum Kind {
     Other,
 }
 
-const KINDS: [(Kind, &[&str]); 6] = [
+const KINDS: [(Kind, &[&str]); 7] = [
     (
         Kind::Video,
         &[
-            "3gp", "ass", "avi", "flv", "idx", "m3u8", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg",
-            "rmvb", "smi", "srt", "ssa", "sst", "sub", "sup", "ts", "vob", "vtt", "webm", "wmv",
+            "3gp", "avi", "flv", "m3u8", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "rmvb", "ts",
+            "vob", "webm", "wmv",
+        ],
+    ),
+    (
+        Kind::Subtitles,
+        &[
+            "ass", "idx", "smi", "srt", "ssa", "sst", "sub", "sup", "vtt",
         ],
     ),
     (
@@ -81,9 +88,24 @@ impl Kind {
         known.map_or(Self::Other, |(kind, _)| *kind)
     }
 
+    // Subtitles are picked together with their video
+    fn picked_as(self) -> Self {
+        match self {
+            Self::Subtitles => Self::Video,
+            Self::Video
+            | Self::Audio
+            | Self::Image
+            | Self::Document
+            | Self::Archive
+            | Self::Program
+            | Self::Other => self,
+        }
+    }
+
     pub fn icon(self) -> IconName {
         match self {
             Self::Video => IconName::Film,
+            Self::Subtitles => IconName::FileText,
             Self::Audio => IconName::Music,
             Self::Image => IconName::Image,
             Self::Document => IconName::FileText,
@@ -319,11 +341,6 @@ impl FilePicker {
         let p = Palette::current(cx);
         let folder = &self.folders[id];
         let mark = self.mark(format!("folder-mark-{id}").into(), folder.files.clone(), cx);
-        let chevron = if folder.is_closed {
-            IconName::ChevronRight
-        } else {
-            IconName::ChevronDown
-        };
         line(folder.depth, cx)
             .id(("folder", id))
             .on_click(cx.listener(move |picker, _, _, cx| {
@@ -332,7 +349,7 @@ impl FilePicker {
                 cx.notify();
             }))
             .child(mark)
-            .child(icon(chevron, 12., cx).text_color(p.text_3))
+            .child(icon(fold_mark(!folder.is_closed), 12., cx).text_color(p.text_3))
             .child(
                 div()
                     .flex_1()
@@ -396,17 +413,19 @@ impl FilePicker {
             ("selectedFilesTotalSize", bytes_to_size(size)),
         ];
         let sum = sum.each_ref().map(|(name, value)| (*name, value.as_str()));
-        let has = |kind: Kind| self.files.iter().any(|leaf| leaf.kind == kind);
-        let kinds = FILTERS.iter().filter(|(kind, ..)| has(*kind));
-        let is_mixed = self
+        let kinds: HashSet<Kind> = self
             .files
             .iter()
-            .any(|leaf| leaf.kind != self.files[0].kind);
+            .map(|leaf| leaf.kind.picked_as())
+            .collect();
+        let is_mixed = kinds.len() > 1;
+        let kinds = FILTERS.iter().filter(|(kind, ..)| kinds.contains(kind));
         let kinds = kinds.filter(|_| is_mixed).map(|(kind, id, label)| {
             let kind = *kind;
             Btn::icon(*id, kind.icon(), t.t(label)).on_click(cx.listener(
                 move |picker, _, _, cx| {
-                    let wanted = picker.files.iter().filter(|leaf| leaf.kind == kind);
+                    let files = picker.files.iter();
+                    let wanted = files.filter(|leaf| leaf.kind.picked_as() == kind);
                     picker.chosen = wanted.map(|leaf| leaf.file.index).collect();
                     cx.emit(Picked);
                     cx.notify();

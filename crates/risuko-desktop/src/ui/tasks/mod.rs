@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::shell::{Command, ListAct, TaskAct};
 use crate::ui::kit::{empty, menu_button, search_field, Btn, Header};
 use crate::ui::shared::{core, i18n, prefs, tr};
-use crate::ui::spacing::inset;
+use crate::ui::spacing::{inset, page_inset};
 use crate::ui::theme::{list_ring, Palette};
 
 pub use acts::{delete, name_of, run as act_on, run_batch, toggle_label, Batch};
@@ -39,13 +39,17 @@ use detail::DetailPanel;
 pub use feed::{may_follow, TaskFeed};
 use flight::Flight;
 use gesture::Gesture;
-pub use row::{caption, color_of, error_text, mark_of, speed_text, toggle_mark};
+pub use row::{error_text, lines, mark_of, over_end, speed, toggle_mark, ROW_GROUP};
 use row::{row, row_height};
 use selection::Selection;
 
-const LIST_INSET: Pixels = inset::DIALOG;
-// Narrower lists show only name and speed in one-line rows
+// Narrower lists have no room of their own for the speed and the buttons
 const TIGHT: Pixels = px(560.);
+
+// The rows add a padding of their own
+fn list_inset(window: &Window) -> Pixels {
+    page_inset(window) - inset::WELL
+}
 
 pub struct TasksPage {
     feed: Entity<TaskFeed>,
@@ -332,11 +336,11 @@ impl TasksPage {
             .position(|task| task.gid == gid)?;
         let list = self.rows.0.borrow().base_handle.clone();
         let (height, view) = (self.height(window, cx), list.bounds());
-        let area = self.area.get();
+        let (area, side) = (self.area.get(), list_inset(window));
         let top = view.top() + list.offset().y + height * place as f32;
         let row = Bounds::from_corners(
-            gpui_kit::point(area.left() + LIST_INSET, top),
-            gpui_kit::point(area.right() - LIST_INSET, top + height),
+            gpui_kit::point(area.left() + side, top),
+            gpui_kit::point(area.right() - side, top + height),
         );
         (row.bottom() > view.top() && row.top() < view.bottom()).then_some(row)
     }
@@ -541,7 +545,7 @@ impl TasksPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let height = self.height(window, cx);
+        let (height, side) = (self.height(window, cx), list_inset(window));
         let style = prefs(cx).row_style();
         let away = self.flight.as_ref().and_then(|flight| flight.row_away(cx));
         let width = self.rows.0.borrow().base_handle.bounds().size.width;
@@ -551,8 +555,9 @@ impl TasksPage {
         let tasks: Vec<TaskView> = tasks.get(range).unwrap_or_default().to_vec();
         let build = |task: TaskView| {
             let is_selected = self.selection.has(&task.gid);
-            let grip = (can_move && gesture::group_of(&task).is_some())
-                .then(|| gesture::grip(&task, &self.selection, self.feed.read(cx).tasks(), cx));
+            let grip = (can_move && gesture::group_of(&task).is_some()).then(|| {
+                gesture::grip(&task, &self.selection, self.feed.read(cx).tasks(), side, cx)
+            });
             let (clicked, pressed) = (task.gid.clone(), task.gid.clone());
             div()
                 .id(SharedString::from(format!("task-row-{}", task.gid)))
@@ -563,7 +568,7 @@ impl TasksPage {
                 .relative()
                 .w_full()
                 .h(height)
-                .px(LIST_INSET)
+                .px(side)
                 .py(px(1.))
                 .when(away.as_ref() == Some(&task.gid), |el| el.opacity(0.))
                 .on_click(cx.listener(move |page, event, window, cx| {

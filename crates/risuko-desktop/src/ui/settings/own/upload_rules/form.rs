@@ -1,13 +1,12 @@
 use std::collections::BTreeSet;
 
 use gpui_kit::base::{IndexPath, LogicalStyledExt as _};
+use gpui_kit::component::h_flex;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::select::SelectState;
-use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     div, px, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    Focusable, IntoElement, ParentElement as _, Render, Styled as _, Window,
 };
 use risuko_core::engine::task::TaskKind;
 use risuko_core::engine::upload::{RuleMatch, UploadRule};
@@ -16,7 +15,7 @@ use risuko_core::RisukoCore;
 use super::{name_of, Targets};
 use crate::ui::kit::modal::{self, Dialog, Leave};
 use crate::ui::kit::{
-    check, labelled, picker, problem, text_field, Btn, Choice, Sheet, TextStyle as _,
+    check, labelled, picker, problem, scrolling, text_field, Btn, Choice, Sheet, TextStyle as _,
 };
 use crate::ui::shared::{tr, AskCore as _};
 use crate::ui::spacing::gap;
@@ -310,10 +309,7 @@ impl Render for RuleForm {
         );
         let p = Palette::current(cx);
         let target = picker(&self.sink, cx).id("rule-sink");
-        let fields = v_flex()
-            .id("rule-fields")
-            .min_h_0()
-            .overflow_y_scroll()
+        let fields = scrolling("rule-fields")
             .gap(gap::GROUP)
             .child(field(
                 "rule-label",

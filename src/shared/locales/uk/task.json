@@ -157,7 +157,6 @@
 	"file-not-exist": "Цільовий файл не існує або був видалений",
 	"opening-task-message": "Відкриття \"{{taskName}}\" ...",
 	"get-task-name": "Отримання імені завдання...",
-	"remaining-prefix": "Залишилося",
 	"torrent-preview-selected-count": "Вибрано файлів: {{count}} / {{total}}",
 	"task-detail-title": "Відомості про завдання",
 	"download-start-message": "Почалось завантаження {{taskName}}",

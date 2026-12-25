@@ -157,7 +157,6 @@
 	"file-not-exist": "파일이 존재하지 않거나 삭제되었습니다",
 	"opening-task-message": "\"{{taskName}}\" 여는 중...",
 	"get-task-name": "작업 이름 가져오기...",
-	"remaining-prefix": "남음",
 	"torrent-preview-selected-count": "선택한 파일: {{count}} / {{total}}",
 	"task-detail-title": "작업 정보",
 	"download-start-message": "{{taskName}} 다운로드 시작",

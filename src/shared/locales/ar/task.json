@@ -157,7 +157,6 @@
 	"file-not-exist": "الملف المُستَهدَف غير موجود أو تم حذفه",
 	"opening-task-message": "جاري فتح \"{{taskName}}\" ...",
 	"get-task-name": "جاري جلب إسم الملف...",
-	"remaining-prefix": "المتبقي",
 	"torrent-preview-selected-count": "الملفات المحددة: {{count}} / {{total}}",
 	"task-detail-title": "تفاصيل التحميل",
 	"download-start-message": "بدأ تحميل {{taskName}}",

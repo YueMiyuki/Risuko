@@ -11,7 +11,7 @@ use gpui_kit::{
     UniformListScrollHandle, Window,
 };
 
-use crate::ui::kit::{icon, TextStyle as _};
+use crate::ui::kit::{fold_mark, icon, TextStyle as _};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::Palette;
 
@@ -171,12 +171,7 @@ pub fn mark(name: IconName, cx: &App) -> Icon {
 }
 
 pub fn chevron(is_open: bool, cx: &App) -> Icon {
-    let name = if is_open {
-        IconName::ChevronDown
-    } else {
-        IconName::ChevronRight
-    };
-    mark(name, cx)
+    mark(fold_mark(is_open), cx)
 }
 
 pub fn numbered(prefix: &str, number: usize) -> SharedString {

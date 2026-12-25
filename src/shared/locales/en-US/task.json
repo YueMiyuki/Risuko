@@ -184,7 +184,6 @@
 	"file-not-exist": "Target file does not exist or has been deleted",
 	"opening-task-message": "Opening \"{{taskName}}\" ...",
 	"get-task-name": "Getting task name...",
-	"remaining-prefix": "Remaining",
 	"torrent-preview-selected-count": "Selected files: {{count}} / {{total}}",
 	"task-detail-title": "Task Details",
 	"download-start-message": "Started downloading {{taskName}}",

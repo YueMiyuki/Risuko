@@ -18,7 +18,7 @@
 	"soulseek-no-results": "No files yet. Searches can take several seconds",
 	"soulseek-need-text": "Type something to search for",
 	"soulseek-need-user": "Type the username to browse",
-	"soulseek-disabled": "Soulseek is off. Turn it on and enter your account under Preferences > Advanced > Soulseek",
+	"soulseek-disabled": "Soulseek is off",
 	"soulseek-online": "Connected as {{user}}",
 	"soulseek-connecting": "Not connected yet. The first search or download signs in",
 	"soulseek-uploads": "Uploads",

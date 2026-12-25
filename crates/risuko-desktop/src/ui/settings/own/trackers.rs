@@ -16,7 +16,7 @@ use risuko_http::Url;
 
 use super::parts::{link, Synced};
 use crate::ui::kit::{
-    check, code_area, problem, switch, text_field, toast, Btn, Row, TextStyle as _,
+    check, code_area, fold_mark, problem, switch, text_field, toast, Btn, Row, TextStyle as _,
 };
 use crate::ui::settings::change_one;
 use crate::ui::shared::{ask_core, i18n, prefs, tr};
@@ -148,11 +148,7 @@ impl Trackers {
             "trackers-sources",
             tr("preferences.bt-tracker-source-placeholder", cx),
         )
-        .with_icon(if is_open {
-            IconName::ChevronUp
-        } else {
-            IconName::ChevronDown
-        })
+        .with_icon(fold_mark(is_open))
         .on_click(cx.listener(|view, _, _, cx| {
             view.sources = match view.sources {
                 Sources::Closed => Sources::Open {

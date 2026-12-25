@@ -157,7 +157,6 @@
 	"file-not-exist": "Tập tin mục tiêu không tồn tại hoặc đã bị xóa",
 	"opening-task-message": "Đang mở \"{{taskName}}\" ...",
 	"get-task-name": "Lấy tên tác vụ....",
-	"remaining-prefix": "Còn lại",
 	"torrent-preview-selected-count": "Tệp đã chọn: {{count}} / {{total}}",
 	"task-detail-title": "Thông tin tác vụ",
 	"download-start-message": "Bắt đầu tải xuống {{taskName}}",

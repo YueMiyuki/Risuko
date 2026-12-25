@@ -1,6 +1,5 @@
 use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
 use gpui_kit::component::h_flex;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, AnyElement, App, InteractiveElement as _, IntoElement, ParentElement, Pixels,
     RenderOnce, SharedString, Styled as _, TestSupportExt as _, Window,
@@ -9,7 +8,7 @@ use gpui_kit::{
 use super::drag::drag_area;
 use super::text::TextStyle as _;
 use crate::ui::spacing::{gap, page_inset};
-use crate::ui::theme::Palette;
+use crate::ui::theme::{sp, Palette};
 
 pub const HEADER_HEIGHT: Pixels = px(52.);
 
@@ -70,30 +69,38 @@ impl RenderOnce for Header {
             .child(
                 title
                     .flex()
-                    .flex_row_dir(cx)
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .items_end()
-                    .gap(gap::PEER)
+                    .items_center()
                     .child(
-                        div()
-                            .id("page-title")
-                            .flex_shrink_0()
-                            .title(&p)
-                            .child(self.title)
-                            .test_support(),
-                    )
-                    .when_some(self.caption, |el, caption| {
-                        el.child(
-                            div()
-                                .min_w_0()
-                                .pb(px(4.))
-                                .truncate()
-                                .note(&p)
-                                .child(caption),
-                        )
-                    }),
+                        // One line high, so a caption without room moves out of sight
+                        h_flex()
+                            .flex_row_dir(cx)
+                            .flex_wrap()
+                            .items_end()
+                            .w_full()
+                            .h(sp(32.))
+                            .overflow_hidden()
+                            .gap_x(gap::PEER)
+                            .child(
+                                div()
+                                    .id("page-title")
+                                    .max_w_full()
+                                    .truncate()
+                                    .title(&p)
+                                    .child(self.title)
+                                    .test_support(),
+                            )
+                            .children(self.caption.map(|caption| {
+                                div()
+                                    .flex_shrink_0()
+                                    .pb(px(4.))
+                                    .whitespace_nowrap()
+                                    .note(&p)
+                                    .child(caption)
+                            })),
+                    ),
             )
             .children(self.actions)
     }

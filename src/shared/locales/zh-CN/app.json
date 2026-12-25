@@ -17,7 +17,7 @@
 	"soulseek-no-results": "暂无文件。搜索可能需要几秒钟",
 	"soulseek-need-text": "请输入要搜索的内容",
 	"soulseek-need-user": "请输入要浏览的用户名",
-	"soulseek-disabled": "Soulseek 已关闭。请在 偏好设置 > 高级 > Soulseek 中开启并填写账号",
+	"soulseek-disabled": "Soulseek 已关闭",
 	"soulseek-online": "已以 {{user}} 登录",
 	"soulseek-connecting": "尚未连接。首次搜索或下载时会自动登录",
 	"soulseek-uploads": "上传",

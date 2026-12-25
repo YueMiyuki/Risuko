@@ -4,8 +4,7 @@ use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    Focusable, IntoElement, ParentElement as _, Render, Styled as _, Window,
 };
 use risuko_core::engine::usenet::UsenetProviderProfile;
 use risuko_core::preferences::new_uuid_v4;
@@ -14,7 +13,7 @@ use super::checked::{checked, Auth, Plain, Saved, Security, Typed};
 use super::stored;
 use crate::ui::kit::modal::{self, Dialog, Leave};
 use crate::ui::kit::{
-    check, labelled, problem, text_field, toast, Btn, Sheet, Tabs, TextStyle as _,
+    check, labelled, problem, scrolling, text_field, toast, Btn, Sheet, Tabs, TextStyle as _,
 };
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{ask_core, core, prefs, tr};
@@ -394,12 +393,7 @@ impl Render for ProfileDialog {
             .primary()
             .busy(self.is_busy)
             .on_click(cx.listener(|dialog, _, window, cx| dialog.save(window, cx)));
-        let body = div()
-            .id("usenet-dialog-body")
-            .min_h_0()
-            .flex_shrink(1.)
-            .overflow_y_scroll()
-            .child(self.fields(cx));
+        let body = scrolling("usenet-dialog-body").child(self.fields(cx));
         Sheet::new("usenet-dialog", tr(title, cx))
             .width(440.)
             .child(body)

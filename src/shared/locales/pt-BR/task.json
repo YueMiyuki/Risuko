@@ -157,7 +157,6 @@
 	"file-not-exist": "O arquivo não existe ou foi apagado",
 	"opening-task-message": "Abrindo \"{{taskName}}\" ...",
 	"get-task-name": "Obter o nome da tarefa...",
-	"remaining-prefix": "Restante",
 	"torrent-preview-selected-count": "Arquivos selecionados: {{count}} / {{total}}",
 	"task-detail-title": "Detalhes da tarefa",
 	"download-start-message": "Iniciar download {{taskName}}",

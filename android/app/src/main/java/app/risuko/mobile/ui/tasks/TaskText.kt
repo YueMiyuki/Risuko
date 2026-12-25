@@ -60,7 +60,7 @@ internal fun summary(task: TaskView, texts: Texts, context: Context): String = l
     stateLabel(task, texts, context),
     if (task.showsProgress && task.total > 0) percent(task, texts) else null,
     amount(task, texts).takeIf { task.state != TaskState.Checking },
-    secondsLeft(task)?.let { "${texts.t("task.remaining-prefix", "Remaining")} ${texts.isolate(duration(it, texts))}" },
+    secondsLeft(task)?.let { texts.isolate(duration(it, texts)) },
     // The two everybody uses say nothing
     task.protocol.takeUnless { it == "HTTP" || it == "BT" },
     task.warningKey?.let { texts.t(it) },

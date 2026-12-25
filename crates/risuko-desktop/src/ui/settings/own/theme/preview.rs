@@ -46,6 +46,7 @@ pub fn tile(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     is_on: bool,
+    width: f32,
     picture: impl IntoElement,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
@@ -71,6 +72,8 @@ pub fn tile(
         );
     v_flex()
         .id(id)
+        // With the lines around the picture
+        .w(px(width + 10.))
         .items_center()
         .gap(gap::BOUND)
         .rounded(px(9.))
@@ -86,7 +89,6 @@ pub fn tile(
         .child(
             div()
                 .w_full()
-                .max_w(px(100.))
                 .text_center()
                 .text_size(sp(11.))
                 .text_color(if is_on { p.text_1 } else { p.text_2 })

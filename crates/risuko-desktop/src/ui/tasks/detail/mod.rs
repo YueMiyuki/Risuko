@@ -248,7 +248,7 @@ impl DetailPanel {
             .flex_shrink_0()
             .px(inset::WELL)
             .gap(gap::PEER)
-            .child(face(&self.task, cx))
+            .child(face(&self.task, None, cx))
             .child(
                 h_flex()
                     .flex_row_dir(cx)

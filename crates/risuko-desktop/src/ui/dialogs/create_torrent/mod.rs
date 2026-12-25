@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use gpui_kit::{
     div, App, AppContext as _, Context, DismissEvent, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Task, Window,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Task,
+    Window,
 };
 use risuko_core::torrent_create::{
     inspect_torrent_source, CreateTorrentRequest, CreateTorrentResult, TorrentCreator,
@@ -22,7 +22,7 @@ use tokio::sync::watch;
 
 use self::form::Form;
 use crate::ui::kit::modal::{self, Dialog, Leave};
-use crate::ui::kit::{toast, Btn, Sheet};
+use crate::ui::kit::{scrolling, toast, Btn, Sheet};
 use crate::ui::shared::{core, tr, AskCore as _};
 use crate::ui::system::{pick, Pick};
 
@@ -308,13 +308,7 @@ impl Render for CreateTorrent {
         };
         let sheet = Sheet::new("create-torrent-dialog", tr("task.create-torrent", cx))
             .width(WIDTH)
-            .child(
-                div()
-                    .id("ctor-body")
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(body),
-            );
+            .child(scrolling("ctor-body").child(body));
         div()
             .track_focus(&self.focus)
             .flex()

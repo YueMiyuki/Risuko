@@ -130,9 +130,6 @@ pub fn link(
     label: impl Into<SharedString>,
     url: &'static str,
 ) -> impl IntoElement {
-    Btn::new(id, label)
-        .quiet()
-        .small()
-        .with_icon(gpui_kit::assets::IconName::ExternalLink)
+    Btn::text(id, gpui_kit::assets::IconName::ExternalLink, label)
         .on_click(move |_, window, cx| open_url(url, window, cx))
 }

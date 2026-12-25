@@ -16,7 +16,7 @@ use risuko_core::tasks::{TaskFilter, TaskSort, TaskState, TaskView};
 use super::acts::name_of;
 use super::feed::TaskFeed;
 use super::selection::Selection;
-use super::{TasksPage, LIST_INSET};
+use super::{list_inset, TasksPage};
 use crate::ui::kit::{icon, toast};
 use crate::ui::shared::{tr, AskCore as _};
 use crate::ui::spacing::inset;
@@ -81,6 +81,7 @@ pub fn grip(
     task: &TaskView,
     selection: &Selection,
     tasks: &[TaskView],
+    side: Pixels,
     cx: &App,
 ) -> impl IntoElement {
     let p = Palette::current(cx);
@@ -108,7 +109,7 @@ pub fn grip(
         .top_0()
         .bottom_0()
         .inset_s(px(0.), cx)
-        .w(LIST_INSET)
+        .w(side.max(inset::CARD))
         .justify_center()
         .text_color(p.text_3)
         .invisible()
@@ -164,8 +165,8 @@ impl Gesture {
             div()
                 .absolute()
                 .top(offset + page.height(window, cx) * place as f32 - px(1.))
-                .left(LIST_INSET)
-                .right(LIST_INSET)
+                .left(list_inset(window))
+                .right(list_inset(window))
                 .h(px(2.))
                 .rounded_full()
                 .bg(p.primary)

@@ -14,11 +14,12 @@ use crate::ui::dialogs::create_torrent;
 use crate::ui::dialogs::task_options::{pair, Field, Seeding};
 use crate::ui::kit::modal::{Dialog, Leave};
 use crate::ui::kit::{
-    check, is_composing, labelled, problem, text_area, text_field, Btn, Sheet, Tabs, TextStyle as _,
+    check, is_composing, labelled, problem, scrolling, text_area, text_field, Btn, Sheet, Tabs,
+    TextStyle as _,
 };
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{core, i18n, tr};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::gap;
 use crate::ui::theme::Palette;
 
 // Title, buttons and the margins around the sheet
@@ -112,10 +113,8 @@ impl AddTask {
                 false
             }))
             .test_support();
-        let pick = Btn::new("add-pick-files", tr("task.add-files", cx))
-            .quiet()
-            .small()
-            .with_icon(IconName::FolderOpen)
+        let label = tr("task.add-files", cx);
+        let pick = Btn::text("add-pick-files", IconName::FolderOpen, label)
             .on_click(cx.listener(|dialog, _, window, cx| dialog.pick_files(window, cx)));
         let under = h_flex()
             .flex_row_dir(cx)
@@ -332,22 +331,16 @@ impl Render for AddTask {
         // The card has no height of its own for the body to shrink against
         let height = (window.viewport_size().height - AROUND_BODY).max(px(160.));
         let is_advanced = self.is_on(Switch::Advanced);
-        let toggle = Btn::new("add-toggle-adv", tr("task.show-advanced-options", cx))
-            .quiet()
-            .small()
-            .with_icon(if is_advanced {
-                IconName::ChevronUp
-            } else {
-                IconName::ChevronDown
-            })
+        let label = tr("task.show-advanced-options", cx);
+        let toggle = Btn::disclosure("add-toggle-adv", label, is_advanced)
             .on_click(cx.listener(|dialog, _, _, cx| dialog.flip(Switch::Advanced, cx)));
         let has_torrent = self.items.iter().any(|item| item.is_torrent());
         let interference =
             has_torrent.then(|| note(tr("task.torrent-network-interference-warning", cx), cx));
         let advanced = is_advanced.then(|| self.advanced(cx));
-        let body = v_flex()
+        let body = scrolling("add-task-scroll")
+            .max_h(height)
             .gap(gap::SECTION)
-            .p(inset::CHIP)
             .child(self.sources(height, cx))
             .children(self.saved_logins(cx))
             .children(self.list(cx))
@@ -355,17 +348,11 @@ impl Render for AddTask {
             .children(self.mirrored(cx))
             .child(self.place(cx))
             .child(h_flex().flex_row_dir(cx).child(toggle))
-            .children(advanced);
-        let scroll = div()
-            .id("add-task-scroll")
-            .max_h(height)
-            .overflow_y_scroll()
-            .m(-inset::CHIP)
-            .child(body)
+            .children(advanced)
             .test_support();
         let sheet = Sheet::new("add-task-dialog", tr("task.new-task", cx))
             .width(560.)
-            .child(scroll);
+            .child(body);
         div()
             .track_focus(&self.focus)
             .on_drop(cx.listener(|dialog, paths: &ExternalPaths, window, cx| {

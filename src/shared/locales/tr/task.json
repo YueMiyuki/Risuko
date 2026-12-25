@@ -157,7 +157,6 @@
 	"file-not-exist": "Dosya yok ya da silinmiş",
 	"opening-task-message": "\"{{taskName}}\" açılıyor ...",
 	"get-task-name": "Görev ismi getir...",
-	"remaining-prefix": "Kalan Süre",
 	"torrent-preview-selected-count": "Seçilen dosyalar: {{count}} / {{total}}",
 	"task-detail-title": "Görev ayrıntıları",
 	"download-start-message": "{{taskName}} görevi başlatıldı",

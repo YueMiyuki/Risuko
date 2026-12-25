@@ -144,7 +144,8 @@ impl RenderOnce for Row {
                             h_flex()
                                 .flex_row_dir(cx)
                                 .flex_grow(1.)
-                                .justify_flex_end()
+                                // On a line of its own it starts under its label
+                                .when(!is_named, |el| el.justify_flex_end())
                                 .child(control),
                         )
                     }),

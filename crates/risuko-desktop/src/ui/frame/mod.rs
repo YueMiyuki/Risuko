@@ -108,7 +108,7 @@ pub struct Workspace {
     held: Option<Vec<Command>>,
     shutdown_in: Option<u32>,
     stays_awake: Option<ActivityGuard>,
-    _watched: [Subscription; 4],
+    _watched: [Subscription; 5],
 }
 
 impl Workspace {
@@ -124,6 +124,10 @@ impl Workspace {
                 workspace.told(event, window, cx);
             }),
             cx.observe(&feed, |_, _, cx| cx.notify()),
+            // The messages move out of the way of a dialog
+            cx.observe(&modals, |workspace, _, cx| {
+                workspace.toasts.update(cx, |_, cx| cx.notify());
+            }),
             cx.observe_window_activation(window, |workspace, window, cx| {
                 workspace.stay_awake(window, cx);
             }),

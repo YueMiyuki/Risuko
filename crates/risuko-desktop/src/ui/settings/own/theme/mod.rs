@@ -29,7 +29,7 @@ use crate::ui::theme::Palette;
 
 const PAUSE: Duration = Duration::from_millis(400);
 const MODE: (f32, f32) = (96., 60.);
-const SCHEME: (f32, f32) = (68., 44.);
+const SCHEME: (f32, f32) = (84., 52.);
 
 // Colors shown on screen and not saved yet
 #[derive(Default)]
@@ -175,7 +175,7 @@ impl Theme {
                 save(Map::from_iter([(key.to_string(), value.into())]), cx);
             });
             let id = SharedString::from(format!("theme-{value}"));
-            tile(id, tr(label, cx), mode == value, picture, choose, cx)
+            tile(id, tr(label, cx), mode == value, width, picture, choose, cx)
         });
         h_flex()
             .flex_row_dir(cx)
@@ -207,7 +207,7 @@ impl Theme {
             let id = SharedString::from(format!("{prefix}-{}", scheme.id()));
             let is_on = current == ActiveColorScheme::from(scheme);
             let label = label_of(scheme.name(), cx);
-            tiles.push(tile(id, label, is_on, picture, choose, cx).into_any_element());
+            tiles.push(tile(id, label, is_on, width, picture, choose, cx).into_any_element());
         }
         let custom = polarity.custom_from_config(prefs.all());
         let palette = Palette::from_scheme(ActiveColorScheme::Custom(custom));
@@ -216,7 +216,7 @@ impl Theme {
         let choose = cx.listener(move |_, _, _, cx| Self::select_custom(polarity, cx));
         let id = SharedString::from(format!("{prefix}-{CUSTOM_SCHEME_ID}"));
         let label = tr("preferences.color-scheme-custom", cx);
-        tiles.push(tile(id, label, is_custom, picture, choose, cx).into_any_element());
+        tiles.push(tile(id, label, is_custom, width, picture, choose, cx).into_any_element());
 
         let title = match polarity {
             SchemePolarity::Light => "preferences.color-scheme-light",

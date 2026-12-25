@@ -5,6 +5,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, App, AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -12,7 +13,9 @@ use gpui_kit::{
 };
 
 use super::button::Btn;
+use super::header::HEADER_HEIGHT;
 use super::icon::{icon, spinner};
+use super::modal;
 use super::motion::{fade_in, FADE};
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{attach_to_window, part_of_window};
@@ -287,10 +290,12 @@ impl ToastStack {
 }
 
 impl Render for ToastStack {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.shown.is_empty() {
             return div().into_any_element();
         }
+        // The buttons of a dialog are at its bottom
+        let is_above = modal::is_open(window, cx);
         let cards: Vec<_> = self
             .shown
             .iter()
@@ -299,7 +304,13 @@ impl Render for ToastStack {
         v_flex()
             .id("toasts")
             .absolute()
-            .bottom(inset::CARD)
+            .map(|el| {
+                if is_above {
+                    el.top(HEADER_HEIGHT)
+                } else {
+                    el.bottom(inset::CARD)
+                }
+            })
             .inset_e(inset::CARD, cx)
             .max_w_full()
             .gap(gap::PEER)

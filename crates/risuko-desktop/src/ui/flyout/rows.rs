@@ -2,28 +2,25 @@ use std::ops::Range;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::component::h_flex;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    px, ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
-use risuko_core::i18n::ltr_value;
 use risuko_core::tasks::{TaskState, TaskView};
 
 use super::Flyout;
 use crate::shell::TaskAct;
-use crate::ui::kit::{icon, toast, Btn, Meter, TextStyle as _, TIP_DELAY};
+use crate::ui::kit::{icon, toast, Btn, TIP_DELAY};
 use crate::ui::shared::{i18n, tr, AskCore as _};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::tasks::{
-    act_on, caption, color_of, mark_of, name_of, speed_text, toggle_label, toggle_mark,
+    act_on, lines, mark_of, name_of, over_end, speed, toggle_label, toggle_mark, ROW_GROUP,
 };
-use crate::ui::theme::{sp, Palette};
+use crate::ui::theme::Palette;
 
 const HEIGHT: f32 = 56.;
-const GROUP: &str = "flyout-row";
 
 impl Flyout {
     pub(super) fn rows(
@@ -93,78 +90,29 @@ impl Flyout {
 
     fn row(task: TaskView, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
-        let t = i18n(cx);
-        let (caption, is_error) = caption(&task, &t);
-        let speed = speed_text(&task).map(|speed| ltr_value(t.locale(), &speed));
-        let is_unfinished =
-            !task.state.is_stopped() && task.state != TaskState::Seeding && task.progress() < 1.;
-        let mark = div()
-            .flex()
+        let color = if task.state == TaskState::Error {
+            p.danger
+        } else {
+            p.text_2
+        };
+        let mark = h_flex()
             .flex_shrink_0()
             .size(px(30.))
-            .items_center()
             .justify_center()
             .rounded(px(8.))
             .bg(p.fill)
-            .text_color(if is_error { p.danger } else { p.text_2 })
+            .text_color(color)
             .child(icon(mark_of(&task), 14., cx));
-        let name = name_of(&task, cx);
-        let tip = SharedString::from(name.clone());
-        let title = h_flex()
-            .flex_row_dir(cx)
-            .gap(gap::PEER)
-            .child(
-                div()
-                    .id(SharedString::from(format!("fly-name-{}", task.gid)))
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(sp(13.))
-                    .font_medium()
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .tooltip_show_delay(TIP_DELAY)
-                    .child(name.replace(['\r', '\n'], " "))
-                    .test_support(),
-            )
-            .children(speed.map(|speed| div().flex_shrink_0().note(&p).child(speed)));
-        let text = v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap(px(3.))
-            .child(title)
-            .when(is_unfinished, |el| {
-                let id = SharedString::from(format!("fly-progress-{}", task.gid));
-                let color = color_of(task.state, &p);
-                el.child(Meter::new(id, task.progress() as f32, color, 3.))
-            })
-            .child(
-                div()
-                    .truncate()
-                    .note(&p)
-                    .when(is_error, |el| el.text_color(p.danger))
-                    .child(caption),
-            );
-        // The buttons lie over the end of the row, on an opaque ground
-        let actions = div()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .inset_e(inset::CHIP, cx)
-            .flex()
-            .items_center()
-            .invisible()
-            .group_hover(GROUP, |s| s.visible())
-            .child(
-                div()
-                    .rounded(px(8.))
-                    .bg(p.popover)
-                    .shadow(p.shadow_1())
-                    .child(Self::actions(&task, cx)),
-            );
+        let tip = SharedString::from(name_of(&task, cx));
+        let text = lines(&task, speed(&task, cx), cx)
+            .id(SharedString::from(format!("fly-name-{}", task.gid)))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .tooltip_show_delay(TIP_DELAY);
+        let actions = over_end(Self::actions(&task, cx), cx);
         let opened = task.clone();
         h_flex()
             .id(SharedString::from(format!("fly-item-{}", task.gid)))
-            .group(GROUP)
+            .group(ROW_GROUP)
             .flex_row_dir(cx)
             .relative()
             .w_full()

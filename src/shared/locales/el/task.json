@@ -157,7 +157,6 @@
 	"file-not-exist": "Το αρχείο δεν υπάρχει ή έχει διαγραφεί",
 	"opening-task-message": "Άνοιγμα του \"{{taskName}}\" ...",
 	"get-task-name": "Λήψη ονόματος εργασίας...",
-	"remaining-prefix": "Απομένει",
 	"torrent-preview-selected-count": "Επιλεγμένα αρχεία: {{count}} / {{total}}",
 	"task-detail-title": "Λεπτομέρειες εργασίας",
 	"download-start-message": "Η λήψη του {{taskName}} ξεκίνησε",

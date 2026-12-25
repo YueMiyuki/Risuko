@@ -20,6 +20,14 @@ fn turned(name: IconName) -> Option<IconName> {
     .find_map(|(from, to)| (from == name).then_some(to))
 }
 
+pub fn fold_mark(is_open: bool) -> IconName {
+    if is_open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    }
+}
+
 pub fn icon(name: IconName, side: f32, cx: &App) -> Icon {
     if !LayoutDirection::global(cx).is_rtl() {
         return Icon::new(name).size(px(side)).flex_shrink_0();

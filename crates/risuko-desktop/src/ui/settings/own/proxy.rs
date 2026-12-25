@@ -296,6 +296,7 @@ mod tests {
     use gpui_kit::TestAppContext;
     use serde_json::json;
 
+    use crate::ui::kit::toast;
     use crate::ui::stage::Stage;
 
     #[gpui_kit::test]
@@ -313,8 +314,10 @@ mod tests {
 
         stage.click("proxy-p2p-enable");
         stage.click("proxy-p2p-restart-yes");
-        stage.until("saved route", |stage| {
+        // Nothing listens there, so an engine that is up already refuses the route
+        stage.until("answer to the new route", |stage| {
             stage.setting("p2p-proxy") == json!("socks5://127.0.0.1:1080")
+                || matches!(stage.last_toast(), Some((toast::Kind::Error, _)))
         });
     }
 

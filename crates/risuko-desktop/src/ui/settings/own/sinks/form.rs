@@ -1,18 +1,16 @@
 use gpui_kit::base::IndexPath;
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
-use gpui_kit::component::v_flex;
 use gpui_kit::{
     App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window,
 };
 use risuko_core::engine::upload::{PostUploadAction, SinkConfig, UploadSinkRecord};
 use risuko_core::utils::saved_login::saved_logins;
 use risuko_core::RisukoCore;
 
 use crate::ui::kit::modal::{self, Dialog, Leave};
-use crate::ui::kit::{labelled, picker, problem, text_field, Btn, Choice, Sheet, Tabs};
+use crate::ui::kit::{labelled, picker, problem, scrolling, text_field, Btn, Choice, Sheet, Tabs};
 use crate::ui::shared::{tr, AskCore as _};
 use crate::ui::spacing::gap;
 
@@ -377,10 +375,7 @@ impl Render for SinkForm {
             let input = text_field(&self.fields.move_target, cx).id("sink-move-target");
             labelled(tr("cloudSinks.moveTarget", cx), input, cx)
         });
-        let fields = v_flex()
-            .id("sink-fields")
-            .min_h_0()
-            .overflow_y_scroll()
+        let fields = scrolling("sink-fields")
             .gap(gap::GROUP)
             .child(labelled(tr("cloudSinks.label", cx), label, cx))
             .child(kinds)

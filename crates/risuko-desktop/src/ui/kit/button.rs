@@ -11,7 +11,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 
-use super::icon::{icon, spinner};
+use super::icon::{fold_mark, icon, spinner};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{focus_ring, sp, Palette};
 
@@ -101,6 +101,7 @@ pub struct Btn {
     look: Look,
     state: State,
     selected: bool,
+    hangs: bool,
     height: f32,
     on_click: Option<OnClick>,
 }
@@ -115,6 +116,7 @@ impl Btn {
             look: Look::Fill,
             state: State::Ready,
             selected: false,
+            hangs: false,
             height: 30.,
             on_click: None,
         }
@@ -128,6 +130,22 @@ impl Btn {
             height: 28.,
             ..Self::new(id, label)
         }
+    }
+
+    // A quiet button in a column of fields: its content starts where they do
+    pub fn text(id: impl Into<ElementId>, icon: IconName, label: impl Into<SharedString>) -> Self {
+        Self {
+            hangs: true,
+            ..Self::new(id, label).with_icon(icon).quiet().small()
+        }
+    }
+
+    pub fn disclosure(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        is_open: bool,
+    ) -> Self {
+        Self::text(id, fold_mark(is_open), label)
     }
 
     pub fn with_icon(mut self, icon: IconName) -> Self {
@@ -237,6 +255,7 @@ impl RenderOnce for Btn {
                     .tooltip_show_delay(TIP_DELAY)
             })
             .when(!square, |el| el.px(inset::WELL))
+            .when(self.hangs, |el| el.ms(-inset::WELL, cx))
             .when(self.state == State::Off, |el| el.opacity(0.4))
             .when(self.state != State::Off, |el| {
                 el.focusable()

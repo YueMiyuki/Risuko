@@ -157,7 +157,6 @@
 	"file-not-exist": "търсеният файл не съществува или е изтрит",
 	"opening-task-message": "отваряне \"{{taskName}}\" ...",
 	"get-task-name": "получаване на име на задача...",
-	"remaining-prefix": "Остава",
 	"torrent-preview-selected-count": "Избрани файлове: {{count}} / {{total}}",
 	"task-detail-title": "Подробности за задачата",
 	"download-start-message": "изтеглянето започна {{taskName}}",

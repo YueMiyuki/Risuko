@@ -20,7 +20,7 @@ pub mod toast;
 pub use button::{keep_activation_key, Btn, OnClick, TIP_DELAY};
 pub use chart::{line_chart, trace, Line, Stroke, Under};
 pub use date_time::{DateTimeField, TimeChosen};
-pub use dialog::Sheet;
+pub use dialog::{scrolling, Sheet};
 pub use drag::drag_area;
 pub use empty::empty;
 pub use field::{
@@ -29,7 +29,7 @@ pub use field::{
 };
 pub use group::{Group, Row};
 pub use header::{top_row_end, Header, HEADER_HEIGHT};
-pub use icon::{icon, spinner};
+pub use icon::{fold_mark, icon, spinner};
 pub use menu::{menu_button, MenuItems};
 pub use nav::NavItem;
 pub use progress::{meter, Meter};

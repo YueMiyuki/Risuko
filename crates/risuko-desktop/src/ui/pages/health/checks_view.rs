@@ -11,13 +11,12 @@ use risuko_core::health::{HealthCheck, HealthStatus};
 
 use super::checks::{Checks, Section};
 use super::report::{status_label, Fix, Run};
-use crate::ui::kit::{icon, keep_activation_key, problem, Btn, Group, TextStyle as _};
+use crate::ui::kit::{fold_mark, icon, keep_activation_key, problem, Btn, Group, TextStyle as _};
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{i18n, tr};
 use crate::ui::spacing::{gap, inset, page_inset};
 use crate::ui::theme::{focus_ring, sp, Palette};
 
-const CONTENT_WIDTH: f32 = 760.;
 // Check rows start under the name of their group
 const INDENT: f32 = 22.;
 
@@ -78,18 +77,7 @@ impl Checks {
             .focus_visible(move |s| focus_ring(s, &p))
             .on_key_down(keep_activation_key)
             .on_click(cx.listener(move |checks, _, _, cx| checks.toggle(index, cx)))
-            .child(
-                icon(
-                    if is_open {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    },
-                    14.,
-                    cx,
-                )
-                .text_color(p.text_3),
-            )
+            .child(icon(fold_mark(is_open), 14., cx).text_color(p.text_3))
             .child(div().min_w_0().truncate().heading(&p).child(name))
             .child(div().flex_1())
             .child(h_flex().flex_row_dir(cx).gap(gap::GROUP).children(counts))
@@ -186,7 +174,6 @@ impl Render for Checks {
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(CONTENT_WIDTH))
                     .pb(inset::PAGE)
                     .gap(gap::GROUP)
                     .when_some(error, |el, error| el.child(error))

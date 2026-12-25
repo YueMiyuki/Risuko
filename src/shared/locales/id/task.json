@@ -157,7 +157,6 @@
 	"file-not-exist": "Berkas target tidak ada atau telah dihapus",
 	"opening-task-message": "Membuka \"{{taskName}}\" ...",
 	"get-task-name": "Mendapatkan nama tugas...",
-	"remaining-prefix": "Tersisa",
 	"torrent-preview-selected-count": "Berkas terpilih: {{count}} / {{total}}",
 	"task-detail-title": "Detail Tugas",
 	"download-start-message": "Memulai mengunduh {{taskName}}",

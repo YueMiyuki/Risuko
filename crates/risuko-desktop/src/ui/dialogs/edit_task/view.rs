@@ -4,8 +4,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, AnyElement, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    Window,
+    Render, SharedString, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::ltr_value;
 use risuko_core::tasks::TaskState;
@@ -16,7 +15,9 @@ use serde_json::Value;
 use super::{patch, EditTask, Tab};
 use crate::ui::dialogs::task_options::{pair, Field, Seeding, Values};
 use crate::ui::kit::modal::{Dialog, Leave};
-use crate::ui::kit::{code_area, labelled, problem, text_field, Btn, Sheet, Tabs, TextStyle as _};
+use crate::ui::kit::{
+    code_area, labelled, problem, scrolling, text_field, Btn, Sheet, Tabs, TextStyle as _,
+};
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{core, i18n, tr};
 use crate::ui::spacing::{gap, inset};
@@ -305,10 +306,8 @@ impl Render for EditTask {
             .text_start(cx)
             .mt(gap::PEER - gap::SECTION)
             .child(title);
-        let body = div()
-            .id("edit-task-body-scroll")
+        let body = scrolling("edit-task-body-scroll")
             .h(px(height))
-            .overflow_y_scroll()
             .child(page)
             .test_support();
 

@@ -157,7 +157,6 @@
 	"file-not-exist": "A fájl törölve vagy áthelyezve",
 	"opening-task-message": "\"{{taskName}}\" Megnyitása...",
 	"get-task-name": "Feladat név lekérése...",
-	"remaining-prefix": "Maradt",
 	"torrent-preview-selected-count": "Kijelölt fájlok: {{count}} / {{total}}",
 	"task-detail-title": "Feladat részletei",
 	"download-start-message": "Letöltés indítása {{taskName}}",

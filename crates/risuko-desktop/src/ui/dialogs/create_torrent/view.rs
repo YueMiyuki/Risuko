@@ -185,21 +185,13 @@ impl CreateTorrent {
 
     fn more(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let form = &self.form;
-        let chevron = if form.shows_more {
-            IconName::ChevronDown
-        } else if i18n(cx).is_rtl() {
-            IconName::ChevronLeft
-        } else {
-            IconName::ChevronRight
-        };
-        let toggle = Btn::new("ctor-more", tr("task.create-torrent-more-options", cx))
-            .with_icon(chevron)
-            .quiet()
-            .small()
-            .on_click(cx.listener(|this, _, _, cx| {
+        let label = tr("task.create-torrent-more-options", cx);
+        let toggle = Btn::disclosure("ctor-more", label, form.shows_more).on_click(cx.listener(
+            |this, _, _, cx| {
                 this.form.shows_more = !this.form.shows_more;
                 cx.notify();
-            }));
+            },
+        ));
         v_flex()
             .gap(gap::GROUP)
             .child(h_flex().flex_row_dir(cx).child(toggle))

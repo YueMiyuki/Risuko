@@ -157,7 +157,6 @@
 	"file-not-exist": "پروندهٔ هدف وجود ندارد یا حذف شده است",
 	"opening-task-message": "گشودن \"{{taskName}}\" ...",
 	"get-task-name": "گرفتن نام وظیفه...",
-	"remaining-prefix": "باقیمانده",
 	"torrent-preview-selected-count": "پرونده‌های انتخاب‌شده: {{count}} / {{total}}",
 	"task-detail-title": "جزئیات وظیفه",
 	"download-start-message": "بارگیری {{taskName}} شروع شد",

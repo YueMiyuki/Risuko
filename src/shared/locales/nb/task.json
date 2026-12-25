@@ -157,7 +157,6 @@
 	"file-not-exist": "Målfilen eksisterer ikke eller er slettet",
 	"opening-task-message": "Åpner \"{{taskName}}\"...",
 	"get-task-name": "Henter oppgavens navn...",
-	"remaining-prefix": "Gjenstående",
 	"torrent-preview-selected-count": "Valgte filer: {{count}} / {{total}}",
 	"task-detail-title": "Oppgavedetaljer",
 	"download-start-message": "Startet nedlasting av {{taskName}}",

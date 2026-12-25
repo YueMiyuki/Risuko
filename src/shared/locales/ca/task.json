@@ -157,7 +157,6 @@
 	"file-not-exist": "L'arxiu objectiu no existeix o s'ha eliminat",
 	"opening-task-message": "Obrint \"{{taskName}}\"...",
 	"get-task-name": "Obtenint el nom de la tasca...",
-	"remaining-prefix": "restant",
 	"torrent-preview-selected-count": "Fitxers seleccionats: {{count}} / {{total}}",
 	"task-detail-title": "Detalls de la tasca",
 	"download-start-message": "S'ha iniciat la descàrrega de {{taskName}}",

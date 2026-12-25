@@ -12,7 +12,8 @@ use super::item::{kind_of, Item, Lookup};
 use super::lookup::magnet_problem;
 use super::{AddTask, Switch};
 use crate::ui::kit::{
-    check, code_area, labelled, picker, problem, spinner, text_field, Btn, TextStyle as _,
+    check, code_area, fold_mark, labelled, picker, problem, spinner, text_field, Btn,
+    TextStyle as _,
 };
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{i18n, tr};
@@ -189,11 +190,7 @@ impl AddTask {
             .child(kind.unwrap_or("?"));
         let details = Btn::icon(
             SharedString::from(format!("add-toggle-item-{index}")),
-            if is_open {
-                IconName::ChevronUp
-            } else {
-                IconName::ChevronDown
-            },
+            fold_mark(is_open),
             tr("task.add-item-details", cx),
         )
         .small()

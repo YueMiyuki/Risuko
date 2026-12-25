@@ -157,7 +157,6 @@
 	"file-not-exist": "お探しのファイルは存在しないか、削除されています。",
 	"opening-task-message": "現在 \"{{taskName}}\" を開いています...",
 	"get-task-name": "タスク名を取得しています...",
-	"remaining-prefix": "残り",
 	"torrent-preview-selected-count": "選択中のファイル: {{count}} / {{total}}",
 	"task-detail-title": "タスクの詳細",
 	"download-start-message": "{{taskName}}のダウンロードを開始",

@@ -157,7 +157,6 @@
 	"file-not-exist": "Doelbestand bestaat niet of is verwijderd",
 	"opening-task-message": "\"{{taskName}}\" openen...",
 	"get-task-name": "Taak naam ophalen...",
-	"remaining-prefix": "Resterend",
 	"torrent-preview-selected-count": "Geselecteerde bestanden: {{count}} / {{total}}",
 	"task-detail-title": "Taakdetails",
 	"download-start-message": "Start downloaden van {{taskName}}",

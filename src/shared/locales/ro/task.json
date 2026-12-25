@@ -157,7 +157,6 @@
 	"file-not-exist": "Fișierul țintă nu există sau a fost șters",
 	"opening-task-message": "Deschid \"{{taskName}}\" ...",
 	"get-task-name": "Se obține numele sarcinii...",
-	"remaining-prefix": "Mai rămân",
 	"torrent-preview-selected-count": "Fișiere selectate: {{count}} / {{total}}",
 	"task-detail-title": "Detaliile sarcinii",
 	"download-start-message": "Descărcarea a început {{taskName}}",

@@ -1,9 +1,10 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    div, px, relative, App, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
 };
 use risuko_core::i18n::{ltr_value, I18n};
@@ -130,8 +131,7 @@ pub fn caption(task: &TaskView, t: &I18n) -> (String, bool) {
         parts.extend(amount(task).map(|amount| ltr(&amount)));
     }
     if let Some(left) = task.seconds_left() {
-        let left = format_duration_localized(left, t);
-        parts.push(format!("{} {left}", t.t("task.remaining-prefix")));
+        parts.push(format_duration_localized(left, t));
     }
     if !matches!(task.protocol, "HTTP" | "BT") {
         parts.push(task.protocol.to_string());
@@ -173,9 +173,7 @@ fn tile(task: &TaskView, side: f32, cx: &App) -> impl IntoElement {
         .bg(p.fill)
         .text_color(color)
         .hover(move |s| s.bg(p.fill_press).text_color(p.text_1))
-        .tooltip(move |window, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
-        })
+        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
         .tooltip_show_delay(TIP_DELAY)
         .on_click(move |event, _, cx| {
             cx.stop_propagation();
@@ -210,23 +208,28 @@ fn name(task: &TaskView, cx: &App) -> impl IntoElement {
     let p = Palette::current(cx);
     div()
         .id(SharedString::from(format!("task-name-{}", task.gid)))
+        .flex_1()
         .min_w_0()
         .truncate()
         .text_size(sp(13.))
         .font_medium()
         .text_color(p.text_1)
-        .child(name_of(task, cx))
+        .child(name_of(task, cx).replace(['\r', '\n'], " "))
         .test_support()
 }
 
-fn progress(task: &TaskView, height: f32, cx: &App) -> Meter {
+pub fn speed(task: &TaskView, cx: &App) -> Option<Div> {
     let p = Palette::current(cx);
-    Meter::new(
-        SharedString::from(format!("progress-{}", task.gid)),
-        task.progress() as f32,
-        color_of(task.state, &p),
-        height,
-    )
+    let speed = ltr_value(i18n(cx).locale(), &speed_text(task)?);
+    let line = div().flex_shrink_0().whitespace_nowrap();
+    Some(line.note(&p).text_color(p.text_2).child(speed))
+}
+
+fn progress(task: &TaskView, cx: &App) -> Option<Meter> {
+    let p = Palette::current(cx);
+    let id = SharedString::from(format!("progress-{}", task.gid));
+    let color = color_of(task.state, &p);
+    is_unfinished(task).then(|| Meter::new(id, task.progress() as f32, color, 3.))
 }
 
 fn caption_line(task: &TaskView, cx: &App) -> Div {
@@ -240,22 +243,48 @@ fn caption_line(task: &TaskView, cx: &App) -> Div {
         .child(text)
 }
 
+pub fn lines(task: &TaskView, speed: Option<Div>, cx: &App) -> Div {
+    let title = h_flex()
+        .flex_row_dir(cx)
+        .gap(gap::PEER)
+        .child(name(task, cx))
+        .children(speed);
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(gap::BOUND)
+        .child(title)
+        .children(progress(task, cx))
+        .child(caption_line(task, cx))
+}
+
 // The start of a card row, and the top of the detail it opens into
-pub fn face(task: &TaskView, cx: &App) -> Div {
+pub fn face(task: &TaskView, speed: Option<Div>, cx: &App) -> Div {
     h_flex()
         .flex_row_dir(cx)
         .flex_1()
         .min_w_0()
         .gap(gap::GROUP)
         .child(tile(task, 40., cx))
+        .child(lines(task, speed, cx))
+}
+
+// Buttons shown over the end of a row under the pointer
+pub fn over_end(buttons: impl IntoElement, cx: &App) -> Div {
+    let p = Palette::current(cx);
+    h_flex()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .inset_e(inset::CONTROL, cx)
+        .invisible()
+        .group_hover(ROW_GROUP, |s| s.visible())
         .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(5.))
-                .child(name(task, cx))
-                .when(is_unfinished(task), |el| el.child(progress(task, 3., cx)))
-                .child(caption_line(task, cx)),
+            div()
+                .rounded(px(8.))
+                .bg(p.popover)
+                .shadow(p.shadow_1())
+                .child(buttons),
         )
 }
 
@@ -299,8 +328,6 @@ fn actions(task: &TaskView, cx: &App) -> impl IntoElement {
 }
 
 fn trailing(task: &TaskView, cx: &App) -> Div {
-    let p = Palette::current(cx);
-    let speed = speed_text(task).map(|speed| ltr_value(i18n(cx).locale(), &speed));
     div()
         .relative()
         .flex_shrink_0()
@@ -311,11 +338,8 @@ fn trailing(task: &TaskView, cx: &App) -> Div {
                 .flex_row_dir(cx)
                 .h_full()
                 .justify_flex_end()
-                .whitespace_nowrap()
-                .note(&p)
-                .text_color(p.text_2)
                 .group_hover(ROW_GROUP, |s| s.invisible())
-                .children(speed),
+                .children(speed(task, cx)),
         )
         .child(
             h_flex()
@@ -347,21 +371,18 @@ pub fn row(task: &TaskView, style: RowStyle, is_selected: bool, is_tight: bool, 
             }
         });
     match style {
-        RowStyle::Card => base.child(face(task, cx)).child(trailing(task, cx)),
+        RowStyle::Card if is_tight => base
+            .relative()
+            .child(face(task, speed(task, cx), cx))
+            .child(over_end(actions(task, cx), cx)),
+        RowStyle::Card => base.child(face(task, None, cx)).child(trailing(task, cx)),
         RowStyle::Compact => base
             .child(tile(task, 26., cx))
-            .child(div().flex_1().min_w_0().child(name(task, cx)))
+            .child(name(task, cx))
             .when(!is_tight, |el| {
-                el.child(caption_line(task, cx).max_w(gpui_kit::relative(0.5)))
+                el.child(caption_line(task, cx).max_w(relative(0.5)))
             })
-            .when(is_unfinished(task), |el| {
-                el.child(
-                    div()
-                        .w(px(72.))
-                        .flex_shrink_0()
-                        .child(progress(task, 3., cx)),
-                )
-            })
+            .children(progress(task, cx).map(|meter| div().w(px(72.)).flex_shrink_0().child(meter)))
             .child(trailing(task, cx)),
     }
 }
