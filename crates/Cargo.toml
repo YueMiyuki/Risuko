@@ -57,6 +57,21 @@ lto = true
 codegen-units = 1
 panic = "abort"
 
+[profile.release.package.risuko-bt]
+opt-level = "s"
+
+[profile.release.package.risuko-ed2k]
+opt-level = "s"
+
+[profile.release.package.risuko-engine]
+opt-level = "s"
+
+[profile.release.package.risuko-http]
+opt-level = "s"
+
+[profile.release.package.risuko-slsk]
+opt-level = "s"
+
 [profile.release.package.risuko-util]
 opt-level = 3
 
@@ -80,6 +95,9 @@ opt-level = 3
 
 [profile.release.package.rust-par2]
 opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = "s"
 
 [profile.release.package.sha1]
 opt-level = 3
