@@ -154,18 +154,7 @@ async fn other_tasks_go_on_while_a_check_waits_for_its_drive() {
             task.uris = vec![format!("magnet:?xt=urn:btih:{hash}")];
         }
 
-        let busy = mgr.p2p_reload_lock.lock().await;
-        let mut check = std::pin::pin!(mgr.check_files_again(&gid));
-        assert!(futures_util::poll!(&mut check).is_pending());
-        let mut other = std::pin::pin!(mgr.p2p_reload_lock.lock());
-        assert!(futures_util::poll!(&mut other).is_pending());
-        drop(busy);
-        let turn = tokio::select! {
-            biased;
-            _ = &mut check => panic!("nothing else had a turn before the check was started"),
-            turn = &mut other => turn,
-        };
-
+        let (check, turn) = waiting_check(&mgr, &gid).await;
         mgr.ensure_active_magnet_resolvers_unlocked().await;
         assert!(mgr.pending_magnets.read().await.is_empty());
         assert!(mgr.torrent_ids.read().await.is_empty());
@@ -199,12 +188,14 @@ async fn waiting_check<'a>(
     futures_util::future::LocalBoxFuture<'a, Result<(), String>>,
     tokio::sync::MutexGuard<'a, ()>,
 ) {
+    let busy = mgr.p2p_reload_lock.lock().await;
     let mut check: futures_util::future::LocalBoxFuture<'a, _> =
         Box::pin(mgr.check_files_again(gid));
-    let mut turn = std::pin::pin!(async {
-        tokio::task::yield_now().await;
-        mgr.p2p_reload_lock.lock().await
-    });
+    assert!(futures_util::poll!(&mut check).is_pending());
+    // Both wait in this order now, so this one goes between the two steps of the check
+    let mut turn = std::pin::pin!(mgr.p2p_reload_lock.lock());
+    assert!(futures_util::poll!(&mut turn).is_pending());
+    drop(busy);
     let turn = tokio::select! {
         biased;
         _ = &mut check => panic!("nothing else had a turn before the check was started"),
