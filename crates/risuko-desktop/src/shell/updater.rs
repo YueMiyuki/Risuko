@@ -14,7 +14,7 @@ const UPDATER_PUBKEY: &str = match option_env!("RISUKO_UPDATER_PUBKEY") {
     None => "",
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpdateInfo {
     pub version: String,
     #[serde(default)]

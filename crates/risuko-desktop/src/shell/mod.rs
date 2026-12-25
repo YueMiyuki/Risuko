@@ -1,76 +1,34 @@
+mod app;
 pub mod app_menu;
 pub(crate) mod clipboard_watcher;
+mod commands;
+mod events;
 pub(crate) mod os_services;
+pub(crate) mod popup;
 pub(crate) mod protocol_handlers;
 pub(crate) mod single_instance;
 #[cfg(target_os = "macos")]
 pub(crate) mod speedometer;
 pub(crate) mod tray;
+pub(crate) mod update;
 pub(crate) mod updater;
-pub mod windows;
+pub(crate) mod windows;
 
-use gpui_kit::Global;
+use gpui_kit::{App, Global};
 
-#[derive(Debug, Clone)]
-pub enum ShellCommand {
-    ShowMain,
-    HideMain,
-    ToggleFlyout,
-    HideFlyout,
-    ShowClipPrompt(String),
-    HideClipPrompt,
-    ClipPromptAccept(String),
-    OpenNewTask(Option<String>),
-    OpenNewBtTask,
-    OpenCreateTorrent,
-    OpenFileDialog,
-    OpenLocalFile(String),
-    OpenDeepLink(String),
-    NavigateTasks,
-    NavigatePreferences,
-    PauseSelectedTasks,
-    ResumeSelectedTasks,
-    PauseAll,
-    ResumeAll,
-    ClearRecentTasks,
-    CheckForUpdates,
-    AutoUpdateAvailable(updater::UpdateInfo),
-    ShowAbout,
-    ConfirmQuit,
-    QuitNow,
-    RestartApp,
-    ReloadUi,
-    FocusSearch,
-    SelectAllTasks,
-    DeleteSelectedTasks,
-    CloseWindow,
-    MinimizeWindow,
-    MaximizeWindow,
-    ToggleFullscreen,
-    BringAllToFront,
+pub use commands::{Command, ListAct, Outside, Place, TaskAct};
+
+impl Global for Outside {}
+
+pub fn install(
+    only_instance: Option<single_instance::SingleInstanceGuard>,
+    outside: Outside,
+    commands: async_channel::Receiver<Command>,
+    cx: &mut App,
+) {
+    cx.set_global(outside);
+    app::install(only_instance, cx);
+    commands::install(commands, cx);
+    events::listen(cx);
+    os_services::install_notification_handler(cx);
 }
-
-#[derive(Clone)]
-pub struct ShellBus {
-    pub tx: async_channel::Sender<ShellCommand>,
-    pub rx: async_channel::Receiver<ShellCommand>,
-}
-
-impl ShellBus {
-    pub fn new() -> Self {
-        let (tx, rx) = async_channel::unbounded();
-        Self { tx, rx }
-    }
-
-    pub fn send(&self, cmd: ShellCommand) {
-        let _ = self.tx.try_send(cmd);
-    }
-}
-
-impl Default for ShellBus {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Global for ShellBus {}

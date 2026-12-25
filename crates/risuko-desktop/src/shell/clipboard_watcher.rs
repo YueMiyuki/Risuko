@@ -4,7 +4,7 @@ use risuko_core::parsers::batch_links::is_clipboard_download_candidate_with_conf
 use risuko_core::RisukoCore;
 use serde_json::Value;
 
-use super::{ShellBus, ShellCommand};
+use super::{Command, Outside};
 
 const MAX_CLIPBOARD_BYTES: usize = 8 * 1024;
 
@@ -18,7 +18,7 @@ pub struct ClipboardWatcherHandle {
 }
 
 impl ClipboardWatcherHandle {
-    pub fn start(core: Arc<RisukoCore>, bus: ShellBus) -> Self {
+    pub fn start(core: Arc<RisukoCore>, bus: Outside) -> Self {
         let last_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         #[cfg(target_os = "macos")]
         {
@@ -94,7 +94,7 @@ impl Drop for ClipboardWatcherHandle {
 
 fn handle_clipboard_text(
     core: &RisukoCore,
-    bus: &ShellBus,
+    bus: &Outside,
     last_seen: &Mutex<Option<String>>,
     raw: &str,
 ) {
@@ -134,7 +134,7 @@ fn handle_clipboard_text(
     }
     #[cfg(target_os = "macos")]
     remember_prev_focus();
-    bus.send(ShellCommand::ShowClipPrompt(text.to_string()));
+    bus.send(Command::AskAboutLink(text.to_string()));
 }
 
 #[cfg(target_os = "macos")]
@@ -157,7 +157,7 @@ fn macos_pasteboard_change_count() -> Option<isize> {
 #[cfg(target_os = "macos")]
 fn watch_macos(
     core: Arc<RisukoCore>,
-    bus: ShellBus,
+    bus: Outside,
     last_seen: Arc<Mutex<Option<String>>>,
     stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
     mut last_count: isize,
@@ -282,7 +282,7 @@ fn linux_watcher_reachable(
 #[cfg(target_os = "linux")]
 struct LinuxClipboardHandler {
     core: Arc<RisukoCore>,
-    bus: ShellBus,
+    bus: Outside,
     last_seen: Arc<Mutex<Option<String>>>,
 }
 
@@ -323,11 +323,11 @@ mod win_watch {
         WM_CLOSE, WM_DESTROY, WNDCLASSW,
     };
 
-    use super::{handle_clipboard_text, ShellBus};
+    use super::{handle_clipboard_text, Outside};
 
     struct WatchContext {
         core: Arc<RisukoCore>,
-        bus: ShellBus,
+        bus: Outside,
         last_seen: Arc<Mutex<Option<String>>>,
     }
 
@@ -376,7 +376,7 @@ mod win_watch {
 
     pub(super) fn run(
         core: Arc<RisukoCore>,
-        bus: ShellBus,
+        bus: Outside,
         last_seen: Arc<Mutex<Option<String>>>,
         hwnd_slot: Arc<AtomicIsize>,
     ) {
@@ -486,7 +486,7 @@ pub fn remember_prev_focus() {
 }
 
 #[cfg(target_os = "linux")]
-pub fn check_on_focus(core: &RisukoCore, bus: &ShellBus, gpui_text: Option<String>) {
+pub fn check_on_focus(core: &RisukoCore, bus: &Outside, gpui_text: Option<String>) {
     if std::env::var_os("WAYLAND_DISPLAY").is_none() || !core.clipboard_watch_enabled() {
         return;
     }
@@ -498,7 +498,7 @@ pub fn check_on_focus(core: &RisukoCore, bus: &ShellBus, gpui_text: Option<Strin
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn check_on_focus(_core: &RisukoCore, _bus: &ShellBus, _gpui_text: Option<String>) {}
+pub fn check_on_focus(_core: &RisukoCore, _bus: &Outside, _gpui_text: Option<String>) {}
 
 pub fn clear_prev_focus() {
     #[cfg(target_os = "macos")]

@@ -76,6 +76,7 @@ pub enum CoreEvent {
     UploadsChanged,
     ShareUpdated,
     AuthChanged,
+    PreferencesChanged,
     ShutdownCountdown {
         seconds_left: Option<u32>,
     },

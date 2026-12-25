@@ -1,13 +1,9 @@
-#[cfg(target_os = "macos")]
-use std::cell::Cell;
-#[cfg(target_os = "macos")]
-use std::hash::{Hash, Hasher};
 #[cfg(not(target_os = "macos"))]
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::{App, Global};
 use risuko_core::i18n::I18n;
+use risuko_core::policies::StatUpdate;
 use risuko_core::utils::format::format_speed_precision;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -15,7 +11,8 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use super::os_services::updates_via_package_manager;
 #[cfg(target_os = "macos")]
 use super::speedometer::{render_speedometer_rgba, render_tray_template_rgba, speed_text_width};
-use super::{ShellBus, ShellCommand};
+use super::{app_menu, Command, Outside, Place};
+use crate::ui::shared::{i18n, prefs};
 
 #[cfg(not(target_os = "macos"))]
 const TRAY_PNG: &[u8] = include_bytes!("../../../icons/32x32.png");
@@ -37,32 +34,34 @@ pub struct MacPopupAnchor {
     pub icon: Option<(f64, f64, f64, f64)>,
 }
 
-pub struct TrayGlobal {
-    tray: TrayIcon,
-    #[cfg(target_os = "macos")]
-    base_icon: Icon,
-    #[cfg(target_os = "macos")]
-    active_icon: Icon,
-    #[cfg(not(target_os = "macos"))]
-    anchor: Arc<Mutex<Option<TrayAnchor>>>,
-    last_tooltip: Mutex<String>,
-    last_speeds: Mutex<(u64, u64, bool)>,
-    #[cfg(target_os = "macos")]
-    last_icon_hash: Mutex<u64>,
-    #[cfg(target_os = "macos")]
-    speed_text_width: Cell<u32>,
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Shown {
+    // Down and up as the user reads them, None while they are switched off
+    speeds: Option<(String, String)>,
+    is_active: bool,
 }
 
-impl Global for TrayGlobal {}
+struct Tray {
+    icon: TrayIcon,
+    #[cfg(not(target_os = "macos"))]
+    anchor: Arc<Mutex<Option<TrayAnchor>>>,
+    speed: (u64, u64),
+    is_active: bool,
+    shown: Option<Shown>,
+    #[cfg(target_os = "macos")]
+    speed_width: u32,
+}
+
+impl Global for Tray {}
 
 #[cfg(target_os = "macos")]
-fn decode_base_icon(active: bool) -> Result<Icon, String> {
-    let (rgba, w, h) = render_tray_template_rgba(active)?;
+fn still_icon(is_active: bool) -> Result<Icon, String> {
+    let (rgba, w, h) = render_tray_template_rgba(is_active)?;
     Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_os = "macos"))]
-fn decode_base_icon(_active: bool) -> Result<Icon, String> {
+fn still_icon(_: bool) -> Result<Icon, String> {
     let img = image::load_from_memory(TRAY_PNG)
         .map_err(|e| e.to_string())?
         .into_rgba8();
@@ -70,89 +69,89 @@ fn decode_base_icon(_active: bool) -> Result<Icon, String> {
     Icon::from_rgba(img.into_raw(), w, h).map_err(|e| e.to_string())
 }
 
-fn build_tray_menu(t: &I18n) -> Menu {
-    let menu = Menu::new();
-    let new_task = MenuItem::with_id("tray-new-task", t.t("task.new-task"), true, None);
-    let new_bt_task = MenuItem::with_id("tray-new-bt-task", t.t("task.new-bt-task"), true, None);
-    let open_file = MenuItem::with_id("tray-open-file", t.t("task.open-file"), true, None);
-    let show = MenuItem::with_id("tray-show", t.t("app.show"), true, None);
-    let quick_panel = MenuItem::with_id("tray-quick-panel", t.t("app.quick-panel"), true, None);
-    let manual = MenuItem::with_id("tray-manual", t.t("help.manual"), true, None);
-    let task_list = MenuItem::with_id("tray-task-list", t.t("app.task-list"), true, None);
-    let preferences = MenuItem::with_id("tray-preferences", t.t("app.preferences"), true, None);
-    let quit = MenuItem::with_id("tray-quit", t.t("app.quit"), true, None);
+fn command_of(id: &str) -> Option<Command> {
+    Some(match id {
+        "new-task" => Command::NewTask(None),
+        "open-file" => Command::PickFiles,
+        "show" => Command::ShowMain,
+        "quick-panel" => Command::ToggleFlyout,
+        "manual" => Command::Visit(app_menu::MANUAL),
+        "updates" => Command::CheckForUpdates,
+        "tasks" => Command::Go(Place::Tasks),
+        "settings" => Command::Go(Place::Settings),
+        "quit" => Command::Quit,
+        _ => return None,
+    })
+}
 
+fn menu(t: &I18n) -> Menu {
+    let menu = Menu::new();
+    let item = |id: &str, key: &str| MenuItem::with_id(id, t.t(key), true, None);
+    let line = PredefinedMenuItem::separator;
     let _ = menu.append_items(&[
-        &new_task,
-        &new_bt_task,
-        &open_file,
-        &PredefinedMenuItem::separator(),
-        &show,
-        &quick_panel,
-        &manual,
+        &item("new-task", "task.new-task"),
+        &item("open-file", "task.open-file"),
+        &line(),
+        &item("show", "app.show"),
+        &item("quick-panel", "app.quick-panel"),
+        &item("manual", "help.manual"),
     ]);
     if !updates_via_package_manager() {
-        let check_updates = MenuItem::with_id(
-            "tray-check-updates",
-            t.t("app.check-for-updates"),
-            true,
-            None,
-        );
-        let _ = menu.append(&check_updates);
+        let _ = menu.append(&item("updates", "app.check-for-updates"));
     }
     let _ = menu.append_items(&[
-        &PredefinedMenuItem::separator(),
-        &task_list,
-        &preferences,
-        &PredefinedMenuItem::separator(),
-        &quit,
+        &line(),
+        &item("tasks", "app.task-list"),
+        &item("settings", "app.preferences"),
+        &line(),
+        &item("quit", "app.quit"),
     ]);
     menu
 }
 
-pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n, show_speedometer: bool) {
-    let Ok(base_icon) = decode_base_icon(false) else {
-        tracing::warn!("Failed to decode tray icon");
-        return;
+#[cfg(not(target_os = "macos"))]
+fn anchor_of(event: &TrayIconEvent) -> Option<TrayAnchor> {
+    let (TrayIconEvent::Click { rect, position, .. }
+    | TrayIconEvent::DoubleClick { rect, position, .. }
+    | TrayIconEvent::Enter { rect, position, .. }
+    | TrayIconEvent::Move { rect, position, .. }
+    | TrayIconEvent::Leave { rect, position, .. }) = event
+    else {
+        return None;
     };
-    #[cfg(target_os = "macos")]
-    let active_icon = decode_base_icon(true).unwrap_or_else(|_| base_icon.clone());
-    let menu = build_tray_menu(t);
-    #[cfg(not(target_os = "macos"))]
-    let anchor: Arc<Mutex<Option<TrayAnchor>>> = Arc::new(Mutex::new(None));
-    #[cfg(not(target_os = "macos"))]
-    let anchor_for_ev = anchor.clone();
-    let bus_for_tray = bus.clone();
+    if rect.size.width > 0 || rect.size.height > 0 {
+        return Some(TrayAnchor {
+            x: rect.position.x,
+            y: rect.position.y,
+            width: f64::from(rect.size.width),
+            height: f64::from(rect.size.height),
+        });
+    }
+    // ksni leaves rect empty and puts click coordinates in position
+    (position.x > 0.0 || position.y > 0.0).then_some(TrayAnchor {
+        x: position.x,
+        y: position.y,
+        width: 1.0,
+        height: 1.0,
+    })
+}
 
+pub fn install(cx: &mut App) {
+    let outside = cx.global::<Outside>().clone();
+    let on_menu = outside.clone();
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        if let Some(command) = command_of(event.id().as_ref()) {
+            on_menu.send(command);
+        }
+    }));
+    #[cfg(not(target_os = "macos"))]
+    let anchor: Arc<Mutex<Option<TrayAnchor>>> = Arc::default();
+    #[cfg(not(target_os = "macos"))]
+    let last_anchor = anchor.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
         #[cfg(not(target_os = "macos"))]
-        if let TrayIconEvent::Click { rect, position, .. }
-        | TrayIconEvent::DoubleClick { rect, position, .. }
-        | TrayIconEvent::Enter { rect, position, .. }
-        | TrayIconEvent::Move { rect, position, .. }
-        | TrayIconEvent::Leave { rect, position, .. } = &event
-        {
-            let next_anchor = if rect.size.width > 0 || rect.size.height > 0 {
-                Some(TrayAnchor {
-                    x: rect.position.x,
-                    y: rect.position.y,
-                    width: f64::from(rect.size.width),
-                    height: f64::from(rect.size.height),
-                })
-            } else if position.x > 0.0 || position.y > 0.0 {
-                // ksni leaves rect empty and puts click coordinates in position
-                Some(TrayAnchor {
-                    x: position.x,
-                    y: position.y,
-                    width: 1.0,
-                    height: 1.0,
-                })
-            } else {
-                None
-            };
-            if let Ok(mut slot) = anchor_for_ev.lock() {
-                *slot = next_anchor;
-            }
+        if let Ok(mut slot) = last_anchor.lock() {
+            *slot = anchor_of(&event);
         }
         if let TrayIconEvent::Click {
             button: MouseButton::Left,
@@ -160,180 +159,108 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n, show_speedometer: bool) 
             ..
         } = event
         {
-            bus_for_tray.send(ShellCommand::ToggleFlyout);
+            outside.send(Command::ToggleFlyout);
         }
     }));
 
-    let bus_for_menu = bus;
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| match event.id().0.as_str() {
-        "tray-new-task" => bus_for_menu.send(ShellCommand::OpenNewTask(None)),
-        "tray-new-bt-task" => bus_for_menu.send(ShellCommand::OpenNewBtTask),
-        "tray-open-file" => bus_for_menu.send(ShellCommand::OpenFileDialog),
-        "tray-show" => bus_for_menu.send(ShellCommand::ShowMain),
-        "tray-quick-panel" => bus_for_menu.send(ShellCommand::ToggleFlyout),
-        "tray-manual" => {
-            super::os_services::open_url_detached("https://risuko.app/docs");
-        }
-        "tray-check-updates" => bus_for_menu.send(ShellCommand::CheckForUpdates),
-        "tray-task-list" => bus_for_menu.send(ShellCommand::NavigateTasks),
-        "tray-preferences" => bus_for_menu.send(ShellCommand::NavigatePreferences),
-        "tray-quit" => bus_for_menu.send(ShellCommand::ConfirmQuit),
-        _ => {}
-    }));
-
-    #[cfg(target_os = "macos")]
-    let initial_icon = if show_speedometer {
-        let (rgba, w, h) = render_speedometer_rgba(0, 0, false, speed_text_width(0, 0, 0));
-        Icon::from_rgba(rgba, w, h).unwrap_or_else(|_| base_icon.clone())
-    } else {
-        base_icon.clone()
-    };
-    #[cfg(not(target_os = "macos"))]
-    let initial_icon = {
-        let _ = show_speedometer;
-        base_icon
-    };
-
-    let app_title = localized_app_name(t);
-    let built = TrayIconBuilder::new()
-        .with_id("main")
-        .with_icon(initial_icon)
-        .with_menu(Box::new(menu))
-        .with_tooltip(&app_title)
-        .with_icon_as_template(cfg!(target_os = "macos"))
-        .with_menu_on_left_click(false)
-        .build();
-
+    let built = still_icon(false).and_then(|icon| {
+        TrayIconBuilder::new()
+            .with_id("main")
+            .with_icon(icon)
+            .with_icon_as_template(cfg!(target_os = "macos"))
+            .with_menu_on_left_click(false)
+            .build()
+            .map_err(|e| e.to_string())
+    });
     match built {
-        Ok(tray) => {
-            cx.set_global(TrayGlobal {
-                tray,
-                #[cfg(target_os = "macos")]
-                base_icon,
-                #[cfg(target_os = "macos")]
-                active_icon,
+        Ok(icon) => {
+            cx.set_global(Tray {
+                icon,
                 #[cfg(not(target_os = "macos"))]
                 anchor,
-                last_tooltip: Mutex::new(app_title),
-                last_speeds: Mutex::new((0, 0, false)),
+                speed: (0, 0),
+                is_active: false,
+                shown: None,
                 #[cfg(target_os = "macos")]
-                last_icon_hash: Mutex::new(0),
-                #[cfg(target_os = "macos")]
-                speed_text_width: Cell::new(0),
+                speed_width: 0,
             });
-            update_tray_speed(cx, 0, 0, false, show_speedometer, t);
+            update(cx);
         }
-        Err(e) => tracing::warn!("Tray icon setup skipped: {e}"),
+        Err(err) => tracing::warn!("Tray icon setup skipped: {err}"),
     }
 }
 
-fn localized_app_name(t: &I18n) -> String {
+pub fn update(cx: &mut App) {
+    if !cx.has_global::<Tray>() {
+        return;
+    }
+    let menu = menu(&i18n(cx));
+    let tray = cx.global_mut::<Tray>();
+    tray.icon.set_menu(Some(Box::new(menu)));
+    tray.shown = None;
+    draw(cx);
+}
+
+pub fn show_speed(stat: &StatUpdate, cx: &mut App) {
+    if !cx.has_global::<Tray>() {
+        return;
+    }
+    let tray = cx.global_mut::<Tray>();
+    tray.speed = (stat.download_speed, stat.upload_speed);
+    tray.is_active = stat.counts.active > 0;
+    draw(cx);
+}
+
+fn draw(cx: &mut App) {
+    let shows_speed = prefs(cx).on("tray-speedometer");
+    let (down, up) = cx.global::<Tray>().speed;
+    let next = Shown {
+        speeds: shows_speed.then(|| {
+            (
+                format_speed_precision(down, 1),
+                format_speed_precision(up, 1),
+            )
+        }),
+        is_active: cx.global::<Tray>().is_active,
+    };
+    if cx.global::<Tray>().shown.as_ref() == Some(&next) {
+        return;
+    }
+    let t = i18n(cx);
     let name = t.t("menu.app");
-    if name.trim().is_empty() || name == "menu.app" {
-        "Risuko".to_string()
-    } else {
-        name
-    }
-}
-
-pub fn set_tray_visible(cx: &App) {
-    let Some(global) = cx.try_global::<TrayGlobal>() else {
-        return;
-    };
-    let _ = global.tray.set_visible(true);
-}
-
-pub fn refresh_tray_preferences(cx: &App, show_speedometer: bool, t: &I18n) {
-    set_tray_visible(cx);
-    update_tray_labels(cx, t);
-    let (dl, ul, active) = cx
-        .try_global::<TrayGlobal>()
-        .and_then(|g| g.last_speeds.lock().ok().map(|s| *s))
-        .unwrap_or((0, 0, false));
-    update_tray_speed(cx, dl, ul, active, show_speedometer, t);
-}
-
-pub fn update_tray_labels(cx: &App, t: &I18n) {
-    let Some(global) = cx.try_global::<TrayGlobal>() else {
-        return;
-    };
-    global.tray.set_menu(Some(Box::new(build_tray_menu(t))));
-}
-
-pub fn update_tray_speed(
-    cx: &App,
-    download_speed: u64,
-    upload_speed: u64,
-    active: bool,
-    show_speedometer: bool,
-    t: &I18n,
-) {
-    let Some(global) = cx.try_global::<TrayGlobal>() else {
-        return;
-    };
-    if let Ok(mut speeds) = global.last_speeds.lock() {
-        *speeds = (download_speed, upload_speed, active);
-    }
-    let app_name = localized_app_name(t);
-    let dl_str = format_speed_precision(download_speed, 1);
-    let ul_str = format_speed_precision(upload_speed, 1);
-    let tooltip = if show_speedometer && (download_speed > 0 || upload_speed > 0) {
-        format!(
-            "{app_name}\n{}: {dl_str}  {}: {ul_str}",
+    let tip = match &next.speeds {
+        Some((d, u)) if down > 0 || up > 0 => format!(
+            "{name}\n{}: {d}  {}: {u}",
             t.t("task.task-download-speed"),
             t.t("task.task-upload-speed"),
-        )
-    } else {
-        app_name
+        ),
+        Some(_) | None => name,
     };
-    if let Ok(mut last) = global.last_tooltip.lock() {
-        if *last != tooltip {
-            *last = tooltip.clone();
-            let _ = global.tray.set_tooltip(Some(&tooltip));
-        }
-    }
-
+    let tray = cx.global_mut::<Tray>();
+    let _ = tray.icon.set_tooltip(Some(tip));
     #[cfg(target_os = "macos")]
-    {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        show_speedometer.hash(&mut hasher);
-        active.hash(&mut hasher);
-        if show_speedometer {
-            dl_str.hash(&mut hasher);
-            ul_str.hash(&mut hasher);
-        }
-        let hash = hasher.finish();
-        if let Ok(mut last_hash) = global.last_icon_hash.lock() {
-            if *last_hash != hash {
-                *last_hash = hash;
-                if show_speedometer {
-                    let text_w = speed_text_width(
-                        download_speed,
-                        upload_speed,
-                        global.speed_text_width.get(),
-                    );
-                    global.speed_text_width.set(text_w);
-                    let (rgba, w, h) =
-                        render_speedometer_rgba(download_speed, upload_speed, active, text_w);
-                    if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
-                        let _ = global.tray.set_icon_with_as_template(Some(icon), true);
-                    }
-                } else {
-                    let icon = if active {
-                        global.active_icon.clone()
-                    } else {
-                        global.base_icon.clone()
-                    };
-                    let _ = global.tray.set_icon_with_as_template(Some(icon), true);
-                }
-            }
-        }
+    draw_icon(tray, &next);
+    tray.shown = Some(next);
+}
+
+#[cfg(target_os = "macos")]
+fn draw_icon(tray: &mut Tray, next: &Shown) {
+    let icon = if next.speeds.is_some() {
+        let (down, up) = tray.speed;
+        tray.speed_width = speed_text_width(down, up, tray.speed_width);
+        let (rgba, w, h) = render_speedometer_rgba(down, up, next.is_active, tray.speed_width);
+        Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())
+    } else {
+        still_icon(next.is_active)
+    };
+    if let Ok(icon) = icon {
+        let _ = tray.icon.set_icon_with_as_template(Some(icon), true);
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn last_tray_anchor(cx: &App) -> Option<TrayAnchor> {
-    cx.try_global::<TrayGlobal>()
+    cx.try_global::<Tray>()
         .and_then(|g| g.anchor.lock().ok().and_then(|a| *a))
 }
 
@@ -383,8 +310,8 @@ pub fn macos_popup_screen_and_anchor(cx: &App) -> Option<MacPopupAnchor> {
         let mut screen: *mut AnyObject = std::ptr::null_mut();
 
         if let Some(status_item) = cx
-            .try_global::<TrayGlobal>()
-            .and_then(|g| g.tray.ns_status_item())
+            .try_global::<Tray>()
+            .and_then(|g| g.icon.ns_status_item())
         {
             let button: *mut AnyObject = msg_send![&*status_item, button];
             if !button.is_null() {

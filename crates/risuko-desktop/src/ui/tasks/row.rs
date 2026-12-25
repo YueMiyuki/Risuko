@@ -1,0 +1,339 @@
+use gpui_kit::assets::IconName;
+use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, px, App, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+};
+use risuko_core::i18n::{ltr_value, I18n};
+use risuko_core::tasks::{TaskError, TaskState, TaskView};
+use risuko_core::utils::format::{
+    bytes_to_size, format_duration_localized, format_local_datetime, format_progress_percent,
+    format_speed_precision,
+};
+
+use super::acts::{self, name_of};
+use super::menu::task_menu;
+use crate::shell::{Command, TaskAct};
+use crate::ui::kit::{icon, menu_button, Btn, Meter, TextStyle as _, TIP_DELAY};
+use crate::ui::files::Kind;
+use crate::ui::prefs::RowStyle;
+use crate::ui::shared::i18n;
+use crate::ui::spacing::{gap, inset};
+use crate::ui::theme::{sp, Palette};
+
+pub const ROW_GROUP: &str = "task-row";
+
+pub fn row_height(style: RowStyle) -> f32 {
+    match style {
+        RowStyle::Card => 64.,
+        RowStyle::Compact => 40.,
+    }
+}
+
+fn mark_of(task: &TaskView) -> IconName {
+    if task.files > 1 {
+        IconName::Folder
+    } else if task.protocol == "Magnet" {
+        IconName::Magnet
+    } else {
+        Kind::of(&task.name).icon()
+    }
+}
+
+fn toggle_mark(state: TaskState) -> IconName {
+    match state {
+        TaskState::Seeding => IconName::Square,
+        TaskState::Active | TaskState::Checking => IconName::Pause,
+        TaskState::Waiting | TaskState::Paused | TaskState::Scheduled => IconName::Play,
+        TaskState::Complete | TaskState::Error | TaskState::Removed => IconName::RotateCcw,
+    }
+}
+
+pub fn color_of(state: TaskState, p: &Palette) -> Hsla {
+    match state {
+        TaskState::Active | TaskState::Checking => p.primary,
+        TaskState::Seeding => p.seeding,
+        TaskState::Complete => p.success,
+        TaskState::Error => p.danger,
+        TaskState::Scheduled => p.scheduled,
+        TaskState::Waiting | TaskState::Paused | TaskState::Removed => p.text_3,
+    }
+}
+
+pub fn error_text(error: &TaskError, t: &I18n) -> Option<String> {
+    let Some(repair) = &error.repair else {
+        return Some(error.message.clone()).filter(|message| !message.is_empty());
+    };
+    let needed = repair.needed_blocks.to_string();
+    let available = repair.available_blocks.to_string();
+    let blocks = [("neededBlocks", needed.as_str()), ("availableBlocks", &available)];
+    let next = if repair.partials_retained {
+        "task.usenet-repair-partials-retained"
+    } else {
+        "task.usenet-repair-partials-unavailable"
+    };
+    let summary = t.t_args("task.usenet-repair-insufficient", &blocks);
+    Some(format!("{summary} {}", t.t(next)))
+}
+
+pub fn speed_text(task: &TaskView) -> Option<String> {
+    let up = (task.upload_speed > 0).then(|| format!("↑ {}", format_speed_precision(task.upload_speed, 1)));
+    let down = matches!(task.state, TaskState::Active)
+        .then(|| format!("↓ {}", format_speed_precision(task.download_speed, 1)));
+    let parts: Vec<String> = up.into_iter().chain(down).collect();
+    (!parts.is_empty()).then(|| parts.join("  "))
+}
+
+fn amount(task: &TaskView) -> Option<String> {
+    let (done, total) = (task.completed, task.total);
+    match (done, total) {
+        (0, 0) => None,
+        (done, 0) => Some(bytes_to_size(done)),
+        (done, total) if done >= total => Some(bytes_to_size(total)),
+        (done, total) => Some(format!("{} / {}", bytes_to_size(done), bytes_to_size(total))),
+    }
+}
+
+fn caption(task: &TaskView, t: &I18n) -> (String, bool) {
+    if let Some(error) = task.error.as_ref().and_then(|error| error_text(error, t)) {
+        return (error, true);
+    }
+    let ltr = |text: &str| ltr_value(t.locale(), text).to_string();
+    let mut parts = Vec::new();
+    match task.state {
+        TaskState::Active => {
+            parts.push(ltr(&format_progress_percent(task.total, task.completed)));
+        }
+        TaskState::Checking => {
+            parts.push(t.t("task.checking-files"));
+            parts.push(ltr(&format_progress_percent(task.total, task.completed)));
+        }
+        TaskState::Waiting => parts.push(t.t("task.waiting")),
+        TaskState::Paused => parts.push(t.t("task.paused")),
+        TaskState::Seeding => parts.push(t.t("task.seeding")),
+        TaskState::Scheduled => {
+            parts.push(format_local_datetime(task.start_at.unwrap_or_default()));
+        }
+        TaskState::Complete | TaskState::Error | TaskState::Removed => {}
+    }
+    if task.state != TaskState::Checking {
+        parts.extend(amount(task).map(|amount| ltr(&amount)));
+    }
+    if let Some(left) = task.seconds_left() {
+        let left = format_duration_localized(left, t);
+        parts.push(format!("{} {left}", t.t("task.remaining-prefix")));
+    }
+    if !matches!(task.protocol, "HTTP" | "BT") {
+        parts.push(task.protocol.to_string());
+    }
+    if let Some(warning) = &task.warning {
+        parts.push(t.t(warning));
+    }
+    (parts.join("  ·  "), false)
+}
+
+fn is_unfinished(task: &TaskView) -> bool {
+    !task.state.is_stopped() && task.state != TaskState::Seeding && task.progress() < 1.
+}
+
+fn tile(task: &TaskView, side: f32, cx: &App) -> impl IntoElement {
+    let p = Palette::current(cx);
+    let glyph = side * 0.45;
+    let label: SharedString = i18n(cx).t(acts::toggle_label(task.state)).into();
+    let gid = task.gid.clone();
+    let color = match task.state {
+        TaskState::Error => p.danger,
+        TaskState::Complete | TaskState::Removed => p.text_3,
+        _ => p.text_2,
+    };
+    div()
+        .id(SharedString::from(format!("toggle-{gid}")))
+        .role(gpui_kit::Role::Button)
+        .aria_label(label.clone())
+        .relative()
+        .flex_shrink_0()
+        .size(px(side))
+        .rounded(px(side * 0.25))
+        .bg(p.fill)
+        .text_color(color)
+        .hover(move |s| s.bg(p.fill_press).text_color(p.text_1))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+        })
+        .tooltip_show_delay(TIP_DELAY)
+        .on_click(move |event, _, cx| {
+            cx.stop_propagation();
+            let act = if event.modifiers().alt {
+                TaskAct::RestartWithOptions
+            } else {
+                TaskAct::Toggle
+            };
+            Command::Task(act, gid.clone()).send(cx);
+        })
+        .child(
+            h_flex()
+                .absolute()
+                .inset_0()
+                .justify_center()
+                .group_hover(ROW_GROUP, |s| s.invisible())
+                .child(icon(mark_of(task), glyph, cx)),
+        )
+        .child(
+            h_flex()
+                .absolute()
+                .inset_0()
+                .justify_center()
+                .invisible()
+                .group_hover(ROW_GROUP, |s| s.visible())
+                .child(icon(toggle_mark(task.state), glyph, cx)),
+        )
+        .test_support()
+}
+
+fn name(task: &TaskView, cx: &App) -> impl IntoElement {
+    let p = Palette::current(cx);
+    div()
+        .id(SharedString::from(format!("task-name-{}", task.gid)))
+        .min_w_0()
+        .truncate()
+        .text_size(sp(13.))
+        .font_medium()
+        .text_color(p.text_1)
+        .child(name_of(task, cx))
+        .test_support()
+}
+
+fn progress(task: &TaskView, height: f32, cx: &App) -> Meter {
+    let p = Palette::current(cx);
+    Meter::new(
+        SharedString::from(format!("progress-{}", task.gid)),
+        task.progress() as f32,
+        color_of(task.state, &p),
+        height,
+    )
+}
+
+fn caption_line(task: &TaskView, cx: &App) -> Div {
+    let p = Palette::current(cx);
+    let (text, is_error) = caption(task, &i18n(cx));
+    div()
+        .min_w_0()
+        .truncate()
+        .note(&p)
+        .when(is_error, |el| el.text_color(p.danger))
+        .child(text)
+}
+
+// The start of a card row, and the top of the detail it opens into
+pub fn face(task: &TaskView, cx: &App) -> Div {
+    h_flex()
+        .flex_row_dir(cx)
+        .flex_1()
+        .min_w_0()
+        .gap(gap::GROUP)
+        .child(tile(task, 40., cx))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(5.))
+                .child(name(task, cx))
+                .when(is_unfinished(task), |el| el.child(progress(task, 3., cx)))
+                .child(caption_line(task, cx)),
+        )
+}
+
+fn actions(task: &TaskView, cx: &App) -> impl IntoElement {
+    let t = i18n(cx);
+    let id = |part: &str| SharedString::from(format!("{part}-{}", task.gid));
+    let send = |act: TaskAct| {
+        let gid = task.gid.clone();
+        move |cx: &mut App| Command::Task(act, gid.clone()).send(cx)
+    };
+    let (delete, reveal) = (send(TaskAct::Delete), send(TaskAct::ShowInFolder));
+    let menu = task.clone();
+    let label = if task.state.is_stopped() {
+        "task.remove-record"
+    } else {
+        "task.delete-task"
+    };
+    h_flex()
+        .flex_row_dir(cx)
+        .flex_shrink_0()
+        .child(
+            Btn::icon(id("folder"), IconName::Folder, t.t("task.show-in-folder"))
+                .on_click(move |_, _, cx| reveal(cx)),
+        )
+        .child(
+            Btn::icon(id("delete"), IconName::Trash, t.t(label))
+                .danger()
+                .on_click(move |_, _, cx| delete(cx)),
+        )
+        .child(menu_button(
+            Btn::icon(id("more"), IconName::Ellipsis, t.t("task.more-actions")),
+            move |_, cx| task_menu(&menu, cx),
+        ))
+}
+
+fn trailing(task: &TaskView, cx: &App) -> Div {
+    let p = Palette::current(cx);
+    let speed = speed_text(task).map(|speed| ltr_value(i18n(cx).locale(), &speed).to_string());
+    div()
+        .relative()
+        .flex_shrink_0()
+        .h_full()
+        .min_w(px(92.))
+        .child(
+            h_flex()
+                .flex_row_dir(cx)
+                .h_full()
+                .justify_end()
+                .whitespace_nowrap()
+                .note(&p)
+                .text_color(p.text_2)
+                .group_hover(ROW_GROUP, |s| s.invisible())
+                .children(speed),
+        )
+        .child(
+            h_flex()
+                .flex_row_dir(cx)
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .inset_e(px(0.), cx)
+                .invisible()
+                .group_hover(ROW_GROUP, |s| s.visible())
+                .child(actions(task, cx)),
+        )
+}
+
+pub fn row(task: &TaskView, style: RowStyle, is_selected: bool, cx: &App) -> Div {
+    let p = Palette::current(cx);
+    let base = h_flex()
+        .flex_row_dir(cx)
+        .group(ROW_GROUP)
+        .size_full()
+        .px(inset::WELL)
+        .gap(gap::GROUP)
+        .rounded(px(10.))
+        .map(|el| {
+            if is_selected {
+                el.bg(p.primary_soft)
+            } else {
+                el.hover(move |s| s.bg(p.fill))
+            }
+        });
+    match style {
+        RowStyle::Card => base.child(face(task, cx)).child(trailing(task, cx)),
+        RowStyle::Compact => base
+            .child(tile(task, 26., cx))
+            .child(div().flex_1().min_w_0().child(name(task, cx)))
+            .child(caption_line(task, cx).max_w(gpui_kit::relative(0.5)))
+            .when(is_unfinished(task), |el| {
+                el.child(div().w(px(72.)).flex_shrink_0().child(progress(task, 3., cx)))
+            })
+            .child(trailing(task, cx)),
+    }
+}

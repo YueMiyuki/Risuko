@@ -10,6 +10,9 @@ use std::sync::{Mutex, OnceLock};
 use gpui_kit::SystemNotification;
 use gpui_kit::{ActivityGuard, App};
 
+#[cfg(not(target_os = "windows"))]
+use crate::ui::shared::{core, run_on_core};
+
 pub const RUN_MODE_STANDARD: i64 = 1;
 #[cfg(target_os = "macos")]
 pub const RUN_MODE_TRAY: i64 = 2;
@@ -89,19 +92,11 @@ pub fn add_recent_document(path: &Path) {
     }
 }
 
-pub fn set_taskbar_progress(progress: f64, show_progress_bar: bool) {
-    static LAST_PCT: Mutex<Option<Option<u64>>> = Mutex::new(None);
-    let pct = (show_progress_bar && (0.0..=1.0).contains(&progress))
-        .then_some((progress * 100.0).round() as u64);
-    let changed = LAST_PCT.lock().ok().is_some_and(|mut slot| {
-        if *slot == Some(pct) {
-            false
-        } else {
-            *slot = Some(pct);
-            true
-        }
-    });
-    if !changed {
+pub fn set_taskbar_progress(progress: Option<f64>) {
+    static SHOWN: Mutex<Option<u64>> = Mutex::new(None);
+    let pct = progress.map(|part| (part.clamp(0.0, 1.0) * 100.0).round() as u64);
+    let shown = SHOWN.lock().map(|mut shown| std::mem::replace(&mut *shown, pct));
+    if shown.is_ok_and(|shown| shown == pct) {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -945,7 +940,6 @@ fn record_notification_folder(tag: &str, folder_path: Option<String>) {
 }
 
 pub fn show_os_notification(
-    core: &std::sync::Arc<risuko_core::RisukoCore>,
     title: String,
     body: String,
     folder_path: Option<String>,
@@ -953,8 +947,7 @@ pub fn show_os_notification(
 ) {
     #[cfg(target_os = "linux")]
     {
-        let _ = cx;
-        crate::ui::spawn_on_core(core, |_| async move {
+        run_on_core(&core(cx), |_| async move {
             if let Err(err) = send_linux_notification(&title, &body, folder_path).await {
                 tracing::warn!("Desktop notification failed: {err}");
             }
@@ -975,7 +968,7 @@ pub fn show_os_notification(
             return;
         }
         let _ = folder_path;
-        crate::ui::spawn_on_core(core, |_| async move {
+        run_on_core(&core(cx), |_| async move {
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = std::process::Command::new("osascript")
                     .args([
@@ -993,11 +986,9 @@ pub fn show_os_notification(
             })
             .await;
         });
-        let _ = cx;
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = core;
         let seq = NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
         let tag = format!("risuko-notify-{seq}");
         record_notification_folder(&tag, folder_path);
@@ -1010,7 +1001,7 @@ pub fn show_os_notification(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = (core, title, body, folder_path, cx);
+        let _ = (title, body, folder_path, cx);
     }
 }
 

@@ -339,6 +339,7 @@ impl RisukoCore {
         if emit_auth_changed {
             self.policies.tell(CoreEvent::AuthChanged);
         }
+        self.policies.tell(CoreEvent::PreferencesChanged);
 
         if user_updates.contains_key("engine-mode")
             || system_updates.contains_key("max-overall-download-limit")

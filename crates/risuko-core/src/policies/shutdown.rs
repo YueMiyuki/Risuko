@@ -56,6 +56,7 @@ impl Policies {
         if is_time {
             let off = Map::from_iter([(SETTING.to_string(), Value::Bool(false))]);
             let _ = lock(&self.config).set_user_config_map(&off);
+            self.tell(CoreEvent::PreferencesChanged);
             self.tell(CoreEvent::ShutdownTriggered);
         }
     }

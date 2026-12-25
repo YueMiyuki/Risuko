@@ -1,0 +1,134 @@
+use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, px, AnyElement, App, IntoElement, ParentElement, RenderOnce, SharedString, Styled as _,
+    Window,
+};
+
+use super::text::TextStyle as _;
+use crate::ui::paragraph::paragraph;
+use crate::ui::spacing::{gap, inset};
+use crate::ui::theme::{sp, Palette};
+
+#[derive(IntoElement, Default)]
+pub struct Group {
+    title: Option<SharedString>,
+    note: Option<SharedString>,
+    rows: Vec<AnyElement>,
+}
+
+impl Group {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn note(mut self, note: impl Into<SharedString>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+}
+
+impl ParentElement for Group {
+    fn extend(&mut self, rows: impl IntoIterator<Item = AnyElement>) {
+        self.rows.extend(rows);
+    }
+}
+
+impl RenderOnce for Group {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = Palette::current(cx);
+        let mut card = v_flex().w_full().rounded(px(10.)).bg(p.surface_1);
+        for (index, row) in self.rows.into_iter().enumerate() {
+            card = card
+                .when(index > 0, |el| {
+                    el.child(div().mx(inset::WELL).h(px(1.)).bg(p.border))
+                })
+                .child(row);
+        }
+        v_flex()
+            .w_full()
+            .gap(gap::PEER)
+            .when_some(self.title, |el, title| {
+                el.child(div().ps(inset::WELL, cx).heading(&p).child(paragraph(title)))
+            })
+            .child(card)
+            .when_some(self.note, |el, note| {
+                el.child(div().px(inset::WELL).note(&p).child(paragraph(note)))
+            })
+    }
+}
+
+#[derive(IntoElement)]
+pub struct Row {
+    label: SharedString,
+    hint: Option<SharedString>,
+    control: Option<AnyElement>,
+    below: Option<AnyElement>,
+}
+
+impl Row {
+    pub fn new(label: impl Into<SharedString>) -> Self {
+        Self {
+            label: label.into(),
+            hint: None,
+            control: None,
+            below: None,
+        }
+    }
+
+    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn control(mut self, control: impl IntoElement) -> Self {
+        self.control = Some(control.into_any_element());
+        self
+    }
+
+    pub fn below(mut self, el: impl IntoElement) -> Self {
+        self.below = Some(el.into_any_element());
+        self
+    }
+}
+
+impl RenderOnce for Row {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = Palette::current(cx);
+        v_flex()
+            .w_full()
+            .px(inset::WELL)
+            .py(inset::CONTROL)
+            .gap(gap::PEER)
+            .child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .min_h(px(28.))
+                    .items_center()
+                    .justify_between()
+                    .gap(gap::SECTION)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(sp(13.))
+                                    .text_color(p.text_1)
+                                    .child(paragraph(self.label)),
+                            )
+                            .when_some(self.hint, |el, hint| {
+                                el.child(div().note(&p).child(paragraph(hint)))
+                            }),
+                    )
+                    .children(self.control),
+            )
+            .children(self.below)
+    }
+}

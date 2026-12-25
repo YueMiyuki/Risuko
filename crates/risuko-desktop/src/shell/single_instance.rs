@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::{ShellBus, ShellCommand};
+use super::{Command, Outside};
 
 const INSTANCE_FILE: &str = "desktop-instance.json";
 const STARTUP_LOCK_FILE: &str = "desktop-instance.starting";
@@ -199,7 +199,7 @@ fn try_forward_once(config_dir: &Path, args: &[String]) -> bool {
     ack == ACK_LINE
 }
 
-fn handle_incoming_connection(mut stream: TcpStream, token: &str, bus: &ShellBus) {
+fn handle_incoming_connection(mut stream: TcpStream, token: &str, bus: &Outside) {
     let deadline = Instant::now() + CONNECTION_TIMEOUT;
     let _ = stream.set_read_timeout(Some(CONNECTION_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONNECTION_TIMEOUT));
@@ -255,7 +255,7 @@ fn try_acquire_conn_slot(active: &AtomicUsize) -> bool {
     false
 }
 
-pub fn start_listener(config_dir: &Path, bus: ShellBus) -> Option<SingleInstanceGuard> {
+pub fn start_listener(config_dir: &Path, bus: Outside) -> Option<SingleInstanceGuard> {
     let _startup_guard = try_claim_startup_lock(config_dir);
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let port = listener.local_addr().ok()?.port();
@@ -304,7 +304,7 @@ pub fn is_supported_task_file(path: &Path) -> bool {
         })
 }
 
-fn collect_arg_commands(args: &[String]) -> Vec<ShellCommand> {
+fn collect_arg_commands(args: &[String]) -> Vec<Command> {
     let mut cmds = Vec::new();
     for arg in args.iter().skip(1) {
         let trimmed = arg.trim();
@@ -317,37 +317,37 @@ fn collect_arg_commands(args: &[String]) -> Vec<ShellCommand> {
             .and_then(|u| u.to_file_path().ok())
         {
             if local_path.is_file() && is_supported_task_file(&local_path) {
-                cmds.push(ShellCommand::OpenLocalFile(
+                cmds.push(Command::OpenFile(
                     local_path.to_string_lossy().into_owned(),
                 ));
             }
             continue;
         }
         if is_deep_link(trimmed) {
-            cmds.push(ShellCommand::OpenDeepLink(trimmed.to_string()));
+            cmds.push(Command::OpenLink(trimmed.to_string()));
         } else {
             let candidate = Path::new(trimmed);
             if candidate.is_file() && is_supported_task_file(candidate) {
-                cmds.push(ShellCommand::OpenLocalFile(trimmed.to_string()));
+                cmds.push(Command::OpenFile(trimmed.to_string()));
             }
         }
     }
     cmds
 }
 
-pub fn dispatch_forwarded_args(bus: &ShellBus, args: &[String]) {
-    bus.send(ShellCommand::ShowMain);
+pub fn dispatch_forwarded_args(bus: &Outside, args: &[String]) {
+    bus.send(Command::ShowMain);
     for cmd in collect_arg_commands(args) {
         bus.send(cmd);
     }
 }
 
-pub fn dispatch_initial_args(bus: &ShellBus, args: &[String]) {
+pub fn dispatch_initial_args(bus: &Outside, args: &[String]) {
     let cmds = collect_arg_commands(args);
     if cmds.is_empty() {
         return;
     }
-    bus.send(ShellCommand::ShowMain);
+    bus.send(Command::ShowMain);
     for cmd in cmds {
         bus.send(cmd);
     }
@@ -395,8 +395,8 @@ mod tests {
     #[test]
     fn forward_verifies_ack_and_rejects_mismatched_token() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let bus = ShellBus::new();
-        let guard = start_listener(dir.path(), bus.clone()).expect("start listener");
+        let (outside, commands) = Outside::new();
+        let guard = start_listener(dir.path(), outside).expect("start listener");
 
         let args = vec![
             "risuko".to_string(),
@@ -405,12 +405,12 @@ mod tests {
         assert!(try_forward_to_existing(dir.path(), &args));
 
         let mut received = Vec::new();
-        while let Ok(cmd) = bus.rx.try_recv() {
+        while let Ok(cmd) = commands.try_recv() {
             received.push(cmd);
         }
         assert!(received
             .iter()
-            .any(|c| matches!(c, ShellCommand::OpenDeepLink(_))));
+            .any(|c| matches!(c, Command::OpenLink(_))));
 
         let lock_path = lock_file_path(dir.path());
         let mut lock: InstanceLock =
@@ -428,12 +428,12 @@ mod tests {
 
     #[test]
     fn dispatch_initial_args_ignores_flags_and_parses_file_uris() {
-        let bus = ShellBus::new();
+        let (outside, commands) = Outside::new();
         dispatch_initial_args(
-            &bus,
+            &outside,
             &["risuko".to_string(), "--opened-at-login=1".to_string()],
         );
-        assert!(bus.rx.try_recv().is_err());
+        assert!(commands.try_recv().is_err());
 
         let dir = tempfile::tempdir().expect("tempdir");
         let torrent = dir.path().join("sample.torrent");
@@ -441,11 +441,11 @@ mod tests {
         let file_uri = risuko_http::Url::from_file_path(&torrent)
             .unwrap()
             .to_string();
-        dispatch_initial_args(&bus, &["risuko".to_string(), file_uri]);
-        assert!(matches!(bus.rx.try_recv(), Ok(ShellCommand::ShowMain)));
+        dispatch_initial_args(&outside, &["risuko".to_string(), file_uri]);
+        assert!(matches!(commands.try_recv(), Ok(Command::ShowMain)));
         assert!(matches!(
-            bus.rx.try_recv(),
-            Ok(ShellCommand::OpenLocalFile(p)) if Path::new(&p) == torrent
+            commands.try_recv(),
+            Ok(Command::OpenFile(p)) if Path::new(&p) == torrent
         ));
     }
 }
