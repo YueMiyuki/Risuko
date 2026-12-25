@@ -1,5 +1,5 @@
 use super::*;
-use crate::{test_support::direct_addr, util::AbortOnDrop};
+use crate::test_support::direct_addr;
 use iroh::endpoint::QuicTransportConfig;
 use std::time::Duration;
 
@@ -16,24 +16,6 @@ fn sweep_removes_only_transfer_dirs() {
         stale,
         [dir.path().join("recv-b"), dir.path().join("send-a")]
     );
-}
-
-#[tokio::test]
-async fn the_warmup_task_ends_when_its_guard_is_dropped() {
-    let endpoint = endpoint_builder().bind().await.unwrap();
-    let task = spawn_online_warmup(endpoint.clone());
-    let handle = task.abort_handle();
-    tokio::task::yield_now().await;
-    assert!(!handle.is_finished());
-
-    drop(AbortOnDrop(task));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !handle.is_finished() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("warm-up task outlived its guard");
 }
 
 #[tokio::test]

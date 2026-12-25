@@ -1,63 +1,126 @@
+use crate::{ShareEnvelope, ShareEvent};
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::{mpsc::UnboundedSender, watch};
 
 pub(crate) const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
-pub(crate) struct CancelSignal {
-    stopped: Arc<AtomicBool>,
-    notify: tokio::sync::Notify,
+#[derive(Clone, Default)]
+pub(crate) struct Cancel(Arc<watch::Sender<bool>>);
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub async fn cancelled(&self) {
+        let mut state = self.0.subscribe();
+        let _ = state.wait_for(|&cancelled| cancelled).await;
+    }
+
+    // None when cancelled first, and the work is dropped
+    pub async fn run<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.cancelled() => None,
+            done = work => Some(done),
+        }
+    }
 }
 
-impl CancelSignal {
-    pub(crate) fn new() -> Self {
+#[derive(Clone)]
+pub(crate) struct Reporter {
+    id: String,
+    events: UnboundedSender<ShareEnvelope>,
+}
+
+impl Reporter {
+    pub fn new(id: &str, events: UnboundedSender<ShareEnvelope>) -> Self {
         Self {
-            stopped: Arc::new(AtomicBool::new(false)),
-            notify: tokio::sync::Notify::new(),
+            id: id.to_string(),
+            events,
         }
     }
 
-    pub(crate) fn cancel(&self) {
-        self.stopped.store(true, Ordering::Release);
-        self.notify.notify_waiters();
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+    pub fn send(&self, event: ShareEvent) {
+        let _ = self.events.send(ShareEnvelope {
+            id: self.id.clone(),
+            event,
+        });
     }
 
-    pub(crate) fn flag(&self) -> Arc<AtomicBool> {
-        self.stopped.clone()
-    }
-
-    pub(crate) async fn cancelled(&self) {
-        let notified = self.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if self.is_cancelled() {
-            return;
+    // At most one progress event per interval, unless forced
+    pub fn progress(&self, last: &mut Option<Instant>, transferred: u64, total: u64, force: bool) {
+        let is_due = last.is_none_or(|at| at.elapsed() >= PROGRESS_EMIT_INTERVAL);
+        if force || is_due {
+            *last = Some(Instant::now());
+            self.send(ShareEvent::Progress { transferred, total });
         }
-        notified.await;
     }
 }
 
-pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
-
-impl AbortOnDrop {
-    pub(crate) fn abort(&self) {
-        self.0.abort();
-    }
+// Unique across runs and within one, for names of folders and files we create
+pub(crate) fn unique_name() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!("{:x}-{nanos:x}-{count:x}", std::process::id())
 }
 
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
+pub(crate) fn is_valid_transfer_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub(crate) fn concurrency(max: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, |cores| cores.get())
+        .min(max)
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_id_validation() {
+        assert!(is_valid_transfer_id("abc-123_XYZ"));
+        assert!(!is_valid_transfer_id(""));
+        assert!(!is_valid_transfer_id("../x"));
+        assert!(!is_valid_transfer_id("a/b"));
+        assert!(!is_valid_transfer_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn the_final_progress_is_not_held_back() {
+        let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let report = Reporter::new("t1", events);
+        let mut last = Some(Instant::now());
+        report.progress(&mut last, 50, 100, false);
+        assert!(seen.try_recv().is_err());
+        report.progress(&mut last, 100, 100, true);
+        assert!(seen.try_recv().is_ok());
+    }
+}

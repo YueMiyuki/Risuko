@@ -1,12 +1,12 @@
 use crate::{
-    node::{receive_endpoint_builder, shutdown_store, spawn_online_warmup, spawn_path_poll},
-    publish::{export_staged_groups, publish_staged_files},
-    staging::{StagingPool, STAGING_PREFIX},
-    util::{AbortOnDrop, CancelSignal, PROGRESS_EMIT_INTERVAL},
-    FileMeta, ShareEnvelope, ShareEvent,
+    node::{receive_endpoint_builder, remove_dir_all_retrying, shutdown_store, watch_path},
+    publish::{export, publish},
+    stage::{Stages, STAGE_PREFIX},
+    util::{concurrency, Cancel, Reporter},
+    FileMeta, ShareEvent,
 };
 use anyhow::{Context as _, Result};
-use iroh::address_lookup::MemoryLookup;
+use iroh::{address_lookup::MemoryLookup, Endpoint};
 use iroh_blobs::{
     api::{
         downloader::{DownloadProgressItem, Shuffled},
@@ -21,334 +21,247 @@ use n0_future::StreamExt as _;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::Instant,
 };
-use tokio::sync::mpsc::UnboundedSender;
 
-pub(crate) struct ReceiveHandle {
-    pub(crate) cancel: Arc<CancelSignal>,
-    pub(crate) done: tokio::sync::watch::Receiver<bool>,
+const CANCELLED: &str = "cancelled";
+const FALLBACK_NAME: &str = "risuko-received";
+// What a sender may send beyond the sizes it announced, for hashes and names
+const ANNOUNCED_SLACK: u64 = 4 * 1024 * 1024;
+const COLLECTION_ENTRY_OVERHEAD: u64 = 40;
+
+pub(crate) struct Job {
+    pub data_dir: PathBuf,
+    pub ticket: String,
+    pub dest_dir: PathBuf,
+    pub files: Vec<FileMeta>,
+    pub report: Reporter,
+    pub cancel: Cancel,
 }
 
-pub(crate) struct ReceiveFinishGuard {
-    pub(crate) receives: Arc<Mutex<HashMap<String, ReceiveHandle>>>,
-    pub(crate) id: String,
-    pub(crate) done: tokio::sync::watch::Sender<bool>,
+// A received file in its staging folder, and where it belongs
+struct Staged {
+    hash: Hash,
+    staged: PathBuf,
+    target: PathBuf,
+    // Relative to the destination, as announced
+    name: PathBuf,
 }
 
-impl Drop for ReceiveFinishGuard {
-    fn drop(&mut self) {
-        self.receives.lock().unwrap().remove(&self.id);
-        let _ = self.done.send(true);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_receive(
-    data_dir: &Path,
-    blobs_dir: &Path,
-    ticket_str: &str,
-    dest_dir: &Path,
-    files: &[FileMeta],
-    id: &str,
-    events: &UnboundedSender<ShareEnvelope>,
-    cancel: Arc<CancelSignal>,
-) -> Result<()> {
-    if cancel.is_cancelled() {
-        anyhow::bail!("cancelled");
-    }
-    tokio::fs::create_dir_all(dest_dir).await.ok();
-    tokio::fs::create_dir_all(blobs_dir).await.ok();
-
-    let ticket: BlobTicket = ticket_str.parse().context("invalid share ticket")?;
-    let provider = ticket.addr().id;
-    let hash = ticket.hash();
-    let format = ticket.format();
-    let total: u64 = files.iter().map(|f| f.size).sum();
-    let limit = announced_limit(files);
-
-    let announced_targets: Vec<PathBuf> = if files.is_empty() {
-        vec![dest_dir.join("risuko-received")]
-    } else {
-        files
-            .iter()
-            .map(|f| dest_dir.join(sanitize_rel_path(&f.name)))
-            .collect()
-    };
-    let (preflight_stage, _) =
-        StagingPool::create_for_targets(dest_dir, id, &announced_targets, Some(data_dir)).await?;
-    preflight_stage.cleanup().await;
-    if cancel.is_cancelled() {
-        anyhow::bail!("cancelled");
-    }
-
-    let store: Store = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => anyhow::bail!("cancelled"),
-        res = FsStore::load(blobs_dir) => res.context("failed to open blob store")?.into(),
-    };
-
-    let lookup = MemoryLookup::new();
-    lookup.add_endpoint_info(ticket.addr().clone());
-    let endpoint = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            shutdown_store(store).await;
-            anyhow::bail!("cancelled");
+impl Job {
+    pub async fn run(self) {
+        let blobs_dir = self.data_dir.join(format!("recv-{}", self.report.id()));
+        let received = self.receive(&blobs_dir).await;
+        remove_dir_all_retrying(&blobs_dir).await;
+        match received {
+            Ok(()) => self.report.send(ShareEvent::Completed),
+            Err(_) if self.cancel.is_cancelled() => {}
+            Err(err) => self.report.send(ShareEvent::Error {
+                message: format!("{err:#}"),
+            }),
         }
-        res = receive_endpoint_builder().address_lookup(lookup).bind() => match res {
-            Ok(endpoint) => endpoint,
-            Err(err) => {
-                shutdown_store(store).await;
-                return Err(err).context("failed to bind endpoint");
-            }
-        }
-    };
-    let _warmup = AbortOnDrop(spawn_online_warmup(endpoint.clone()));
+    }
 
-    let path_handle = AbortOnDrop(spawn_path_poll(
-        endpoint.clone(),
-        provider,
-        id.to_string(),
-        events.clone(),
-        cancel.flag(),
-    ));
+    fn check_cancelled(&self) -> Result<()> {
+        anyhow::ensure!(!self.cancel.is_cancelled(), CANCELLED);
+        Ok(())
+    }
 
-    let _ = events.send(ShareEnvelope {
-        id: id.to_string(),
-        event: ShareEvent::Connected,
-    });
+    async fn receive(&self, blobs_dir: &Path) -> Result<()> {
+        self.check_cancelled()?;
+        tokio::fs::create_dir_all(&self.dest_dir).await.ok();
+        tokio::fs::create_dir_all(blobs_dir).await.ok();
+        let ticket: BlobTicket = self.ticket.parse().context("invalid share ticket")?;
+        self.check_destination().await?;
+        self.check_cancelled()?;
 
-    let request = match format {
-        BlobFormat::Raw => HashAndFormat::raw(hash),
-        _ => HashAndFormat::hash_seq(hash),
-    };
+        let store: Store = self
+            .cancel
+            .run(FsStore::load(blobs_dir))
+            .await
+            .context(CANCELLED)?
+            .context("failed to open blob store")?
+            .into();
+        // The stages outlive the fetch, so they are removed only after the store let go of them
+        let mut stages = Stages::new(&self.dest_dir, &self.data_dir);
+        let fetched = self.fetch(&store, &ticket, &mut stages).await;
+        shutdown_store(store).await;
 
-    let downloader = store.downloader(&endpoint);
-    let download_result: Result<()> = async {
-        let mut stream = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => anyhow::bail!("cancelled"),
-            res = downloader.download(request, Shuffled::new(vec![provider])).stream() => res?,
+        let published = match fetched {
+            Ok(entries) => publish(entries, &self.data_dir, &self.cancel).await,
+            Err(err) => Err(err),
         };
+        stages.remove().await;
+        published
+    }
 
-        let mut last_emit: Option<Instant> = None;
-        loop {
-            let item = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => anyhow::bail!("cancelled"),
-                item = stream.next() => item,
-            };
-            let Some(item) = item else {
-                break;
-            };
-            if cancel.is_cancelled() {
-                anyhow::bail!("cancelled");
-            }
+    // Fails on a destination that cannot be written to before anything is downloaded
+    async fn check_destination(&self) -> Result<()> {
+        let mut targets: Vec<PathBuf> = self
+            .files
+            .iter()
+            .map(|file| self.dest_dir.join(sanitize_rel_path(&file.name)))
+            .collect();
+        if targets.is_empty() {
+            targets.push(self.dest_dir.join(FALLBACK_NAME));
+        }
+        let mut stages = Stages::new(&self.dest_dir, &self.data_dir);
+        stages.place(targets).await?;
+        stages.remove().await;
+        Ok(())
+    }
+
+    // Downloads into the store, exports into staging folders, and checks what arrived
+    async fn fetch(
+        &self,
+        store: &Store,
+        ticket: &BlobTicket,
+        stages: &mut Stages,
+    ) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let lookup = MemoryLookup::new();
+        lookup.add_endpoint_info(ticket.addr().clone());
+        let builder = receive_endpoint_builder().address_lookup(lookup);
+        let endpoint = self
+            .cancel
+            .run(builder.bind())
+            .await
+            .context(CANCELLED)?
+            .context("failed to bind endpoint")?;
+        let downloaded = self
+            .cancel
+            .run(self.download(store, &endpoint, ticket))
+            .await;
+        // Closed at once: the sender counts the share as done when we disconnect
+        endpoint.close().await;
+        downloaded.context(CANCELLED)??;
+        let staged = self.cancel.run(self.stage(store, ticket, stages)).await;
+        staged.context(CANCELLED)?
+    }
+
+    // Pairs of a file in a staging folder and the place it belongs
+    async fn stage(
+        &self,
+        store: &Store,
+        ticket: &BlobTicket,
+        stages: &mut Stages,
+    ) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let mut planned = self.plan(store, ticket).await?;
+        let targets = planned.iter().map(|file| file.target.clone()).collect();
+        let staged = stages.place(targets).await?;
+        for (file, staged) in planned.iter_mut().zip(staged) {
+            file.staged = staged;
+        }
+        let exports = planned
+            .iter()
+            .map(|file| (file.hash, file.staged.clone()))
+            .collect();
+        export(store, exports, concurrency(8)).await?;
+        self.check_sizes(&planned).await?;
+        Ok(planned
+            .into_iter()
+            .map(|file| (file.staged, file.target))
+            .collect())
+    }
+
+    async fn download(
+        &self,
+        store: &Store,
+        endpoint: &Endpoint,
+        ticket: &BlobTicket,
+    ) -> Result<()> {
+        let provider = ticket.addr().id;
+        let _path = watch_path(endpoint.clone(), provider, self.report.clone());
+        self.report.send(ShareEvent::Connected);
+        let request = match ticket.format() {
+            BlobFormat::Raw => HashAndFormat::raw(ticket.hash()),
+            BlobFormat::HashSeq => HashAndFormat::hash_seq(ticket.hash()),
+        };
+        let total: u64 = self.files.iter().map(|file| file.size).sum();
+        let limit = announced_limit(&self.files);
+        let downloader = store.downloader(endpoint);
+        let mut items = downloader
+            .download(request, Shuffled::new(vec![provider]))
+            .stream()
+            .await?;
+        let mut last_emit = None;
+        while let Some(item) = items.next().await {
             match item {
                 DownloadProgressItem::Progress(offset) => {
-                    if exceeds_announced(offset, limit) {
-                        anyhow::bail!("sender sent more data than it announced");
-                    }
-                    emit_receive_progress(events, id, &mut last_emit, offset, total, false);
+                    anyhow::ensure!(offset <= limit, "sender sent more data than it announced");
+                    self.report.progress(&mut last_emit, offset, total, false);
                 }
-                DownloadProgressItem::Error(err) => {
-                    anyhow::bail!("download failed: {err}");
-                }
-                DownloadProgressItem::DownloadError => {
-                    anyhow::bail!("download failed");
-                }
+                DownloadProgressItem::Error(err) => anyhow::bail!("download failed: {err}"),
+                DownloadProgressItem::DownloadError => anyhow::bail!("download failed"),
                 _ => {}
             }
         }
-        emit_receive_progress(events, id, &mut last_emit, total, total, true);
+        self.report.progress(&mut last_emit, total, total, true);
         Ok(())
     }
-    .await;
-    path_handle.abort();
-    drop(_warmup);
-    endpoint.close().await;
-    let _ = downloader.wait_idle().await;
-    drop(downloader);
-    if let Err(err) = download_result {
-        shutdown_store(store).await;
-        return Err(err);
-    }
 
-    if cancel.is_cancelled() {
-        shutdown_store(store).await;
-        anyhow::bail!("cancelled");
-    }
-
-    let mut expected_by_rel: HashMap<PathBuf, Vec<u64>> = HashMap::new();
-    for meta in files {
-        expected_by_rel
-            .entry(sanitize_rel_path(&meta.name))
-            .or_default()
-            .push(meta.size);
-    }
-    let planned: Vec<(Hash, PathBuf, PathBuf)> = match format {
-        BlobFormat::Raw => {
-            let name = files.first().map(|f| f.name.as_str()).unwrap_or("");
-            let rel = sanitize_rel_path(name);
-            vec![(hash, dest_dir.join(&rel), rel)]
-        }
-        _ => {
-            let collection = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    shutdown_store(store).await;
-                    anyhow::bail!("cancelled");
-                }
-                res = Collection::load(hash, &store) => match res {
-                    Ok(collection) => collection,
-                    Err(err) => {
-                        shutdown_store(store).await;
-                        return Err(err.into());
-                    }
-                }
-            };
-            if !files.is_empty() && collection.len() != files.len() {
-                shutdown_store(store).await;
-                anyhow::bail!("received collection entry count does not match announced files");
+    // Where each received blob goes. Only the announced files are accepted
+    async fn plan(&self, store: &Store, ticket: &BlobTicket) -> Result<Vec<Staged>> {
+        let entries: Vec<(String, Hash)> = match ticket.format() {
+            BlobFormat::Raw => {
+                let name = self.files.first().map(|file| file.name.clone());
+                vec![(name.unwrap_or_default(), ticket.hash())]
             }
-            let mut remaining_counts: HashMap<PathBuf, usize> = expected_by_rel
-                .iter()
-                .map(|(rel, sizes)| (rel.clone(), sizes.len()))
-                .collect();
-            let mut out = Vec::with_capacity(collection.len());
-            for (name, child) in collection.iter() {
-                let rel = sanitize_rel_path(name);
-                if !files.is_empty() {
-                    let Some(rem) = remaining_counts.get_mut(&rel) else {
-                        shutdown_store(store).await;
-                        anyhow::bail!("received unexpected file in collection: {name}");
-                    };
-                    if *rem == 0 {
-                        shutdown_store(store).await;
-                        anyhow::bail!("received duplicate unexpected file in collection: {name}");
-                    }
-                    *rem -= 1;
-                }
-                out.push((*child, dest_dir.join(&rel), rel));
-            }
-            out
-        }
-    };
-
-    let planned_targets: Vec<PathBuf> = planned
-        .iter()
-        .map(|(_, target, _)| target.clone())
-        .collect();
-    let (staging, staged_paths) =
-        match StagingPool::create_for_targets(dest_dir, id, &planned_targets, Some(data_dir)).await
-        {
-            Ok(result) => result,
-            Err(err) => {
-                shutdown_store(store).await;
-                return Err(err);
-            }
+            BlobFormat::HashSeq => Collection::load(ticket.hash(), store)
+                .await?
+                .into_iter()
+                .collect(),
         };
-
-    if cancel.is_cancelled() {
-        shutdown_store(store).await;
-        staging.cleanup().await;
-        anyhow::bail!("cancelled");
-    }
-
-    let mut planned_exports: Vec<(Hash, PathBuf)> = Vec::with_capacity(planned.len());
-    let mut staged_entries: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(planned.len());
-    let mut staged_rels: Vec<PathBuf> = Vec::with_capacity(planned.len());
-    for ((child, target, rel), staged_path) in planned.into_iter().zip(staged_paths) {
-        planned_exports.push((child, staged_path.clone()));
-        staged_entries.push((staged_path, target));
-        staged_rels.push(rel);
-    }
-
-    let concurrency = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(1, 8);
-    let export_result =
-        export_staged_groups(&store, planned_exports, concurrency, Some(cancel.clone())).await;
-    shutdown_store(store).await;
-    if let Err(err) = export_result {
-        staging.cleanup().await;
-        return Err(err);
-    }
-    if cancel.is_cancelled() {
-        staging.cleanup().await;
-        anyhow::bail!("cancelled");
-    }
-
-    if !files.is_empty() {
-        for ((staged_path, _), rel) in staged_entries.iter().zip(staged_rels.iter()) {
-            let actual = match tokio::fs::metadata(staged_path).await {
-                Ok(m) => m.len(),
-                Err(err) => {
-                    staging.cleanup().await;
-                    return Err(err.into());
-                }
-            };
-            let matched = expected_by_rel
-                .get_mut(rel)
-                .and_then(|sizes| {
-                    sizes
-                        .iter()
-                        .position(|s| *s == actual)
-                        .map(|idx| sizes.swap_remove(idx))
-                })
-                .is_some();
-            if !matched {
-                staging.cleanup().await;
-                anyhow::bail!(
-                    "received file size ({actual}) does not match announced file metadata"
-                );
-            }
+        let mut left: HashMap<PathBuf, usize> = HashMap::new();
+        for file in &self.files {
+            *left.entry(sanitize_rel_path(&file.name)).or_default() += 1;
         }
+        anyhow::ensure!(
+            self.files.is_empty() || entries.len() == self.files.len(),
+            "received collection entry count does not match announced files"
+        );
+        let mut planned = Vec::with_capacity(entries.len());
+        for (name, hash) in entries {
+            let rel = sanitize_rel_path(&name);
+            if !self.files.is_empty() {
+                let count = left.get_mut(&rel).filter(|count| **count > 0);
+                *count.with_context(|| {
+                    format!("received unexpected file in collection: {name}")
+                })? -= 1;
+            }
+            planned.push(Staged {
+                hash,
+                staged: PathBuf::new(),
+                target: self.dest_dir.join(&rel),
+                name: rel,
+            });
+        }
+        Ok(planned)
     }
 
-    let publish_result = publish_staged_files(
-        staged_entries,
-        id.to_string(),
-        Some(data_dir.to_path_buf()),
-        cancel.clone(),
-    )
-    .await;
-    staging.cleanup().await;
-    match publish_result {
-        Ok(true) => Ok(()),
-        Ok(false) => anyhow::bail!("cancelled"),
-        Err(err) => Err(err),
+    async fn check_sizes(&self, planned: &[Staged]) -> Result<()> {
+        if self.files.is_empty() {
+            return Ok(());
+        }
+        let mut sizes: HashMap<PathBuf, Vec<u64>> = HashMap::new();
+        for file in &self.files {
+            let name = sanitize_rel_path(&file.name);
+            sizes.entry(name).or_default().push(file.size);
+        }
+        for file in planned {
+            let actual = tokio::fs::metadata(&file.staged).await?.len();
+            let announced = sizes.get_mut(&file.name).and_then(|sizes| {
+                let index = sizes.iter().position(|size| *size == actual)?;
+                Some(sizes.swap_remove(index))
+            });
+            anyhow::ensure!(
+                announced.is_some(),
+                "received file size ({actual}) does not match announced file metadata"
+            );
+        }
+        Ok(())
     }
 }
 
-fn emit_receive_progress(
-    events: &UnboundedSender<ShareEnvelope>,
-    id: &str,
-    last_emit: &mut Option<Instant>,
-    transferred: u64,
-    total: u64,
-    force: bool,
-) {
-    let now = Instant::now();
-    if !force && last_emit.is_some_and(|t| now.duration_since(t) < PROGRESS_EMIT_INTERVAL) {
-        return;
-    }
-    *last_emit = Some(now);
-    let _ = events.send(ShareEnvelope {
-        id: id.to_string(),
-        event: ShareEvent::Progress { transferred, total },
-    });
-}
-
-pub(crate) fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "file".to_string())
-}
-
+// The sender's names are not trusted: no absolute paths, no "..", nothing hidden in the characters
 pub(crate) fn sanitize_rel_path(name: &str) -> PathBuf {
     let mut out = PathBuf::new();
     for component in name.split(['/', '\\']) {
@@ -370,51 +283,30 @@ pub(crate) fn sanitize_rel_path(name: &str) -> PathBuf {
             continue;
         }
         if risuko_util::is_windows_device_name(&component)
-            || component.to_ascii_lowercase().starts_with(STAGING_PREFIX)
+            || component.to_ascii_lowercase().starts_with(STAGE_PREFIX)
         {
             out.push(format!("_{component}"));
-            continue;
+        } else {
+            out.push(component);
         }
-        out.push(component);
     }
     if out.as_os_str().is_empty() {
-        out.push("risuko-received");
+        out.push(FALLBACK_NAME);
     }
     out
 }
 
-pub(crate) fn is_valid_transfer_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-const ANNOUNCED_SLACK: u64 = 4 * 1024 * 1024;
-
-const COLLECTION_ENTRY_OVERHEAD: u64 = 40;
-
 fn announced_limit(files: &[FileMeta]) -> u64 {
     let total = files
         .iter()
-        .try_fold(0u64, |sum, f| sum.checked_add(f.size))
-        .unwrap_or(u64::MAX);
-    let entries = files
-        .iter()
-        .try_fold(0u64, |sum, f| {
-            let overhead = (f.name.len() as u64).checked_add(COLLECTION_ENTRY_OVERHEAD)?;
-            sum.checked_add(overhead)
-        })
-        .unwrap_or(u64::MAX);
+        .fold(0u64, |sum, file| sum.saturating_add(file.size));
+    let entries = files.iter().fold(0u64, |sum, file| {
+        sum.saturating_add(file.name.len() as u64 + COLLECTION_ENTRY_OVERHEAD)
+    });
     total
         .saturating_add(total / 8)
         .saturating_add(entries)
         .saturating_add(ANNOUNCED_SLACK)
-}
-
-fn exceeds_announced(received: u64, limit: u64) -> bool {
-    received > limit
 }
 
 #[cfg(test)]

@@ -54,23 +54,13 @@ impl VaultSlskResolver {
         if is_forgotten(&self.path) {
             return None;
         }
-        keychain().filter(|password| !password.is_empty())
+        keychain()
     }
 }
 
 impl SlskCredentialResolver for VaultSlskResolver {
     fn password(&self) -> Option<String> {
-        self.password_or(|| {
-            if !self.vault.enabled() {
-                return None;
-            }
-            let value = self.vault.get(VAULT_KEY).ok().flatten()?;
-            value
-                .get("password")
-                .and_then(Value::as_str)
-                .filter(|password| !password.is_empty())
-                .map(str::to_string)
-        })
+        self.password_or(|| keychain_password(&self.vault))
     }
 
     fn has_password_hint(&self) -> Option<bool> {
@@ -218,6 +208,18 @@ pub fn clear_password(config_dir: &Path, vault: &VaultManager) -> Result<(), Str
     })
 }
 
+fn keychain_password(vault: &VaultManager) -> Option<String> {
+    if !vault.enabled() {
+        return None;
+    }
+    let value = vault.get(VAULT_KEY).ok().flatten()?;
+    value
+        .get("password")
+        .and_then(Value::as_str)
+        .filter(|password| !password.is_empty())
+        .map(str::to_string)
+}
+
 fn has_password_or(config_dir: &Path, keychain: impl FnOnce() -> bool) -> bool {
     let _stores = lock_stores();
     if FileCredentialResolver::new(config_dir).password().is_some() {
@@ -227,20 +229,7 @@ fn has_password_or(config_dir: &Path, keychain: impl FnOnce() -> bool) -> bool {
 }
 
 pub fn has_password(config_dir: &Path, vault: &VaultManager) -> bool {
-    has_password_or(config_dir, || {
-        vault.enabled()
-            && vault
-                .get(VAULT_KEY)
-                .ok()
-                .flatten()
-                .and_then(|value| {
-                    value
-                        .get("password")
-                        .and_then(Value::as_str)
-                        .map(|password| !password.is_empty())
-                })
-                .unwrap_or(false)
-    })
+    has_password_or(config_dir, || keychain_password(vault).is_some())
 }
 
 #[cfg(test)]

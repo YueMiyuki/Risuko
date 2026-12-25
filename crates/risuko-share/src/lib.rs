@@ -1,30 +1,25 @@
 mod node;
 mod publish;
 mod receive;
-mod recovery;
 mod send;
-mod staging;
+mod stage;
 #[cfg(test)]
 mod test_support;
 mod util;
-mod volume;
 
 use crate::{
-    node::{bind_endpoint, remove_dir_all_retrying, stale_dirs},
-    receive::{is_valid_transfer_id, run_receive, ReceiveFinishGuard, ReceiveHandle},
-    recovery::{reclaim_abandoned_staging_record, staging_record_files},
-    send::{unique_send_blobs_dir, ActiveTransfer, PrepareGuard, PreparingMap},
-    util::CancelSignal,
+    node::stale_dirs,
+    send::Sending,
+    util::{is_valid_transfer_id, Cancel, Reporter},
 };
 use anyhow::Result;
-use iroh::Endpoint;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{mpsc::UnboundedSender, watch};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileMeta {
@@ -65,77 +60,52 @@ pub struct SendInfo {
     pub files: Vec<FileMeta>,
 }
 
+enum Transfer {
+    Preparing(Cancel),
+    Sending(Sending),
+    Receiving {
+        cancel: Cancel,
+        // Closes when the receive has cleaned up after itself
+        done: watch::Receiver<()>,
+    },
+}
+
+type Transfers = Arc<Mutex<HashMap<String, Transfer>>>;
+
+fn lock(transfers: &Transfers) -> MutexGuard<'_, HashMap<String, Transfer>> {
+    transfers.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub struct ShareManager {
     data_dir: PathBuf,
     events: UnboundedSender<ShareEnvelope>,
-    active: Arc<Mutex<HashMap<String, ActiveTransfer>>>,
-    receives: Arc<Mutex<HashMap<String, ReceiveHandle>>>,
-    preparing: PreparingMap,
+    transfers: Transfers,
 }
 
 impl ShareManager {
+    // Also removes, in the background, what a crashed run left behind
     pub fn new(data_dir: PathBuf, events: UnboundedSender<ShareEnvelope>) -> Self {
-        let stale = stale_dirs(&data_dir);
-        let stale_records = staging_record_files(&data_dir);
-        if !stale.is_empty() || !stale_records.is_empty() {
+        let stores = stale_dirs(&data_dir);
+        let records = stage::records(&data_dir);
+        if !stores.is_empty() || !records.is_empty() {
             std::thread::spawn(move || {
-                for dir in stale {
+                for dir in stores {
                     let _ = std::fs::remove_dir_all(dir);
                 }
-                for record in stale_records {
-                    reclaim_abandoned_staging_record(&record);
+                for record in records {
+                    stage::recover(&record);
                 }
             });
         }
         Self {
             data_dir,
             events,
-            active: Arc::new(Mutex::new(HashMap::new())),
-            receives: Arc::new(Mutex::new(HashMap::new())),
-            preparing: Arc::new(Mutex::new(HashMap::new())),
+            transfers: Transfers::default(),
         }
     }
 
-    pub async fn start_send(&self, id: String, paths: Vec<PathBuf>) -> Result<SendInfo> {
-        self.start_send_with(id, paths, bind_endpoint).await
-    }
-
-    async fn start_send_with<F, Fut>(
-        &self,
-        id: String,
-        paths: Vec<PathBuf>,
-        bind: F,
-    ) -> Result<SendInfo>
-    where
-        F: FnOnce() -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<Endpoint>> + Send + 'static,
-    {
-        anyhow::ensure!(is_valid_transfer_id(&id), "invalid transfer id");
-        anyhow::ensure!(!paths.is_empty(), "no files selected");
-        let (generation, blobs_dir) = unique_send_blobs_dir(&self.data_dir, &id);
-        let cancel = Arc::new(CancelSignal::new());
-        if let Some((_, prev)) = self
-            .preparing
-            .lock()
-            .unwrap()
-            .insert(id.clone(), (generation, cancel.clone()))
-        {
-            prev.cancel();
-        }
-        let prepare_guard = PrepareGuard {
-            preparing: self.preparing.clone(),
-            id: id.clone(),
-            generation,
-            cancel: cancel.clone(),
-        };
-        let result = self
-            .start_send_inner(id, paths, generation, blobs_dir.clone(), cancel, bind)
-            .await;
-        drop(prepare_guard);
-        if result.is_err() {
-            remove_dir_all_retrying(&blobs_dir).await;
-        }
-        result
+    fn reporter(&self, id: &str) -> Reporter {
+        Reporter::new(id, self.events.clone())
     }
 
     pub fn start_receive(
@@ -146,90 +116,66 @@ impl ShareManager {
         files: Vec<FileMeta>,
     ) -> Result<()> {
         anyhow::ensure!(is_valid_transfer_id(&id), "invalid transfer id");
-        let blobs_dir = self.data_dir.join(format!("recv-{id}"));
-        let cancel = Arc::new(CancelSignal::new());
-        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-        let events = self.events.clone();
-        let receives = self.receives.clone();
-
+        let cancel = Cancel::default();
+        let (done_tx, done) = watch::channel(());
         {
-            let mut guard = self.receives.lock().unwrap();
-            if guard.contains_key(&id) {
-                anyhow::bail!("transfer id already active");
-            }
-            guard.insert(
-                id.clone(),
-                ReceiveHandle {
-                    cancel: cancel.clone(),
-                    done: done_rx,
-                },
-            );
+            let mut transfers = lock(&self.transfers);
+            anyhow::ensure!(!transfers.contains_key(&id), "transfer id already active");
+            let cancel = cancel.clone();
+            transfers.insert(id.clone(), Transfer::Receiving { cancel, done });
         }
-
-        let cancel_for_task = cancel.clone();
-        let cancel_for_check = cancel;
-        let id_for_task = id;
-        let dir_for_task = blobs_dir;
-        let data_dir_for_task = self.data_dir.clone();
-
+        let job = receive::Job {
+            data_dir: self.data_dir.clone(),
+            ticket,
+            dest_dir,
+            files,
+            report: self.reporter(&id),
+            cancel,
+        };
+        let finished = Finished {
+            transfers: self.transfers.clone(),
+            id,
+            _done: done_tx,
+        };
         tokio::spawn(async move {
-            let _finish = ReceiveFinishGuard {
-                receives,
-                id: id_for_task.clone(),
-                done: done_tx,
-            };
-            let result = run_receive(
-                &data_dir_for_task,
-                &dir_for_task,
-                &ticket,
-                &dest_dir,
-                &files,
-                &id_for_task,
-                &events,
-                cancel_for_task,
-            )
-            .await;
-
-            remove_dir_all_retrying(&dir_for_task).await;
-
-            match result {
-                Ok(()) => {
-                    let _ = events.send(ShareEnvelope {
-                        id: id_for_task.clone(),
-                        event: ShareEvent::Completed,
-                    });
-                }
-                Err(err) => {
-                    let message = err.to_string();
-                    if !cancel_for_check.is_cancelled() && message != "cancelled" {
-                        let _ = events.send(ShareEnvelope {
-                            id: id_for_task.clone(),
-                            event: ShareEvent::Error { message },
-                        });
-                    }
-                }
-            }
+            let _finished = finished;
+            job.run().await;
         });
         Ok(())
     }
 
     pub async fn cancel(&self, id: &str) {
-        if let Some((_, signal)) = self.preparing.lock().unwrap().get(id) {
-            signal.cancel();
-        }
-        let transfer = self.active.lock().unwrap().remove(id);
-        if let Some(transfer) = transfer {
-            transfer.shutdown().await;
-        }
-        let recv = {
-            let guard = self.receives.lock().unwrap();
-            guard
-                .get(id)
-                .map(|handle| (handle.cancel.clone(), handle.done.clone()))
+        let (sending, receiving) = {
+            let mut transfers = lock(&self.transfers);
+            match transfers.get(id) {
+                Some(Transfer::Receiving { cancel, done }) => {
+                    cancel.cancel();
+                    (None, Some(done.clone()))
+                }
+                Some(Transfer::Preparing(_) | Transfer::Sending(_)) => (transfers.remove(id), None),
+                None => (None, None),
+            }
         };
-        if let Some((cancel, mut done)) = recv {
-            cancel.cancel();
-            let _ = done.wait_for(|&finished| finished).await;
+        match sending {
+            Some(Transfer::Preparing(cancel)) => cancel.cancel(),
+            Some(Transfer::Sending(sending)) => sending.shutdown().await,
+            Some(Transfer::Receiving { .. }) | None => {}
         }
+        if let Some(mut done) = receiving {
+            while done.changed().await.is_ok() {}
+        }
+    }
+}
+
+// Forgets a receive however its task ends
+struct Finished {
+    transfers: Transfers,
+    id: String,
+    _done: watch::Sender<()>,
+}
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        lock(&self.transfers).remove(&self.id);
     }
 }

@@ -1,10 +1,9 @@
 use super::*;
 use crate::{
     test_support::{files_under, meta, wait_for_outcome, wait_until_gone},
-    util::CancelSignal,
     FileMeta, ShareEvent, ShareManager,
 };
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::path::PathBuf;
 
 #[test]
 fn rel_path_neutralises_device_names() {
@@ -45,34 +44,11 @@ fn rel_path_replaces_invisible_format_chars() {
 }
 
 #[test]
-fn transfer_id_validation() {
-    assert!(is_valid_transfer_id("3f2b6c1e-8d4a-4c1b-9e0f-1a2b3c4d5e6f"));
-    assert!(is_valid_transfer_id("abc_123"));
-    for bad in ["", "../x", "a/b", "a\\b", "..", &"a".repeat(65), "a b"] {
-        assert!(!is_valid_transfer_id(bad), "{bad:?}");
-    }
-}
-
-#[test]
 fn announced_size_allowance() {
-    let files = [meta("a", 1000)];
-    let limit = announced_limit(&files);
-    let allowance = 1000 / 8 + 4 * 1024 * 1024 + 1 + COLLECTION_ENTRY_OVERHEAD;
-    assert_eq!(limit, 1000 + allowance);
-    assert!(!exceeds_announced(1000, limit));
-    assert!(!exceeds_announced(limit, limit));
-    assert!(exceeds_announced(limit + 1, limit));
-
-    let huge = announced_limit(&[meta("a", u64::MAX)]);
-    assert!(!exceeds_announced(u64::MAX, huge));
-}
-
-#[test]
-fn announced_zero_size_still_has_a_limit() {
-    let limit = announced_limit(&[meta("empty", 0)]);
-    assert!(exceeds_announced(u64::MAX, limit));
-    assert!(exceeds_announced(limit + 1, limit));
-    assert!(exceeds_announced(10 * 1024 * 1024, announced_limit(&[])));
+    let allowance = 1000 / 8 + ANNOUNCED_SLACK + 1 + COLLECTION_ENTRY_OVERHEAD;
+    assert_eq!(announced_limit(&[meta("a", 1000)]), 1000 + allowance);
+    assert_eq!(announced_limit(&[meta("a", u64::MAX)]), u64::MAX);
+    assert!(announced_limit(&[meta("empty", 0)]) < 10 * 1024 * 1024);
 }
 
 #[test]
@@ -83,29 +59,7 @@ fn announced_limit_covers_collection_metadata_of_many_files() {
     let hash_seq = 32 * (count + 1);
     let names = 13 + 3 + count * (name.len() as u64 + 1);
     assert!(hash_seq + names > ANNOUNCED_SLACK);
-    assert!(!exceeds_announced(
-        hash_seq + names,
-        announced_limit(&files)
-    ));
-}
-
-#[test]
-fn receiver_forces_final_progress_emit() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut last_emit = Some(Instant::now());
-    emit_receive_progress(&tx, "t1", &mut last_emit, 100, 100, true);
-
-    let env = rx
-        .try_recv()
-        .expect("forced final emit must punch through the throttle");
-    assert_eq!(env.id, "t1");
-    assert!(matches!(
-        env.event,
-        ShareEvent::Progress {
-            transferred: 100,
-            total: 100
-        }
-    ));
+    assert!(hash_seq + names <= announced_limit(&files));
 }
 
 #[tokio::test]
@@ -189,7 +143,7 @@ async fn a_transfer_larger_than_announced_is_aborted() {
         .await
         .unwrap();
     let announced: Vec<FileMeta> = info.files.iter().map(|f| meta(&f.name, 1024)).collect();
-    assert!(exceeds_announced(sent as u64, announced_limit(&announced)));
+    assert!(sent as u64 > announced_limit(&announced));
 
     let (recv_tx, mut recv_rx) = tokio::sync::mpsc::unbounded_channel();
     let receiver = ShareManager::new(data.clone(), recv_tx);
@@ -370,33 +324,75 @@ async fn a_received_collection_dedupes_colliding_entries_without_clobbering() {
 }
 
 #[tokio::test]
-async fn start_receive_rejects_duplicate_active_id() {
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().join("data");
-    let dest = dir.path().join("dest");
-    std::fs::create_dir_all(&data).unwrap();
-    std::fs::create_dir_all(&dest).unwrap();
+async fn a_cancelled_receive_leaves_nothing_behind() {
+    let sending = tempfile::tempdir().unwrap();
+    let receiving = tempfile::tempdir().unwrap();
+    let src = sending.path().join("file.bin");
+    std::fs::write(&src, vec![1u8; 64 * 1024]).unwrap();
+    let dest = receiving.path().join("dest");
+    let data = receiving.path().join("data");
 
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let mgr = ShareManager::new(data, tx);
-    let cancel = Arc::new(CancelSignal::new());
-    let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-    mgr.receives.lock().unwrap().insert(
-        "dup-id".to_string(),
-        ReceiveHandle {
-            cancel,
-            done: done_rx,
-        },
+    let (send_tx, _send_rx) = tokio::sync::mpsc::unbounded_channel();
+    let sender = ShareManager::new(sending.path().join("data"), send_tx);
+    let info = sender.start_send("t6".into(), vec![src]).await.unwrap();
+    // With the sender gone, the receive hangs until it is cancelled
+    sender.cancel("t6").await;
+
+    let (recv_tx, mut recv_rx) = tokio::sync::mpsc::unbounded_channel();
+    let receiver = ShareManager::new(data.clone(), recv_tx);
+    receiver
+        .start_receive("t6".into(), info.ticket.clone(), dest.clone(), info.files)
+        .unwrap();
+    let duplicate = receiver.start_receive("t6".into(), info.ticket, dest, Vec::new());
+    assert!(duplicate
+        .unwrap_err()
+        .to_string()
+        .contains("already active"));
+    loop {
+        let envelope = recv_rx.recv().await.unwrap();
+        if matches!(envelope.event, ShareEvent::Connected) {
+            break;
+        }
+    }
+    receiver.cancel("t6").await;
+
+    assert_eq!(files_under(receiving.path()), Vec::<PathBuf>::new());
+    assert!(!data.join("recv-t6").exists());
+    assert_eq!(
+        std::fs::read_dir(receiving.path().join("dest"))
+            .unwrap()
+            .count(),
+        0
     );
+    assert!(crate::lock(&receiver.transfers).is_empty());
+    while let Ok(envelope) = recv_rx.try_recv() {
+        assert!(!matches!(envelope.event, ShareEvent::Error { .. }));
+    }
+}
 
-    let err = mgr
-        .start_receive(
-            "dup-id".to_string(),
-            "invalid-ticket".to_string(),
-            dest,
-            Vec::new(),
-        )
-        .unwrap_err();
-    assert!(err.to_string().contains("already active"));
-    drop(done_tx);
+#[tokio::test]
+async fn one_file_where_two_were_announced_is_refused() {
+    let sending = tempfile::tempdir().unwrap();
+    let receiving = tempfile::tempdir().unwrap();
+    let src = sending.path().join("one.bin");
+    std::fs::write(&src, b"payload").unwrap();
+
+    let (send_tx, _send_rx) = tokio::sync::mpsc::unbounded_channel();
+    let sender = ShareManager::new(sending.path().join("data"), send_tx);
+    let info = sender.start_send("t7".into(), vec![src]).await.unwrap();
+    let announced = vec![meta("one.bin", 7), meta("two.bin", 7)];
+
+    let (recv_tx, mut recv_rx) = tokio::sync::mpsc::unbounded_channel();
+    let receiver = ShareManager::new(receiving.path().join("data"), recv_tx);
+    let dest = receiving.path().join("dest");
+    receiver
+        .start_receive("t7".into(), info.ticket, dest, announced)
+        .unwrap();
+
+    match wait_for_outcome(&mut recv_rx, "t7").await {
+        ShareEvent::Error { message } => assert!(message.contains("entry count"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(files_under(receiving.path()), Vec::<PathBuf>::new());
+    sender.cancel("t7").await;
 }

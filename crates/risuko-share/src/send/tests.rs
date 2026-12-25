@@ -1,14 +1,13 @@
 use super::*;
 use crate::{
-    node::{bind_endpoint, shutdown_store},
-    util::{CancelSignal, PROGRESS_EMIT_INTERVAL},
+    util::{Reporter, PROGRESS_EMIT_INTERVAL},
     ShareEvent, ShareManager,
 };
-use iroh::Endpoint;
-use iroh_blobs::{provider::events::RequestUpdate, store::fs::FsStore, Hash};
-use std::{
-    sync::{atomic::AtomicBool, Arc, Mutex},
-    time::{Duration, Instant},
+use iroh_blobs::{provider::events::RequestUpdate, Hash};
+use provider::{follow_request, Sent};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
 };
 
 #[tokio::test]
@@ -20,26 +19,17 @@ async fn sender_progress_counts_every_file_of_a_request() {
 
     let (updates, rx) = irpc::channel::mpsc::channel::<RequestUpdate>(1);
     let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
-    let tracker = Arc::new(Mutex::new(SendProgressTracker {
+    let sent = Arc::new(Mutex::new(Sent {
         total: 200,
-        finished: 0,
-        current_end: 0,
-        last_emit: Instant::now(),
+        ..Sent::default()
     }));
-    watch_send_request(
-        rx,
-        2,
-        "t".to_string(),
-        events,
-        Arc::new(AtomicBool::new(false)),
-        tracker,
-    );
+    tokio::spawn(follow_request(rx, 2, Reporter::new("t", events), sent));
 
     let started = |index, size| -> RequestUpdate {
         let hash = Hash::EMPTY;
         TransferStarted { index, hash, size }.into()
     };
-    let sent = |end_offset| -> RequestUpdate { TransferProgress { end_offset }.into() };
+    let at = |end_offset| -> RequestUpdate { TransferProgress { end_offset }.into() };
     let completed: RequestUpdate = TransferCompleted {
         stats: Box::new(TransferStats {
             payload_bytes_sent: 96 + 50 + 200,
@@ -51,13 +41,13 @@ async fn sender_progress_counts_every_file_of_a_request() {
     .into();
     let steps = [
         (started(0, 96), 0),
-        (sent(96), 0),
+        (at(96), 0),
         (started(1, 50), 0),
-        (sent(50), 0),
+        (at(50), 0),
         (started(2, 100), 0),
-        (sent(100), 100),
+        (at(100), 100),
         (started(3, 100), 100),
-        (sent(60), 160),
+        (at(60), 160),
         (completed, 200),
     ];
     for (step, (update, expected)) in steps.into_iter().enumerate() {
@@ -74,6 +64,18 @@ async fn sender_progress_counts_every_file_of_a_request() {
     }
 }
 
+fn manager(data: &Path) -> Arc<ShareManager> {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    Arc::new(ShareManager::new(data.to_path_buf(), tx))
+}
+
+fn blobs_dir(manager: &ShareManager, id: &str) -> PathBuf {
+    match lock(&manager.transfers).get(id) {
+        Some(Transfer::Sending(sending)) => sending.blobs_dir.clone(),
+        _ => panic!("{id} is not being sent"),
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn cancelling_a_preparing_send_stops_the_import() {
@@ -85,8 +87,7 @@ async fn cancelling_a_preparing_send_stops_the_import() {
         .unwrap()
         .set_len(64 << 30)
         .unwrap();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let manager = Arc::new(ShareManager::new(data.clone(), tx));
+    let manager = manager(&data);
     let send = tokio::spawn({
         let manager = manager.clone();
         async move { manager.start_send("prep".to_string(), vec![big]).await }
@@ -103,212 +104,113 @@ async fn cancelling_a_preparing_send_stops_the_import() {
         .unwrap_err();
     assert_eq!(err.to_string(), "Share cancelled");
     assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
-    assert!(manager.active.lock().unwrap().is_empty());
-    assert!(manager.preparing.lock().unwrap().is_empty());
+    assert!(lock(&manager.transfers).is_empty());
 }
 
 #[tokio::test]
-async fn start_send_reusing_id_isolates_store_dirs_and_teardown() {
+async fn sending_again_under_an_id_replaces_the_earlier_share() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let file = dir.path().join("payload.txt");
     std::fs::write(&file, b"hello").unwrap();
+    let manager = manager(&data);
 
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let mgr = ShareManager::new(data.clone(), tx);
-
-    let _ = mgr
-        .start_send("reused".to_string(), vec![file.clone()])
+    let id = "reused".to_string();
+    manager
+        .start_send(id.clone(), vec![file.clone()])
         .await
         .unwrap();
-    let first_dir = mgr
-        .active
-        .lock()
-        .unwrap()
-        .get("reused")
-        .unwrap()
-        .blobs_dir
-        .clone();
-    let first_gen = mgr.active.lock().unwrap().get("reused").unwrap().generation;
-    assert!(first_dir.is_dir());
+    let first = blobs_dir(&manager, &id);
+    manager.start_send(id.clone(), vec![file]).await.unwrap();
+    let second = blobs_dir(&manager, &id);
 
-    let old_transfer = mgr.active.lock().unwrap().remove("reused").unwrap();
-
-    let _ = mgr
-        .start_send("reused".to_string(), vec![file])
-        .await
-        .unwrap();
-    let second_dir = mgr
-        .active
-        .lock()
-        .unwrap()
-        .get("reused")
-        .unwrap()
-        .blobs_dir
-        .clone();
-    let second_gen = mgr.active.lock().unwrap().get("reused").unwrap().generation;
-    assert_ne!(first_dir, second_dir);
-    assert_ne!(first_gen, second_gen);
-    assert!(second_dir.is_dir());
-
-    old_transfer.shutdown().await;
-    assert!(!first_dir.exists());
-    assert!(second_dir.is_dir());
-    assert!(mgr.active.lock().unwrap().contains_key("reused"));
-
-    mgr.cancel("reused").await;
-    assert!(!second_dir.exists());
+    assert_ne!(first, second);
+    crate::test_support::wait_until_gone(&first).await;
+    assert!(second.is_dir());
+    manager.cancel(&id).await;
+    assert!(!second.exists());
 }
 
 #[tokio::test]
-async fn start_send_preparing_tracks_generations_and_cleans_up_on_drop() {
+async fn a_newer_send_wins_over_one_that_is_still_preparing() {
     let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().join("data");
     let file = dir.path().join("payload.txt");
     std::fs::write(&file, b"hello").unwrap();
+    let manager = manager(&dir.path().join("data"));
 
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let manager = Arc::new(ShareManager::new(data, tx));
-
-    let (entered1_tx, entered1_rx) = tokio::sync::oneshot::channel::<()>();
-    let (release1_tx, release1_rx) = tokio::sync::oneshot::channel::<()>();
-    let send1 = tokio::spawn({
-        let manager = manager.clone();
-        let file = file.clone();
-        async move {
+    let stalled = || {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (manager, file) = (manager.clone(), file.clone());
+        let send = tokio::spawn(async move {
             manager
                 .start_send_with("same".to_string(), vec![file], move || async move {
-                    let _ = entered1_tx.send(());
-                    let _ = release1_rx.await;
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.await;
                     bind_endpoint().await
                 })
                 .await
-        }
-    });
-    entered1_rx.await.unwrap();
+        });
+        (send, entered_rx, release_tx)
+    };
+    let (first, entered, release_first) = stalled();
+    entered.await.unwrap();
+    let (second, entered, _release_second) = stalled();
+    entered.await.unwrap();
 
-    let (gen1, cancel1) = manager
-        .preparing
-        .lock()
-        .unwrap()
-        .get("same")
-        .cloned()
-        .unwrap();
-    assert!(!cancel1.is_cancelled());
+    release_first.send(()).unwrap();
+    let err = first.await.unwrap().unwrap_err();
+    assert_eq!(err.to_string(), SEND_CANCELLED);
+    assert!(lock(&manager.transfers).contains_key("same"));
 
-    let (entered2_tx, entered2_rx) = tokio::sync::oneshot::channel::<()>();
-    let (_release2_tx, release2_rx) = tokio::sync::oneshot::channel::<()>();
-    let send2 = tokio::spawn({
-        let manager = manager.clone();
-        let file = file.clone();
-        async move {
-            manager
-                .start_send_with("same".to_string(), vec![file], move || async move {
-                    let _ = entered2_tx.send(());
-                    if release2_rx.await.is_err() {
-                        anyhow::bail!("aborted");
-                    }
-                    bind_endpoint().await
-                })
-                .await
-        }
-    });
-    entered2_rx.await.unwrap();
-
-    assert!(cancel1.is_cancelled());
-    let (gen2, cancel2) = manager
-        .preparing
-        .lock()
-        .unwrap()
-        .get("same")
-        .cloned()
-        .unwrap();
-    assert_ne!(gen1, gen2);
-    assert!(!cancel2.is_cancelled());
-
-    let _ = release1_tx.send(());
-    let err1 = send1.await.unwrap().unwrap_err();
-    assert_eq!(err1.to_string(), SEND_CANCELLED);
-
-    let current_gen = manager
-        .preparing
-        .lock()
-        .unwrap()
-        .get("same")
-        .map(|(g, _)| *g);
-    assert_eq!(current_gen, Some(gen2));
-
-    send2.abort();
-    let _ = send2.await;
-    assert!(cancel2.is_cancelled());
-    assert!(manager.preparing.lock().unwrap().is_empty());
+    // A send whose caller gave up leaves nothing behind either
+    second.abort();
+    let _ = second.await;
+    assert!(lock(&manager.transfers).is_empty());
 }
 
 #[tokio::test]
-async fn start_send_closes_endpoint_when_store_load_fails() {
+async fn start_send_closes_the_endpoint_when_the_store_cannot_be_opened() {
     let dir = tempfile::tempdir().unwrap();
     let blocked_data = dir.path().join("not-a-dir");
     std::fs::write(&blocked_data, b"file").unwrap();
     let file = dir.path().join("payload.txt");
     std::fs::write(&file, b"hello").unwrap();
+    let manager = manager(&blocked_data);
+    let is_bound = Arc::new(AtomicBool::new(false));
+    let (bound_tx, mut bound_rx) = tokio::sync::oneshot::channel::<Endpoint>();
 
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let manager = ShareManager::new(blocked_data, tx);
-    let (bound_tx, bound_rx) = tokio::sync::oneshot::channel::<Endpoint>();
-
+    let flag = is_bound.clone();
     let err = manager
         .start_send_with("bad-store".to_string(), vec![file], move || async move {
             let endpoint = bind_endpoint().await?;
+            flag.store(true, Ordering::SeqCst);
             let _ = bound_tx.send(endpoint.clone());
             Ok(endpoint)
         })
         .await
         .unwrap_err();
     assert!(err.to_string().contains("failed to open blob store"));
-
-    let endpoint = bound_rx.await.unwrap();
-    assert!(endpoint.is_closed());
-    assert!(manager.preparing.lock().unwrap().is_empty());
+    assert!(is_bound.load(Ordering::SeqCst));
+    assert!(bound_rx.try_recv().unwrap().is_closed());
+    assert!(lock(&manager.transfers).is_empty());
 }
 
 #[tokio::test]
-async fn start_send_shuts_down_store_when_endpoint_task_fails() {
+async fn a_failed_endpoint_leaves_no_blob_store() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
-    std::fs::create_dir_all(&data).unwrap();
     let file = dir.path().join("payload.txt");
     std::fs::write(&file, b"hello").unwrap();
-
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let manager = ShareManager::new(data.clone(), tx);
-
-    let (generation, blobs_dir) = unique_send_blobs_dir(&data, "bad-ep");
-    let cancel = Arc::new(CancelSignal::new());
-    let err = manager
-        .start_send_inner(
-            "bad-ep".to_string(),
-            vec![file.clone()],
-            generation,
-            blobs_dir.clone(),
-            cancel,
-            || async { anyhow::bail!("synthetic bind failure") },
-        )
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("synthetic bind failure"));
-
-    let reopened = FsStore::load(&blobs_dir).await.unwrap();
-    shutdown_store(reopened.into()).await;
-    std::fs::remove_dir_all(&blobs_dir).unwrap();
+    let manager = manager(&data);
 
     let err = manager
-        .start_send_with("bad-ep-2".to_string(), vec![file], || async {
+        .start_send_with("bad-ep".to_string(), vec![file], || async {
             anyhow::bail!("synthetic bind failure")
         })
         .await
         .unwrap_err();
     assert!(err.to_string().contains("synthetic bind failure"));
     assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
-    assert!(manager.preparing.lock().unwrap().is_empty());
-    assert!(manager.active.lock().unwrap().is_empty());
+    assert!(lock(&manager.transfers).is_empty());
 }
