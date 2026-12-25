@@ -8,12 +8,13 @@ use tokio::net::UdpSocket;
 
 use crate::bencode::decode_all;
 use crate::core::Id20;
-use crate::dht::krpc::{build_get_peers_bytes, Want};
+use crate::dht::krpc::{build_get_peers, Want};
 use crate::dht::node_id::{node_id_valid, IdPlan};
 use crate::dht::persist::{load_routing_state_file, save_routing_state_file, SavedIds};
+use crate::dht::shared::SHARED;
 use crate::dht::table::RoutingTable;
 use crate::dht::test_support::ip;
-use crate::dht::{node_id, shared_dht_cell, Dht, DhtOptions, K};
+use crate::dht::{node_id, Dht, DhtOptions, K};
 use crate::external_ip::{ExternalAddresses, ExternalIp, Route, Source};
 use crate::test_util::eventually;
 
@@ -22,7 +23,7 @@ fn get_peers_wants_v6_only_when_usable() {
     let id = Id20::from_slice(&[7u8; 20]).unwrap();
     let want_of = |v6: bool| {
         let want = if v6 { Want::Both } else { Want::V4 };
-        let pkt = build_get_peers_bytes(b"ab", &id, &id, want, false);
+        let pkt = build_get_peers(b"ab", &id, &id, want, false);
         let msg = decode_all(&pkt).unwrap();
         let list = msg
             .get(b"a")
@@ -43,7 +44,7 @@ static SHARED_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync
 
 async fn reset_shared_state() {
     let previous = {
-        let mut state = shared_dht_cell().lock().await;
+        let mut state = SHARED.lock().await;
         state.proxy_requested = None;
         state.options = DhtOptions::default();
         state.dht.take()
@@ -51,6 +52,25 @@ async fn reset_shared_state() {
     if let Some(previous) = previous {
         previous.shutdown().await;
     }
+}
+
+async fn shared_dht() -> Option<Arc<Dht>> {
+    if let Some(dht) = Dht::current_shared().await {
+        return Some(dht);
+    }
+    if SHARED.lock().await.proxy_requested == Some(true) {
+        return None;
+    }
+    Dht::shared_with_proxy(None, DhtOptions::default()).await
+}
+
+async fn replace_shared_with_proxy(proxy: Option<risuko_http::ProxyConnector>) -> Option<Arc<Dht>> {
+    let swap = Dht::prepare_shared_with_proxy(proxy, DhtOptions::default())
+        .await
+        .ok()?;
+    let next = swap.next();
+    swap.commit().await;
+    next
 }
 
 async fn within_shared_test(test: impl std::future::Future<Output = ()>) {
@@ -68,9 +88,9 @@ async fn proxied_dht_failure_blocks_implicit_direct_creation() {
     let proxy = risuko_http::ProxyConnector::from_proxy(
         risuko_http::Proxy::all("http://127.0.0.1:8080").unwrap(),
     );
-    assert!(Dht::replace_shared_with_proxy(Some(proxy)).await.is_none());
+    assert!(replace_shared_with_proxy(Some(proxy)).await.is_none());
     assert!(Dht::current_shared().await.is_none());
-    assert!(Dht::shared().await.is_none());
+    assert!(shared_dht().await.is_none());
 
     reset_shared_state().await;
 }
@@ -81,7 +101,7 @@ async fn dht_route_swap_surfaces_unavailable_http_udp_route() {
     let _guard = lock.lock().await;
     reset_shared_state().await;
 
-    let previous = Dht::replace_shared_with_proxy(None)
+    let previous = replace_shared_with_proxy(None)
         .await
         .expect("direct DHT should bind");
     let proxy = risuko_http::ProxyConnector::from_proxy(
@@ -97,7 +117,7 @@ async fn dht_route_swap_surfaces_unavailable_http_udp_route() {
         .await
         .expect("failed route preparation must preserve the old DHT");
     assert!(Arc::ptr_eq(&restored, &previous));
-    assert!(Dht::shared().await.is_some());
+    assert!(shared_dht().await.is_some());
     drop(previous);
 
     reset_shared_state().await;
@@ -120,7 +140,7 @@ async fn configured_port_is_bound_on_both_address_families() {
     };
     let dht = Dht::spawn_with_options(None, options).await.unwrap();
     assert_eq!(dht.local_port_for(false), Some(port));
-    if dht.sock6.is_some() {
+    if dht.local_port_for(true).is_some() {
         assert_eq!(dht.local_port_for(true), Some(port));
     }
     dht.shutdown().await;
@@ -239,7 +259,7 @@ async fn a_route_swap_prepared_before_the_session_installs_the_configured_option
         let reused = Dht::shared_with_proxy(None, options.clone()).await.unwrap();
         assert_eq!(reused.local_port_for(false), options.port);
         assert_eq!(reused.routing_state_path, options.routing_state_path);
-        assert_eq!(shared_dht_cell().lock().await.options, options);
+        assert_eq!(SHARED.lock().await.options, options);
     })
     .await;
     reset_shared_state().await;
@@ -269,7 +289,7 @@ async fn a_rolled_back_route_swap_restores_the_previous_options() {
         .unwrap();
         let restored = swap.rollback().await.unwrap();
         assert!(Arc::ptr_eq(&restored, &previous));
-        assert_eq!(shared_dht_cell().lock().await.options, original);
+        assert_eq!(SHARED.lock().await.options, original);
     })
     .await;
     reset_shared_state().await;
@@ -462,7 +482,11 @@ async fn a_changed_election_regenerates_after_the_interval_without_a_second_even
     })
     .await;
     let derived = dht.node_id(false);
-    let first_change = dht.routing.lock().id_changed.expect("first regeneration");
+    let first_change = dht
+        .table(false)
+        .lock()
+        .id_changed
+        .expect("first regeneration");
 
     vote_upnp(&external, "151.101.1.69", Route::Direct);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -473,7 +497,11 @@ async fn a_changed_election_regenerates_after_the_interval_without_a_second_even
     })
     .await;
     assert_ne!(dht.node_id(false), derived);
-    let second_change = dht.routing.lock().id_changed.expect("second regeneration");
+    let second_change = dht
+        .table(false)
+        .lock()
+        .id_changed
+        .expect("second regeneration");
     assert!(second_change.duration_since(first_change) >= interval);
     dht.shutdown().await;
 }
@@ -576,7 +604,6 @@ async fn a_proxied_dht_keeps_its_random_id_after_a_upnp_only_election() {
     assert_ne!(random, derived);
     assert!(!node_id_valid(&random, elected));
     assert_eq!(dht.node_id(true), random);
-    assert!(dht.identity_handle.lock().is_none());
     assert_eq!(dht.node_id_compliant(), None);
 
     vote_upnp(&external, "151.101.1.69", Route::Proxied);

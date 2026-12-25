@@ -1,3 +1,4 @@
+pub(crate) mod compact;
 pub mod http;
 pub mod obfuscation;
 pub mod udp;
@@ -171,13 +172,49 @@ pub async fn announce_with_proxy_and_source(
 ) -> Result<AnnounceResponse, TrackerError> {
     let proxied = proxy.is_some_and(|proxy| routes_via_proxy(url, proxy));
     if source.is_some() || proxied {
-        return announce_once(url, req, timeout, proxy, source).await;
+        return announce_via(url, req, timeout, proxy, Via::Source(source)).await;
     }
-    join_family_announces(
-        announce_family(url, req, timeout, proxy, AddressFamily::V4),
-        announce_family(url, req, timeout, proxy, AddressFamily::V6),
-    )
-    .await
+    let family = |family| announce_via(url, req, timeout, proxy, Via::Family(family));
+    join_family_announces(family(AddressFamily::V4), family(AddressFamily::V6)).await
+}
+
+#[derive(Clone, Copy)]
+enum Via {
+    Source(Option<SocketAddr>),
+    Family(AddressFamily),
+}
+
+async fn announce_via(
+    url: &str,
+    req: &AnnounceRequest,
+    timeout: Duration,
+    proxy: Option<&risuko_http::ProxyConnector>,
+    via: Via,
+) -> Result<AnnounceResponse, TrackerError> {
+    let attempt = async {
+        if url.starts_with("http://") || url.starts_with("https://") {
+            let (proxy, source) = match via {
+                Via::Source(source) => (proxy, source.filter(|s| !s.ip().is_unspecified())),
+                Via::Family(family) => (
+                    proxy.filter(|proxy| proxy.proxy().is_some()),
+                    Some(family.unspecified()),
+                ),
+            };
+            http::announce(url, req, proxy, source).await
+        } else if url.starts_with("udp://") {
+            match via {
+                Via::Source(source) => udp::announce(url, req, proxy, source).await,
+                Via::Family(family) => udp::announce_for_family(url, req, family).await,
+            }
+        } else {
+            Err(TrackerError::UnsupportedScheme(redacted_tracker_url(url)))
+        }
+    };
+    let response = tokio::time::timeout(timeout, attempt)
+        .await
+        .map_err(|_| TrackerError::Timeout)??;
+    note_external_ip(ExternalIp::shared(), url, proxy, &response);
+    Ok(response)
 }
 
 fn routes_via_proxy(url: &str, proxy: &risuko_http::ProxyConnector) -> bool {
@@ -215,29 +252,6 @@ async fn join_family_announces(
             merge_family_responses(v4, v6)
         }
     }
-}
-
-async fn announce_family(
-    url: &str,
-    req: &AnnounceRequest,
-    timeout: Duration,
-    proxy: Option<&risuko_http::ProxyConnector>,
-    family: AddressFamily,
-) -> Result<AnnounceResponse, TrackerError> {
-    let attempt = async {
-        if url.starts_with("http://") || url.starts_with("https://") {
-            http::announce_for_family(url, req, family, proxy).await
-        } else if url.starts_with("udp://") {
-            udp::announce_for_family(url, req, family).await
-        } else {
-            Err(TrackerError::UnsupportedScheme(redacted_tracker_url(url)))
-        }
-    };
-    let response = tokio::time::timeout(timeout, attempt)
-        .await
-        .map_err(|_| TrackerError::Timeout)??;
-    note_external_ip(ExternalIp::shared(), url, proxy, &response);
-    Ok(response)
 }
 
 fn tracker_voter(url: &str) -> Option<Voter> {
@@ -294,29 +308,6 @@ fn merge_family_responses(
         (Ok(a), Err(_)) | (Err(_), Ok(a)) => Ok(a),
         (Err(e), Err(_)) => Err(e),
     }
-}
-
-async fn announce_once(
-    url: &str,
-    req: &AnnounceRequest,
-    timeout: Duration,
-    proxy: Option<&risuko_http::ProxyConnector>,
-    source: Option<SocketAddr>,
-) -> Result<AnnounceResponse, TrackerError> {
-    let attempt = async {
-        if url.starts_with("http://") || url.starts_with("https://") {
-            http::announce_with_proxy_and_source(url, req, proxy, source).await
-        } else if url.starts_with("udp://") {
-            udp::announce_with_proxy_and_source(url, req, proxy, source).await
-        } else {
-            Err(TrackerError::UnsupportedScheme(redacted_tracker_url(url)))
-        }
-    };
-    let response = tokio::time::timeout(timeout, attempt)
-        .await
-        .map_err(|_| TrackerError::Timeout)??;
-    note_external_ip(ExternalIp::shared(), url, proxy, &response);
-    Ok(response)
 }
 
 #[cfg(test)]

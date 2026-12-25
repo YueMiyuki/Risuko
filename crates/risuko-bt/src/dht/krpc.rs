@@ -1,23 +1,17 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, SocketAddr};
 
 use rand::RngExt;
 
-use super::table::{public_dht_endpoint, valid_routing_addr};
+use super::address::{public_dht_endpoint, valid_routing_addr};
 use super::CROSS_FAMILY_MIN_NODES;
 use crate::bencode::{encode_to_vec, Value};
 use crate::core::peer_id::{parse_version_part, PEER_ID_PREFIX};
 use crate::core::Id20;
 use crate::external_ip::{ExternalIp, Route, Source};
+use crate::tracker::compact;
 
 #[cfg(test)]
 mod tests;
-
-type GetPeersResponseBody = (
-    Option<Id20>,
-    Vec<SocketAddr>,
-    Vec<(Id20, SocketAddr)>,
-    Option<Vec<u8>>,
-);
 
 const fn version_byte(part: &str) -> u8 {
     let value = parse_version_part(part);
@@ -58,32 +52,85 @@ pub(super) fn want_families(
     }
 }
 
+const fn node_width(v6: bool) -> usize {
+    20 + if v6 { compact::V6_LEN } else { compact::V4_LEN }
+}
+
 pub(super) fn parse_compact_nodes(bytes: &[u8], v6: bool) -> Vec<(Id20, SocketAddr)> {
-    let width = if v6 { 38 } else { 26 };
     bytes
-        .chunks_exact(width)
+        .chunks_exact(node_width(v6))
         .filter_map(|chunk| {
-            let id = Id20::from_slice(&chunk[..20]).ok()?;
-            let addr = if v6 {
-                let mut octets = [0u8; 16];
-                octets.copy_from_slice(&chunk[20..36]);
-                let ip = Ipv6Addr::from(octets);
-                let port = u16::from_be_bytes([chunk[36], chunk[37]]);
-                SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0))
-            } else {
-                let ip = Ipv4Addr::new(chunk[20], chunk[21], chunk[22], chunk[23]);
-                let port = u16::from_be_bytes([chunk[24], chunk[25]]);
-                SocketAddr::V4(SocketAddrV4::new(ip, port))
-            };
+            let (id, addr) = chunk.split_at(20);
+            let id = Id20::from_slice(id).ok()?;
+            let addr = compact::decode(addr)?;
             valid_routing_addr(addr).then_some((id, addr))
         })
         .collect()
+}
+
+pub(super) fn compact_nodes(
+    nodes: impl IntoIterator<Item = (Id20, SocketAddr)>,
+    v6: bool,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (id, addr) in nodes {
+        if v6 == addr.is_ipv6() {
+            out.extend_from_slice(id.as_bytes());
+            out.extend_from_slice(&compact::encode(addr));
+        }
+    }
+    out
 }
 
 pub(super) fn random_transaction_id() -> [u8; 8] {
     let mut txn = [0u8; 8];
     rand::rng().fill(&mut txn);
     txn
+}
+
+fn bytes(value: &[u8]) -> Value {
+    Value::Bytes(value.to_vec())
+}
+
+fn query(txn: &[u8], method: &str, args: Vec<(Vec<u8>, Value)>, read_only: bool) -> Vec<u8> {
+    let mut fields = vec![
+        (b"a".to_vec(), Value::Dict(args)),
+        (b"q".to_vec(), bytes(method.as_bytes())),
+        (b"t".to_vec(), bytes(txn)),
+        (b"v".to_vec(), bytes(&DHT_VERSION)),
+        (b"y".to_vec(), bytes(b"q")),
+    ];
+    if read_only {
+        fields.push((b"ro".to_vec(), Value::Int(1)));
+    }
+    encode_to_vec(&Value::Dict(fields))
+}
+
+pub(super) fn build_ping(txn: &[u8], our_id: &Id20) -> Vec<u8> {
+    let args = vec![(b"id".to_vec(), bytes(our_id.as_bytes()))];
+    query(txn, "ping", args, false)
+}
+
+pub(super) fn build_get_peers(
+    txn: &[u8],
+    our_id: &Id20,
+    info_hash: &Id20,
+    families: Want,
+    read_only: bool,
+) -> Vec<u8> {
+    let mut want = Vec::new();
+    if families != Want::V6 {
+        want.push(bytes(b"n4"));
+    }
+    if families != Want::V4 {
+        want.push(bytes(b"n6"));
+    }
+    let args = vec![
+        (b"id".to_vec(), bytes(our_id.as_bytes())),
+        (b"info_hash".to_vec(), bytes(info_hash.as_bytes())),
+        (b"want".to_vec(), Value::List(want)),
+    ];
+    query(txn, "get_peers", args, read_only)
 }
 
 pub(super) fn build_announce_peer(
@@ -93,157 +140,48 @@ pub(super) fn build_announce_peer(
     port: u16,
     token: &[u8],
 ) -> Vec<u8> {
-    let args = Value::Dict(vec![
-        (b"id".to_vec(), Value::Bytes(our_id.as_bytes().to_vec())),
+    let args = vec![
+        (b"id".to_vec(), bytes(our_id.as_bytes())),
         (b"implied_port".to_vec(), Value::Int(0)),
-        (
-            b"info_hash".to_vec(),
-            Value::Bytes(info_hash.as_bytes().to_vec()),
-        ),
-        (b"port".to_vec(), Value::Int(port as i64)),
-        (b"token".to_vec(), Value::Bytes(token.to_vec())),
-    ]);
-    let msg = Value::Dict(vec![
-        (b"a".to_vec(), args),
-        (b"q".to_vec(), Value::Bytes(b"announce_peer".to_vec())),
-        (b"t".to_vec(), Value::Bytes(txn.to_vec())),
-        (b"v".to_vec(), Value::Bytes(DHT_VERSION.to_vec())),
-        (b"y".to_vec(), Value::Bytes(b"q".to_vec())),
-    ]);
-    encode_to_vec(&msg)
-}
-
-#[cfg(test)]
-fn build_get_peers(txn: u16, our_id: &Id20, info_hash: &Id20) -> Vec<u8> {
-    build_get_peers_bytes(&txn.to_be_bytes(), our_id, info_hash, Want::Both, false)
-}
-
-pub(super) fn build_ping_bytes(txn: &[u8], our_id: &Id20) -> Vec<u8> {
-    let args = Value::Dict(vec![(
-        b"id".to_vec(),
-        Value::Bytes(our_id.as_bytes().to_vec()),
-    )]);
-    encode_to_vec(&Value::Dict(vec![
-        (b"a".to_vec(), args),
-        (b"q".to_vec(), Value::Bytes(b"ping".to_vec())),
-        (b"t".to_vec(), Value::Bytes(txn.to_vec())),
-        (b"v".to_vec(), Value::Bytes(DHT_VERSION.to_vec())),
-        (b"y".to_vec(), Value::Bytes(b"q".to_vec())),
-    ]))
-}
-
-pub(super) fn build_get_peers_bytes(
-    txn: &[u8],
-    our_id: &Id20,
-    info_hash: &Id20,
-    families: Want,
-    read_only: bool,
-) -> Vec<u8> {
-    let mut want = Vec::new();
-    if families != Want::V6 {
-        want.push(Value::Bytes(b"n4".to_vec()));
-    }
-    if families != Want::V4 {
-        want.push(Value::Bytes(b"n6".to_vec()));
-    }
-    let args = Value::Dict(vec![
-        (b"id".to_vec(), Value::Bytes(our_id.as_bytes().to_vec())),
-        (
-            b"info_hash".to_vec(),
-            Value::Bytes(info_hash.as_bytes().to_vec()),
-        ),
-        (b"want".to_vec(), Value::List(want)),
-    ]);
-    let mut fields = vec![
-        (b"a".to_vec(), args),
-        (b"q".to_vec(), Value::Bytes(b"get_peers".to_vec())),
-        (b"t".to_vec(), Value::Bytes(txn.to_vec())),
-        (b"v".to_vec(), Value::Bytes(DHT_VERSION.to_vec())),
-        (b"y".to_vec(), Value::Bytes(b"q".to_vec())),
+        (b"info_hash".to_vec(), bytes(info_hash.as_bytes())),
+        (b"port".to_vec(), Value::Int(port.into())),
+        (b"token".to_vec(), bytes(token)),
     ];
-    if read_only {
-        fields.push((b"ro".to_vec(), Value::Int(1)));
-    }
-    encode_to_vec(&Value::Dict(fields))
+    query(txn, "announce_peer", args, false)
 }
 
-pub(super) fn parse_get_peers_response(body: &Value) -> Option<GetPeersResponseBody> {
-    let r_val = body.get(b"r")?;
-    r_val.as_dict()?;
-    let responder_id = r_val
-        .get(b"id")
-        .and_then(|v| v.as_bytes())
-        .and_then(|b| Id20::from_slice(b).ok());
-    let mut peers: Vec<SocketAddr> = Vec::new();
-    if let Some(values) = r_val.get(b"values").and_then(|v| v.as_list()) {
-        for v in values {
-            if let Some(b) = v.as_bytes() {
-                match b.len() {
-                    6 => {
-                        let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
-                        let port = u16::from_be_bytes([b[4], b[5]]);
-                        let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
-                        if public_dht_endpoint(addr) {
-                            peers.push(addr);
-                        }
-                    }
-                    18 => {
-                        let mut o = [0u8; 16];
-                        o.copy_from_slice(&b[..16]);
-                        let ip = Ipv6Addr::from(o);
-                        let port = u16::from_be_bytes([b[16], b[17]]);
-                        let addr = SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0));
-                        if public_dht_endpoint(addr) {
-                            peers.push(addr);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+#[derive(Debug)]
+pub(super) struct GetPeers {
+    pub(super) responder: Option<Id20>,
+    pub(super) peers: Vec<SocketAddr>,
+    pub(super) nodes: Vec<(Id20, SocketAddr)>,
+    pub(super) token: Option<Vec<u8>>,
+}
+
+pub(super) fn parse_get_peers_response(body: &Value) -> Option<GetPeers> {
+    let reply = body.get(b"r")?;
+    reply.as_dict()?;
+    let field = |key: &[u8]| reply.get(key).and_then(Value::as_bytes);
+    let peers = reply
+        .get(b"values")
+        .and_then(Value::as_list)
+        .into_iter()
+        .flatten()
+        .filter_map(|value| compact::decode(value.as_bytes()?))
+        .filter(|peer| public_dht_endpoint(*peer))
+        .collect();
+    let mut nodes = Vec::new();
+    for (key, v6) in [(b"nodes".as_slice(), false), (b"nodes6".as_slice(), true)] {
+        if let Some(list) = field(key) {
+            nodes.extend(parse_compact_nodes(list, v6));
         }
     }
-    let mut nodes: Vec<(Id20, SocketAddr)> = Vec::new();
-    if let Some(n) = r_val.get(b"nodes").and_then(|v| v.as_bytes()) {
-        nodes.extend(parse_compact_nodes(n, false));
-    }
-    if let Some(n6) = r_val.get(b"nodes6").and_then(|v| v.as_bytes()) {
-        nodes.extend(parse_compact_nodes(n6, true));
-    }
-    let token = r_val
-        .get(b"token")
-        .and_then(|v| v.as_bytes())
-        .map(|b| b.to_vec());
-    Some((responder_id, peers, nodes, token))
-}
-
-pub(super) fn compact_peer(addr: SocketAddr) -> Vec<u8> {
-    let mut out = Vec::with_capacity(match addr {
-        SocketAddr::V4(_) => 6,
-        SocketAddr::V6(_) => 18,
-    });
-    match addr {
-        SocketAddr::V4(a) => out.extend_from_slice(&a.ip().octets()),
-        SocketAddr::V6(a) => out.extend_from_slice(&a.ip().octets()),
-    }
-    out.extend_from_slice(&addr.port().to_be_bytes());
-    out
-}
-
-pub(super) fn compact_nodes(
-    nodes: impl IntoIterator<Item = (Id20, SocketAddr)>,
-    v6: bool,
-) -> Vec<u8> {
-    let width = if v6 { 38 } else { 26 };
-    let mut out = Vec::new();
-    for (id, addr) in nodes {
-        if v6 != addr.is_ipv6() {
-            continue;
-        }
-        out.reserve(width);
-        out.extend_from_slice(id.as_bytes());
-        out.extend_from_slice(&compact_peer(addr));
-    }
-    out
+    Some(GetPeers {
+        responder: field(b"id").and_then(|id| Id20::from_slice(id).ok()),
+        peers,
+        nodes,
+        token: field(b"token").map(<[u8]>::to_vec),
+    })
 }
 
 pub(super) fn krpc_error(
@@ -268,7 +206,7 @@ pub(super) fn krpc_error(
 }
 
 pub(super) fn compact_requester(from: SocketAddr) -> Vec<u8> {
-    compact_peer(crate::net::canonical_addr(from))
+    compact::encode(crate::net::canonical_addr(from))
 }
 
 fn reported_external_ip(body: &Value) -> Option<IpAddr> {

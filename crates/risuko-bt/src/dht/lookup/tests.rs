@@ -7,18 +7,15 @@ use tokio::sync::oneshot;
 
 use crate::bencode::{decode_all, encode_to_vec, Value};
 use crate::core::Id20;
+use crate::dht::announce::{record_announce_target, select_announce_targets, AnnounceTargets};
 use crate::dht::krpc::{krpc_error, want_families, Want};
-use crate::dht::lookup::{
-    bootstrap_targets, next_dispatch, proxy_host_allowed, record_announce_target,
-    select_announce_targets, AnnounceTargets, LookupCandidate,
-};
-use crate::dht::{
-    target_is_v6, Dht, DhtOptions, DhtTarget, CROSS_FAMILY_MIN_NODES, DEFAULT_BOOTSTRAP, K,
-};
+use crate::dht::lookup::{next_dispatch, LookupCandidate};
+use crate::dht::query::proxy_host_allowed;
+use crate::dht::{Dht, DhtOptions, DhtTarget, CROSS_FAMILY_MIN_NODES, DEFAULT_BOOTSTRAP, K};
 
-#[test]
-fn bootstrap_nodes_remain_host_targets_until_sent() {
-    let targets = bootstrap_targets();
+#[tokio::test]
+async fn bootstrap_nodes_remain_host_targets_until_sent() {
+    let targets = Dht::spawn().await.unwrap().bootstrap_targets();
     assert_eq!(targets.len(), DEFAULT_BOOTSTRAP.len());
     assert!(matches!(
         targets.first(),
@@ -111,10 +108,10 @@ fn announce_targets_skip_ipv6_without_a_listener() {
     }
     let without = select_announce_targets(targets.clone(), false);
     assert_eq!(without.len(), K);
-    assert!(without.iter().all(|(target, _)| !target_is_v6(target)));
+    assert!(without.iter().all(|(target, _)| !target.is_v6()));
     let with = select_announce_targets(targets, true);
     assert_eq!(with.len(), K * 2);
-    assert_eq!(with.iter().filter(|(t, _)| target_is_v6(t)).count(), K);
+    assert_eq!(with.iter().filter(|(t, _)| t.is_v6()).count(), K);
 }
 
 #[test]
@@ -316,7 +313,7 @@ fn announce_targets_are_chosen_per_family() {
     let chosen = select_announce_targets(targets, true);
 
     assert_eq!(chosen.len(), K * 2);
-    assert_eq!(chosen.iter().filter(|(t, _)| target_is_v6(t)).count(), K);
+    assert_eq!(chosen.iter().filter(|(t, _)| t.is_v6()).count(), K);
 }
 
 fn lookup_candidates(count: u8, verified: impl Fn(u8) -> bool) -> BTreeMap<Id20, LookupCandidate> {

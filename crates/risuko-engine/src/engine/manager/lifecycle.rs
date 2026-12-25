@@ -124,13 +124,19 @@ impl TaskManager {
                 .filter_map(|task| torrent_ids.get(&task.gid).copied())
                 .collect()
         };
-        let te = self.torrent_engine.write().await.take();
-        if let Some(te) = te {
-            let stopped = te.shutdown(|tid| recorded.contains(&tid)).await;
-            self.remember_stopped_torrents(stopped, &torrent_ids).await;
-        }
-
-        drop(self.stop_uploader().await);
+        let stop_torrents = async {
+            let te = self.torrent_engine.write().await.take();
+            if let Some(te) = te {
+                let stopped = te.shutdown(|tid| recorded.contains(&tid)).await;
+                self.remember_stopped_torrents(stopped, &torrent_ids).await;
+            }
+        };
+        let stop_ed2k = async {
+            if let Some(ports) = self.stop_uploader().await {
+                ports.close().await;
+            }
+        };
+        tokio::join!(stop_torrents, stop_ed2k);
         // Uploads run without any task, so the workers above say nothing about them
         if tokio::time::timeout(SHUTDOWN_WORKER_WAIT, self.slsk.close())
             .await

@@ -7,9 +7,8 @@ use crate::bencode::{decode_all, Value};
 use crate::core::peer_id::parse_version_part;
 use crate::core::Id20;
 use crate::dht::krpc::{
-    build_announce_peer, build_get_peers, build_get_peers_bytes, build_ping_bytes, krpc_error,
-    parse_compact_nodes, parse_get_peers_response, reported_external_ip, version_byte, Want,
-    DHT_VERSION,
+    build_announce_peer, build_get_peers, build_ping, krpc_error, parse_compact_nodes,
+    parse_get_peers_response, reported_external_ip, version_byte, GetPeers, Want, DHT_VERSION,
 };
 use crate::dht::server::{build_query_response, InboundDhtState};
 use crate::dht::table::RoutingTable;
@@ -18,7 +17,13 @@ use crate::dht::table::RoutingTable;
 fn get_peers_packet_is_bencoded_krpc_query() {
     let our_id = Id20::from_slice(&[0u8; 20]).unwrap();
     let info_hash = Id20::from_slice(&[1u8; 20]).unwrap();
-    let packet = build_get_peers(0xBEEF, &our_id, &info_hash);
+    let packet = build_get_peers(
+        &0xBEEFu16.to_be_bytes(),
+        &our_id,
+        &info_hash,
+        Want::Both,
+        false,
+    );
     let decoded = decode_all(&packet).unwrap();
     assert_eq!(
         decoded.get(b"q").and_then(|v| v.as_bytes()),
@@ -87,7 +92,12 @@ fn parse_response_extracts_peers_and_nodes() {
         (b"t".to_vec(), Value::Bytes(b"aa".to_vec())),
         (b"y".to_vec(), Value::Bytes(b"r".to_vec())),
     ]);
-    let (_id, peers, nodes, token) = parse_get_peers_response(&body).unwrap();
+    let GetPeers {
+        peers,
+        nodes,
+        token,
+        ..
+    } = parse_get_peers_response(&body).unwrap();
     assert_eq!(token.as_deref(), Some(b"abcd" as &[u8]));
     assert_eq!(peers.len(), 1);
     assert_eq!(
@@ -122,7 +132,7 @@ fn parse_response_extracts_v6_peers_and_nodes6() {
         (b"t".to_vec(), Value::Bytes(b"bb".to_vec())),
         (b"y".to_vec(), Value::Bytes(b"r".to_vec())),
     ]);
-    let (_id, peers, nodes, _token) = parse_get_peers_response(&body).unwrap();
+    let GetPeers { peers, nodes, .. } = parse_get_peers_response(&body).unwrap();
     assert_eq!(peers.len(), 1);
     assert_eq!(
         peers[0],
@@ -139,7 +149,13 @@ fn parse_response_extracts_v6_peers_and_nodes6() {
 fn get_peers_packet_includes_want_n4_n6() {
     let our_id = Id20::from_slice(&[0u8; 20]).unwrap();
     let info_hash = Id20::from_slice(&[1u8; 20]).unwrap();
-    let packet = build_get_peers(0xABCD, &our_id, &info_hash);
+    let packet = build_get_peers(
+        &0xABCDu16.to_be_bytes(),
+        &our_id,
+        &info_hash,
+        Want::Both,
+        false,
+    );
     let decoded = decode_all(&packet).unwrap();
     let a = decoded.get(b"a").unwrap().as_dict().unwrap();
     let a_val = Value::Dict(a.to_vec());
@@ -213,9 +229,9 @@ fn outgoing_queries_and_responses_carry_the_client_version() {
     };
     let expected = Some(DHT_VERSION.to_vec());
     assert_eq!(&DHT_VERSION[..2], b"RS");
-    assert_eq!(version(build_ping_bytes(b"ab", &id)), expected);
+    assert_eq!(version(build_ping(b"ab", &id)), expected);
     assert_eq!(
-        version(build_get_peers_bytes(b"ab", &id, &id, Want::Both, false)),
+        version(build_get_peers(b"ab", &id, &id, Want::Both, false)),
         expected
     );
     assert_eq!(
@@ -244,7 +260,7 @@ fn outgoing_queries_and_responses_carry_the_client_version() {
 fn get_peers_want_list_follows_the_requested_families() {
     let id = Id20([1u8; 20]);
     let labels = |want: Want| {
-        let pkt = build_get_peers_bytes(b"ab", &id, &id, want, false);
+        let pkt = build_get_peers(b"ab", &id, &id, want, false);
         decode_all(&pkt)
             .unwrap()
             .get(b"a")

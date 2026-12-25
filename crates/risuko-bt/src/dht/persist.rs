@@ -4,7 +4,7 @@ use std::path::Path;
 
 use risuko_util::sync::Mutex;
 
-use super::table::{public_dht_endpoint, valid_routing_addr};
+use super::address::{public_dht_endpoint, valid_routing_addr};
 use super::Dht;
 use crate::core::Id20;
 
@@ -38,7 +38,7 @@ impl Dht {
     }
 
     fn persisted_ids(&self) -> SavedIds {
-        if self.proxy_datagram.is_some() {
+        if self.link.is_proxied() {
             return self.saved_ids;
         }
         SavedIds {

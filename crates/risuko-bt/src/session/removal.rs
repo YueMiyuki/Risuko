@@ -135,6 +135,10 @@ impl Session {
         if let Some(dht) = dht {
             dht.persist_routing_state().await;
         }
+        let forwarding = self.port_forwarding.lock().take();
+        if let Some(forwarding) = forwarding {
+            forwarding.close().await;
+        }
         records.into_inner()
     }
 }

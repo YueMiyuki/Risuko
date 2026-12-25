@@ -1,10 +1,10 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use rand::RngExt;
 
 use super::node_id::{node_id_valid, plan_node_id, IdPlan};
-use super::{Dht, K};
+use super::K;
 use crate::core::Id20;
 use crate::net::host_prefix;
 
@@ -12,73 +12,6 @@ use crate::net::host_prefix;
 mod tests;
 
 pub(super) const ROUTING_STALE: Duration = Duration::from_secs(15 * 60);
-
-impl Dht {
-    pub fn routing_table_len(&self) -> usize {
-        self.routing.lock().live_len() + self.routing6.lock().live_len()
-    }
-
-    pub(super) fn add_routing(&self, id: Id20, addr: SocketAddr) {
-        if valid_routing_addr(addr) {
-            self.table(addr.is_ipv6()).lock().add(id, addr);
-        }
-    }
-
-    pub(super) fn add_routing_questionable(&self, id: Id20, addr: SocketAddr) {
-        if valid_routing_addr(addr) {
-            self.table(addr.is_ipv6()).lock().add_with_liveness(
-                id,
-                addr,
-                RoutingLiveness::Questionable,
-            );
-        }
-    }
-
-    pub(super) fn record_failure(&self, addr: SocketAddr) {
-        self.table(addr.is_ipv6()).lock().record_failure(addr);
-    }
-
-    pub(super) fn closest_routing(&self, target: &Id20, n: usize) -> Vec<SocketAddr> {
-        let mut nodes = self.routing.lock().closest_nodes(target, n);
-        if self.ipv6_usable() {
-            nodes.extend(self.routing6.lock().closest_nodes(target, n));
-        }
-        nodes.sort_by_key(|(id, _)| id.distance(target));
-        nodes.truncate(n);
-        nodes.into_iter().map(|(_, addr)| addr).collect()
-    }
-
-    pub fn routing_snapshot(&self) -> Vec<(Id20, SocketAddr)> {
-        let mut routes = self.routing.lock().snapshot();
-        routes.extend(self.routing6.lock().snapshot());
-        routes
-    }
-
-    pub(super) fn next_refresh_target(&self) -> Option<Id20> {
-        let now = Instant::now();
-        let target = self.routing.lock().stale_refresh_target(now);
-        if target.is_some() || !self.ipv6_usable() {
-            return target;
-        }
-        self.routing6.lock().stale_refresh_target(now)
-    }
-
-    pub fn refresh_routing(&self, limit: usize) -> Vec<(Id20, SocketAddr)> {
-        let now = Instant::now();
-        let mut routes = self.routing.lock().refresh_stale(now, limit);
-        let remaining = limit.saturating_sub(routes.len());
-        routes.extend(self.routing6.lock().refresh_stale(now, remaining));
-        routes
-    }
-}
-
-pub(super) fn valid_routing_addr(addr: SocketAddr) -> bool {
-    addr.port() != 0
-        && !addr.ip().is_unspecified()
-        && !addr.ip().is_multicast()
-        && !matches!(addr, SocketAddr::V4(v4) if v4.ip().is_broadcast())
-        && !matches!(addr, SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_some())
-}
 
 const BUCKET_SIZE: usize = K;
 const MAX_QUERY_FAILURES: u8 = 2;
@@ -212,7 +145,7 @@ impl RoutingTable {
         self.buckets.iter().map(|b| b.nodes.len()).sum()
     }
 
-    fn live_len(&self) -> usize {
+    pub(super) fn live_len(&self) -> usize {
         self.live_len_up_to(usize::MAX)
     }
 
@@ -382,7 +315,7 @@ impl RoutingTable {
         true
     }
 
-    fn stale_refresh_target(&mut self, now: Instant) -> Option<Id20> {
+    pub(super) fn stale_refresh_target(&mut self, now: Instant) -> Option<Id20> {
         let idx = self
             .buckets
             .iter()
@@ -409,7 +342,7 @@ impl RoutingTable {
         Some(self.our_id.distance(&Id20(distance)))
     }
 
-    fn record_failure(&mut self, addr: SocketAddr) {
+    pub(super) fn record_failure(&mut self, addr: SocketAddr) {
         for bucket in &mut self.buckets {
             for node in &mut bucket.nodes {
                 if node.addr != addr || node.liveness == RoutingLiveness::Bad {
@@ -426,7 +359,7 @@ impl RoutingTable {
         }
     }
 
-    fn refresh_stale(&mut self, now: Instant, limit: usize) -> Vec<(Id20, SocketAddr)> {
+    pub(super) fn refresh_stale(&mut self, now: Instant, limit: usize) -> Vec<(Id20, SocketAddr)> {
         let mut out = Vec::new();
         for bucket in &mut self.buckets {
             for node in &mut bucket.nodes {
@@ -450,7 +383,7 @@ impl RoutingTable {
         out
     }
 
-    fn snapshot(&self) -> Vec<(Id20, SocketAddr)> {
+    pub(super) fn snapshot(&self) -> Vec<(Id20, SocketAddr)> {
         self.buckets
             .iter()
             .flat_map(|bucket| bucket.nodes.iter())
@@ -487,38 +420,4 @@ impl RoutingTable {
         all.sort_unstable_by_key(|(dist, _, _)| *dist);
         all.into_iter().map(|(_, id, addr)| (id, addr)).collect()
     }
-}
-
-pub(crate) fn public_dht_endpoint(addr: SocketAddr) -> bool {
-    valid_routing_addr(addr) && public_ip(addr.ip())
-}
-
-pub(crate) fn public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => public_dht_ipv4(ip),
-        IpAddr::V6(ip) => {
-            if ip.to_ipv4().is_some() {
-                return false;
-            }
-            let segments = ip.segments();
-            let documentation =
-                segments[0] == 0x2001 && (segments[1] == 0x0db8 || segments[1] == 0x0002);
-            let orchid = segments[0] == 0x2001
-                && ((segments[1] & 0xfff0) == 0x0010 || (segments[1] & 0xfff0) == 0x0020);
-            let discard_only =
-                segments[0] == 0x0100 && segments[1..4].iter().all(|segment| *segment == 0);
-            !ip.is_unspecified()
-                && !ip.is_multicast()
-                && !ip.is_loopback()
-                && !ip.is_unicast_link_local()
-                && !ip.is_unique_local()
-                && !documentation
-                && !orchid
-                && !discard_only
-        }
-    }
-}
-
-fn public_dht_ipv4(ip: Ipv4Addr) -> bool {
-    risuko_util::is_public_ipv4(ip)
 }

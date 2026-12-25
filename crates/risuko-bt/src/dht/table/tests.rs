@@ -2,11 +2,9 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use crate::core::Id20;
+use crate::dht::address::{public_dht_endpoint, valid_routing_addr};
 use crate::dht::node_id::IdPlan;
-use crate::dht::table::{
-    public_dht_endpoint, valid_routing_addr, RoutingLiveness, RoutingNode, RoutingTable,
-    BUCKET_SIZE, ROUTING_STALE,
-};
+use crate::dht::table::{RoutingLiveness, RoutingNode, RoutingTable, BUCKET_SIZE, ROUTING_STALE};
 use crate::dht::test_support::{far_id, ip, routed};
 use crate::dht::{node_id, K};
 

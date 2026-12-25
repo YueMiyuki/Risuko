@@ -6,16 +6,18 @@ use risuko_util::sync::Mutex;
 
 use crate::bencode::{decode_all, Value};
 use crate::core::Id20;
+use crate::dht::address::public_dht_endpoint;
 use crate::dht::krpc::{
-    build_get_peers_bytes, parse_compact_nodes, parse_get_peers_response, Want,
+    build_get_peers, parse_compact_nodes, parse_get_peers_response, GetPeers, Want,
+};
+use crate::dht::limiter::{
+    is_query_packet, malformed_query_reply, InboundLimiter, MAX_TRACKED_QUERY_IPS, QUERY_BLOCK,
+    QUERY_BURST, REPLY_BYTES_PER_SEC,
 };
 use crate::dht::node_id;
-use crate::dht::server::{
-    build_query_response, is_query_packet, malformed_query_reply, InboundDhtState, InboundLimiter,
-    TokenState, MAX_KRPC_RESPONSE_BYTES, MAX_PEERS_PER_HASH, MAX_PEERS_PER_IP,
-    MAX_TRACKED_QUERY_IPS, QUERY_BLOCK, QUERY_BURST, REPLY_BYTES_PER_SEC, TOKEN_ROTATION,
-};
-use crate::dht::table::{public_dht_endpoint, RoutingTable};
+use crate::dht::server::{build_query_response, InboundDhtState, MAX_KRPC_RESPONSE_BYTES};
+use crate::dht::store::{TokenState, MAX_PEERS_PER_HASH, MAX_PEERS_PER_IP, TOKEN_ROTATION};
+use crate::dht::table::RoutingTable;
 use crate::dht::test_support::{ip, routed};
 
 #[test]
@@ -64,7 +66,12 @@ fn every_query_response_names_the_requester_in_a_top_level_ip_key() {
     let our_id = Id20::from_slice(&[9u8; 20]).unwrap();
     let state = InboundDhtState::new(our_id, Arc::new(Mutex::new(RoutingTable::new(our_id))));
     let hash = Value::Bytes(vec![5u8; 20]);
-    let token = Value::Bytes(state.token("8.8.8.8:6000".parse().unwrap()));
+    let token = Value::Bytes(
+        state
+            .tokens
+            .lock()
+            .token_for("8.8.8.8:6000".parse().unwrap()),
+    );
     let queries = [
         query_from(b"ping", vec![]),
         query_from(b"find_node", vec![(b"target".to_vec(), hash.clone())]),
@@ -308,7 +315,7 @@ fn inbound_get_peers_token_and_announce() {
         Some(b"r" as &[u8])
     );
     assert_eq!(
-        state.get_peers(hash, None),
+        state.peers.lock().get(hash, false),
         vec!["127.0.0.1:6881".parse().unwrap()]
     );
 }
@@ -319,8 +326,14 @@ fn inbound_get_peers_values_follow_transport_not_want() {
     let state = InboundDhtState::new(our_id, Arc::new(Mutex::new(RoutingTable::new(our_id))));
     let remote = Id20::from_slice(&[7u8; 20]).unwrap();
     let hash = Id20::from_slice(&[3u8; 20]).unwrap();
-    state.add_peer(hash, "192.0.2.1:6881".parse().unwrap());
-    state.add_peer(hash, "[2001:db8::1]:6881".parse().unwrap());
+    state
+        .peers
+        .lock()
+        .add(hash, "192.0.2.1:6881".parse().unwrap());
+    state
+        .peers
+        .lock()
+        .add(hash, "[2001:db8::1]:6881".parse().unwrap());
 
     let request = Value::Dict(vec![
         (
@@ -360,7 +373,7 @@ fn inbound_get_peers_response_stays_within_udp_budget() {
     let remote = Id20::from_slice(&[7u8; 20]).unwrap();
     let hash = Id20::from_slice(&[3u8; 20]).unwrap();
     for port in 1..2000u16 {
-        state.add_peer(
+        state.peers.lock().add(
             hash,
             SocketAddr::new(Ipv4Addr::new(192, 0, 2, 1).into(), port),
         );
@@ -396,8 +409,11 @@ fn private_hashes_are_not_stored() {
     let state = InboundDhtState::new(our_id, Arc::new(Mutex::new(RoutingTable::new(our_id))));
     let hash = Id20::from_slice(&[3u8; 20]).unwrap();
     state.set_private(hash, true);
-    state.add_peer(hash, "127.0.0.1:6881".parse().unwrap());
-    assert!(state.get_peers(hash, None).is_empty());
+    state
+        .peers
+        .lock()
+        .add(hash, "127.0.0.1:6881".parse().unwrap());
+    assert!(state.peers.lock().get(hash, false).is_empty());
 }
 
 #[test]
@@ -406,8 +422,8 @@ fn unknown_get_peers_does_not_create_empty_store_bucket() {
     let state = InboundDhtState::new(our_id, Arc::new(Mutex::new(RoutingTable::new(our_id))));
     let hash = Id20::from_slice(&[3u8; 20]).unwrap();
 
-    assert!(state.get_peers(hash, None).is_empty());
-    assert!(state.peers.lock().is_empty());
+    assert!(state.peers.lock().get(hash, false).is_empty());
+    assert!(!state.peers.lock().contains(&hash));
 }
 
 #[test]
@@ -419,7 +435,7 @@ fn private_hashes_follow_normal_dht_response_without_storage() {
     let from: SocketAddr = "8.8.8.8:6000".parse().unwrap();
     state.set_private(hash, true);
 
-    let token = state.token(from);
+    let token = state.tokens.lock().token_for(from);
     for (query, tid) in [
         (b"get_peers".as_slice(), b"g1".as_slice()),
         (b"announce_peer".as_slice(), b"a1".as_slice()),
@@ -449,7 +465,7 @@ fn private_hashes_follow_normal_dht_response_without_storage() {
         assert!(reply.get(b"e").is_none());
     }
     assert_eq!(state.routing.lock().len(), 1);
-    assert!(state.peers.lock().is_empty());
+    assert!(!state.peers.lock().contains(&hash));
 }
 
 #[test]
@@ -460,7 +476,7 @@ fn announce_peer_treats_any_nonzero_implied_port_as_implied() {
     let from: SocketAddr = "8.8.4.4:6000".parse().unwrap();
     for (implied, expected_port) in [(0, 6881), (1, 6000), (2, 6000), (-1, 6000)] {
         let state = InboundDhtState::new(our_id, Arc::new(Mutex::new(RoutingTable::new(our_id))));
-        let token = state.token(from);
+        let token = state.tokens.lock().token_for(from);
         let request = Value::Dict(vec![
             (
                 b"a".to_vec(),
@@ -486,7 +502,7 @@ fn announce_peer_treats_any_nonzero_implied_port_as_implied() {
             "implied_port={implied}"
         );
         assert_eq!(
-            state.get_peers(hash, None),
+            state.peers.lock().get(hash, false),
             vec![SocketAddr::new(from.ip(), expected_port)],
             "implied_port={implied}"
         );
@@ -532,17 +548,29 @@ fn peer_store_caps_per_ip_and_per_hash() {
     let state = InboundDhtState::new(our_id, Arc::new(Mutex::new(RoutingTable::new(our_id))));
     let hash = Id20::from_slice(&[3u8; 20]).unwrap();
     let other = Id20::from_slice(&[4u8; 20]).unwrap();
-    state.add_peer(other, "198.51.100.1:1000".parse().unwrap());
+    state
+        .peers
+        .lock()
+        .add(other, "198.51.100.1:1000".parse().unwrap());
     for port in 1000..1100 {
-        state.add_peer(hash, SocketAddr::from(([203, 0, 113, 5], port)));
+        state
+            .peers
+            .lock()
+            .add(hash, SocketAddr::from(([203, 0, 113, 5], port)));
     }
-    assert_eq!(state.get_peers(hash, None).len(), MAX_PEERS_PER_IP);
+    assert_eq!(state.peers.lock().get(hash, false).len(), MAX_PEERS_PER_IP);
     for i in 0..1000u32 {
         let b = i.to_be_bytes();
-        state.add_peer(hash, SocketAddr::from(([10, b[1], b[2], b[3]], 6881)));
+        state
+            .peers
+            .lock()
+            .add(hash, SocketAddr::from(([10, b[1], b[2], b[3]], 6881)));
     }
-    assert_eq!(state.get_peers(hash, None).len(), MAX_PEERS_PER_HASH);
-    assert_eq!(state.get_peers(other, None).len(), 1);
+    assert_eq!(
+        state.peers.lock().get(hash, false).len(),
+        MAX_PEERS_PER_HASH
+    );
+    assert_eq!(state.peers.lock().get(other, false).len(), 1);
 }
 
 #[test]
@@ -554,9 +582,9 @@ fn undecodable_non_query_packets_get_no_error_reply() {
 #[test]
 fn read_only_flag_is_set_for_proxied_queries() {
     let id = Id20::from_slice(&[1u8; 20]).unwrap();
-    let ro = decode_all(&build_get_peers_bytes(b"ab", &id, &id, Want::V4, true)).unwrap();
+    let ro = decode_all(&build_get_peers(b"ab", &id, &id, Want::V4, true)).unwrap();
     assert_eq!(ro.get(b"ro").and_then(Value::as_int), Some(1));
-    let rw = decode_all(&build_get_peers_bytes(b"ab", &id, &id, Want::V4, false)).unwrap();
+    let rw = decode_all(&build_get_peers(b"ab", &id, &id, Want::V4, false)).unwrap();
     assert!(rw.get(b"ro").is_none());
 }
 
@@ -565,12 +593,12 @@ fn tokens_expire_after_ten_minutes_when_the_node_was_idle() {
     let addr: SocketAddr = "8.8.8.8:6000".parse().unwrap();
     let mut tokens = TokenState::new();
     let token = tokens.token_for(addr);
-    assert!(tokens.valid(addr, &token));
+    assert!(tokens.is_valid(addr, &token));
     let Some(rotated) = Instant::now().checked_sub(TOKEN_ROTATION * 4) else {
         return;
     };
     tokens.rotated = rotated;
-    assert!(!tokens.valid(addr, &token));
+    assert!(!tokens.is_valid(addr, &token));
 }
 
 #[test]
@@ -579,9 +607,9 @@ fn token_rotation_keeps_its_schedule_after_a_late_call() {
     let mut tokens = TokenState::new();
     let token = tokens.token_for(addr);
     tokens.rotated = Instant::now() - Duration::from_secs(9 * 60);
-    assert!(tokens.valid(addr, &token));
+    assert!(tokens.is_valid(addr, &token));
     tokens.rotated -= Duration::from_secs(61);
-    assert!(!tokens.valid(addr, &token));
+    assert!(!tokens.is_valid(addr, &token));
 }
 
 #[test]
@@ -606,7 +634,7 @@ fn ipv4_mapped_ipv6_contacts_are_dropped_from_responses() {
             (b"values".to_vec(), Value::List(values)),
         ]),
     )]);
-    let (_, peers, nodes, _) = parse_get_peers_response(&body).unwrap();
+    let GetPeers { peers, nodes, .. } = parse_get_peers_response(&body).unwrap();
     let expected = SocketAddr::V6(SocketAddrV6::new(global, 6881, 0, 0));
     assert_eq!(peers, vec![expected]);
     assert_eq!(nodes.len(), 1);

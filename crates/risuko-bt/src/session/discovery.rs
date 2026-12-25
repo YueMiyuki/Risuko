@@ -40,6 +40,10 @@ impl PortMapper {
             ports,
         }
     }
+
+    pub async fn close(self) {
+        futures_util::future::join(self.upnp.close(), self.natpmp.close()).await;
+    }
 }
 
 const DEFAULT_UPNP_LEASE: Duration = Duration::from_secs(300);

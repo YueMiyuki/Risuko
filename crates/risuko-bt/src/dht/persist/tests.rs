@@ -3,8 +3,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::core::Id20;
+use crate::dht::maintenance::{ROUTING_PERSIST_INTERVAL, ROUTING_REFRESH_INTERVAL};
 use crate::dht::persist::{load_routing_state_file, save_routing_state_file, SavedIds};
-use crate::dht::{Dht, DhtOptions, ROUTING_PERSIST_INTERVAL, ROUTING_REFRESH_INTERVAL};
+use crate::dht::{Dht, DhtOptions};
 
 #[test]
 fn routing_state_file_round_trips_and_ignores_invalid_entries() {
@@ -103,8 +104,8 @@ async fn empty_routing_table_does_not_overwrite_saved_state() {
     let before = std::fs::read(&path).unwrap();
 
     let dht = Dht::spawn_with_routing_state(path.clone()).await.unwrap();
-    dht.routing.lock().buckets[0].nodes.clear();
-    dht.routing6.lock().buckets[0].nodes.clear();
+    dht.table(false).lock().buckets[0].nodes.clear();
+    dht.table(true).lock().buckets[0].nodes.clear();
     dht.shutdown().await;
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
