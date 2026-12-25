@@ -154,7 +154,9 @@ impl DateTimeField {
             _ => return,
         };
         cx.stop_propagation();
-        let from = self.at.or_else(|| epoch_from_local_parts(parts_or_now(None)));
+        let from = self
+            .at
+            .or_else(|| epoch_from_local_parts(parts_or_now(None)));
         let to = from.and_then(|at| at.checked_add_signed(days * DAY_SECS));
         self.choose(to, window, cx);
     }
@@ -244,13 +246,21 @@ impl Calendar {
             .flex_row_dir(cx)
             .justify_between()
             .child(
-                Btn::icon("month-before", IconName::ChevronLeft, tr("app.previous-month", cx))
-                    .on_click(self.act(|field, _, cx| field.turn_page(-1, cx))),
+                Btn::icon(
+                    "month-before",
+                    IconName::ChevronLeft,
+                    tr("app.previous-month", cx),
+                )
+                .on_click(self.act(|field, _, cx| field.turn_page(-1, cx))),
             )
             .child(div().heading(&p).child(self.month.title.clone()))
             .child(
-                Btn::icon("month-after", IconName::ChevronRight, tr("app.next-month", cx))
-                    .on_click(self.act(|field, _, cx| field.turn_page(1, cx))),
+                Btn::icon(
+                    "month-after",
+                    IconName::ChevronRight,
+                    tr("app.next-month", cx),
+                )
+                .on_click(self.act(|field, _, cx| field.turn_page(1, cx))),
             );
         let weekdays = self.month.weekdays.iter().map(|name| {
             h_flex()

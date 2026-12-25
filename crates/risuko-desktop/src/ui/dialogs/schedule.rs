@@ -78,9 +78,8 @@ impl Dialog for Schedule {
 impl Render for Schedule {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_past = self.time.read(cx).is_past();
-        let cancel = Btn::new("schedule-cancel", tr("app.cancel", cx)).on_click(
-            cx.listener(|dialog, _, window, cx| dialog.leave(Leave::Escape, window, cx)),
-        );
+        let cancel = Btn::new("schedule-cancel", tr("app.cancel", cx))
+            .on_click(cx.listener(|dialog, _, window, cx| dialog.leave(Leave::Escape, window, cx)));
         let confirm = Btn::new("schedule-confirm", tr("task.schedule-confirm", cx))
             .primary()
             .busy(self.is_busy)
@@ -187,9 +186,8 @@ impl Render for Missed {
             .max_h(px(320.))
             .overflow_y_scroll()
             .children(rows);
-        let later = Btn::new("missed-dismiss", tr("task.missed-schedule-dismiss", cx)).on_click(
-            cx.listener(|dialog, _, window, cx| dialog.leave(Leave::Escape, window, cx)),
-        );
+        let later = Btn::new("missed-dismiss", tr("task.missed-schedule-dismiss", cx))
+            .on_click(cx.listener(|dialog, _, window, cx| dialog.leave(Leave::Escape, window, cx)));
         let start = Btn::new("missed-start-all", tr("task.missed-schedule-start-all", cx))
             .primary()
             .busy(self.is_busy)
