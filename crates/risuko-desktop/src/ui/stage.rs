@@ -48,7 +48,7 @@ impl<'a> Stage<'a> {
             cx.set_reduce_motion(true);
             cx.set_global(Outside::new().0);
             app_menu::install(cx);
-            events::listen(cx);
+            events::listen(core.subscribe(), cx);
             windows::make_main(bounds, cx)
         });
         Self {

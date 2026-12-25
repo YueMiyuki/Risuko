@@ -15,6 +15,8 @@ pub(crate) mod updater;
 pub(crate) mod windows;
 
 use gpui_kit::{App, Global};
+use risuko_core::policies::CoreEvent;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 pub use commands::{Command, ListAct, Outside, Place, TaskAct};
 pub use events::follow_prefs;
@@ -22,14 +24,15 @@ pub use events::follow_prefs;
 impl Global for Outside {}
 
 pub fn install(
-    only_instance: Option<single_instance::SingleInstanceGuard>,
+    instance: single_instance::SingleInstance,
     outside: Outside,
     commands: async_channel::Receiver<Command>,
+    events: UnboundedReceiver<CoreEvent>,
     cx: &mut App,
 ) {
     cx.set_global(outside);
-    app::install(only_instance, cx);
+    app::install(instance, cx);
     commands::install(commands, cx);
-    events::listen(cx);
+    events::listen(events, cx);
     os_services::install_notification_handler(cx);
 }

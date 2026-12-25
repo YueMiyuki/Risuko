@@ -2,8 +2,9 @@ use std::path::Path;
 
 use gpui_kit::App;
 use risuko_core::policies::{CoreEvent, StatUpdate};
+use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::{app, app_menu, os_services, tray, windows};
+use super::{app, app_menu, clipboard_watcher, os_services, tray, windows};
 use crate::ui::shared::{core, core_events, i18n, prefs, reload_prefs, run_on_core};
 use crate::ui::{kit::toast, theme};
 
@@ -17,8 +18,7 @@ const LOOKS: &[&str] = &[
     "font-size",
 ];
 
-pub fn listen(cx: &mut App) {
-    let mut events = core(cx).subscribe();
+pub fn listen(mut events: UnboundedReceiver<CoreEvent>, cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(event) = events.recv().await {
             cx.update(|cx| handle(event, cx));
@@ -105,6 +105,13 @@ pub fn follow_prefs(update: impl FnOnce(&mut App), cx: &mut App) {
     if changed(&["run-mode"]) {
         let is_open = windows::is_main_open(cx);
         os_services::set_macos_activation_policy(now.run_mode(), is_open);
+    }
+    if changed(&["show-progress-bar"]) && !now.on("show-progress-bar") {
+        // no statistics arrive while nothing runs, which would leave the badge behind
+        os_services::set_taskbar_progress(None);
+    }
+    if changed(&["clipboard-watch"]) {
+        clipboard_watcher::follow(cx);
     }
     if changed(&["open-at-login"]) {
         set_autostart(now.on("open-at-login"), cx);

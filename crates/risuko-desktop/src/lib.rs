@@ -21,19 +21,9 @@ const APP_IDENTIFIER: &str = "app.risuko.Risuko";
 
 fn open_urls(outside: &Outside, urls: Vec<String>) {
     outside.send(Command::ShowMain);
-    for url in urls
-        .iter()
-        .map(|url| url.trim())
-        .filter(|url| !url.is_empty())
-    {
-        let parsed = risuko_http::Url::parse(url).ok();
-        let Some(file) = parsed.filter(|url| url.scheme() == "file") else {
-            outside.send(Command::OpenLink(url.to_string()));
-            continue;
-        };
-        let path = file.to_file_path().ok();
-        if let Some(path) = path.filter(|path| single_instance::is_supported_task_file(path)) {
-            outside.send(Command::OpenFile(path.to_string_lossy().into_owned()));
+    for url in urls {
+        if let Some(command) = single_instance::of_url(&url) {
+            outside.send(command);
         }
     }
 }
@@ -42,9 +32,11 @@ pub fn run() {
     let args = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
     let args: Vec<String> = args.collect();
     let config_dir = AppPaths::resolve_desktop().config_dir;
-    if single_instance::try_forward_to_existing(&config_dir, &args) {
+    let (outside, commands) = Outside::new();
+    // before the slow boot, so that a second start cannot slip in
+    let Some(instance) = single_instance::claim(&config_dir, &args, outside.clone()) else {
         return;
-    }
+    };
     let core = match RisukoCore::boot_desktop() {
         Ok(core) => core,
         Err(err) => {
@@ -52,11 +44,9 @@ pub fn run() {
             std::process::exit(1);
         }
     };
+    // before the engine starts, or missed schedules and keep-awake go unheard
+    let events = core.subscribe();
     start_engine(core.clone());
-    let (outside, commands) = Outside::new();
-    let only_instance = single_instance::start_listener(&config_dir, outside.clone());
-    let _clipboard =
-        clipboard_watcher::ClipboardWatcherHandle::start(core.clone(), outside.clone());
 
     let app = gpui_kit::application()
         .with_quit_mode(QuitMode::Explicit)
@@ -67,15 +57,19 @@ pub fn run() {
     app.run(move |cx| {
         prepare_ui(core, cx);
         cx.set_app_identity(APP_IDENTIFIER, "Risuko");
-        shell::install(only_instance, outside.clone(), commands, cx);
+        shell::install(instance, outside.clone(), commands, events, cx);
         if os_services::is_opened_at_login() {
             os_services::set_macos_activation_policy(prefs(cx).run_mode(), false);
             finish_start(cx);
         } else {
             windows::open_main(cx);
-            windows::on_main(cx, |window, _| {
-                window.on_next_frame(|_, cx| cx.defer(finish_start));
-            });
+            if windows::is_main_open(cx) {
+                windows::on_main(cx, |window, _| {
+                    window.on_next_frame(|_, cx| cx.defer(finish_start));
+                });
+            } else {
+                finish_start(cx);
+            }
         }
         single_instance::dispatch_initial_args(&outside, &args);
     });
@@ -105,6 +99,7 @@ fn start_engine(core: Arc<RisukoCore>) {
 fn finish_start(cx: &mut App) {
     app_menu::install(cx);
     tray::install(cx);
+    clipboard_watcher::follow(cx);
     let core = core(cx);
     let prefs = prefs(cx);
     let refused = prefs.list("default-client-off");

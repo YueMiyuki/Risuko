@@ -365,7 +365,7 @@ impl Workspace {
             if let Some(page) = self.open_page::<SharePage>(Place::Share, window, cx) {
                 page.update(cx, |page, cx| page.open_link(&link, window, cx));
             }
-        } else if !single_instance::is_deep_link(&link) {
+        } else if !(lower.starts_with("risuko://") || lower.starts_with("mo://")) {
             let links = vec![link];
             self.add(
                 Seed {

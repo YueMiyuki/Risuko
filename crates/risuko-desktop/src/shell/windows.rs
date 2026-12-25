@@ -3,10 +3,12 @@ use gpui_kit::{
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
 
+#[cfg(target_os = "linux")]
+use super::clipboard_watcher;
 use super::updater::UpdateInfo;
-use super::{clipboard_watcher, os_services, Command, Outside};
+use super::{os_services, Command};
 use crate::ui::frame::{SavedPlace, Workspace};
-use crate::ui::shared::{core, prefs};
+use crate::ui::shared::prefs;
 
 #[derive(Default)]
 struct MainWindow {
@@ -14,6 +16,7 @@ struct MainWindow {
     bounds: Option<Bounds<Pixels>>,
     saved: Option<SavedPlace>,
     update: Option<UpdateInfo>,
+    #[cfg(not(target_os = "macos"))]
     scale: Option<f64>,
 }
 
@@ -53,15 +56,22 @@ pub fn keep_update(update: UpdateInfo, cx: &mut App) {
     cx.default_global::<MainWindow>().update = Some(update);
 }
 
+// Tray positions come in physical pixels except on macOS
+#[cfg(not(target_os = "macos"))]
 pub fn scale_factor(cx: &App) -> Option<f64> {
     cx.try_global::<MainWindow>()?.scale
 }
 
 pub fn note_scale(window: &Window, cx: &mut App) {
-    let scale = f64::from(window.scale_factor());
-    if scale > 0. {
-        cx.default_global::<MainWindow>().scale = Some(scale);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let scale = f64::from(window.scale_factor());
+        if scale > 0. {
+            cx.default_global::<MainWindow>().scale = Some(scale);
+        }
     }
+    #[cfg(target_os = "macos")]
+    let _ = (window, cx);
 }
 
 pub fn open_main(cx: &mut App) {
@@ -118,11 +128,28 @@ pub fn make_main(bounds: Bounds<Pixels>, cx: &mut App) -> Option<AnyWindowHandle
         });
         window.activate_window();
     });
-    if cfg!(target_os = "linux") {
-        let text = cx.read_from_clipboard().and_then(|item| item.text());
-        clipboard_watcher::check_on_focus(&core(cx), cx.global::<Outside>(), text);
-    }
+    #[cfg(target_os = "linux")]
+    check_clipboard_on_focus(handle, &view, cx);
     Some(handle)
+}
+
+#[cfg(target_os = "linux")]
+fn check_clipboard_on_focus(
+    handle: AnyWindowHandle,
+    view: &gpui_kit::Entity<Workspace>,
+    cx: &mut App,
+) {
+    let _ = cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |_, cx| {
+            cx.observe_window_activation(window, |_, window, cx| {
+                if window.is_window_active() {
+                    clipboard_watcher::check_on_focus(cx);
+                }
+            })
+            .detach();
+        });
+    });
+    clipboard_watcher::check_on_focus(cx);
 }
 
 fn forget_main(window: &Window, cx: &mut App) {

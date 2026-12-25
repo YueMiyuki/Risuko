@@ -104,6 +104,7 @@
 	"update-checking": "正在檢查更新...",
 	"update-unavailable": "目前沒有可用更新",
 	"update-available": "有可用更新",
+	"update-bad-signature": "無法驗證更新，因此未安裝。",
 	"update-download": "下載更新",
 	"update-cancelled": "更新已取消",
 	"update-install": "安裝更新",

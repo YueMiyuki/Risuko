@@ -104,6 +104,7 @@
 	"update-checking": "Checking for updates…",
 	"update-unavailable": "No update available",
 	"update-available": "Update available",
+	"update-bad-signature": "The update could not be verified and was not installed.",
 	"update-download": "Downloading update…",
 	"update-cancelled": "Update cancelled",
 	"update-install": "Installing update…",

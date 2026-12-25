@@ -1,10 +1,9 @@
 use std::time::Duration;
 
 use gpui_kit::{App, AsyncApp, Global};
-use risuko_core::RisukoCore;
 use tokio::sync::oneshot;
 
-use super::{os_services, single_instance::SingleInstanceGuard, windows};
+use super::{os_services, single_instance::SingleInstance, windows};
 use crate::ui::kit::toast;
 use crate::ui::settings::take_unsaved;
 use crate::ui::shared::{core, i18n, run_on_core, tr};
@@ -17,45 +16,31 @@ enum Life {
 }
 
 struct Process {
-    only_instance: Option<SingleInstanceGuard>,
+    instance: SingleInstance,
     life: Life,
 }
 
 impl Global for Process {}
 
-pub fn install(only_instance: Option<SingleInstanceGuard>, cx: &mut App) {
+pub fn install(instance: SingleInstance, cx: &mut App) {
     cx.set_global(Process {
-        only_instance,
+        instance,
         life: Life::Running,
     });
     cx.on_app_quit(|cx| {
-        cx.global_mut::<Process>().only_instance.take();
-        let stopped = save_and_stop(cx);
-        async move {
-            let _ = stopped.await;
-        }
+        cx.global::<Process>().instance.withdraw();
+        // gpui gives the returned future 200 ms, which a busy engine may not make
+        let _ = save_and_stop(cx).blocking_recv();
+        async {}
     })
     .detach();
 }
 
-pub fn make_way_for_next_instance(cx: &App) {
-    if let Some(guard) = &cx.global::<Process>().only_instance {
-        guard.cleanup();
-    }
+pub fn make_way_for_next_instance(cx: &mut App) {
+    cx.global_mut::<Process>().instance.release();
 }
 
-pub fn stay_the_only_instance(cx: &App) {
-    if let Some(guard) = &cx.global::<Process>().only_instance {
-        guard.restore();
-    }
-}
-
-pub async fn stop(core: &RisukoCore) -> Result<(), String> {
-    let _ = tokio::task::spawn_blocking(os_services::cleanup_download_inhibit).await;
-    core.stop_engine().await
-}
-
-fn save_and_stop(cx: &mut App) -> oneshot::Receiver<Result<(), String>> {
+pub fn save_and_stop(cx: &mut App) -> oneshot::Receiver<Result<(), String>> {
     let unsaved = take_unsaved(cx);
     run_on_core(&core(cx), |core| async move {
         if !unsaved.is_empty() {
@@ -63,7 +48,7 @@ fn save_and_stop(cx: &mut App) -> oneshot::Receiver<Result<(), String>> {
                 tracing::warn!("The last changed settings were not saved: {err}");
             }
         }
-        stop(&core).await
+        core.stop_engine().await
     })
 }
 
@@ -72,6 +57,8 @@ fn start(life: Life, cx: &mut App) -> bool {
     let is_free = process.life == Life::Running;
     if is_free {
         process.life = life;
+        // links sent from here on would be lost, their sender waits for the successor
+        process.instance.withdraw();
     }
     is_free
 }
@@ -100,6 +87,24 @@ pub fn quit(cx: &mut App) {
     .detach();
 }
 
+// A quit in the middle of replacing the program would leave it half installed
+pub fn begin_replacing(cx: &mut App) -> bool {
+    start(Life::Restarting, cx)
+}
+
+// What was stopped to leave runs again
+pub fn recover(stopped: Vec<String>, cx: &mut App) {
+    let process = cx.global_mut::<Process>();
+    process.instance.reclaim();
+    process.life = Life::Running;
+    run_on_core(&core(cx), |core| async move {
+        if let Err(err) = core.start_engine().await {
+            tracing::error!("Engine start failed: {err}");
+        }
+        core.resume_tasks(&stopped).await
+    });
+}
+
 pub fn restart(cx: &mut App) {
     if !start(Life::Restarting, cx) {
         return;
@@ -110,7 +115,7 @@ pub fn restart(cx: &mut App) {
     cx.spawn(async move |cx| {
         let stopped = stopped.await.unwrap_or_else(|e| Err(e.to_string()));
         let left = stopped.and_then(|()| {
-            cx.update(|cx| make_way_for_next_instance(cx));
+            cx.update(make_way_for_next_instance);
             os_services::relaunch_current_exe()
         });
         match left {
@@ -124,17 +129,16 @@ pub fn restart(cx: &mut App) {
 fn carry_on(err: &str, cx: &mut AsyncApp) {
     tracing::error!("Restart failed: {err}");
     cx.update(|cx| {
-        stay_the_only_instance(cx);
-        cx.global_mut::<Process>().life = Life::Running;
-        run_on_core(&core(cx), |core| async move { core.start_engine().await });
+        recover(Vec::new(), cx);
         let text = i18n(cx).t_args("app.restart-failed", &[("error", err)]);
         windows::on_main(cx, |window, cx| toast::error(text, window, cx));
     });
 }
 
 pub fn shut_down_computer(cx: &mut App) {
-    let done = run_on_core(&core(cx), |core| async move {
-        if let Err(err) = stop(&core).await {
+    let stopped = save_and_stop(cx);
+    let done = run_on_core(&core(cx), |_| async move {
+        if let Ok(Err(err)) = stopped.await {
             tracing::warn!("Engine stop before shutdown failed: {err}");
         }
         os_services::shutdown_system().await
@@ -143,6 +147,7 @@ pub fn shut_down_computer(cx: &mut App) {
         if let Ok(Err(err)) = done.await {
             tracing::error!("System shutdown failed: {err}");
             cx.update(|cx| {
+                run_on_core(&core(cx), |core| async move { core.start_engine().await });
                 let text = tr("preferences.shutdown-failed", cx);
                 windows::on_main(cx, |window, cx| toast::error(text, window, cx));
             });
