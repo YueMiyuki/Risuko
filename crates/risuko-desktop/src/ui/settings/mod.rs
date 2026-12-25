@@ -9,7 +9,7 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    div, point, px, AnyView, AppContext as _, Context, Entity, InteractiveElement as _,
+    div, point, px, AnyView, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
@@ -71,6 +71,13 @@ impl SettingsPage {
             scroll: ScrollHandle::new(),
             _typed: typed,
         }
+    }
+
+    // A field saves when it loses the focus, so its view has to live until then
+    fn leave_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur(cx);
+        let left = std::mem::take(&mut self.rows);
+        window.on_next_frame(move |window, _| window.on_next_frame(move |_, _| drop(left)));
     }
 
     pub fn find(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -164,7 +171,13 @@ impl SettingsPage {
     fn tabs(&self, is_searching: bool, is_rail: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = Tab::ALL.map(|tab| {
             let id = SharedString::from(format!("pref-tab-{tab:?}"));
-            let open = cx.listener(move |page, _, window, cx| page.open(tab, window, cx));
+            let open = cx.listener(move |page, click: &ClickEvent, window, cx| {
+                // The keyboard has already left the field, a click has not
+                if !matches!(click, ClickEvent::Keyboard(_)) {
+                    page.leave_field(window, cx);
+                }
+                page.open(tab, window, cx);
+            });
             NavItem::new(id, tr(tab.label(), cx), mark_of(tab), open)
                 .on(!is_searching && tab == self.tab)
                 .rail(is_rail)
@@ -176,6 +189,14 @@ impl SettingsPage {
 }
 
 impl Page for SettingsPage {
+    fn shown(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        // What these list can change while the page is away
+        for key in ["protocols", "saved-cookies", "saved-logins"] {
+            self.rows.remove(key);
+        }
+        cx.notify();
+    }
+
     fn search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.query.update(cx, |query, cx| query.focus(window, cx));
     }

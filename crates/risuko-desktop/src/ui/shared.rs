@@ -72,6 +72,16 @@ pub fn i18n(cx: &App) -> I18n {
     cx.global::<Shared>().i18n.clone()
 }
 
+// A value that reads left to right inside a right to left line, punctuation and all
+pub fn ltr_run(locale: &str, value: &str) -> String {
+    let marked = risuko_core::i18n::ltr_value(locale, value);
+    if marked == value {
+        marked
+    } else {
+        marked + "\u{200E}"
+    }
+}
+
 pub fn tr(key: &str, cx: &App) -> String {
     cx.global::<Shared>().i18n.t(key)
 }

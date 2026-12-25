@@ -4,8 +4,8 @@ use gpui_kit::base::{LayoutDirection, Root, RootPlugin};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{
     hsla, point, px, rems, rgb, rgba, transparent_black, App, BoxShadow, Context, Div, Empty,
-    FontFallbacks, FontFeatures, Global, Hsla, IntoElement, Pixels, Rems, Render, Rgba, Stateful,
-    StyleRefinement, Styled as _, Subscription, Window, WindowAppearance,
+    FontFallbacks, FontFeatures, Global, Hsla, IntoElement, Pixels, Rems, Render, Rgba,
+    SharedString, Stateful, StyleRefinement, Styled as _, Subscription, Window, WindowAppearance,
 };
 use risuko_core::i18n;
 use risuko_core::theme::{ActiveColorScheme, PaletteSeed, SchemePolarity};
@@ -237,13 +237,15 @@ fn theme_mode(preference: &str, system: WindowAppearance) -> ThemeMode {
     }
 }
 
-fn ui_font(preference: &str) -> &'static str {
-    match preference {
-        "rounded" if cfg!(target_os = "macos") => "SF Pro Rounded",
-        "rounded" if !cfg!(target_os = "windows") => "DejaVu Sans",
-        "serif" => "Georgia",
-        "mono" => MONO_FONT,
-        _ => SYSTEM_FONT,
+// A name that is not one of the four built in is an installed family
+fn ui_font(preference: &str) -> SharedString {
+    match preference.trim() {
+        "rounded" if cfg!(target_os = "macos") => "SF Pro Rounded".into(),
+        "rounded" if !cfg!(target_os = "windows") => "DejaVu Sans".into(),
+        "serif" => "Georgia".into(),
+        "mono" => MONO_FONT.into(),
+        "" | "system" | "rounded" => SYSTEM_FONT.into(),
+        family => family.to_string().into(),
     }
 }
 
@@ -295,7 +297,7 @@ pub fn apply(prefs: &Prefs, system: WindowAppearance, cx: &mut App) {
     cx.set_global(palette);
     Theme::update(cx, |theme| {
         paint_library(theme, &palette);
-        theme.font_family = font.into();
+        theme.font_family = font;
         theme.font_size = px(size);
         theme.radius = px(7.);
         theme.radius_lg = px(10.);

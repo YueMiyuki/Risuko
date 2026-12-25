@@ -33,6 +33,8 @@ gpui_kit::assets::icon_assets!(
         RotateCcw,
         SearchX,
         Share2,
+        ShieldCheck,
+        ShieldOff,
         SlidersHorizontal,
         Trash,
         Users,

@@ -10,7 +10,7 @@ use crate::ui::dialogs::cloudflare::{self, Challenge};
 use crate::ui::dialogs::confirm::{Answer, Confirm};
 use crate::ui::dialogs::schedule;
 use crate::ui::kit::toast::{Kind, Toast};
-use crate::ui::shared::{ask_core, i18n, tell_error, tr};
+use crate::ui::shared::{ask_core, i18n, ltr_run, tell_error, tr};
 use crate::ui::system::open_url;
 use crate::ui::tasks::error_text;
 
@@ -159,18 +159,26 @@ pub fn reference_of(code: &str) -> Option<String> {
     is_known.then(|| format!("{ERROR_CODES}#{code}"))
 }
 
-fn ask_about_script(command: String, args: String, window: &mut Window, cx: &mut App) {
-    let (program, given) = ScriptPair::new(&command, &args).visible_summary();
+// What the user approves, with hidden characters written out
+pub fn script_summary(pair: &ScriptPair, cx: &App) -> String {
+    let (program, given) = pair.visible_summary();
+    let locale = i18n(cx).locale();
+    let (program, given) = (ltr_run(locale, &program), ltr_run(locale, &given));
     let mut code = format!(
         "{}: {program}",
         tr("preferences.completion-script-command", cx)
     );
-    if !given.trim().is_empty() {
+    if !pair.args.trim().is_empty() {
         code += &format!(
             "\n{}: {given}",
             tr("preferences.completion-script-args", cx)
         );
     }
+    code
+}
+
+fn ask_about_script(command: String, args: String, window: &mut Window, cx: &mut App) {
+    let code = script_summary(&ScriptPair::new(&command, &args), cx);
     Confirm::ask("script", tr("preferences.completion-script", cx), cx)
         .text(tr("preferences.script-approval-text", cx))
         .code(code)

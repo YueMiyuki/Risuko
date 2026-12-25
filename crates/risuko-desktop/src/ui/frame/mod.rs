@@ -3,6 +3,8 @@ mod sidebar;
 #[cfg(not(target_os = "macos"))]
 mod window_buttons;
 
+pub use notices::script_summary;
+
 use std::collections::HashMap;
 use std::rc::Rc;
 
