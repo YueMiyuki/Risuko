@@ -74,9 +74,24 @@ pub async fn watch_download(client: &RpcClient, gid: &str, json_output: bool) ->
             _ => {}
         }
 
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(POLL_INTERVAL);
+        let (pause, next) = next_look(&status, wait);
+        tokio::time::sleep(pause).await;
+        wait = next;
     }
+}
+
+// Looks again when the rest should have arrived, so the end is noticed at once
+fn next_look(status: &Value, wait: Duration) -> (Duration, Duration) {
+    let rest = number(status, "totalLength").saturating_sub(number(status, "completedLength"));
+    let speed = number(status, "downloadSpeed");
+    if rest > 0 && speed > 0 {
+        let left = u128::from(rest) * 1000 / u128::from(speed);
+        if left < wait.as_millis() {
+            let left = Duration::from_millis(left as u64);
+            return (left.max(FIRST_POLL_WAIT), FIRST_POLL_WAIT);
+        }
+    }
+    (wait, (wait * 2).min(POLL_INTERVAL))
 }
 
 fn print_due(last: Option<(Instant, &str)>, now: Instant, state: &str) -> bool {
@@ -171,6 +186,20 @@ mod tests {
         let start = Instant::now();
         watch_download(&client, "g", true).await.unwrap();
         assert!(start.elapsed() < Duration::from_millis(800));
+    }
+
+    #[test]
+    fn the_next_look_comes_when_the_rest_should_be_there() {
+        let status = |completed: u64, speed: u64| json!({"totalLength": "1000", "completedLength": completed.to_string(), "downloadSpeed": speed.to_string()});
+        let look = |completed, speed| next_look(&status(completed, speed), POLL_INTERVAL);
+        assert_eq!(look(0, 100), (POLL_INTERVAL, POLL_INTERVAL));
+        assert_eq!(
+            look(970, 100),
+            (Duration::from_millis(300), FIRST_POLL_WAIT)
+        );
+        assert_eq!(look(970, 0), (POLL_INTERVAL, POLL_INTERVAL));
+        let checking = next_look(&status(1000, 100), FIRST_POLL_WAIT);
+        assert_eq!(checking, (FIRST_POLL_WAIT, FIRST_POLL_WAIT * 2));
     }
 
     #[test]
