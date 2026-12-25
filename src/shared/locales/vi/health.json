@@ -1,7 +1,6 @@
 {
 	"title": "Kiểm tra tình trạng",
 	"run-all": "Chạy tất cả kiểm tra",
-	"inspect-logs": "Kiểm tra nhật ký",
 	"run-group": "Chạy",
 	"last-run": "Lần kiểm tra gần nhất",
 	"error": "Kiểm tra thất bại: {{error}}",

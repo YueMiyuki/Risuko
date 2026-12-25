@@ -1,7 +1,6 @@
 {
 	"title": "Comprobaciones de estado",
 	"run-all": "Ejecutar todas las comprobaciones",
-	"inspect-logs": "Inspeccionar registros",
 	"run-group": "Ejecutar",
 	"last-run": "Última comprobación",
 	"error": "Comprobaciones fallidas: {{error}}",

@@ -1,7 +1,6 @@
 {
 	"title": "ヘルスチェック",
 	"run-all": "すべて実行",
-	"inspect-logs": "ログを確認",
 	"run-group": "実行",
 	"last-run": "前回の確認",
 	"error": "チェックの実行に失敗しました: {{error}}",

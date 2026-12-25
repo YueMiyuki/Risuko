@@ -1,7 +1,6 @@
 {
 	"title": "Helsesjekker",
 	"run-all": "Kjør alle sjekker",
-	"inspect-logs": "Inspiser logger",
 	"run-group": "Kjør",
 	"last-run": "Sist sjekket",
 	"error": "Sjekkene mislyktes: {{error}}",

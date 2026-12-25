@@ -1,7 +1,6 @@
 {
 	"title": "Statusprüfung",
 	"run-all": "Alle Prüfungen ausführen",
-	"inspect-logs": "Protokolle prüfen",
 	"run-group": "Ausführen",
 	"last-run": "Zuletzt geprüft",
 	"error": "Prüfungen fehlgeschlagen: {{error}}",

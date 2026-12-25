@@ -1,7 +1,6 @@
 {
 	"title": "Comprovacions de salut",
 	"run-all": "Executa totes les comprovacions",
-	"inspect-logs": "Inspecciona els registres",
 	"run-group": "Executa",
 	"last-run": "Última comprovació",
 	"error": "Han fallat les comprovacions: {{error}}",

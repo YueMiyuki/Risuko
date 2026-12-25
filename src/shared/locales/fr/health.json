@@ -1,7 +1,6 @@
 {
 	"title": "Vérifications de santé",
 	"run-all": "Exécuter toutes les vérifications",
-	"inspect-logs": "Inspecter les journaux",
 	"run-group": "Exécuter",
 	"last-run": "Dernière vérification",
 	"error": "Échec des vérifications : {{error}}",

@@ -1,7 +1,6 @@
 {
 	"title": "Kontrole stanu",
 	"run-all": "Uruchom wszystkie kontrole",
-	"inspect-logs": "Sprawdź dzienniki",
 	"run-group": "Uruchom",
 	"last-run": "Ostatnia kontrola",
 	"error": "Kontrole nie powiodły się: {{error}}",

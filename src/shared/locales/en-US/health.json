@@ -3,7 +3,6 @@
 	"checks": "Checks",
 	"copy-report": "Copy report",
 	"run-all": "Run all checks",
-	"inspect-logs": "Show logs",
 	"run-group": "Run",
 	"last-run": "Last checked",
 	"error": "Could not run the checks: {{error}}",

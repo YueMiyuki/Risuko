@@ -3,7 +3,6 @@
 	"checks": "檢查",
 	"copy-report": "複製報告",
 	"run-all": "執行全部檢查",
-	"inspect-logs": "檢查記錄",
 	"run-group": "執行",
 	"last-run": "上次檢查",
 	"error": "檢查失敗: {{error}}",

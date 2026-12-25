@@ -1,7 +1,6 @@
 {
 	"title": "Állapotellenőrzések",
 	"run-all": "Összes ellenőrzés futtatása",
-	"inspect-logs": "Naplók vizsgálata",
 	"run-group": "Futtatás",
 	"last-run": "Utolsó ellenőrzés",
 	"error": "Az ellenőrzések sikertelenek: {{error}}",

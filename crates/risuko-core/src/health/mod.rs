@@ -22,12 +22,12 @@ use serde_json::{Map, Value};
 
 const ENGINE_LIMIT: Duration = Duration::from_secs(5);
 
-// Declared from best to worst
+// A group shows its highest, so something switched off hides nothing
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "kebab-case")]
 pub enum HealthStatus {
-    Ok,
     Skipped,
+    Ok,
     Warn,
     Fail,
 }

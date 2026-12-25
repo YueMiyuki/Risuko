@@ -1,7 +1,6 @@
 {
 	"title": "Statuscontroles",
 	"run-all": "Alle controles uitvoeren",
-	"inspect-logs": "Logboeken inspecteren",
 	"run-group": "Uitvoeren",
 	"last-run": "Laatst gecontroleerd",
 	"error": "Controles mislukt: {{error}}",

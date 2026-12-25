@@ -1,7 +1,6 @@
 {
 	"title": "Pemeriksaan Kesehatan",
 	"run-all": "Jalankan semua pemeriksaan",
-	"inspect-logs": "Periksa log",
 	"run-group": "Jalankan",
 	"last-run": "Pemeriksaan terakhir",
 	"error": "Pemeriksaan gagal: {{error}}",

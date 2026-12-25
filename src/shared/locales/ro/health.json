@@ -1,7 +1,6 @@
 {
 	"title": "Verificări de stare",
 	"run-all": "Rulează toate verificările",
-	"inspect-logs": "Inspectează jurnalele",
 	"run-group": "Rulează",
 	"last-run": "Ultima verificare",
 	"error": "Verificările au eșuat: {{error}}",

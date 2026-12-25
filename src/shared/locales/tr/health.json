@@ -1,7 +1,6 @@
 {
 	"title": "Sağlık Kontrolleri",
 	"run-all": "Tüm kontrolleri çalıştır",
-	"inspect-logs": "Günlükleri incele",
 	"run-group": "Çalıştır",
 	"last-run": "Son kontrol",
 	"error": "Kontroller başarısız: {{error}}",

@@ -1,7 +1,6 @@
 {
 	"title": "Verificações de saúde",
 	"run-all": "Executar todas as verificações",
-	"inspect-logs": "Inspecionar logs",
 	"run-group": "Executar",
 	"last-run": "Última verificação",
 	"error": "Falha nas verificações: {{error}}",
