@@ -2,17 +2,21 @@
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::{App, Global};
+#[cfg(target_os = "macos")]
+use objc2::MainThreadMarker;
 use risuko_core::i18n::I18n;
 use risuko_core::policies::StatUpdate;
 use risuko_core::utils::format::format_speed_precision;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+#[cfg(not(target_os = "macos"))]
+use tray_icon::Icon;
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use super::os_services::updates_via_package_manager;
 #[cfg(not(target_os = "macos"))]
 use super::popup::placement::Area;
 #[cfg(target_os = "macos")]
-use super::speedometer;
+use super::speedometer::Speedometer;
 use super::{app_menu, Command, Outside, Place};
 use crate::ui::shared::{i18n, prefs};
 
@@ -34,19 +38,13 @@ struct Tray {
     is_active: bool,
     shown: Option<Shown>,
     #[cfg(target_os = "macos")]
-    speed_width: u32,
+    speedometer: Option<Speedometer>,
 }
 
 impl Global for Tray {}
 
-#[cfg(target_os = "macos")]
-fn still_icon(is_active: bool) -> Result<Icon, String> {
-    let drawn = speedometer::still(is_active)?;
-    Icon::from_rgba(drawn.rgba, drawn.width, drawn.height).map_err(|e| e.to_string())
-}
-
 #[cfg(not(target_os = "macos"))]
-fn still_icon(_: bool) -> Result<Icon, String> {
+fn app_icon() -> Result<Icon, String> {
     let img = image::load_from_memory(TRAY_PNG)
         .map_err(|e| e.to_string())?
         .into_rgba8();
@@ -149,15 +147,14 @@ pub fn install(cx: &mut App) {
         }
     }));
 
-    let built = still_icon(false).and_then(|icon| {
-        TrayIconBuilder::new()
-            .with_id("main")
-            .with_icon(icon)
-            .with_icon_as_template(cfg!(target_os = "macos"))
-            .with_menu_on_left_click(false)
-            .build()
-            .map_err(|e| e.to_string())
-    });
+    let builder = TrayIconBuilder::new()
+        .with_id("main")
+        .with_menu_on_left_click(false);
+    #[cfg(target_os = "macos")]
+    let built = builder.build().map_err(|e| e.to_string());
+    #[cfg(not(target_os = "macos"))]
+    let built =
+        app_icon().and_then(|icon| builder.with_icon(icon).build().map_err(|e| e.to_string()));
     match built {
         Ok(icon) => {
             cx.set_global(Tray {
@@ -168,7 +165,7 @@ pub fn install(cx: &mut App) {
                 is_active: false,
                 shown: None,
                 #[cfg(target_os = "macos")]
-                speed_width: 0,
+                speedometer: Speedometer::new(),
             });
             update(cx);
         }
@@ -223,38 +220,23 @@ fn draw(cx: &mut App) {
         Some(_) | None => name,
     };
     let tray = cx.global_mut::<Tray>();
-    let _ = tray.icon.set_tooltip(Some(tip));
     #[cfg(target_os = "macos")]
     draw_icon(tray, &next);
+    // Also fits the area that takes the clicks to the new icon
+    let _ = tray.icon.set_tooltip(Some(tip));
     tray.shown = Some(next);
 }
 
 #[cfg(target_os = "macos")]
 fn draw_icon(tray: &mut Tray, next: &Shown) {
-    let drawn = match &next.speeds {
-        Some((down, up)) => {
-            let held = if tray.speed == (0, 0) {
-                0
-            } else {
-                tray.speed_width
-            };
-            let drawn = speedometer::with_speeds(down, up, next.is_active, held);
-            if let Ok(drawn) = &drawn {
-                tray.speed_width = drawn.text_width;
-            }
-            drawn
-        }
-        None => speedometer::still(next.is_active),
+    let button = MainThreadMarker::new().and_then(|main| tray.icon.ns_status_item()?.button(main));
+    let (Some(button), Some(meter)) = (button, &mut tray.speedometer) else {
+        return;
     };
-    let icon = drawn.and_then(|drawn| {
-        Icon::from_rgba(drawn.rgba, drawn.width, drawn.height).map_err(|e| e.to_string())
-    });
-    match icon {
-        Ok(icon) => {
-            let _ = tray.icon.set_icon_with_as_template(Some(icon), true);
-        }
-        Err(err) => tracing::warn!("Tray icon not drawn: {err}"),
-    }
+    let speeds = next.speeds.as_ref();
+    let speeds = speeds.map(|(down, up)| (down.as_str(), up.as_str()));
+    let image = meter.draw(speeds, next.is_active, tray.speed != (0, 0));
+    button.setImage(Some(&image));
 }
 
 #[cfg(target_os = "macos")]
