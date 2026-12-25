@@ -52,7 +52,7 @@ pub(super) fn select_unchoked(
 
 pub(super) fn choke_rate(peer: &Peer, seeding: bool) -> u64 {
     if seeding {
-        (peer.up_ewma + peer.uploaded_window.load(Ordering::Relaxed)) / 2
+        (peer.up_ewma + peer.uploaded_window()) / 2
     } else if peer.snubbing {
         0
     } else {
@@ -114,9 +114,9 @@ pub(super) fn run_choke_eval(
         p.optimistic_unchoke = !p.am_choking && optimistic == Some(pid);
         if reset_windows {
             p.down_ewma = (p.down_ewma + p.downloaded_window) / 2;
-            p.up_ewma = (p.up_ewma + p.uploaded_window.load(Ordering::Relaxed)) / 2;
+            p.up_ewma = (p.up_ewma + p.uploaded_window()) / 2;
             p.downloaded_window = 0;
-            p.uploaded_window.store(0, Ordering::Relaxed);
+            p.uploaded_before += p.uploaded_window();
         }
     }
 }

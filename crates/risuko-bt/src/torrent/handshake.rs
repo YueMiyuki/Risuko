@@ -15,7 +15,7 @@ impl OurExtHandshake {
             ExtHandshake::new_outgoing(OUR_UT_METADATA_ID, OUR_UT_PEX_ID, Some(self.metadata_size))
                 .with_yourip(peer_ip)
                 .with_port(self.listen_port)
-                .with_reqq(UPLOAD_REQQ)
+                .with_reqq(MAX_OWED_UPLOADS as u32)
                 .with_encryption_preference(self.prefers_encryption);
         if self.private {
             hs.supported.remove(b"ut_pex".as_slice());

@@ -75,7 +75,6 @@ impl Actor {
             if !p.pending_haves.is_empty() {
                 flush_pending_haves(p);
             }
-            flush_owed_rejects(p);
         }
         self.choker.tick(
             &mut self.swarm.peers,

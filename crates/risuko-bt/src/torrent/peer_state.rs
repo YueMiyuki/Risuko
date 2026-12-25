@@ -35,11 +35,11 @@ pub(super) struct Peer {
     pub(super) their_ut_metadata_id: Option<u8>,
     pub(super) their_ut_holepunch_id: Option<u8>,
     pub(super) downloaded_window: u64,
-    pub(super) uploaded_window: Arc<AtomicU64>,
     pub(super) down_ewma: u64,
     pub(super) up_ewma: u64,
     pub(super) downloaded_total: u64,
     pub(super) uploaded_total: Arc<AtomicU64>,
+    pub(super) uploaded_before: u64,
     pub(super) last_snap_downloaded: u64,
     pub(super) last_snap_uploaded: u64,
     pub(super) dl_speed: u64,
@@ -69,7 +69,7 @@ pub(super) struct Peer {
     pub(super) sent_allowed_fast: HashSet<u32>,
     pub(super) fast_served: HashMap<u32, u64>,
     pub(super) leaf_slots: Arc<Semaphore>,
-    pub(super) pending_uploads: Arc<Mutex<PendingUploads>>,
+    pub(super) uploads: Arc<Uploads>,
     pub(super) canceled_requests: CanceledRequests,
     pub(super) last_piece: Option<u32>,
     pub(super) io_abort: Option<AbortHandle>,
@@ -149,11 +149,11 @@ impl Peer {
             their_ut_metadata_id: None,
             their_ut_holepunch_id: None,
             downloaded_window: 0,
-            uploaded_window: Arc::new(AtomicU64::new(0)),
             down_ewma: 0,
             up_ewma: 0,
             downloaded_total: 0,
             uploaded_total: Arc::new(AtomicU64::new(0)),
+            uploaded_before: 0,
             last_snap_downloaded: 0,
             last_snap_uploaded: 0,
             dl_speed: 0,
@@ -183,7 +183,7 @@ impl Peer {
             sent_allowed_fast: HashSet::new(),
             fast_served: HashMap::new(),
             leaf_slots: Arc::new(Semaphore::new(MAX_PEER_QUEUED_LEAF_JOBS)),
-            pending_uploads: Arc::new(Mutex::new(PendingUploads::default())),
+            uploads: Arc::new(Uploads::new(supports_fast)),
             canceled_requests: CanceledRequests::default(),
             last_piece: None,
             io_abort: None,
@@ -193,6 +193,12 @@ impl Peer {
 }
 
 impl Peer {
+    // Since the last look at who gets an upload slot
+    pub(super) fn uploaded_window(&self) -> u64 {
+        let total = self.uploaded_total.load(Ordering::Relaxed);
+        total - self.uploaded_before
+    }
+
     pub(super) fn snapshot(&mut self, dt: f64, total_pieces: usize) -> PeerSnapshot {
         let uploaded = self.uploaded_total.load(Ordering::Relaxed);
         self.dl_speed = (self

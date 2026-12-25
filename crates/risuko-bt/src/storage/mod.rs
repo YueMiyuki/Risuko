@@ -27,7 +27,7 @@ pub use file_info::{FileInfo, FileSet};
 pub(crate) use handles::{handle_budget_for, set_handle_budget};
 pub(crate) use open::PlainDirs;
 #[cfg(test)]
-pub(crate) use test_hooks::{WriteHold, FAIL_SYNC_UNDER, HOLD_PREPARE_UNDER};
+pub(crate) use test_hooks::{FAIL_SYNC_UNDER, HOLD_PREPARE_UNDER};
 
 use handles::{HandlePool, Key, Owner};
 use open::Ownership;

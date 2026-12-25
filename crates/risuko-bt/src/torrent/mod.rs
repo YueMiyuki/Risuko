@@ -14,7 +14,7 @@ use risuko_util::sync::{Mutex, RwLock};
 use sha1::{Digest, Sha1};
 
 use super::blocklist::BlockList;
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
 use tokio::task::AbortHandle;
 use tokio::time::{interval, interval_at, MissedTickBehavior};
 
@@ -213,9 +213,7 @@ const RESUME_RECORD_LIMIT: Duration = Duration::from_secs(2);
 const REJECT_SNUB_THRESHOLD: u32 = 8;
 const MAX_CHOKE_REJECTED: usize = 512;
 const REJECT_RETRY_BACKOFF: Duration = Duration::from_secs(20);
-const MAX_PENDING_UPLOAD_BYTES: u64 = 8 * 1024 * 1024;
-const UPLOAD_REQQ: u32 = (MAX_PENDING_UPLOAD_BYTES / (16 * 1024)) as u32;
-const MAX_PENDING_UPLOAD_REQUESTS: usize = UPLOAD_REQQ as usize;
+const MAX_OWED_UPLOADS: usize = 512;
 const MAX_REQUEST_LEN: u32 = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

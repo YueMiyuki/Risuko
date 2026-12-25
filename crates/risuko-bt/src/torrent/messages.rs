@@ -125,7 +125,7 @@ impl Actor {
                 index,
                 begin,
                 length,
-            } => self.on_request(pid, (index, begin, length))?,
+            } => self.on_request(pid, (index, begin, length)),
             Message::Piece { index, begin, data } => {
                 return self.on_block(pid, index, begin, &data)
             }
@@ -134,7 +134,7 @@ impl Actor {
                 begin,
                 length,
             } => {
-                cancel_upload_request(peer, (index, begin, length));
+                cancel_upload(peer, (index, begin, length));
             }
             Message::HashRequest {
                 pieces_root,
@@ -165,45 +165,27 @@ impl Actor {
         Ok(kick)
     }
 
-    fn on_request(&mut self, pid: u32, key: (u32, u32, u32)) -> Result<(), Violation> {
-        let lengths = self.pieces.lengths;
-        let (index, begin, length) = key;
+    fn on_request(&mut self, pid: u32, block: Block) {
         let Some(peer) = self.swarm.peers.get_mut(&pid) else {
-            return Ok(());
+            return;
         };
-        // Admission cuts the connection or answers with a reject itself
-        let Some((piece_offset, piece_len, live)) =
-            admit_upload_request(peer, &self.pieces.tracker, &lengths, key)
-        else {
-            return Ok(());
+        let pieces = &self.pieces;
+        let Some(order) = admit_upload(peer, &pieces.tracker, &pieces.lengths, block) else {
+            return;
         };
-        let extent = crate::read_cache::extent_for(
-            piece_offset,
-            piece_len,
-            u64::from(begin),
-            u64::from(length),
-        );
-        let wanted = lengths
-            .validate_piece(index)
-            .is_ok_and(|vpi| self.pieces.tracker.is_wanted(vpi));
-        tokio::spawn(serve_upload(UploadJob {
-            pending: Arc::clone(&peer.pending_uploads),
-            storage: Arc::clone(&self.cfg.storage),
-            lane: peer.piece_tx.clone(),
-            stats: Arc::clone(&self.cfg.stats),
-            upload_tick: Arc::clone(&self.cfg.upload_tick),
-            read_failures: Arc::clone(&self.cfg.upload_read_failures),
-            peer_uploaded: Arc::clone(&peer.uploaded_window),
-            peer_uploaded_total: Arc::clone(&peer.uploaded_total),
-            limiter: self.cfg.upload_limiter.clone(),
-            supports_fast: peer.supports_fast,
-            key,
-            offset: piece_offset + u64::from(begin),
-            extent,
-            wanted,
-            live,
-        }));
-        Ok(())
+        if peer.uploads.add(order) {
+            let uploader = Uploader {
+                uploads: Arc::clone(&peer.uploads),
+                storage: Arc::clone(&self.cfg.storage),
+                lane: peer.piece_tx.clone(),
+                limiter: self.cfg.upload_limiter.clone(),
+                stats: Arc::clone(&self.cfg.stats),
+                upload_tick: Arc::clone(&self.cfg.upload_tick),
+                peer_uploaded: Arc::clone(&peer.uploaded_total),
+                read_failures: Arc::clone(&self.cfg.upload_read_failures),
+            };
+            tokio::spawn(uploader.run());
+        }
     }
 
     fn on_block(&mut self, pid: u32, index: u32, begin: u32, data: &[u8]) -> Kick {
