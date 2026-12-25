@@ -24,8 +24,10 @@ mod tests {
 
     use gpui_kit::component::input::AnyInputState;
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{point, px, TestAppContext};
     use risuko_core::i18n::I18n;
+    use risuko_core::tasks::TaskQuery;
     use serde_json::json;
 
     use super::stage::Stage;
@@ -104,6 +106,25 @@ mod tests {
         stage.press("escape");
         stage.until("closed details", |stage| stage.find("detail-gid").is_none());
         assert!(stage.find(&format!("task-row-{}", gids[1])).is_some());
+    }
+
+    #[gpui_kit::test]
+    fn a_task_dragged_below_another_stays_there(cx: &mut TestAppContext) {
+        let mut stage = Stage::new(&json!({}), 1100., cx);
+        let gids = stage.add_paused(&["one.iso", "two.iso"]);
+        let [first, second] = [0, 1].map(|place: usize| format!("task-row-{}", gids[place]));
+        let (from, to) = (stage.wait_for(&first), stage.wait_for(&second));
+        assert!(from.top() < to.top());
+        let grip = point(from.left() + px(4.), from.center().y);
+        let below = point(grip.x, to.bottom() - px(2.));
+        stage.draw(|window, cx| window.drag(grip, below, cx));
+        assert!(stage.wait_for(&second).top() < stage.wait_for(&first).top());
+        stage.until("the saved order", |stage| {
+            let core = stage.core.clone();
+            let query = TaskQuery::default();
+            let list = core.runtime_handle().block_on(core.list_tasks(&query));
+            list.is_ok_and(|list| list.tasks[0].gid == gids[1])
+        });
     }
 
     #[gpui_kit::test]
