@@ -61,7 +61,11 @@ pub fn install(cx: &mut App) {
 
 pub fn update(cx: &mut App) {
     let is_hidden = !IS_MAC && prefs(cx).on("hide-app-menu");
-    let menus = if is_hidden { Vec::new() } else { menus(&i18n(cx)) };
+    let menus = if is_hidden {
+        Vec::new()
+    } else {
+        menus(&i18n(cx))
+    };
     cx.set_menus(menus);
 }
 

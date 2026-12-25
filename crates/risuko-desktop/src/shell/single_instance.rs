@@ -317,9 +317,7 @@ fn collect_arg_commands(args: &[String]) -> Vec<Command> {
             .and_then(|u| u.to_file_path().ok())
         {
             if local_path.is_file() && is_supported_task_file(&local_path) {
-                cmds.push(Command::OpenFile(
-                    local_path.to_string_lossy().into_owned(),
-                ));
+                cmds.push(Command::OpenFile(local_path.to_string_lossy().into_owned()));
             }
             continue;
         }
@@ -408,9 +406,7 @@ mod tests {
         while let Ok(cmd) = commands.try_recv() {
             received.push(cmd);
         }
-        assert!(received
-            .iter()
-            .any(|c| matches!(c, Command::OpenLink(_))));
+        assert!(received.iter().any(|c| matches!(c, Command::OpenLink(_))));
 
         let lock_path = lock_file_path(dir.path());
         let mut lock: InstanceLock =

@@ -21,7 +21,11 @@ const APP_IDENTIFIER: &str = "app.risuko.Risuko";
 
 fn open_urls(outside: &Outside, urls: Vec<String>) {
     outside.send(Command::ShowMain);
-    for url in urls.iter().map(|url| url.trim()).filter(|url| !url.is_empty()) {
+    for url in urls
+        .iter()
+        .map(|url| url.trim())
+        .filter(|url| !url.is_empty())
+    {
         let parsed = risuko_http::Url::parse(url).ok();
         let Some(file) = parsed.filter(|url| url.scheme() == "file") else {
             outside.send(Command::OpenLink(url.to_string()));

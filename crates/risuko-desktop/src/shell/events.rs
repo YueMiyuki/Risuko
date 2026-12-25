@@ -15,7 +15,6 @@ const LOOKS: &[&str] = &[
     "color-scheme-custom-dark",
     "font-family",
     "font-size",
-    "locale",
 ];
 
 pub fn listen(cx: &mut App) {
@@ -31,7 +30,7 @@ pub fn listen(cx: &mut App) {
 fn handle(event: CoreEvent, cx: &mut App) {
     match &event {
         CoreEvent::StatUpdated(stat) => show_activity(stat, cx),
-        CoreEvent::PreferencesChanged => apply_prefs(cx),
+        CoreEvent::PreferencesChanged => follow_prefs(reload_prefs, cx),
         CoreEvent::KeepAwake { awake } => os_services::set_sleep_inhibit(*awake, cx),
         CoreEvent::ShutdownTriggered => app::shut_down_computer(cx),
         CoreEvent::DownloadComplete {
@@ -88,17 +87,19 @@ fn tell_finished(name: &str, path: &str, seeding: bool, missing_parts: bool, cx:
     os_services::show_os_notification(t.t(title), body, folder, cx);
 }
 
-fn apply_prefs(cx: &mut App) {
-    let before = prefs(cx);
-    let now = reload_prefs(cx);
+pub fn follow_prefs(update: impl FnOnce(&mut App), cx: &mut App) {
+    let (before, language) = (prefs(cx), i18n(cx).locale());
+    update(cx);
+    let now = prefs(cx);
     let changed = |keys: &[&str]| now.differs(&before, keys);
-    if changed(LOOKS) {
+    let speaks_anew = i18n(cx).locale() != language;
+    if speaks_anew || changed(LOOKS) {
         theme::apply(&now, cx.window_appearance(), cx);
     }
-    if changed(&["locale", "hide-app-menu"]) {
+    if speaks_anew || changed(&["hide-app-menu"]) {
         app_menu::update(cx);
     }
-    if changed(&["locale", "tray-speedometer", "run-mode"]) {
+    if speaks_anew || changed(&["tray-speedometer", "run-mode"]) {
         tray::update(cx);
     }
     if changed(&["run-mode"]) {

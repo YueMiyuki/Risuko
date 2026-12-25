@@ -76,7 +76,12 @@ pub fn group_of(task: &TaskView) -> Option<u8> {
     }
 }
 
-pub fn grip(task: &TaskView, selection: &Selection, tasks: &[TaskView], cx: &App) -> impl IntoElement {
+pub fn grip(
+    task: &TaskView,
+    selection: &Selection,
+    tasks: &[TaskView],
+    cx: &App,
+) -> impl IntoElement {
     let p = Palette::current(cx);
     let group = group_of(task).unwrap_or_default();
     let gids: Vec<String> = if selection.has(&task.gid) {
@@ -116,8 +121,14 @@ pub fn grip(task: &TaskView, selection: &Selection, tasks: &[TaskView], cx: &App
 pub fn follow_pointer(el: Stateful<Div>, cx: &mut Context<TasksPage>) -> Stateful<Div> {
     el.on_mouse_down(MouseButton::Left, cx.listener(TasksPage::press))
         .on_mouse_move(cx.listener(TasksPage::draw_area))
-        .on_mouse_up(MouseButton::Left, cx.listener(|page, _, _, cx| page.release(cx)))
-        .on_mouse_up_out(MouseButton::Left, cx.listener(|page, _, _, cx| page.release(cx)))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|page, _, _, cx| page.release(cx)),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|page, _, _, cx| page.release(cx)),
+        )
         .on_drag_move(cx.listener(TasksPage::drag_over))
         .on_drop(cx.listener(TasksPage::drop_tasks))
 }
@@ -188,7 +199,11 @@ impl TasksPage {
         self.gesture.area = Some(Area {
             from: spot,
             to: spot,
-            before: if adds { self.selection.all() } else { HashSet::new() },
+            before: if adds {
+                self.selection.all()
+            } else {
+                HashSet::new()
+            },
             is_drawn: false,
         });
     }
@@ -274,7 +289,10 @@ impl TasksPage {
         let tasks = self.feed.read(cx).tasks();
         let stays = |task: &&TaskView| !gids.contains(&task.gid);
         let next = tasks[place.clamp(first, end)..end].iter().find(stays);
-        let last = tasks[first..place.clamp(first, end)].iter().rev().find(stays);
+        let last = tasks[first..place.clamp(first, end)]
+            .iter()
+            .rev()
+            .find(stays);
         let (target, after) = match (next, last) {
             (Some(next), _) => (next.gid.clone(), false),
             (None, Some(last)) => (last.gid.clone(), true),
@@ -307,7 +325,11 @@ impl TasksPage {
             return;
         };
         let gids = [gid.to_string()];
-        let to = if down { place + 2 } else { place.saturating_sub(1) };
+        let to = if down {
+            place + 2
+        } else {
+            place.saturating_sub(1)
+        };
         self.move_to(&gids, group, to, cx);
     }
 

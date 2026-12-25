@@ -46,9 +46,12 @@ pub fn toggle_flyout(cx: &mut App) {
     if close(open, cx) || just_left.is_some_and(|at| at.elapsed() < JUST_LEFT) {
         return;
     }
-    let opened = open_popup("risuko-flyout", size(px(360.), px(520.)), cx, |window, cx| {
-        cx.new(|cx| Flyout::new(window, cx))
-    });
+    let opened = open_popup(
+        "risuko-flyout",
+        size(px(360.), px(520.)),
+        cx,
+        |window, cx| cx.new(|cx| Flyout::new(window, cx)),
+    );
     match opened {
         Ok((handle, _)) => {
             cx.default_global::<Popups>().flyout = Some(handle);
@@ -77,10 +80,15 @@ pub fn ask_about_link(link: String, cx: &mut App) {
         return;
     }
     forget_link(cx);
-    let opened = open_popup("risuko-clip-prompt", size(px(380.), px(136.)), cx, |window, cx| {
-        let link = link.clone();
-        cx.new(|cx| ClipPrompt::new(link, window, cx))
-    });
+    let opened = open_popup(
+        "risuko-clip-prompt",
+        size(px(380.), px(136.)),
+        cx,
+        |window, cx| {
+            let link = link.clone();
+            cx.new(|cx| ClipPrompt::new(link, window, cx))
+        },
+    );
     match opened {
         Ok((handle, _)) => {
             cx.default_global::<Popups>().prompt = Some(handle);

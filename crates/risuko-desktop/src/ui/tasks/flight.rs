@@ -41,7 +41,10 @@ fn dock(area: Bounds<Pixels>, is_beside: bool, is_rtl: bool) -> Bounds<Pixels> {
     } else {
         area.right() - SIDE_WIDTH
     };
-    Bounds::from_corners(point(left, area.top()), point(left + SIDE_WIDTH, area.bottom()))
+    Bounds::from_corners(
+        point(left, area.top()),
+        point(left + SIDE_WIDTH, area.bottom()),
+    )
 }
 
 impl Flight {
@@ -95,15 +98,18 @@ impl Flight {
         let dock = dock(area, is_beside, is_rtl);
         let from = self.row.unwrap_or_else(|| {
             let mut outside = dock;
-            let way = if is_rtl { -dock.size.width } else { dock.size.width };
+            let way = if is_rtl {
+                -dock.size.width
+            } else {
+                dock.size.width
+            };
             outside.origin.x += way;
             outside
         });
         let now = from.interpolate(&dock, t);
         let lift = (t * (1. - t) * 4.).clamp(0., 1.);
         let p = Palette::current(cx);
-        self.panel
-            .update(cx, |panel, _| panel.unfold(t, dock.size));
+        self.panel.update(cx, |panel, _| panel.unfold(t, dock.size));
         let panel = div()
             .id("task-detail-panel")
             .absolute()

@@ -19,7 +19,11 @@ pub fn task_menu(task: &TaskView, cx: &App) -> NativeMenu {
     let item = |menu: NativeMenu, label: &str, act| {
         menu.pick(t.t(label), Command::Task(act, task.gid.clone()))
     };
-    let mut menu = item(NativeMenu::new(), "task.task-detail-title", TaskAct::Details);
+    let mut menu = item(
+        NativeMenu::new(),
+        "task.task-detail-title",
+        TaskAct::Details,
+    );
     if task.state == TaskState::Complete {
         menu = item(menu, "task.open", TaskAct::Open);
     }
@@ -50,10 +54,19 @@ pub fn task_menu(task: &TaskView, cx: &App) -> NativeMenu {
 pub fn selection_menu(cx: &App) -> NativeMenu {
     let t = i18n(cx);
     NativeMenu::new()
-        .pick(t.t("task.resume-selected-tasks"), Command::List(ListAct::Resume))
-        .pick(t.t("task.pause-selected-tasks"), Command::List(ListAct::Pause))
+        .pick(
+            t.t("task.resume-selected-tasks"),
+            Command::List(ListAct::Resume),
+        )
+        .pick(
+            t.t("task.pause-selected-tasks"),
+            Command::List(ListAct::Pause),
+        )
         .separator()
-        .pick(t.t("task.delete-selected-tasks"), Command::List(ListAct::Delete))
+        .pick(
+            t.t("task.delete-selected-tasks"),
+            Command::List(ListAct::Delete),
+        )
 }
 
 pub fn list_menu(query: &TaskQuery, tags: &[String], can_clear: bool, cx: &App) -> NativeMenu {
@@ -64,30 +77,49 @@ pub fn list_menu(query: &TaskQuery, tags: &[String], can_clear: bool, cx: &App) 
         sorts = sorts.choice(t.t(label), query.sort == sort, command);
     }
     let sorts = sorts.separator();
-    let sorts = [("task.sort-ascending", false), ("task.sort-descending", true)]
-        .into_iter()
-        .fold(sorts, |menu, (label, descending)| {
-            let is_chosen = query.descending == descending;
-            menu.choice(t.t(label), is_chosen, Command::List(ListAct::TurnOrder(descending)))
-        });
+    let sorts = [
+        ("task.sort-ascending", false),
+        ("task.sort-descending", true),
+    ]
+    .into_iter()
+    .fold(sorts, |menu, (label, descending)| {
+        let is_chosen = query.descending == descending;
+        menu.choice(
+            t.t(label),
+            is_chosen,
+            Command::List(ListAct::TurnOrder(descending)),
+        )
+    });
     let mut menu = NativeMenu::new().submenu(t.t("task.sort"), sorts);
     if !tags.is_empty() {
         let all = NativeMenu::new()
-            .choice(t.t("task.filter-tag-all"), query.tag.is_empty(), Command::PickTag(None))
+            .choice(
+                t.t("task.filter-tag-all"),
+                query.tag.is_empty(),
+                Command::PickTag(None),
+            )
             .separator();
         let tags = tags.iter().fold(all, |menu, tag| {
-            menu.choice(tag.clone(), query.tag == *tag, Command::PickTag(Some(tag.clone())))
+            menu.choice(
+                tag.clone(),
+                query.tag == *tag,
+                Command::PickTag(Some(tag.clone())),
+            )
         });
         menu = menu.submenu(t.t("task.filter-tag-placeholder"), tags);
     }
     menu = menu
         .separator()
-        .pick(t.t("task.select-all-task"), Command::List(ListAct::SelectAll))
+        .pick(
+            t.t("task.select-all-task"),
+            Command::List(ListAct::SelectAll),
+        )
         .pick(t.t("task.refresh-list"), Command::List(ListAct::Refresh));
     if can_clear {
-        menu = menu
-            .separator()
-            .pick(t.t("task.purge-record"), Command::List(ListAct::ClearFinished));
+        menu = menu.separator().pick(
+            t.t("task.purge-record"),
+            Command::List(ListAct::ClearFinished),
+        );
     }
     menu
 }

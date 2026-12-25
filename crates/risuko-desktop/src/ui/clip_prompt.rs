@@ -73,9 +73,12 @@ impl Render for ClipPrompt {
             );
         let ignore = Btn::new("clip-dismiss", tr("task.clipboard-download-ignore", cx))
             .on_click(cx.listener(|_, _, _, cx| Self::ignore(cx)));
-        let accept = Btn::new("clip-download-now", tr("task.clipboard-download-accept", cx))
-            .primary()
-            .on_click(cx.listener(|prompt, _, _, cx| prompt.accept(cx)));
+        let accept = Btn::new(
+            "clip-download-now",
+            tr("task.clipboard-download-accept", cx),
+        )
+        .primary()
+        .on_click(cx.listener(|prompt, _, _, cx| prompt.accept(cx)));
         v_flex()
             .id("clip-prompt-card")
             .track_focus(&self.focus)

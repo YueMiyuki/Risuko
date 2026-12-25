@@ -100,13 +100,11 @@ impl RenderOnce for Meter {
             .overflow_hidden()
             .bg(p.fill)
             .map(|track| {
-                track.child(
-                    div().h_full().rounded_full().bg(color).with_animation(
-                        turn,
-                        Animation::new(MOVE).with_steps(STEPS),
-                        move |fill, t| fill.w(relative(from + (to - from) * t)),
-                    ),
-                )
+                track.child(div().h_full().rounded_full().bg(color).with_animation(
+                    turn,
+                    Animation::new(MOVE).with_steps(STEPS),
+                    move |fill, t| fill.w(relative(from + (to - from) * t)),
+                ))
             })
             .into_any_element()
     }

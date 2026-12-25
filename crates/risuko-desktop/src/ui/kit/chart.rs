@@ -12,7 +12,12 @@ pub struct Line {
     pub color: Hsla,
 }
 
-fn points(line: &Line, slots: usize, max: u64, area: Bounds<Pixels>) -> Vec<gpui_kit::Point<Pixels>> {
+fn points(
+    line: &Line,
+    slots: usize,
+    max: u64,
+    area: Bounds<Pixels>,
+) -> Vec<gpui_kit::Point<Pixels>> {
     let from = line.values.len().saturating_sub(slots);
     let shown = &line.values[from..];
     let step = area.size.width / slots.saturating_sub(1).max(1) as f32;
@@ -52,7 +57,13 @@ fn paint(line: &Line, slots: usize, max: u64, area: Bounds<Pixels>, window: &mut
 }
 
 // The newest value is at the right end, the last line lies on top
-pub fn line_chart(lines: Vec<Line>, slots: usize, max: u64, height: f32, cx: &App) -> impl IntoElement {
+pub fn line_chart(
+    lines: Vec<Line>,
+    slots: usize,
+    max: u64,
+    height: f32,
+    cx: &App,
+) -> impl IntoElement {
     let p = Palette::current(cx);
     gpui_kit::div()
         .w_full()

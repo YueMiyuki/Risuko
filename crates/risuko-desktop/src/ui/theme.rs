@@ -152,7 +152,11 @@ impl Palette {
             fill,
             fill_hover,
             fill_press,
-            thumb: if seed.is_dark { mix(bg, text_1, 0.2) } else { bg },
+            thumb: if seed.is_dark {
+                mix(bg, text_1, 0.2)
+            } else {
+                bg
+            },
             primary,
             primary_fg: solid(seed.on_accent),
             primary_hover: lighter(primary, step),
@@ -193,7 +197,11 @@ impl Palette {
     }
 
     fn shadow(&self, drop: f32, blur: f32, strength: f32) -> Vec<BoxShadow> {
-        let strength = if self.is_dark { strength * 2.5 } else { strength };
+        let strength = if self.is_dark {
+            strength * 2.5
+        } else {
+            strength
+        };
         vec![BoxShadow {
             color: hsla(0., 0., 0., strength),
             offset: point(px(0.), px(drop)),

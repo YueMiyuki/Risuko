@@ -1,6 +1,6 @@
 use risuko_core::utils::speed_limit::EngineMode;
 use risuko_core::RisukoCore;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowStyle {
@@ -14,6 +14,14 @@ pub struct Prefs(Value);
 impl Prefs {
     pub fn load(core: &RisukoCore) -> Self {
         Self(core.get_config().unwrap_or_default())
+    }
+
+    pub fn with(&self, patch: &Map<String, Value>) -> Self {
+        let mut all = self.0.clone();
+        if let Some(all) = all.as_object_mut() {
+            all.extend(patch.clone());
+        }
+        Self(all)
     }
 
     pub fn all(&self) -> &Value {
@@ -66,6 +74,8 @@ impl Prefs {
     }
 
     pub fn engine_mode(&self) -> EngineMode {
-        self.0.as_object().map_or(EngineMode::Max, EngineMode::from_config)
+        self.0
+            .as_object()
+            .map_or(EngineMode::Max, EngineMode::from_config)
     }
 }

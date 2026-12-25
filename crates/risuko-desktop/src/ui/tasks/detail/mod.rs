@@ -180,16 +180,24 @@ impl DetailPanel {
         let select = move |tab, window: &mut Window, cx: &mut App| {
             let _ = panel.update(cx, |panel, cx| panel.select(tab, window, cx));
         };
-        let tabs = shown.into_iter().fold(Tabs::new(self.tab, select), |tabs, tab| {
-            let (id, label) = match tab {
-                Tab::Overview => ("detail-tab-General", "task.detail-tab-general"),
-                Tab::Files => ("detail-tab-Files", "task.detail-tab-files"),
-                Tab::Trackers => ("detail-tab-Trackers", "task.detail-tab-trackers"),
-                Tab::Peers => ("detail-tab-Peers", "task.detail-tab-peers"),
-            };
-            tabs.tab(id, t.t(label), tab)
-        });
-        Some(h_flex().flex_row_dir(cx).px(inset::WELL).flex_shrink_0().child(tabs))
+        let tabs = shown
+            .into_iter()
+            .fold(Tabs::new(self.tab, select), |tabs, tab| {
+                let (id, label) = match tab {
+                    Tab::Overview => ("detail-tab-General", "task.detail-tab-general"),
+                    Tab::Files => ("detail-tab-Files", "task.detail-tab-files"),
+                    Tab::Trackers => ("detail-tab-Trackers", "task.detail-tab-trackers"),
+                    Tab::Peers => ("detail-tab-Peers", "task.detail-tab-peers"),
+                };
+                tabs.tab(id, t.t(label), tab)
+            });
+        Some(
+            h_flex()
+                .flex_row_dir(cx)
+                .px(inset::WELL)
+                .flex_shrink_0()
+                .child(tabs),
+        )
     }
 
     fn body(&mut self, cx: &mut Context<Self>) -> AnyElement {

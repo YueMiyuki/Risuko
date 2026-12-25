@@ -145,7 +145,10 @@ pub fn raise<D: Dialog>(window: &mut Window, cx: &mut App) -> Option<Entity<D>> 
     let modals = part_of_window::<Modals>(window, cx)?;
     modals.update(cx, |modals, cx| {
         let as_kind = |open: &Open| open.view.clone().downcast::<D>().ok();
-        let index = modals.stack.iter().position(|open| as_kind(open).is_some())?;
+        let index = modals
+            .stack
+            .iter()
+            .position(|open| as_kind(open).is_some())?;
         let open = modals.stack.remove(index);
         let dialog = as_kind(&open);
         open.focus.focus(window, cx);
@@ -168,7 +171,11 @@ impl Render for Modals {
             self.last_shown = None;
             return div().into_any_element();
         };
-        let shade = if Palette::current(cx).is_dark { 0.5 } else { 0.28 };
+        let shade = if Palette::current(cx).is_dark {
+            0.5
+        } else {
+            0.28
+        };
         let backdrop = div()
             .id("workspace-modal-backdrop")
             .absolute()

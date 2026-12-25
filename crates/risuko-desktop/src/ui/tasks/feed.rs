@@ -102,7 +102,10 @@ impl TaskFeed {
         }
         let (query, moves) = (self.query.clone(), self.moves);
         let asked = query.clone();
-        let answer = run_on_core(&core(cx), |core| async move { core.list_tasks(&query).await });
+        let answer = run_on_core(
+            &core(cx),
+            |core| async move { core.list_tasks(&query).await },
+        );
         cx.spawn(async move |feed, cx| {
             let answer = answer.await;
             let _ = feed.update(cx, |feed, cx| {
@@ -122,7 +125,13 @@ impl TaskFeed {
     }
 
     // Shown at once. A list that was read before the move no longer counts
-    pub fn move_tasks(&mut self, gids: &[String], target: &str, after: bool, cx: &mut Context<Self>) {
+    pub fn move_tasks(
+        &mut self,
+        gids: &[String],
+        target: &str,
+        after: bool,
+        cx: &mut Context<Self>,
+    ) {
         let tasks = &mut self.list.tasks;
         let is_moved = |task: &TaskView| gids.contains(&task.gid);
         if gids.iter().any(|gid| gid == target) {

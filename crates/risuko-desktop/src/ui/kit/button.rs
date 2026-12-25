@@ -211,7 +211,11 @@ impl RenderOnce for Btn {
         let glyph = if self.height <= 24. { 13. } else { 15. };
         let spin = ElementId::from((self.id.clone(), "spin"));
         let tip = self.label.clone();
-        let rest = if self.selected { p.fill_press } else { paint.rest };
+        let rest = if self.selected {
+            p.fill_press
+        } else {
+            paint.rest
+        };
         let text = if self.selected { p.text_1 } else { paint.text };
 
         h_flex()

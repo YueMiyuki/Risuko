@@ -45,11 +45,17 @@ fn pick_file(file: &FileView, state: TaskState, p: &Palette) -> PickFile {
 impl Picks {
     pub fn follow(&mut self, files: &[FileView], state: TaskState, cx: &mut App) {
         let p = Palette::current(cx);
-        let rows: Vec<PickFile> = files.iter().map(|file| pick_file(file, state, &p)).collect();
+        let rows: Vec<PickFile> = files
+            .iter()
+            .map(|file| pick_file(file, state, &p))
+            .collect();
         let selected = files.iter().filter(|file| file.selected);
         let selected: BTreeSet<usize> = selected.map(|file| file.index).collect();
         let is_changed = self.is_changed(cx);
-        let same = self.picker.as_ref().filter(|picker| picker.read(cx).len() == files.len());
+        let same = self
+            .picker
+            .as_ref()
+            .filter(|picker| picker.read(cx).len() == files.len());
         let Some(picker) = same else {
             self.saved = selected.clone();
             self.picker = Some(cx.new(|_| FilePicker::new(rows, selected)));

@@ -6,8 +6,8 @@ use risuko_core::tasks::TaskError;
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
-use crate::ui::dialogs::confirm::{Answer, Confirm};
 use crate::ui::dialogs::cloudflare::{self, Challenge};
+use crate::ui::dialogs::confirm::{Answer, Confirm};
 use crate::ui::dialogs::schedule;
 use crate::ui::kit::toast::{Kind, Toast};
 use crate::ui::shared::{ask_core, i18n, tell_error, tr};
@@ -148,9 +148,15 @@ pub fn reference_of(code: &str) -> Option<String> {
 
 fn ask_about_script(command: String, args: String, window: &mut Window, cx: &mut App) {
     let (program, given) = ScriptPair::new(&command, &args).visible_summary();
-    let mut code = format!("{}: {program}", tr("preferences.completion-script-command", cx));
+    let mut code = format!(
+        "{}: {program}",
+        tr("preferences.completion-script-command", cx)
+    );
     if !given.trim().is_empty() {
-        code += &format!("\n{}: {given}", tr("preferences.completion-script-args", cx));
+        code += &format!(
+            "\n{}: {given}",
+            tr("preferences.completion-script-args", cx)
+        );
     }
     Confirm::ask("script", tr("preferences.completion-script", cx), cx)
         .text(tr("preferences.script-approval-text", cx))

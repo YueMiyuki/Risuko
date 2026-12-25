@@ -193,12 +193,8 @@ impl Render for Confirm {
         } else {
             yes.primary()
         };
-        div().track_focus(&self.focus).child(
-            sheet
-                .children(code)
-                .children(option)
-                .action(no)
-                .action(yes),
-        )
+        div()
+            .track_focus(&self.focus)
+            .child(sheet.children(code).children(option).action(no).action(yes))
     }
 }

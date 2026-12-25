@@ -20,12 +20,16 @@ struct MainWindow {
 impl Global for MainWindow {}
 
 pub fn is_main_open(cx: &App) -> bool {
-    let main = cx.try_global::<MainWindow>().and_then(|main| main.open.as_ref());
+    let main = cx
+        .try_global::<MainWindow>()
+        .and_then(|main| main.open.as_ref());
     main.is_some_and(|(_, view)| view.upgrade().is_some())
 }
 
 pub fn on_main(cx: &mut App, act: impl FnOnce(&mut Window, &mut App)) {
-    let open = cx.try_global::<MainWindow>().and_then(|main| main.open.clone());
+    let open = cx
+        .try_global::<MainWindow>()
+        .and_then(|main| main.open.clone());
     if let Some((handle, _)) = open {
         let _ = cx.update_window(handle, |_, window, cx| act(window, cx));
     }
@@ -35,7 +39,9 @@ pub fn on_workspace(
     cx: &mut App,
     act: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>),
 ) {
-    let open = cx.try_global::<MainWindow>().and_then(|main| main.open.clone());
+    let open = cx
+        .try_global::<MainWindow>()
+        .and_then(|main| main.open.clone());
     if let Some((handle, view)) = open {
         let _ = cx.update_window(handle, |_, window, cx| {
             let _ = view.update(cx, |view, cx| act(view, window, cx));

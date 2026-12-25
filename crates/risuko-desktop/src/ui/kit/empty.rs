@@ -8,12 +8,7 @@ use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, Palette};
 
-pub fn empty(
-    mark: IconName,
-    text: impl Into<SharedString>,
-    action: Option<Btn>,
-    cx: &App,
-) -> Div {
+pub fn empty(mark: IconName, text: impl Into<SharedString>, action: Option<Btn>, cx: &App) -> Div {
     let p = Palette::current(cx);
     v_flex()
         .flex_1()

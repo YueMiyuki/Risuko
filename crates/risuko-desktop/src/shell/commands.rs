@@ -65,6 +65,7 @@ pub enum Command {
     Restart,
     Visit(&'static str),
     Go(Place),
+    FindSetting(String),
     NewTask(Option<String>),
     PickFiles,
     CreateTorrent,
@@ -116,6 +117,7 @@ impl Command {
             }
             Self::Quit
             | Self::Go(_)
+            | Self::FindSetting(_)
             | Self::NewTask(_)
             | Self::PickFiles
             | Self::CreateTorrent

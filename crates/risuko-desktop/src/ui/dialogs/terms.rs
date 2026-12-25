@@ -73,7 +73,11 @@ impl Render for Terms {
             Sheet::new("legal-gate-card", tr("app.legal-title", cx))
                 .text(tr("app.legal-body", cx))
                 .width(440.)
-                .child(gpui_kit::div().note(&p).child(tr("app.legal-agree-note", cx)))
+                .child(
+                    gpui_kit::div()
+                        .note(&p)
+                        .child(tr("app.legal-agree-note", cx)),
+                )
                 .start(terms)
                 .start(privacy)
                 .action(accept),

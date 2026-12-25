@@ -231,8 +231,10 @@ impl FilePicker {
     }
 
     pub fn set_notes(&mut self, files: Vec<PickFile>, cx: &mut Context<Self>) {
-        let mut notes: std::collections::HashMap<usize, _> =
-            files.into_iter().map(|file| (file.index, file.note)).collect();
+        let mut notes: std::collections::HashMap<usize, _> = files
+            .into_iter()
+            .map(|file| (file.index, file.note))
+            .collect();
         for leaf in &mut self.files {
             leaf.file.note = notes.remove(&leaf.file.index).flatten();
         }
@@ -302,7 +304,13 @@ impl FilePicker {
             }))
             .child(mark)
             .child(icon(chevron, 12., cx).text_color(p.text_3))
-            .child(div().flex_1().min_w_0().truncate().child(folder.name.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(folder.name.clone()),
+            )
             .into_any_element()
     }
 
@@ -313,9 +321,11 @@ impl FilePicker {
         let is_chosen = self.chosen.contains(&index);
         let tip = SharedString::from(leaf.file.path.clone());
         let mark = self.mark(format!("file-cb-{index}").into(), at..at + 1, cx);
-        let note = leaf.file.note.clone().map(|(note, color)| {
-            div().flex_shrink_0().text_color(color).child(note)
-        });
+        let note = leaf
+            .file
+            .note
+            .clone()
+            .map(|(note, color)| div().flex_shrink_0().text_color(color).child(note));
         line(leaf.depth, cx)
             .id(SharedString::from(format!("file-name-{index}")))
             .on_click(cx.listener(move |picker, _, _, cx| {
@@ -351,7 +361,10 @@ impl FilePicker {
     fn top(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = i18n(cx);
         let p = Palette::current(cx);
-        let chosen = self.files.iter().filter(|leaf| self.chosen.contains(&leaf.file.index));
+        let chosen = self
+            .files
+            .iter()
+            .filter(|leaf| self.chosen.contains(&leaf.file.index));
         let size: u64 = chosen.map(|leaf| leaf.file.length).sum();
         let sum = [
             ("selectedFilesCount", self.chosen.len().to_string()),
@@ -360,7 +373,10 @@ impl FilePicker {
         let sum = sum.each_ref().map(|(name, value)| (*name, value.as_str()));
         let has = |kind: Kind| self.files.iter().any(|leaf| leaf.kind == kind);
         let kinds = FILTERS.iter().filter(|(kind, ..)| has(*kind));
-        let is_mixed = self.files.iter().any(|leaf| leaf.kind != self.files[0].kind);
+        let is_mixed = self
+            .files
+            .iter()
+            .any(|leaf| leaf.kind != self.files[0].kind);
         let kinds = kinds.filter(|_| is_mixed).map(|(kind, id, label)| {
             let kind = *kind;
             Btn::icon(*id, kind.icon(), t.t(label)).on_click(cx.listener(
@@ -442,11 +458,20 @@ mod tests {
             Line::Folder(id) => {
                 let folder = &picker.folders[*id];
                 let (start, end) = (folder.files.start, folder.files.end);
-                format!("{}{}/ {start}..{end}", " ".repeat(folder.depth), folder.name)
+                format!(
+                    "{}{}/ {start}..{end}",
+                    " ".repeat(folder.depth),
+                    folder.name
+                )
             }
             Line::File(at) => {
                 let leaf = &picker.files[*at];
-                format!("{}{} {}", " ".repeat(leaf.depth), leaf.name, leaf.file.index)
+                format!(
+                    "{}{} {}",
+                    " ".repeat(leaf.depth),
+                    leaf.name,
+                    leaf.file.index
+                )
             }
         };
         picker.lines.iter().map(draw).collect()
@@ -454,7 +479,10 @@ mod tests {
 
     #[test]
     fn files_are_grouped_by_folder_without_the_part_they_all_share() {
-        assert_eq!(tree(&["/dl/Show/a.mkv", "/dl/Show/b.mkv"]), ["a.mkv 1", "b.mkv 2"]);
+        assert_eq!(
+            tree(&["/dl/Show/a.mkv", "/dl/Show/b.mkv"]),
+            ["a.mkv 1", "b.mkv 2"]
+        );
         assert_eq!(
             tree(&["S/2/x.mkv", "S/1/e/y.srt", "S/1/z.mkv", "S/info.txt"]),
             [

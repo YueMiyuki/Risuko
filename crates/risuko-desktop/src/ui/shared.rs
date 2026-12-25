@@ -8,6 +8,7 @@ use gpui_kit::{
 use risuko_core::i18n::I18n;
 use risuko_core::policies::CoreEvent;
 use risuko_core::RisukoCore;
+use serde_json::{Map, Value};
 use tokio::sync::oneshot;
 
 use super::kit::toast;
@@ -20,6 +21,8 @@ impl EventEmitter<CoreEvent> for CoreEvents {}
 struct Shared {
     core: Arc<RisukoCore>,
     prefs: Arc<Prefs>,
+    // Changed here and not saved by the core yet
+    unsaved: Map<String, Value>,
     i18n: I18n,
     events: Entity<CoreEvents>,
 }
@@ -30,19 +33,31 @@ pub fn install(core: Arc<RisukoCore>, cx: &mut App) {
     let events = cx.new(|_| CoreEvents);
     cx.set_global(Shared {
         prefs: Arc::new(Prefs::load(&core)),
+        unsaved: Map::new(),
         i18n: core.i18n(),
         core,
         events,
     });
 }
 
-pub fn reload_prefs(cx: &mut App) -> Arc<Prefs> {
+pub fn reload_prefs(cx: &mut App) {
     let core = core(cx);
-    let prefs = Arc::new(Prefs::load(&core));
+    let saved = Prefs::load(&core);
     let shared = cx.global_mut::<Shared>();
-    shared.prefs = prefs.clone();
+    shared.prefs = Arc::new(saved.with(&shared.unsaved));
     shared.i18n = core.i18n();
-    prefs
+}
+
+pub fn show_unsaved(patch: &Map<String, Value>, cx: &mut App) {
+    let shared = cx.global_mut::<Shared>();
+    shared.unsaved.extend(patch.clone());
+    shared.prefs = Arc::new(shared.prefs.with(patch));
+}
+
+pub fn forget_unsaved(patch: &Map<String, Value>, cx: &mut App) {
+    let unsaved = &mut cx.global_mut::<Shared>().unsaved;
+    unsaved.retain(|key, value| patch.get(key) != Some(value));
+    reload_prefs(cx);
 }
 
 pub fn core(cx: &App) -> Arc<RisukoCore> {
@@ -185,7 +200,11 @@ pub struct Turn(Asking);
 impl Turn {
     pub fn take(&mut self) -> bool {
         let is_free = self.0 == Asking::Idle;
-        self.0 = if is_free { Asking::Busy } else { Asking::BusyAndStale };
+        self.0 = if is_free {
+            Asking::Busy
+        } else {
+            Asking::BusyAndStale
+        };
         is_free
     }
 

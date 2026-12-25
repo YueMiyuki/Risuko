@@ -17,6 +17,7 @@ pub(crate) mod windows;
 use gpui_kit::{App, Global};
 
 pub use commands::{Command, ListAct, Outside, Place, TaskAct};
+pub use events::follow_prefs;
 
 impl Global for Outside {}
 

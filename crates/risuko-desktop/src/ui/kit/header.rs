@@ -71,7 +71,14 @@ impl RenderOnce for Header {
                             .test_support(),
                     )
                     .when_some(self.caption, |el, caption| {
-                        el.child(div().min_w_0().pb(px(4.)).truncate().note(&p).child(caption))
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .pb(px(4.))
+                                .truncate()
+                                .note(&p)
+                                .child(caption),
+                        )
                     }),
             )
             .children(self.actions)

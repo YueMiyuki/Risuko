@@ -55,7 +55,12 @@ impl RenderOnce for Group {
             .w_full()
             .gap(gap::PEER)
             .when_some(self.title, |el, title| {
-                el.child(div().ps(inset::WELL, cx).heading(&p).child(paragraph(title)))
+                el.child(
+                    div()
+                        .ps(inset::WELL, cx)
+                        .heading(&p)
+                        .child(paragraph(title)),
+                )
             })
             .child(card)
             .when_some(self.note, |el, note| {
@@ -69,7 +74,7 @@ pub struct Row {
     label: SharedString,
     hint: Option<SharedString>,
     control: Option<AnyElement>,
-    below: Option<AnyElement>,
+    below: Vec<AnyElement>,
 }
 
 impl Row {
@@ -78,7 +83,7 @@ impl Row {
             label: label.into(),
             hint: None,
             control: None,
-            below: None,
+            below: Vec::new(),
         }
     }
 
@@ -93,7 +98,7 @@ impl Row {
     }
 
     pub fn below(mut self, el: impl IntoElement) -> Self {
-        self.below = Some(el.into_any_element());
+        self.below.push(el.into_any_element());
         self
     }
 }

@@ -7,7 +7,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{v_flex, StyledExt as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, Div, ElementId, Entity, IntoElement, ParentElement as _, SharedString,
+    div, px, App, Div, ElementId, Entity, Hsla, IntoElement, ParentElement as _, SharedString,
     Styled, Window,
 };
 
@@ -43,6 +43,15 @@ fn starts_on_the_left(state: &Entity<InputState>, cx: &App) -> bool {
     letter.is_some_and(|c| !is_right_to_left(c))
 }
 
+// White like paper in a light window, lifted off the ground in a dark one
+fn field_color(p: &Palette) -> Hsla {
+    if p.is_dark {
+        p.fill
+    } else {
+        p.bg
+    }
+}
+
 pub fn text_field(state: &Entity<InputState>, cx: &App) -> Input {
     let p = Palette::current(cx);
     Styled::h(Input::new(state), px(FIELD_HEIGHT))
@@ -51,7 +60,7 @@ pub fn text_field(state: &Entity<InputState>, cx: &App) -> Input {
         .px(inset::CONTROL)
         .py_0()
         .rounded(px(7.))
-        .bg(p.fill)
+        .bg(field_color(&p))
         .border_color(p.border)
         .text_size(sp(13.))
 }
@@ -59,6 +68,7 @@ pub fn text_field(state: &Entity<InputState>, cx: &App) -> Input {
 pub fn search_field(state: &Entity<InputState>, cx: &App) -> Input {
     let p = Palette::current(cx);
     text_field(state, cx)
+        .bg(p.fill)
         .border_color(gpui_kit::transparent_black())
         .prefix(icon(IconName::Search, 13., cx).text_color(p.text_3))
         .cleanable(true)
@@ -70,7 +80,7 @@ pub fn text_area(state: &Entity<TextareaState>, cx: &App) -> Textarea {
         .min_w_0()
         .min_h(px(64.))
         .rounded(px(7.))
-        .bg(p.fill)
+        .bg(field_color(&p))
         .border_color(p.border)
         .text_size(sp(13.))
 }

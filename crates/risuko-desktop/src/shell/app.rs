@@ -2,9 +2,11 @@ use std::time::Duration;
 
 use gpui_kit::{App, AsyncApp, Global};
 use risuko_core::RisukoCore;
+use tokio::sync::oneshot;
 
 use super::{os_services, single_instance::SingleInstanceGuard, windows};
 use crate::ui::kit::toast;
+use crate::ui::settings::take_unsaved;
 use crate::ui::shared::{core, i18n, run_on_core, tr};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,7 +30,7 @@ pub fn install(only_instance: Option<SingleInstanceGuard>, cx: &mut App) {
     });
     cx.on_app_quit(|cx| {
         cx.global_mut::<Process>().only_instance.take();
-        let stopped = run_on_core(&core(cx), |core| async move { stop(&core).await });
+        let stopped = save_and_stop(cx);
         async move {
             let _ = stopped.await;
         }
@@ -53,6 +55,18 @@ pub async fn stop(core: &RisukoCore) -> Result<(), String> {
     core.stop_engine().await
 }
 
+fn save_and_stop(cx: &mut App) -> oneshot::Receiver<Result<(), String>> {
+    let unsaved = take_unsaved(cx);
+    run_on_core(&core(cx), |core| async move {
+        if !unsaved.is_empty() {
+            if let Err(err) = core.save_preference(unsaved.into(), false).await {
+                tracing::warn!("The last changed settings were not saved: {err}");
+            }
+        }
+        stop(&core).await
+    })
+}
+
 fn start(life: Life, cx: &mut App) -> bool {
     let process = cx.global_mut::<Process>();
     let is_free = process.life == Life::Running;
@@ -66,7 +80,7 @@ pub fn quit(cx: &mut App) {
     if !start(Life::Quitting, cx) {
         return;
     }
-    let mut stopped = run_on_core(&core(cx), |core| async move { stop(&core).await });
+    let mut stopped = save_and_stop(cx);
     let slow = cx.background_executor().timer(Duration::from_millis(400));
     cx.spawn(async move |cx| {
         tokio::select! {
@@ -92,7 +106,7 @@ pub fn restart(cx: &mut App) {
     }
     let text = tr("app.update-relaunching", cx);
     windows::on_main(cx, |window, cx| toast::info(text, window, cx));
-    let stopped = run_on_core(&core(cx), |core| async move { stop(&core).await });
+    let stopped = save_and_stop(cx);
     cx.spawn(async move |cx| {
         let stopped = stopped.await.unwrap_or_else(|e| Err(e.to_string()));
         let left = stopped.and_then(|()| {

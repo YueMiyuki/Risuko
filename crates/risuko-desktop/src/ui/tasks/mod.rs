@@ -118,7 +118,9 @@ impl TasksPage {
             cx.observe_in(&feed, window, |page, feed, window, cx| {
                 page.selection.keep_present(feed.read(cx).tasks());
                 if let Some(flight) = page.flight.as_ref().filter(|flight| flight.is_open) {
-                    flight.panel.update(cx, |panel, cx| panel.refresh(window, cx));
+                    flight
+                        .panel
+                        .update(cx, |panel, cx| panel.refresh(window, cx));
                 }
                 cx.notify();
             }),
@@ -203,12 +205,19 @@ impl TasksPage {
 
     pub fn run_list(&mut self, act: ListAct, window: &mut Window, cx: &mut Context<Self>) {
         let chosen = self.selection.in_order(self.feed.read(cx).tasks());
-        let gids = || chosen.iter().map(|task| task.gid.clone()).collect::<Vec<_>>();
+        let gids = || {
+            chosen
+                .iter()
+                .map(|task| task.gid.clone())
+                .collect::<Vec<_>>()
+        };
         match act {
             ListAct::Refresh => self.feed.update(cx, |feed, cx| feed.refresh(cx)),
             ListAct::Search => self.search.focus_handle(cx).focus(window, cx),
             ListAct::SelectAll => self.select_all(cx),
-            ListAct::Pause if !chosen.is_empty() => run_batch(Batch::Pause, Some(gids()), window, cx),
+            ListAct::Pause if !chosen.is_empty() => {
+                run_batch(Batch::Pause, Some(gids()), window, cx)
+            }
             ListAct::Resume if !chosen.is_empty() => {
                 run_batch(Batch::Resume, Some(gids()), window, cx);
             }
@@ -251,7 +260,10 @@ impl TasksPage {
     }
 
     pub fn act(&mut self, act: TaskAct, gid: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.flight.as_ref().map(|flight| flight.panel.read(cx).task());
+        let shown = self
+            .flight
+            .as_ref()
+            .map(|flight| flight.panel.read(cx).task());
         let shown = shown.filter(|task| task.gid == gid).cloned();
         let Some(task) = self.feed.read(cx).task(gid).cloned().or(shown) else {
             return;
@@ -266,14 +278,20 @@ impl TasksPage {
     fn open_detail(&mut self, task: TaskView, window: &mut Window, cx: &mut Context<Self>) {
         self.selection.only(&task.gid);
         if let Some(flight) = self.flight.as_mut().filter(|flight| flight.is_open) {
-            flight.panel.update(cx, |panel, cx| panel.show(task, window, cx));
+            flight
+                .panel
+                .update(cx, |panel, cx| panel.show(task, window, cx));
             return;
         }
         let from = self.row_bounds(&task.gid, window, cx);
         let panel = cx.new(|cx| DetailPanel::new(task, window, cx));
-        cx.subscribe_in(&panel, window, |page, _, _: &gpui_kit::DismissEvent, window, cx| {
-            page.close_detail(window, cx);
-        })
+        cx.subscribe_in(
+            &panel,
+            window,
+            |page, _, _: &gpui_kit::DismissEvent, window, cx| {
+                page.close_detail(window, cx);
+            },
+        )
         .detach();
         if !flight::is_beside(window) {
             panel.focus_handle(cx).focus(window, cx);
@@ -301,7 +319,12 @@ impl TasksPage {
 
     // Where the row is when no detail takes room from the list, if any of it shows
     fn row_bounds(&self, gid: &str, window: &Window, cx: &App) -> Option<Bounds<Pixels>> {
-        let place = self.feed.read(cx).tasks().iter().position(|task| task.gid == gid)?;
+        let place = self
+            .feed
+            .read(cx)
+            .tasks()
+            .iter()
+            .position(|task| task.gid == gid)?;
         let list = self.rows.0.borrow().base_handle.clone();
         let (height, view) = (self.height(window, cx), list.bounds());
         let area = self.area.get();
@@ -313,7 +336,13 @@ impl TasksPage {
         (row.bottom() > view.top() && row.top() < view.bottom()).then_some(row)
     }
 
-    fn click_row(&mut self, gid: &str, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn click_row(
+        &mut self,
+        gid: &str,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.gesture.take_click() || cx.has_active_drag() {
             return;
         }
@@ -337,14 +366,25 @@ impl TasksPage {
     }
 
     fn follow_in_detail(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let chosen = self.selection.last().and_then(|gid| self.feed.read(cx).task(gid));
+        let chosen = self
+            .selection
+            .last()
+            .and_then(|gid| self.feed.read(cx).task(gid));
         let flight = self.flight.as_ref().filter(|flight| flight.is_open);
         if let (Some(task), Some(flight)) = (chosen.cloned(), flight) {
-            flight.panel.update(cx, |panel, cx| panel.show(task, window, cx));
+            flight
+                .panel
+                .update(cx, |panel, cx| panel.show(task, window, cx));
         }
     }
 
-    fn open_row_menu(&mut self, gid: &str, at: gpui_kit::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_row_menu(
+        &mut self,
+        gid: &str,
+        at: gpui_kit::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.selection.has(gid) {
             self.selection.only(gid);
         }
@@ -366,7 +406,9 @@ impl TasksPage {
         match (key, last) {
             ("up" | "down", Some(_)) if keys.alt => self.move_by_key(key == "down", cx),
             ("up" | "down" | "home" | "end", _) if !keys.secondary(cx) && !keys.alt => {
-                let place = self.selection.step(key, keys.shift, self.feed.read(cx).tasks());
+                let place = self
+                    .selection
+                    .step(key, keys.shift, self.feed.read(cx).tasks());
                 let Some(place) = place else {
                     return;
                 };
@@ -407,8 +449,10 @@ impl TasksPage {
             (ListAct::ResumeAll, ListAct::PauseAll)
         };
         let label = |all: &str, chosen: &str| t.t(if count > 0 { chosen } else { all });
-        let act = |act: ListAct| move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-            Command::List(act).send(cx);
+        let act = |act: ListAct| {
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                Command::List(act).send(cx);
+            }
         };
         Header::new(t.t(title_key(query.view)))
             .caption(caption)
@@ -479,7 +523,12 @@ impl TasksPage {
         empty(IconName::Inbox, tr("task.no-task", cx), Some(add), cx).into_any_element()
     }
 
-    fn visible_rows(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn visible_rows(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let height = self.height(window, cx);
         let style = prefs(cx).row_style();
         let away = self.flight.as_ref().and_then(|flight| flight.row_away(cx));
@@ -559,9 +608,10 @@ impl Render for TasksPage {
         let p = Palette::current(cx);
         let is_rtl = LayoutDirection::global(cx).is_rtl();
         let area = self.area.clone();
-        let shown = self.flight.as_mut().and_then(|flight| {
-            flight.draw(area.get(), is_rtl, window, cx)
-        });
+        let shown = self
+            .flight
+            .as_mut()
+            .and_then(|flight| flight.draw(area.get(), is_rtl, window, cx));
         if shown.is_none() {
             self.flight = None;
         }

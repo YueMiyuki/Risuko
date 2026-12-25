@@ -7,11 +7,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::base::LogicalStyledExt as _;
-use gpui_kit::component::theme::Theme;
 use gpui_kit::component::h_flex;
+use gpui_kit::component::theme::Theme;
 use gpui_kit::{
-    div, px, ActivityGuard, AnyView, App, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window,
+    div, px, ActivityGuard, AnyView, App, AppContext as _, Context, Entity, ExternalPaths,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
+    Window,
 };
 use risuko_core::cloud_auth::LinkLoginOutcome;
 use risuko_core::policies::CoreEvent;
@@ -198,17 +199,44 @@ impl Workspace {
         match command {
             Command::Quit => self.ask_to_quit(window, cx),
             Command::Go(place) => self.go(place, window, cx),
+            Command::FindSetting(text) => {
+                self.go(Place::Settings, window, cx);
+                if let Some(page) = self.open_page::<SettingsPage>(Place::Settings, window, cx) {
+                    page.update(cx, |page, cx| page.find(&text, window, cx));
+                }
+            }
             Command::NewTask(link) => {
                 let links = link.into_iter().collect();
-                self.add(Seed { links, ..Seed::default() }, window, cx);
+                self.add(
+                    Seed {
+                        links,
+                        ..Seed::default()
+                    },
+                    window,
+                    cx,
+                );
             }
             Command::PickFiles => {
                 let picks_files = true;
-                self.add(Seed { picks_files, ..Seed::default() }, window, cx);
+                self.add(
+                    Seed {
+                        picks_files,
+                        ..Seed::default()
+                    },
+                    window,
+                    cx,
+                );
             }
             Command::OpenFile(path) => {
                 let files = vec![path.into()];
-                self.add(Seed { files, ..Seed::default() }, window, cx);
+                self.add(
+                    Seed {
+                        files,
+                        ..Seed::default()
+                    },
+                    window,
+                    cx,
+                );
             }
             Command::OpenLink(link) => self.open_link(link, window, cx),
             Command::CreateTorrent => window.defer(cx, create_torrent::open),
@@ -267,20 +295,32 @@ impl Workspace {
             .update(cx, |tasks, cx| tasks.show(filter, window, cx));
     }
 
-    fn page(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) -> Option<OpenPage> {
+    fn page(
+        &mut self,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<OpenPage> {
         if place == Place::Tasks {
             return None;
         }
         let page = self.pages.entry(place).or_insert_with(|| match place {
-            Place::Tasks | Place::Share => {
-                OpenPage::new(cx.new(|cx| SharePage::new(window, cx)))
-            }
+            Place::Tasks | Place::Share => OpenPage::new(cx.new(|cx| SharePage::new(window, cx))),
             Place::Soulseek => OpenPage::new(cx.new(|cx| SoulseekPage::new(window, cx))),
             Place::Stats => OpenPage::new(cx.new(|cx| StatsPage::new(window, cx))),
             Place::Health => OpenPage::new(cx.new(|cx| HealthPage::new(window, cx))),
             Place::Settings => OpenPage::new(cx.new(|cx| SettingsPage::new(window, cx))),
         });
         Some(page.clone())
+    }
+
+    fn open_page<P: Page>(
+        &mut self,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<P>> {
+        self.page(place, window, cx)?.view.downcast().ok()
     }
 
     pub fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
@@ -307,14 +347,19 @@ impl Workspace {
             finish_login(&link, window, cx);
         } else if lower.starts_with("risuko://share/") {
             self.go(Place::Share, window, cx);
-            let page = self.page(Place::Share, window, cx);
-            let page = page.and_then(|page| page.view.downcast::<SharePage>().ok());
-            if let Some(page) = page {
+            if let Some(page) = self.open_page::<SharePage>(Place::Share, window, cx) {
                 page.update(cx, |page, cx| page.open_link(&link, window, cx));
             }
         } else if !single_instance::is_deep_link(&link) {
             let links = vec![link];
-            self.add(Seed { links, ..Seed::default() }, window, cx);
+            self.add(
+                Seed {
+                    links,
+                    ..Seed::default()
+                },
+                window,
+                cx,
+            );
         }
     }
 
@@ -355,7 +400,14 @@ impl Workspace {
         if files.is_empty() {
             toast::error(tr("task.new-task-file-required", cx), window, cx);
         } else {
-            self.add(Seed { files, ..Seed::default() }, window, cx);
+            self.add(
+                Seed {
+                    files,
+                    ..Seed::default()
+                },
+                window,
+                cx,
+            );
         }
     }
 

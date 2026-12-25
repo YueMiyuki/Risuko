@@ -12,6 +12,8 @@ gpui_kit::assets::icon_assets!(
         CalendarClock,
         ChartColumn,
         Clock,
+        CloudUpload,
+        Dices,
         Download,
         Film,
         FolderTree,
@@ -27,11 +29,14 @@ gpui_kit::assets::icon_assets!(
         Minimize2,
         Music,
         Package,
+        Radio,
         RotateCcw,
         SearchX,
         Share2,
+        SlidersHorizontal,
         Trash,
         Users,
+        Wrench,
         X,
     ]
 );
@@ -91,7 +96,10 @@ mod tests {
     #[test]
     fn every_icon_in_the_sources_is_bundled() {
         let mut used = Vec::new();
-        used_icons(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut used);
+        used_icons(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut used,
+        );
         assert!(used.len() > 50);
         let bundled = RisukoAssets.list("icons/").expect("list icons");
         let bundled: Vec<String> = bundled.iter().map(|path| path.replace('-', "")).collect();

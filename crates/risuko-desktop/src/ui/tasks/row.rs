@@ -16,8 +16,8 @@ use risuko_core::utils::format::{
 use super::acts::{self, name_of};
 use super::menu::task_menu;
 use crate::shell::{Command, TaskAct};
-use crate::ui::kit::{icon, menu_button, Btn, Meter, TextStyle as _, TIP_DELAY};
 use crate::ui::files::Kind;
+use crate::ui::kit::{icon, menu_button, Btn, Meter, TextStyle as _, TIP_DELAY};
 use crate::ui::prefs::RowStyle;
 use crate::ui::shared::i18n;
 use crate::ui::spacing::{gap, inset};
@@ -68,7 +68,10 @@ pub fn error_text(error: &TaskError, t: &I18n) -> Option<String> {
     };
     let needed = repair.needed_blocks.to_string();
     let available = repair.available_blocks.to_string();
-    let blocks = [("neededBlocks", needed.as_str()), ("availableBlocks", &available)];
+    let blocks = [
+        ("neededBlocks", needed.as_str()),
+        ("availableBlocks", &available),
+    ];
     let next = if repair.partials_retained {
         "task.usenet-repair-partials-retained"
     } else {
@@ -79,7 +82,8 @@ pub fn error_text(error: &TaskError, t: &I18n) -> Option<String> {
 }
 
 pub fn speed_text(task: &TaskView) -> Option<String> {
-    let up = (task.upload_speed > 0).then(|| format!("↑ {}", format_speed_precision(task.upload_speed, 1)));
+    let up = (task.upload_speed > 0)
+        .then(|| format!("↑ {}", format_speed_precision(task.upload_speed, 1)));
     let down = matches!(task.state, TaskState::Active)
         .then(|| format!("↓ {}", format_speed_precision(task.download_speed, 1)));
     let parts: Vec<String> = up.into_iter().chain(down).collect();
@@ -92,7 +96,11 @@ fn amount(task: &TaskView) -> Option<String> {
         (0, 0) => None,
         (done, 0) => Some(bytes_to_size(done)),
         (done, total) if done >= total => Some(bytes_to_size(total)),
-        (done, total) => Some(format!("{} / {}", bytes_to_size(done), bytes_to_size(total))),
+        (done, total) => Some(format!(
+            "{} / {}",
+            bytes_to_size(done),
+            bytes_to_size(total)
+        )),
     }
 }
 
@@ -332,7 +340,12 @@ pub fn row(task: &TaskView, style: RowStyle, is_selected: bool, cx: &App) -> Div
             .child(div().flex_1().min_w_0().child(name(task, cx)))
             .child(caption_line(task, cx).max_w(gpui_kit::relative(0.5)))
             .when(is_unfinished(task), |el| {
-                el.child(div().w(px(72.)).flex_shrink_0().child(progress(task, 3., cx)))
+                el.child(
+                    div()
+                        .w(px(72.))
+                        .flex_shrink_0()
+                        .child(progress(task, 3., cx)),
+                )
             })
             .child(trailing(task, cx)),
     }

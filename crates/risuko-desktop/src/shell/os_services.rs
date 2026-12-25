@@ -95,7 +95,9 @@ pub fn add_recent_document(path: &Path) {
 pub fn set_taskbar_progress(progress: Option<f64>) {
     static SHOWN: Mutex<Option<u64>> = Mutex::new(None);
     let pct = progress.map(|part| (part.clamp(0.0, 1.0) * 100.0).round() as u64);
-    let shown = SHOWN.lock().map(|mut shown| std::mem::replace(&mut *shown, pct));
+    let shown = SHOWN
+        .lock()
+        .map(|mut shown| std::mem::replace(&mut *shown, pct));
     if shown.is_ok_and(|shown| shown == pct) {
         return;
     }

@@ -89,7 +89,8 @@ impl Fact {
                     .child(paragraph(self.value)),
             )
             .when_some(self.act, |el, act| {
-                el.cursor_pointer().on_click(move |_, window, cx| act(window, cx))
+                el.cursor_pointer()
+                    .on_click(move |_, window, cx| act(window, cx))
             })
             .test_support()
     }
@@ -98,11 +99,28 @@ impl Fact {
 fn speeds(detail: &TaskDetail, cx: &App) -> Option<impl IntoElement> {
     let p = Palette::current(cx);
     let task = &detail.task;
-    let mut lines = vec![(&detail.download_history, p.chart_download, task.download_speed, "↓")];
+    let mut lines = vec![(
+        &detail.download_history,
+        p.chart_download,
+        task.download_speed,
+        "↓",
+    )];
     if task.shares {
-        lines.insert(0, (&detail.upload_history, p.chart_upload, task.upload_speed, "↑"));
+        lines.insert(
+            0,
+            (
+                &detail.upload_history,
+                p.chart_upload,
+                task.upload_speed,
+                "↑",
+            ),
+        );
     }
-    let peak = lines.iter().flat_map(|(values, ..)| values.iter()).max().copied();
+    let peak = lines
+        .iter()
+        .flat_map(|(values, ..)| values.iter())
+        .max()
+        .copied();
     let peak = peak.filter(|peak| *peak > 0)?;
     let now = lines.iter().rev().map(|(_, color, speed, arrow)| {
         h_flex()
@@ -115,7 +133,10 @@ fn speeds(detail: &TaskDetail, cx: &App) -> Option<impl IntoElement> {
         values: values.clone(),
         color,
     });
-    let ago = i18n(cx).t_args("task.task-speed-time-ago", &[("seconds", &SECONDS.to_string())]);
+    let ago = i18n(cx).t_args(
+        "task.task-speed-time-ago",
+        &[("seconds", &SECONDS.to_string())],
+    );
     Some(
         v_flex()
             .id("detail-speed")
@@ -193,12 +214,20 @@ fn torrent_facts(torrent: &TorrentInfo, t: &I18n) -> Vec<Fact> {
         facts.push(Fact::new("detail-hash-v2", t.t("task.task-info-hash-v2"), hash).code());
     }
     if let Some(version) = &torrent.version {
-        facts.push(Fact::new("detail-version", t.t("task.task-meta-version"), version));
+        facts.push(Fact::new(
+            "detail-version",
+            t.t("task.task-meta-version"),
+            version,
+        ));
     }
     if torrent.pieces > 0 {
         let size = bytes_to_size(u64::from(torrent.piece_length));
         let value = format!("{} × {size}", torrent.pieces);
-        facts.push(Fact::new("detail-piece-count", t.t("task.task-num-pieces"), value));
+        facts.push(Fact::new(
+            "detail-piece-count",
+            t.t("task.task-num-pieces"),
+            value,
+        ));
     }
     if let Some(created) = torrent.created_at {
         let when = format_local_datetime(created.unsigned_abs());
@@ -219,20 +248,36 @@ fn progress_facts(task: &TaskView, t: &I18n) -> Vec<Fact> {
         let left = start_at.saturating_sub(now.map_or(0, |now| now.as_secs()));
         let left = format_duration_localized(left, t);
         let value = t.t_args("task.starting-after", &[("duration", &left)]);
-        facts.push(Fact::new("detail-start", t.t("task.schedule-start-at"), value));
+        facts.push(Fact::new(
+            "detail-start",
+            t.t("task.schedule-start-at"),
+            value,
+        ));
     }
     if task.state.is_running() {
         let count = task.connections.to_string();
-        facts.push(Fact::new("detail-connections", t.t("task.task-connections"), count));
+        facts.push(Fact::new(
+            "detail-connections",
+            t.t("task.task-connections"),
+            count,
+        ));
     }
     if task.shares && task.state.is_running() {
         let count = task.seeders.to_string();
-        facts.push(Fact::new("detail-seeders", t.t("task.task-num-seeders"), count));
+        facts.push(Fact::new(
+            "detail-seeders",
+            t.t("task.task-num-seeders"),
+            count,
+        ));
     }
     if task.shares {
         let ratio = task.uploaded as f64 / task.completed.max(1) as f64;
         let value = format!("{} · {ratio:.2}", bytes_to_size(task.uploaded));
-        let label = format!("{} · {}", t.t("task.task-upload-length"), t.t("task.task-ratio"));
+        let label = format!(
+            "{} · {}",
+            t.t("task.task-upload-length"),
+            t.t("task.task-ratio")
+        );
         facts.push(Fact::new("detail-uploaded", label, value));
     }
     facts
@@ -264,7 +309,10 @@ fn problem(task: &TaskView, t: &I18n, cx: &App) -> Option<impl IntoElement> {
         Some(text) => (text, p.danger),
         None => (warning?, p.warning),
     };
-    let page = task.error.as_ref().and_then(|error| reference_of(&error.code));
+    let page = task
+        .error
+        .as_ref()
+        .and_then(|error| reference_of(&error.code));
     Some(
         v_flex()
             .id("detail-problem")
@@ -308,8 +356,20 @@ fn mirror(index: usize, mirror: &MirrorView, t: &I18n, cx: &App) -> impl IntoEle
         .text_size(sp(12.))
         .cursor_pointer()
         .hover(move |s| s.text_color(p.primary))
-        .child(div().flex_1().min_w_0().truncate().child(mirror.label.clone()))
-        .child(div().flex_shrink_0().note(&p).text_color(color).child(parts.join(" · ")))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(mirror.label.clone()),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .note(&p)
+                .text_color(color)
+                .child(parts.join(" · ")),
+        )
         .on_click(move |_, window, cx| {
             system::copy(uri.clone(), "task.copy-link-success", window, cx);
         })
@@ -344,5 +404,9 @@ pub fn overview(detail: &TaskDetail, cx: &App) -> impl IntoElement {
         .children(speeds(detail, cx))
         .children(pieces(&detail.pieces, cx))
         .children(mirrors)
-        .child(v_flex().w_full().children(facts.into_iter().map(|fact| fact.draw(cx))))
+        .child(
+            v_flex()
+                .w_full()
+                .children(facts.into_iter().map(|fact| fact.draw(cx))),
+        )
 }

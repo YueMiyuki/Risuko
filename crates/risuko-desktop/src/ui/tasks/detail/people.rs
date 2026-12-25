@@ -58,7 +58,10 @@ fn peer(index: usize, peer: &PeerInfo, cx: &App) -> impl IntoElement {
         (speed > 0).then(|| format!("{arrow} {}", format_speed_precision(speed, 1)))
     };
     let down = speed("↓", peer.download_speed);
-    let speeds: Vec<String> = down.into_iter().chain(speed("↑", peer.upload_speed)).collect();
+    let speeds: Vec<String> = down
+        .into_iter()
+        .chain(speed("↑", peer.upload_speed))
+        .collect();
     h_flex()
         .id(("peer", index))
         .flex_row_dir(cx)
@@ -71,8 +74,19 @@ fn peer(index: usize, peer: &PeerInfo, cx: &App) -> impl IntoElement {
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(div().truncate().text_size(sp(12.)).text_color(p.text_1).child(place))
-                .child(div().truncate().note(&p).child(peer.peer_client_name.clone())),
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(sp(12.))
+                        .text_color(p.text_1)
+                        .child(place),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .note(&p)
+                        .child(peer.peer_client_name.clone()),
+                ),
         )
         .child(
             v_flex()
@@ -85,15 +99,24 @@ fn peer(index: usize, peer: &PeerInfo, cx: &App) -> impl IntoElement {
 
 impl DetailPanel {
     pub(super) fn peer_list(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(peers) = self.detail.as_ref().and_then(|detail| detail.peers.as_ref()) else {
+        let Some(peers) = self
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.peers.as_ref())
+        else {
             return div().into_any_element();
         };
         if peers.is_empty() {
             return empty(IconName::Users, tr("task.no-peers", cx), None, cx).into_any_element();
         }
         let draw = cx.processor(|panel, range: Range<usize>, _, cx| {
-            let peers = panel.detail.as_ref().and_then(|detail| detail.peers.as_ref());
-            let shown = peers.and_then(|peers| peers.get(range.clone())).unwrap_or_default();
+            let peers = panel
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.peers.as_ref());
+            let shown = peers
+                .and_then(|peers| peers.get(range.clone()))
+                .unwrap_or_default();
             let rows = range.zip(shown).map(|(index, row)| peer(index, row, cx));
             rows.collect::<Vec<_>>()
         });
