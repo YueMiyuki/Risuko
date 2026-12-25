@@ -142,6 +142,25 @@ pub struct FilePicker {
 
 impl EventEmitter<Picked> for FilePicker {}
 
+// Stored with the task, so a torrent of many files must not list each one
+fn ranges(chosen: &BTreeSet<usize>) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &index in chosen {
+        match runs.last_mut() {
+            Some(run) if run.1 + 1 == index => run.1 = index,
+            _ => runs.push((index, index)),
+        }
+    }
+    let written = runs.into_iter().map(|(first, last)| {
+        if first == last {
+            first.to_string()
+        } else {
+            format!("{first}-{last}")
+        }
+    });
+    written.collect::<Vec<_>>().join(",")
+}
+
 fn split_path(path: &str) -> (Vec<String>, String) {
     let parts = Path::new(path).components();
     let mut parts: Vec<String> = parts
@@ -183,7 +202,8 @@ fn plant(files: Vec<PickFile>) -> (Vec<Folder>, Vec<Leaf>) {
         }
         leaves.push(Leaf {
             kind: Kind::of(&name),
-            name: name.into(),
+            // A line break in a name would break the row
+            name: name.replace(['\r', '\n'], " ").into(),
             depth: open.len(),
             file,
         });
@@ -221,13 +241,20 @@ impl FilePicker {
         cx.notify();
     }
 
+    pub fn chosen_size(&self) -> u64 {
+        let chosen = self
+            .files
+            .iter()
+            .filter(|leaf| self.chosen.contains(&leaf.file.index));
+        chosen.map(|leaf| leaf.file.length).sum()
+    }
+
     // The option of the engine: nothing when every file is wanted
     pub fn select_option(&self) -> String {
         if self.chosen.len() == self.files.len() {
             return String::new();
         }
-        let chosen: Vec<String> = self.chosen.iter().map(usize::to_string).collect();
-        chosen.join(",")
+        ranges(&self.chosen)
     }
 
     pub fn set_notes(&mut self, files: Vec<PickFile>, cx: &mut Context<Self>) {
@@ -361,11 +388,7 @@ impl FilePicker {
     fn top(&self, cx: &Context<Self>) -> impl IntoElement {
         let t = i18n(cx);
         let p = Palette::current(cx);
-        let chosen = self
-            .files
-            .iter()
-            .filter(|leaf| self.chosen.contains(&leaf.file.index));
-        let size: u64 = chosen.map(|leaf| leaf.file.length).sum();
+        let size = self.chosen_size();
         let sum = [
             ("selectedFilesCount", self.chosen.len().to_string()),
             ("selectedFilesTotalSize", bytes_to_size(size)),
@@ -475,6 +498,11 @@ mod tests {
             }
         };
         picker.lines.iter().map(draw).collect()
+    }
+
+    #[test]
+    fn a_selection_is_written_as_ranges() {
+        assert_eq!(ranges(&BTreeSet::from([1, 2, 3, 5, 7, 8])), "1-3,5,7-8");
     }
 
     #[test]

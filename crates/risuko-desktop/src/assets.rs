@@ -15,6 +15,7 @@ gpui_kit::assets::icon_assets!(
         CloudUpload,
         Dices,
         Download,
+        FilePlus,
         Film,
         FolderTree,
         Gauge,

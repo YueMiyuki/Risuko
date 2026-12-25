@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use risuko_engine::engine::task::{
     without_part_suffix, DownloadFile, DownloadTask, Ed2kKadTaskStatus, MirrorStat, MirrorState,
@@ -74,6 +75,7 @@ pub struct TaskDetail {
     pub download_history: Vec<u64>,
     pub upload_history: Vec<u64>,
     pub pieces: Vec<u8>,
+    pub seeding_ms: u64,
 }
 
 impl TaskDetail {
@@ -92,8 +94,20 @@ impl TaskDetail {
             options: parts.options.then(|| task.options.clone()),
             download_history: Vec::new(),
             upload_history: Vec::new(),
+            seeding_ms: seeding_ms(task),
         }
     }
+}
+
+fn seeding_ms(task: &DownloadTask) -> u64 {
+    if task.seeding_since == 0 {
+        return task.seeded_ms;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let running = (now.as_millis() as u64).saturating_sub(task.seeding_since);
+    task.seeded_ms.saturating_add(running)
 }
 
 impl FileView {

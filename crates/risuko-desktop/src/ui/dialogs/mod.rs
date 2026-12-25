@@ -6,4 +6,5 @@ pub mod create_torrent;
 pub mod edit_task;
 pub mod login;
 pub mod schedule;
+mod task_options;
 pub mod terms;

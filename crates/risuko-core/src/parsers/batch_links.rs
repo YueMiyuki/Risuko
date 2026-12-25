@@ -137,6 +137,33 @@ fn hostname_of(uri: &str) -> Option<String> {
     parsed.host_str().map(|h| h.to_ascii_lowercase())
 }
 
+// Whether a line is something New Task takes, to offer what is on the clipboard
+pub fn is_task_link(line: &str) -> bool {
+    const STARTS: &[&str] = &[
+        "http://",
+        "https://",
+        "ftp://",
+        "ftps://",
+        "sftp://",
+        "magnet:",
+        "thunder://",
+        "flashget://",
+        "qqdl://",
+        "ed2k://",
+        "slsk://",
+        "adc://",
+        "adcs://",
+        "dchub://",
+        "nmdc://",
+        "gnutella:",
+        "gnet:",
+        "g2:",
+        "curl ",
+    ];
+    let line = line.trim().to_ascii_lowercase();
+    STARTS.iter().any(|start| line.starts_with(start))
+}
+
 pub fn is_youtube_uri(uri: &str) -> bool {
     let Some(host) = hostname_of(uri) else {
         return false;

@@ -113,6 +113,7 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(saved: SavedPlace, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::ui::shared::attach_to_window(&cx.entity(), window, cx);
         let modals = Modals::attach(window, cx);
         let toasts = ToastStack::attach(window, cx);
         let tasks = cx.new(|cx| TasksPage::new(saved.list, window, cx));

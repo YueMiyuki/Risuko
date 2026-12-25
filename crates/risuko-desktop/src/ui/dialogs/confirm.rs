@@ -43,11 +43,13 @@ impl EventEmitter<DismissEvent> for Confirm {}
 
 pub struct Ask {
     dialog: Confirm,
+    is_over_dialog: bool,
 }
 
 impl Confirm {
     pub fn ask(id: &'static str, title: impl Into<SharedString>, cx: &App) -> Ask {
         Ask {
+            is_over_dialog: false,
             dialog: Self {
                 id,
                 title: title.into(),
@@ -116,6 +118,12 @@ impl Ask {
         self
     }
 
+    // Asked by a dialog that stays open underneath, so it cannot wait for a free screen
+    pub fn over_dialog(mut self) -> Self {
+        self.is_over_dialog = true;
+        self
+    }
+
     pub fn then(
         mut self,
         window: &mut Window,
@@ -125,7 +133,7 @@ impl Ask {
         self.dialog.on_answer = Some(Box::new(on_answer));
         let careful = self.dialog.weight == Weight::Careful;
         let dialog = cx.new(|_| self.dialog);
-        if careful {
+        if careful && !self.is_over_dialog {
             modal::open_when_free(&dialog, window, cx);
         } else {
             modal::open(&dialog, window, cx);
