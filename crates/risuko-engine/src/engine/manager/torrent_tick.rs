@@ -83,7 +83,10 @@ impl TaskManager {
             stats.error.is_none() && (stats.is_finished || stats.file_scan == FileScan::Done);
         let before_check = self.take_finished_check(task, stats, tick, is_scanned, effects);
 
-        task.record_initialized_bt_files(&stats.owned_files);
+        // Without this record the torrent takes its own files for foreign ones after a crash
+        if task.record_initialized_bt_files(&stats.owned_files) {
+            self.request_save();
+        }
         if is_scanned || (stats.error.is_none() && stats.downloaded_bytes > 0) {
             task.bt_files_initialized = true;
         }
