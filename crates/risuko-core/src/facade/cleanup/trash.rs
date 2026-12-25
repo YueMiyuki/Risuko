@@ -87,17 +87,19 @@ where
         };
         let wanted: Vec<PathBuf> = targets
             .clone()
-            .flat_map(|target| own_file(target).into_iter().chain([target.part_path()]))
+            .flat_map(|target| own_file(target).into_iter().chain(target.part_path()))
             .collect();
         let files = self.remove_all(wanted, Self::is_used);
 
         let mut first_error = None;
         for target in targets {
             let (clean, part) = (target.clean_path(), target.part_path());
-            let failed = [Path::new(clean), &part];
-            if let Some(err) = failed.iter().find_map(|path| files.failed.get(*path)) {
+            let failed = files.failed.get(Path::new(clean));
+            let failed = failed.or_else(|| files.failed.get(part.as_ref()?));
+            let is_free = |part: &PathBuf| !files.in_use.contains(part) && !self.is_used(part);
+            if let Some(err) = failed {
                 first_error.get_or_insert_with(|| err.clone());
-            } else if !files.in_use.contains(&part) && !self.is_used(&part) {
+            } else if part.as_ref().is_some_and(is_free) {
                 remove_records(clean);
             }
         }
@@ -192,7 +194,9 @@ where
     fn shares_a_file(&mut self, cleanup: &FileCleanup) -> bool {
         let mut targets = cleanup.targets.iter();
         targets.any(|target| {
-            self.is_used(&target.part_path()) || self.is_used(Path::new(target.clean_path()))
+            let part = target.part_path();
+            part.is_some_and(|part| self.is_used(&part))
+                || self.is_used(Path::new(target.clean_path()))
         })
     }
 }

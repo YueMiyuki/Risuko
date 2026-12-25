@@ -16,6 +16,8 @@ use trash::Trash;
 
 struct CleanupTarget {
     path: String,
+    // A torrent writes under the names it lists, and one of those can end in .part
+    has_part_file: bool,
     final_name: FinalName,
 }
 
@@ -27,11 +29,17 @@ enum FinalName {
 
 impl CleanupTarget {
     fn clean_path(&self) -> &str {
-        without_part_suffix(self.path.trim())
+        let path = self.path.trim();
+        if self.has_part_file {
+            without_part_suffix(path)
+        } else {
+            path
+        }
     }
 
-    fn part_path(&self) -> PathBuf {
-        format!("{}.part", self.clean_path()).into()
+    fn part_path(&self) -> Option<PathBuf> {
+        let part = || format!("{}.part", self.clean_path()).into();
+        self.has_part_file.then(part)
     }
 
     fn owns_final_name(&self) -> bool {
@@ -117,12 +125,14 @@ pub(super) fn plan_file_cleanup(task: &DownloadTask, before: Reached) -> FileCle
         path: engine::usenet_partial_path(path)
             .to_string_lossy()
             .into_owned(),
+        has_part_file: true,
         final_name: FinalName::NotOwn,
     });
     let targets = paths
         .iter()
         .map(|path| CleanupTarget {
             path: path.clone(),
+            has_part_file: !is_torrent,
             final_name: (final_names.remove(path.as_str())).unwrap_or(FinalName::NotOwn),
         })
         .chain(usenet_parts)

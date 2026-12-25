@@ -100,6 +100,14 @@ fn a_torrent_loses_only_its_own_files() {
 }
 
 #[test]
+fn a_torrent_file_named_part_is_not_taken_for_an_unfinished_one() {
+    let names = ["film.mkv", "film.mkv.part", "film.mkv.part.part"];
+    let dir = Folder::new().with(&names);
+    assert_eq!(dir.delete(dir.torrent(&["film.mkv.part"]), &[]), None);
+    assert_eq!(names.map(|name| dir.has(name)), [true, false, true]);
+}
+
+#[test]
 fn a_torrent_that_never_wrote_keeps_the_files_that_were_there() {
     let dir = Folder::new().with(&["old.iso", "Pack/a.bin", "Pack/b.bin"]);
     for files in [&["old.iso"][..], &["Pack/a.bin", "Pack/b.bin"]] {
