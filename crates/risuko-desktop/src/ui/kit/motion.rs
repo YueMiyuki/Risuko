@@ -1,10 +1,9 @@
 use std::time::Duration;
 
 use gpui_kit::base::animation::cubic_bezier;
-use gpui_kit::base::motion::{transition, Presence, Transition, TransitionId};
+use gpui_kit::base::motion::{Presence, Transition, TransitionId};
 use gpui_kit::{
-    px, Animation, AnimationExt as _, AnyElement, App, ElementId, IntoElement, Pixels, Styled,
-    Window,
+    px, Animation, AnimationExt as _, AnyElement, App, ElementId, IntoElement, Styled, Window,
 };
 
 pub const FADE: Duration = Duration::from_millis(140);
@@ -15,15 +14,6 @@ fn ease_out() -> impl Fn(f32) -> f32 + 'static {
 
 pub fn quick(ms: u64) -> Transition {
     Transition::new(Duration::from_millis(ms)).ease(ease_out())
-}
-
-pub fn glide(
-    id: impl Into<TransitionId>,
-    target: Pixels,
-    window: &mut Window,
-    cx: &mut App,
-) -> Pixels {
-    transition(id, target, quick(180), window, cx)
 }
 
 // How far something is there, or None once it is gone

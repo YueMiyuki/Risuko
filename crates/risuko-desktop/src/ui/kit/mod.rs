@@ -23,7 +23,7 @@ pub use dialog::Sheet;
 pub use empty::empty;
 pub use field::{
     check, code_area, is_composing, labelled, picker, problem, search_field, switch, text_area,
-    text_field, Choice, FIELD_HEIGHT,
+    text_field, Choice,
 };
 pub use group::{Group, Row};
 pub use header::{Header, HEADER_HEIGHT};

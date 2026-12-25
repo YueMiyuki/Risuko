@@ -125,6 +125,7 @@ pub fn dismiss(key: &'static str, window: &Window, cx: &mut App) {
     }
 }
 
+#[cfg(test)]
 pub fn latest(window: &Window, cx: &App) -> Option<(Kind, SharedString)> {
     let stack = part_of_window::<ToastStack>(window, cx)?;
     let last = stack.read(cx).shown.last()?;

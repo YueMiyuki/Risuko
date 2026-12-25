@@ -13,7 +13,6 @@ use crate::shell::Command;
 pub trait MenuItems: Sized {
     fn pick(self, label: impl Into<SharedString>, command: Command) -> Self;
     fn choice(self, label: impl Into<SharedString>, chosen: bool, command: Command) -> Self;
-    fn pick_if(self, enabled: bool, label: impl Into<SharedString>, command: Command) -> Self;
 }
 
 impl MenuItems for NativeMenu {
@@ -23,10 +22,6 @@ impl MenuItems for NativeMenu {
 
     fn choice(self, label: impl Into<SharedString>, chosen: bool, command: Command) -> Self {
         self.menu_with_check(label, chosen, Box::new(command))
-    }
-
-    fn pick_if(self, enabled: bool, label: impl Into<SharedString>, command: Command) -> Self {
-        self.menu_with_disabled(label, !enabled, Box::new(command))
     }
 }
 

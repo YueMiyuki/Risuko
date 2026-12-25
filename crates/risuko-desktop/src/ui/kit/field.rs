@@ -16,7 +16,7 @@ use crate::ui::paragraph::{is_right_to_left, paragraph};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, Palette};
 
-pub const FIELD_HEIGHT: f32 = 30.;
+const FIELD_HEIGHT: f32 = 30.;
 
 #[derive(Clone)]
 pub struct Choice<T>(pub String, pub T);

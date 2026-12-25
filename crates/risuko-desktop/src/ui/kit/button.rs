@@ -102,7 +102,6 @@ pub struct Btn {
     state: State,
     selected: bool,
     height: f32,
-    shortcut: Option<&'static str>,
     on_click: Option<OnClick>,
 }
 
@@ -117,7 +116,6 @@ impl Btn {
             state: State::Ready,
             selected: false,
             height: 30.,
-            shortcut: None,
             on_click: None,
         }
     }
@@ -176,11 +174,6 @@ impl Btn {
         if busy {
             self.state = State::Busy;
         }
-        self
-    }
-
-    pub fn shortcut(mut self, keys: &'static str) -> Self {
-        self.shortcut = Some(keys);
         self
     }
 
@@ -268,9 +261,6 @@ impl RenderOnce for Btn {
             })
             .when(!square, |el| {
                 el.child(div().min_w_0().truncate().child(self.label))
-            })
-            .when_some(self.shortcut, |el, keys| {
-                el.child(div().text_size(sp(11.)).opacity(0.7).child(keys))
             })
             .test_support()
     }

@@ -16,7 +16,6 @@ const LEAST_LABEL: f32 = 180.;
 #[derive(IntoElement, Default)]
 pub struct Group {
     title: Option<SharedString>,
-    note: Option<SharedString>,
     rows: Vec<AnyElement>,
 }
 
@@ -27,11 +26,6 @@ impl Group {
 
     pub fn title(mut self, title: impl Into<SharedString>) -> Self {
         self.title = Some(title.into());
-        self
-    }
-
-    pub fn note(mut self, note: impl Into<SharedString>) -> Self {
-        self.note = Some(note.into());
         self
     }
 }
@@ -65,9 +59,6 @@ impl RenderOnce for Group {
                 )
             })
             .child(card)
-            .when_some(self.note, |el, note| {
-                el.child(div().px(inset::WELL).note(&p).child(paragraph(note)))
-            })
     }
 }
 
