@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -11,9 +11,7 @@ pub const ID_BITS: usize = ID_BYTES * 8;
 pub const K: usize = 10;
 pub const ALPHA: usize = 3;
 pub const MIN_SUPPORTED_KAD_VERSION: u8 = 2;
-pub const MAX_PERSISTED_CONTACTS: usize = 200;
-pub const MAX_LOOKUP_QUERIES: usize = 64;
-pub const MAX_LOOKUP_SOURCES: usize = 300;
+const MAX_CLOSEST: usize = 64;
 
 pub type KadId = [u8; ID_BYTES];
 
@@ -40,24 +38,6 @@ impl NodeId {
 
     pub fn is_zero(self) -> bool {
         self == Self::ZERO
-    }
-}
-
-impl From<KadId> for NodeId {
-    fn from(value: KadId) -> Self {
-        Self(value)
-    }
-}
-
-impl From<NodeId> for KadId {
-    fn from(value: NodeId) -> Self {
-        value.0
-    }
-}
-
-impl AsRef<[u8]> for NodeId {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
     }
 }
 
@@ -131,6 +111,7 @@ impl Contact {
         }
     }
 
+    #[cfg(test)]
     pub fn with_times(
         id: KadId,
         addr: SocketAddrV4,
@@ -150,25 +131,13 @@ impl Contact {
         }
     }
 
-    pub fn udp_addr(&self) -> SocketAddrV4 {
-        self.addr
-    }
-
-    pub fn is_self(&self, local: NodeId) -> bool {
-        self.id == local
-    }
-
     pub fn is_valid_for_routing(&self, local: NodeId) -> bool {
-        !self.id.is_zero()
-            && !self.is_self(local)
-            && self.version >= MIN_SUPPORTED_KAD_VERSION
-            && is_public_ipv4(*self.addr.ip())
-            && self.addr.port() != 0
+        self.is_valid_for_routing_allow_private(local) && is_public_ipv4(*self.addr.ip())
     }
 
     pub fn is_valid_for_routing_allow_private(&self, local: NodeId) -> bool {
         !self.id.is_zero()
-            && !self.is_self(local)
+            && self.id != local
             && self.version >= MIN_SUPPORTED_KAD_VERSION
             && !self.addr.ip().is_unspecified()
             && self.addr.port() != 0
@@ -214,10 +183,6 @@ impl RoutingTable {
 
     pub fn len(&self) -> usize {
         self.by_id.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.by_id.is_empty()
     }
 
     pub fn contacts(&self) -> Vec<Contact> {
@@ -390,12 +355,12 @@ impl RoutingTable {
     pub fn closest(&self, target: NodeId, limit: usize) -> Vec<Contact> {
         let mut contacts = self.contacts();
         contacts.sort_by(|left, right| compare_distance(&target.0, &left.id.0, &right.id.0));
-        contacts.truncate(limit.min(MAX_LOOKUP_QUERIES));
+        contacts.truncate(limit.min(MAX_CLOSEST));
         contacts
     }
 
     pub fn closest_with_replacements(&self, target: NodeId, limit: usize) -> Vec<Contact> {
-        let limit = limit.min(MAX_LOOKUP_QUERIES);
+        let limit = limit.min(MAX_CLOSEST);
         let mut contacts = self.closest(target, limit);
         if contacts.len() < limit {
             let mut replacements: Vec<_> = self
@@ -417,91 +382,6 @@ impl RoutingTable {
             self.buckets[index].push_back(contact);
             self.by_id.insert(id, index);
         }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct LookupConfig {
-    pub alpha: usize,
-    pub max_queries: usize,
-    pub max_sources: usize,
-    pub request_timeout: std::time::Duration,
-    pub deadline: std::time::Duration,
-    pub retries: usize,
-}
-
-impl Default for LookupConfig {
-    fn default() -> Self {
-        Self {
-            alpha: ALPHA,
-            max_queries: MAX_LOOKUP_QUERIES,
-            max_sources: MAX_LOOKUP_SOURCES,
-            request_timeout: std::time::Duration::from_secs(3),
-            deadline: std::time::Duration::from_secs(45),
-            retries: 1,
-        }
-    }
-}
-
-impl LookupConfig {
-    pub fn bounded(mut self) -> Self {
-        self.alpha = self.alpha.clamp(1, ALPHA);
-        self.max_queries = self.max_queries.clamp(1, MAX_LOOKUP_QUERIES);
-        self.max_sources = self.max_sources.clamp(1, MAX_LOOKUP_SOURCES);
-        self.request_timeout = self.request_timeout.min(std::time::Duration::from_secs(3));
-        self.deadline = self.deadline.min(std::time::Duration::from_secs(45));
-        self.retries = self.retries.min(1);
-        self
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct LookupTracker {
-    queried: HashSet<NodeId>,
-    max_queries: usize,
-}
-
-impl LookupTracker {
-    pub(super) fn new(config: &LookupConfig) -> Self {
-        Self {
-            queried: HashSet::new(),
-            max_queries: config.max_queries,
-        }
-    }
-
-    pub(super) fn queried_count(&self) -> usize {
-        self.queried.len()
-    }
-
-    pub(super) fn mark_queried(&mut self, id: NodeId) -> bool {
-        if self.queried.len() >= self.max_queries || self.queried.contains(&id) {
-            return false;
-        }
-        self.queried.insert(id)
-    }
-}
-
-fn endpoint_key(addr: SocketAddrV4) -> (Ipv4Addr, u16) {
-    (*addr.ip(), addr.port())
-}
-
-#[derive(Debug, Default)]
-pub(super) struct SourceSet {
-    entries: HashMap<(Ipv4Addr, u16), ()>,
-}
-
-impl SourceSet {
-    pub(super) fn insert(&mut self, addr: SocketAddrV4) -> bool {
-        let key = endpoint_key(addr);
-        if self.entries.contains_key(&key) || self.entries.len() >= MAX_LOOKUP_SOURCES {
-            return false;
-        }
-        self.entries.insert(key, ()).is_none()
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
     }
 }
 
@@ -791,36 +671,7 @@ mod tests {
         }
         assert_eq!(
             table.closest_with_replacements(local, usize::MAX).len(),
-            MAX_LOOKUP_QUERIES
+            MAX_CLOSEST
         );
-    }
-
-    #[test]
-    fn source_set_rejects_entries_after_the_global_cap() {
-        let mut sources = SourceSet::default();
-        for value in 1..=MAX_LOOKUP_SOURCES {
-            let octet = (value % 250 + 1) as u8;
-            assert!(sources.insert(SocketAddrV4::new(
-                Ipv4Addr::new(8, 8, (value / 250) as u8, octet),
-                4000 + (value as u16 % 1000),
-            )));
-        }
-        assert_eq!(sources.len(), MAX_LOOKUP_SOURCES);
-        assert!(!sources.insert(SocketAddrV4::new(Ipv4Addr::new(8, 8, 1, 1), 4001)));
-    }
-
-    #[test]
-    fn lookup_tracker_deduplicates_and_caps_queries() {
-        let config = LookupConfig {
-            max_queries: 2,
-            ..LookupConfig::default()
-        }
-        .bounded();
-        let mut tracker = LookupTracker::new(&config);
-        assert!(tracker.mark_queried(NodeId(id(3))));
-        assert!(!tracker.mark_queried(NodeId(id(3))));
-        assert!(tracker.mark_queried(NodeId(id(4))));
-        assert!(!tracker.mark_queried(NodeId(id(5))));
-        assert_eq!(tracker.queried_count(), 2);
     }
 }
