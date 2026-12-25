@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::util::now_ms;
 use serde_json::{json, Map};
 
 #[test]
@@ -97,20 +98,6 @@ fn missing_parts_are_saved_and_listed_only_when_there_are_some() {
 }
 
 #[test]
-fn gid_is_16_hex_chars() {
-    let gid = generate_gid();
-    assert_eq!(gid.len(), 16);
-    assert!(gid.chars().all(|c| c.is_ascii_hexdigit()));
-}
-
-#[test]
-fn gid_is_unique() {
-    let a = generate_gid();
-    let b = generate_gid();
-    assert_ne!(a, b);
-}
-
-#[test]
 fn peer_info_serializes_aria2next_fields() {
     let peer = PeerInfo {
         ip: "1.2.3.4".into(),
@@ -153,49 +140,6 @@ fn peer_info_serializes_aria2next_fields() {
 }
 
 #[test]
-fn status_as_str() {
-    assert_eq!(TaskStatus::Active.as_str(), "active");
-    assert_eq!(TaskStatus::Waiting.as_str(), "waiting");
-    assert_eq!(TaskStatus::Paused.as_str(), "paused");
-    assert_eq!(TaskStatus::Scheduled.as_str(), "scheduled");
-    assert_eq!(TaskStatus::Complete.as_str(), "complete");
-    assert_eq!(TaskStatus::Error.as_str(), "error");
-    assert_eq!(TaskStatus::Removed.as_str(), "removed");
-}
-
-#[test]
-fn status_is_stopped() {
-    assert!(TaskStatus::Complete.is_stopped());
-    assert!(TaskStatus::Error.is_stopped());
-    assert!(TaskStatus::Removed.is_stopped());
-    assert!(!TaskStatus::Active.is_stopped());
-    assert!(!TaskStatus::Waiting.is_stopped());
-    assert!(!TaskStatus::Paused.is_stopped());
-}
-
-#[test]
-fn status_display() {
-    assert_eq!(format!("{}", TaskStatus::Active), "active");
-    assert_eq!(format!("{}", TaskStatus::Complete), "complete");
-}
-
-#[test]
-fn new_http_basic() {
-    let opts = Map::new();
-    let uris = vec!["http://example.com/file.zip".to_string()];
-    let task = DownloadTask::new_http("gid1".into(), uris.clone(), "/tmp".into(), None, opts);
-
-    assert_eq!(task.gid, "gid1");
-    assert_eq!(task.status, TaskStatus::Waiting);
-    assert_eq!(task.kind, TaskKind::Http);
-    assert_eq!(task.uris, uris);
-    assert_eq!(task.dir, "/tmp");
-    assert_eq!(task.total_length, 0);
-    assert_eq!(task.files.len(), 1);
-    assert_eq!(task.files[0].uris.len(), 1);
-}
-
-#[test]
 fn new_http_strips_part_from_display_path() {
     let mut opts = Map::new();
     opts.insert("out".into(), json!("file.zip.part"));
@@ -204,73 +148,6 @@ fn new_http_strips_part_from_display_path() {
 
     assert_eq!(task.out, "file.zip.part");
     assert_eq!(task.files[0].path, "/dl/file.zip");
-}
-
-#[test]
-fn new_torrent_basic() {
-    let opts = Map::new();
-    let task = DownloadTask::new_torrent("gid2".into(), "/dl".into(), None, opts);
-
-    assert_eq!(task.kind, TaskKind::Torrent);
-    assert_eq!(task.status, TaskStatus::Waiting);
-    assert!(task.files.is_empty());
-    assert!(task.info_hash.is_none());
-}
-
-#[test]
-fn new_ed2k_sets_file_size() {
-    let opts = Map::new();
-    let task = DownloadTask::new_simple_protocol(
-        "gid3".into(),
-        TaskKind::Ed2k,
-        "ed2k://|file|test.bin|1024|hash|/".into(),
-        "test.bin".into(),
-        1024,
-        "/dl".into(),
-        None,
-        opts,
-    );
-
-    assert_eq!(task.kind, TaskKind::Ed2k);
-    assert_eq!(task.total_length, 1024);
-    assert_eq!(task.out, "test.bin");
-    assert_eq!(task.files[0].length, 1024);
-    assert_eq!(task.files[0].path, "/dl/test.bin");
-}
-
-#[test]
-fn new_m3u8_basic() {
-    let opts = Map::new();
-    let task = DownloadTask::new_simple_protocol(
-        "gid4".into(),
-        TaskKind::M3u8,
-        "http://example.com/stream.m3u8".into(),
-        "stream.ts".into(),
-        0,
-        "/dl".into(),
-        None,
-        opts,
-    );
-
-    assert_eq!(task.kind, TaskKind::M3u8);
-    assert_eq!(task.out, "stream.ts");
-    assert_eq!(task.files[0].path, "/dl/stream.ts");
-}
-
-#[test]
-fn new_ftp_basic() {
-    let opts = Map::new();
-    let task = DownloadTask::new_ftp(
-        "gid5".into(),
-        "ftp://files.example.com/data.csv".into(),
-        "/dl".into(),
-        None,
-        opts,
-    );
-
-    assert_eq!(task.kind, TaskKind::Ftp);
-    assert_eq!(task.status, TaskStatus::Waiting);
-    assert_eq!(task.uris[0], "ftp://files.example.com/data.csv");
 }
 
 #[test]
@@ -903,29 +780,19 @@ fn rpc_status_ed2k_includes_kad_status_and_filtered_status() {
 }
 
 #[test]
-fn new_media_with_out() {
-    let mut opts = Map::new();
-    opts.insert("out".into(), json!("video.mp4"));
-    let uri = "https://www.youtube.com/watch?v=test123".to_string();
-    let task = DownloadTask::new_media("ygid1".into(), uri.clone(), "/dl".into(), None, opts);
+fn a_media_task_lists_its_name_or_else_its_link_until_it_has_one() {
+    let uri = "https://www.youtube.com/watch?v=test123";
+    for (out, path) in [(Some("video.mp4"), "/dl/video.mp4"), (None, uri)] {
+        let mut options = Map::new();
+        if let Some(out) = out {
+            options.insert("out".into(), json!(out));
+        }
+        let task = DownloadTask::new_media("y".into(), uri.into(), "/dl".into(), None, options);
 
-    assert_eq!(task.kind, TaskKind::Media);
-    assert_eq!(task.status, TaskStatus::Waiting);
-    assert_eq!(task.uris, vec![uri.clone()]);
-    assert_eq!(task.files[0].path, "/dl/video.mp4");
-    assert_eq!(task.files[0].uris[0].uri, uri);
-    assert_eq!(task.files[0].uris[0].status, UriStatus::Waiting);
-}
-
-#[test]
-fn new_media_without_out() {
-    let opts = Map::new();
-    let uri = "https://www.youtube.com/watch?v=abc".to_string();
-    let task = DownloadTask::new_media("ygid2".into(), uri.clone(), "/dl".into(), None, opts);
-
-    assert_eq!(task.kind, TaskKind::Media);
-    assert_eq!(task.status, TaskStatus::Waiting);
-    assert_eq!(task.uris, vec![uri.clone()]);
-    assert_eq!(task.files[0].path, uri);
-    assert_eq!(task.files[0].uris[0].status, UriStatus::Waiting);
+        assert_eq!(task.kind, TaskKind::Media);
+        assert_eq!(task.status, TaskStatus::Waiting);
+        assert_eq!(task.uris, [uri]);
+        assert_eq!(task.files[0].path, path);
+        assert_eq!(task.files[0].uris, [FileUri::waiting(uri.into())]);
+    }
 }

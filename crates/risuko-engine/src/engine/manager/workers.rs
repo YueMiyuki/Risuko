@@ -132,7 +132,7 @@ pub(super) fn show_file(job: &Job, task: &mut DownloadTask) {
     };
     file.length = task.total_length;
     file.completed_length = task.completed_length;
-    if looks_like_url(&file.path) {
+    if file.path.contains("://") {
         let name = if task.out.is_empty() {
             task.uris
                 .first()
@@ -192,14 +192,12 @@ pub(super) async fn finish(
             task.status = TaskStatus::Complete;
             clear_seeding(task);
         }
-        (Ok(path), TaskStatus::Active) => {
-            tracing::info!("[task:{gid}] {label} download complete: {}", path.display());
-            task.status = TaskStatus::Complete;
-            runner.complete(task, &path);
-            events.send(EngineEvent::DownloadComplete {
-                gid: gid.clone(),
-                seeded: false,
-            });
+        (Ok(path), TaskStatus::Active) => complete(task, runner, events, &path),
+        // Stopped just as the file got its name, so there is nothing left to do
+        (Ok(path), TaskStatus::Paused | TaskStatus::Waiting | TaskStatus::Scheduled)
+            if !task.seeder && task.kind != TaskKind::Ed2k =>
+        {
+            complete(task, runner, events, &path)
         }
         (Err(failure), TaskStatus::Active)
             if job.cancel.is_cancelled() && failure.message.contains("cancelled") =>
@@ -224,6 +222,22 @@ pub(super) async fn finish(
     }
     pause_seed_clock(task, crate::engine::util::now_ms());
     matches!(task.status, TaskStatus::Complete | TaskStatus::Error)
+}
+
+fn complete(task: &mut DownloadTask, runner: &dyn Runner, events: &EventBroadcaster, path: &Path) {
+    tracing::info!(
+        "[task:{}] {} download complete: {}",
+        task.gid,
+        runner.label(),
+        path.display()
+    );
+    task.status = TaskStatus::Complete;
+    task.start_at = None;
+    runner.complete(task, path);
+    events.send(EngineEvent::DownloadComplete {
+        gid: task.gid.clone(),
+        seeded: false,
+    });
 }
 
 impl TaskManager {

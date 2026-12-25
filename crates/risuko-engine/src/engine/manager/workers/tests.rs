@@ -84,6 +84,21 @@ async fn a_stopped_worker_counts_until_it_has_left() {
 }
 
 #[tokio::test]
+async fn a_file_that_got_its_name_as_its_task_was_stopped_counts_as_done() {
+    for status in [
+        TaskStatus::Paused,
+        TaskStatus::Waiting,
+        TaskStatus::Scheduled,
+    ] {
+        let mgr = make_test_manager(vec![make_task("g1", status)]);
+        let saved = Ok(PathBuf::from("/dl/f.bin"));
+        let job = test_job("g1");
+        finish(&mgr.tasks, &mgr.events, &job, &*idle_runner(), saved).await;
+        assert_eq!(task_of(&mgr, "g1").await.status, TaskStatus::Complete);
+    }
+}
+
+#[tokio::test]
 async fn a_download_that_ends_as_it_is_removed_is_remembered_as_complete() {
     let mut task = make_task("race-gid", TaskStatus::Removed);
     task.total_length = 128;

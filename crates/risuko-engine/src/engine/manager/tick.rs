@@ -5,243 +5,58 @@ impl TaskManager {
         self.enforce_result_cap().await;
 
         let needs_sync = {
-            let tasks_ro = self.tasks.read().await;
-            let any_work = tasks_ro.iter().any(|t| {
+            let tasks = self.tasks.read().await;
+            let has_work = tasks.iter().any(|t| {
                 matches!(
                     t.status,
                     TaskStatus::Active | TaskStatus::Waiting | TaskStatus::Scheduled
                 )
             });
-            if !any_work {
+            if !has_work {
                 return;
             }
-            tasks_ro
+            tasks
                 .iter()
                 .any(|t| t.status == TaskStatus::Active || t.seeding_since > 0)
         };
 
         if needs_sync {
-            let (global_seed_goal, bt_create_subfolder_default) = {
-                let opts = self.options.read().await;
+            let (seed_goal, creates_subfolder) = {
+                let options = self.options.read().await;
                 (
-                    opts.seed_goal(),
-                    opts.get_bool("bt-create-subfolder").unwrap_or(true),
+                    options.seed_goal(),
+                    options.get_bool("bt-create-subfolder").unwrap_or(true),
                 )
             };
-
-            let active_torrent_gids = {
-                let mut tasks = self.tasks.write().await;
-                let mut active_torrent_gids = Vec::new();
-                let now = crate::engine::util::now_ms();
-                for task in tasks.iter_mut() {
-                    checkpoint_seed_clock(task, now);
-                    if task.status != TaskStatus::Active {
-                        continue;
-                    }
-                    if task.kind == TaskKind::Torrent {
-                        active_torrent_gids.push(task.gid.clone());
-                        continue;
-                    }
-                    self.workers.show(task);
-                    if finish_seeding_if_due(task, global_seed_goal, &self.events) {
-                        self.workers.stop(&task.gid);
-                    }
-                }
-                active_torrent_gids
-            };
-
-            let resume_seq = self.torrent_resume_seq.load(Ordering::SeqCst);
-            let has_active_torrents = !active_torrent_gids.is_empty();
-            let torrent_stats_by_gid: HashMap<String, (usize, torrent::TorrentStats)> =
-                if !has_active_torrents {
-                    HashMap::new()
-                } else {
-                    let te = self.torrent_engine.read().await.clone();
-                    if let Some(ref te) = te {
-                        let tid_guard = self.torrent_ids.read().await;
-                        active_torrent_gids
-                            .into_iter()
-                            .filter_map(|gid| {
-                                let tid = *tid_guard.get(&gid)?;
-                                te.get_torrent_stats(tid).map(|stats| (gid, (tid, stats)))
-                            })
-                            .collect()
-                    } else {
-                        HashMap::new()
-                    }
-                };
-
-            let mut halted = Vec::new();
-            let mut write_halted = Vec::new();
-            let mut to_stamp = Vec::new();
-            let mut flush_marked = false;
-            if has_active_torrents {
-                let mut tasks = self.tasks.write().await;
-                let resumed_since_snapshot =
-                    self.torrent_resume_seq.load(Ordering::SeqCst) != resume_seq;
-                for task in tasks.iter_mut() {
-                    if task.kind != TaskKind::Torrent || task.status != TaskStatus::Active {
-                        task.swarm_seeders = None;
-                        task.swarm_leechers = None;
-                        continue;
-                    }
-                    if let Some((tid, stats)) = torrent_stats_by_gid.get(&task.gid) {
-                        task.total_length = stats.total_bytes;
-                        task.completed_length = stats.downloaded_bytes;
-                        task.upload_length =
-                            self.torrent_upload_total(task, *tid, stats.uploaded_bytes);
-                        task.download_speed = stats.download_speed;
-                        task.upload_speed = stats.upload_speed;
-                        task.connections = stats.num_peers;
-                        task.num_seeders = stats.num_seeders;
-                        task.swarm_seeders = stats.swarm_seeders;
-                        task.swarm_leechers = stats.swarm_leechers;
-
-                        sync_torrent_metadata(task, stats, bt_create_subfolder_default);
-                        let is_scanned = stats.error.is_none()
-                            && (stats.is_finished || stats.file_scan == FileScan::Done);
-                        let mut before_check = None;
-                        if !resumed_since_snapshot {
-                            task.verified_length = verified_length(task, stats);
-                            if is_scanned {
-                                before_check = task.bt_recheck.take();
-                            }
-                        }
-                        if before_check.is_some() {
-                            self.signal_task_list_change();
-                        }
-                        if let Some(before) = before_check.filter(|_| !stats.is_finished) {
-                            go_on_after_check(task, before, &self.events);
-                            if task.status == TaskStatus::Paused {
-                                halted.push(task.gid.clone());
-                            }
-                        }
-
-                        task.record_initialized_bt_files(&stats.owned_files);
-                        if is_scanned || (stats.error.is_none() && stats.downloaded_bytes > 0) {
-                            task.bt_files_initialized = true;
-                        }
-                        if let Some(error) = stats.error.as_ref() {
-                            if surfaces_torrent_error(
-                                task,
-                                stats.is_finished,
-                                resumed_since_snapshot,
-                                stats.storage_error,
-                            ) {
-                                write_halted.push(task.gid.clone());
-                                task.status = TaskStatus::Error;
-                                task.error_code =
-                                    Some(classify_error(error, "torrent").to_string());
-                                task.error_message = Some(error.clone());
-                                task.download_speed = 0;
-                                clear_seeding(task);
-                                self.events.send(EngineEvent::DownloadError {
-                                    gid: task.gid.clone(),
-                                });
-                            }
-                        }
-
-                        flush_marked |= remember_failed_flush(
-                            task,
-                            stats.flush_failed,
-                            crate::engine::boot_id::current(),
-                        );
-                        if wants_file_stamps(
-                            task,
-                            stats.is_finished,
-                            &mut self.stamp_attempts.lock(),
-                        ) {
-                            to_stamp.push(task.gid.clone());
-                        }
-
-                        if resumed_since_snapshot
-                            || !stats.is_finished
-                            || task.status != TaskStatus::Active
-                        {
-                            continue;
-                        }
-                        if task.seeder {
-                            if finish_seeding_if_due(task, global_seed_goal, &self.events) {
-                                halted.push(task.gid.clone());
-                            }
-                        } else {
-                            let was_finished = before_check.is_some_and(BeforeCheck::was_finished);
-                            let was = |status| before_check.is_some_and(|b| b.status == status);
-                            let downloaded = !seeds_in_place(&task.options) && !was_finished;
-                            if !was(TaskStatus::Complete) && should_seed(task, global_seed_goal) {
-                                start_seeding(task);
-                                if was(TaskStatus::Paused) {
-                                    pause_after_check(task);
-                                    halted.push(task.gid.clone());
-                                }
-                                if downloaded {
-                                    self.events.send(EngineEvent::BtDownloadComplete {
-                                        gid: task.gid.clone(),
-                                        seeding: true,
-                                    });
-                                }
-                            } else {
-                                task.status = TaskStatus::Complete;
-                                task.download_speed = 0;
-                                task.upload_speed = 0;
-                                halted.push(task.gid.clone());
-                                if downloaded {
-                                    self.events.send(EngineEvent::BtDownloadComplete {
-                                        gid: task.gid.clone(),
-                                        seeding: false,
-                                    });
-                                    self.events.send(EngineEvent::DownloadComplete {
-                                        gid: task.gid.clone(),
-                                        seeded: false,
-                                    });
-                                }
-                            }
-                            if was_finished {
-                                self.events.send(EngineEvent::BtFilesChecked {
-                                    gid: task.gid.clone(),
-                                    missing: 0,
-                                    paused: task.status == TaskStatus::Paused,
-                                });
-                            }
-                        }
-                    } else {
-                        task.swarm_seeders = None;
-                        task.swarm_leechers = None;
-                    }
-                }
-            }
-            if !halted.is_empty() || !write_halted.is_empty() {
-                let te = self.torrent_engine.read().await.clone();
-                let (tids, halted_tids) = {
-                    let tid_guard = self.torrent_ids.read().await;
-                    let lookup = |gids: &[String]| -> Vec<usize> {
-                        gids.iter()
-                            .filter_map(|gid| tid_guard.get(gid).copied())
-                            .collect()
-                    };
-                    (lookup(&halted), lookup(&write_halted))
-                };
-                if let Some(te) = te {
-                    for tid in tids {
-                        let te = te.clone();
-                        tokio::spawn(async move {
-                            te.pause(tid).await.ok();
-                        });
-                    }
-                    for tid in halted_tids {
-                        let te = te.clone();
-                        tokio::spawn(async move {
-                            te.pause_if_halted(tid).await.ok();
-                        });
-                    }
-                }
-            }
-            self.save_new_flush_marks(flush_marked).await;
-            self.record_file_stamps(to_stamp).await;
+            let torrents = self.sync_workers(seed_goal).await;
+            self.sync_torrents(torrents, seed_goal, creates_subfolder)
+                .await;
         }
         self.ensure_active_magnet_resolvers().await;
         self.check_scheduled_tasks().await;
         self.reconcile_active_set().await;
+    }
+
+    // Copies what the workers count into their tasks and names the running torrents
+    async fn sync_workers(&self, seed_goal: SeedGoal) -> Vec<String> {
+        let mut tasks = self.tasks.write().await;
+        let mut torrents = Vec::new();
+        let now = crate::engine::util::now_ms();
+        for task in tasks.iter_mut() {
+            checkpoint_seed_clock(task, now);
+            if task.status != TaskStatus::Active {
+                continue;
+            }
+            if task.kind == TaskKind::Torrent {
+                torrents.push(task.gid.clone());
+                continue;
+            }
+            self.workers.show(task);
+            if finish_seeding_if_due(task, seed_goal, &self.events) {
+                self.workers.stop(&task.gid);
+            }
+        }
+        torrents
     }
 
     pub(crate) fn has_unsaved_session(&self) -> bool {

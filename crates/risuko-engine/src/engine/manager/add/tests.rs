@@ -3,73 +3,10 @@ use crate::engine::manager::test_support::*;
 use base64::Engine as _;
 
 #[test]
-fn parse_cf_host_extracts_host_from_marker() {
-    assert_eq!(
-        parse_cf_host("[cloudflare-challenge] host=www.spigotmc.org status=403").as_deref(),
-        Some("www.spigotmc.org")
-    );
-}
-
-#[test]
-fn parse_cf_host_returns_none_when_absent() {
+fn parse_cf_host_reads_the_marker() {
+    let marked = "[cloudflare-challenge] host=www.spigotmc.org status=403";
+    assert_eq!(parse_cf_host(marked).as_deref(), Some("www.spigotmc.org"));
     assert!(parse_cf_host("HTTP error: 403").is_none());
-}
-
-#[test]
-fn m3u8_name_strips_extension() {
-    assert_eq!(
-        infer_m3u8_output_name("http://example.com/video.m3u8"),
-        "video.ts"
-    );
-}
-
-#[test]
-fn m3u_name_strips_extension() {
-    assert_eq!(
-        infer_m3u8_output_name("http://example.com/video.m3u"),
-        "video.ts"
-    );
-}
-
-#[test]
-fn m3u8_name_ignores_query_string() {
-    assert_eq!(
-        infer_m3u8_output_name("http://example.com/video.m3u8?token=abc"),
-        "video.ts"
-    );
-}
-
-#[test]
-fn m3u8_name_no_extension() {
-    assert_eq!(
-        infer_m3u8_output_name("http://example.com/video"),
-        "video.ts"
-    );
-}
-
-#[test]
-fn m3u8_name_empty_segment() {
-    assert_eq!(infer_m3u8_output_name("http://example.com/"), "download.ts");
-}
-
-#[test]
-fn m3u8_name_bare_name() {
-    assert_eq!(infer_m3u8_output_name("download"), "download.ts");
-}
-
-#[test]
-fn looks_like_url_protocols() {
-    assert!(looks_like_url("http://example.com"));
-    assert!(looks_like_url("https://example.com"));
-    assert!(looks_like_url("ftp://files.example.com"));
-    assert!(looks_like_url("ed2k://|file|test|100|hash|/"));
-}
-
-#[test]
-fn looks_like_url_paths() {
-    assert!(!looks_like_url("/path/to/file"));
-    assert!(!looks_like_url("file.txt"));
-    assert!(!looks_like_url(""));
 }
 
 #[test]
@@ -175,29 +112,21 @@ async fn add_http_task_decodes_raw_thunder_http_uri() {
 }
 
 #[tokio::test]
-async fn add_http_task_rejects_unsupported_thunder_uri_payload() {
-    let (mgr, _dir) = make_test_manager_with_engine().await;
-    let encoded = base64::engine::general_purpose::STANDARD.encode("AAfile:///tmp/exampleZZ");
+async fn add_http_task_refuses_a_thunder_link_it_cannot_download() {
+    let file = base64::engine::general_purpose::STANDARD.encode("AAfile:///tmp/exampleZZ");
+    let cases = [
+        (
+            format!("thunder://{file}"),
+            "Unsupported Thunder URI payload",
+        ),
+        ("thunder://not%base64".to_string(), "Invalid Thunder URI"),
+    ];
+    let mgr = make_test_manager(Vec::new());
 
-    let error = mgr
-        .add_http_task(vec![format!("thunder://{encoded}")], Map::new())
-        .await
-        .expect_err("Thunder payloads must be magnet or HTTP(S) URIs");
-
-    assert_eq!(error, "Unsupported Thunder URI payload");
-    assert!(mgr.tasks.read().await.is_empty());
-}
-
-#[tokio::test]
-async fn add_http_task_rejects_invalid_thunder_uri() {
-    let (mgr, _dir) = make_test_manager_with_engine().await;
-
-    let error = mgr
-        .add_http_task(vec!["thunder://not%base64".to_string()], Map::new())
-        .await
-        .expect_err("invalid Thunder URIs must not create tasks");
-
-    assert_eq!(error, "Invalid Thunder URI");
+    for (link, refusal) in cases {
+        let error = mgr.add_http_task(vec![link], Map::new()).await.unwrap_err();
+        assert_eq!(error, refusal);
+    }
     assert!(mgr.tasks.read().await.is_empty());
 }
 

@@ -452,7 +452,7 @@ fn build_client(
         .map_err(|e| format!("Failed to build HTTP client: {e}"))
 }
 
-fn infer_filename_from_uri(uri: &str) -> String {
+pub(crate) fn infer_filename_from_uri(uri: &str) -> String {
     let path = uri.split('?').next().unwrap_or(uri);
     let path = path.split('#').next().unwrap_or(path);
     let name = path.rsplit('/').next().unwrap_or("download");

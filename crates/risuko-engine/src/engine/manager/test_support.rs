@@ -1,58 +1,14 @@
 use super::*;
 use crate::engine::events::AppEvent;
-use tokio::sync::RwLock;
 
 pub(super) fn make_test_manager(tasks: Vec<DownloadTask>) -> TaskManager {
     let dir = tempfile::TempDir::new().unwrap();
-    let session = SessionManager::new(dir.path());
     let options = EngineOptions::from_config(&Map::new(), &Map::new());
+    let session = SessionManager::new(dir.path());
     let events = EventBroadcaster::new(16);
-    let global_speed_limiter = Arc::new(SpeedLimiter::new(0));
-    let cookie_store = Arc::new(CookieStore::new(dir.path()));
-    let shared_options = Arc::new(RwLock::new(options));
-
-    TaskManager {
-        config_dir: dir.path().to_path_buf(),
-        p2p_reload_lock: tokio::sync::Mutex::new(()),
-        torrent_adds: Arc::default(),
-        p2p_route_generation: Arc::new(AtomicU64::new(0)),
-        torrent_resume_seq: AtomicU64::new(0),
-        tasks: Arc::new(RevLock::new(tasks)),
-        saved_rev: AtomicU64::new(u64::MAX),
-        workers: Workers::default(),
-        updating_tasks: Arc::new(risuko_util::sync::Mutex::new(HashSet::new())),
-        stamp_attempts: Arc::new(risuko_util::sync::Mutex::new(HashSet::new())),
-        torrent_upload_bases: risuko_util::sync::Mutex::new(HashMap::new()),
-        torrent_ids: Arc::new(RwLock::new(HashMap::new())),
-        pending_magnets: Arc::new(RwLock::new(HashMap::new())),
-        retry_magnets: Arc::new(risuko_util::sync::Mutex::new(HashSet::new())),
-        torrent_finished: Arc::new(tokio::sync::Notify::new()),
-        options: shared_options.clone(),
-        events,
-        session: Arc::new(session),
-        save_gate: Arc::new(tokio::sync::Mutex::new(())),
-        save_requested: tokio::sync::Notify::new(),
-        task_list_changed: tokio::sync::Notify::new(),
-        shutting_down: std::sync::atomic::AtomicBool::new(false),
-        torrent_engine: Arc::new(RwLock::new(None)),
-        global_speed_limiter,
-        global_upload_limiter: Arc::new(SpeedLimiter::new(0)),
-        cookie_store,
-        http_clients: Arc::default(),
-        usenet_connection_capacity: Arc::new(ProviderConnectionCapacityRegistry::default()),
-        kad_runtime: Arc::new(risuko_util::sync::RwLock::new(KadRuntime::Disabled {
-            port: 4672,
-        })),
-        ed2k_shares: ShareRegistry::new(),
-        ed2k_user_hash: [7; 16],
-        ed2k_upload: risuko_util::sync::RwLock::new(UploadRuntime::Disabled),
-        ed2k_port_mapper: Arc::new(risuko_util::sync::Mutex::new(None)),
-        slsk: crate::engine::slsk::SlskRuntime::new(
-            dir.path().to_path_buf(),
-            Arc::new(SpeedLimiter::new(0)),
-            shared_options,
-        ),
-    }
+    let manager = TaskManager::assemble(dir.path(), options, events, session, tasks);
+    manager.saved_rev.store(u64::MAX, Ordering::Relaxed);
+    manager
 }
 
 pub(super) async fn wait_for(what: &str, mut check: impl AsyncFnMut() -> bool) {
@@ -440,7 +396,9 @@ pub(super) fn check_from(status: TaskStatus) -> Option<BeforeCheck> {
 pub(super) async fn tick_until(mgr: &TaskManager, gid: &str, want: (TaskStatus, bool)) {
     wait_for("the task to settle", async || {
         mgr.update_progress().await;
-        seeding_state(mgr, gid).await == want
+        // A magnet's metadata is saved after its torrent can already be complete
+        let is_resolving = mgr.pending_magnets.read().await.contains_key(gid);
+        !is_resolving && seeding_state(mgr, gid).await == want
     })
     .await;
 }

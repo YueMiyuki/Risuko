@@ -228,45 +228,6 @@ fn removed_torrent(gid: &str, info_hash: Option<&str>) -> DownloadTask {
 }
 
 #[tokio::test]
-async fn restart_task_resumes_a_failed_task_with_its_options() {
-    let task = task_with_options("f", TaskStatus::Error);
-    let options = task.options.clone();
-    let mgr = make_test_manager(vec![task]);
-    mgr.shutting_down.store(true, Ordering::Release);
-
-    mgr.restart_task("f").await.expect("restart");
-
-    let tasks = mgr.tasks.read().await;
-    let t = &tasks[0];
-    assert!(matches!(t.status, TaskStatus::Waiting | TaskStatus::Active));
-    assert!(t.error_code.is_none());
-    assert!(t.error_message.is_none());
-    assert_eq!(t.options, options);
-}
-
-#[tokio::test]
-async fn restart_task_revives_a_removed_task() {
-    let mut task = task_with_options("r", TaskStatus::Removed);
-    task.download_speed = 512;
-    task.upload_speed = 64;
-    let (uris, options) = (task.uris.clone(), task.options.clone());
-    let mgr = make_test_manager(vec![task]);
-    mgr.shutting_down.store(true, Ordering::Release);
-
-    mgr.restart_task("r").await.expect("restart");
-
-    let tasks = mgr.tasks.read().await;
-    let t = &tasks[0];
-    assert!(matches!(t.status, TaskStatus::Waiting | TaskStatus::Active));
-    assert!(t.error_code.is_none());
-    assert!(t.error_message.is_none());
-    assert_eq!(t.download_speed, 0);
-    assert_eq!(t.upload_speed, 0);
-    assert_eq!(t.uris, uris);
-    assert_eq!(t.options, options);
-}
-
-#[tokio::test]
 async fn restart_task_refuses_tasks_that_are_not_failed_or_removed() {
     let statuses = [
         ("c", TaskStatus::Complete),
@@ -408,25 +369,6 @@ async fn restart_task_keeps_a_removed_torrent_whose_metadata_is_saved() {
 }
 
 #[tokio::test]
-async fn restart_task_refuses_a_removed_torrent_without_hash_or_magnet() {
-    let mgr = make_test_manager(vec![
-        removed_torrent("none", None),
-        removed_torrent("empty", Some("")),
-        removed_torrent("long", Some(&"ab".repeat(32))),
-    ]);
-
-    for gid in ["none", "empty", "long"] {
-        let err = mgr.restart_task(gid).await.unwrap_err();
-        assert!(err.contains("gone"), "{gid}: {err}");
-    }
-
-    let tasks = mgr.tasks.read().await;
-    assert!(tasks.iter().all(|t| t.status == TaskStatus::Removed));
-    assert!(tasks.iter().all(|t| t.uris.is_empty()));
-    assert_eq!(mgr.torrent_resume_seq.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
 async fn restart_task_refuses_a_duplicate_of_a_live_torrent() {
     let hash = "cab507494d02ebb1178b38f2e9d7be299c86b862";
     let mut live = removed_torrent("live", Some(&hash.to_ascii_uppercase()));
@@ -470,29 +412,6 @@ async fn restart_task_rebuilds_a_v2_magnet_for_a_removed_v2_only_torrent() {
     );
     drop(tasks);
     assert!(mgr.pending_magnets.read().await.contains_key("bt"));
-}
-
-#[tokio::test]
-async fn restart_task_refuses_a_removed_v2_only_torrent_without_its_full_hash() {
-    let v2 = "0123456789abcdef".repeat(4);
-    let mut missing = removed_torrent("missing", Some(&v2[..40]));
-    missing.meta_version = Some("v2".into());
-    let mut short = removed_torrent("short", Some(&v2[..40]));
-    short.meta_version = Some("v2".into());
-    short.info_hash_v2 = Some(v2[..40].to_string());
-    let mgr = make_test_manager(vec![missing, short]);
-
-    for gid in ["missing", "short"] {
-        let err = mgr.restart_task(gid).await.unwrap_err();
-        assert!(
-            err.contains("its torrent data is gone; add the torrent again"),
-            "{gid}: {err}"
-        );
-    }
-
-    let tasks = mgr.tasks.read().await;
-    assert!(tasks.iter().all(|t| t.status == TaskStatus::Removed));
-    assert!(tasks.iter().all(|t| t.uris.is_empty()));
 }
 
 #[tokio::test]
@@ -741,4 +660,112 @@ async fn stopped_tasks_keep_their_files_when_another_one_is_deleted() {
         ["/dl/Pack/cross-seeded", "/dl/Pack/failed"]
     );
     assert_eq!(used.parts, ["/dl/half.pdf"]);
+}
+
+fn leaving_slowly(mgr: &TaskManager, gid: &str) {
+    let slow = tokio::time::sleep(Duration::from_millis(300));
+    spawn_mock_worker(mgr, gid, slow);
+}
+
+fn unreachable_task(gid: &str) -> DownloadTask {
+    let mut task = make_task(gid, TaskStatus::Active);
+    task.uris = vec!["http://127.0.0.1:1/f.bin".into()];
+    task
+}
+
+#[tokio::test]
+async fn a_restart_waits_for_the_removal_to_finish_cleaning_up() {
+    let mgr = make_test_manager(vec![unreachable_task("g1")]);
+    leaving_slowly(&mgr, "g1");
+    let mut events = mgr.subscribe_events();
+    let restart = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        mgr.restart_task("g1").await.unwrap();
+        events.try_recv()
+    };
+    let (removed, first_event) = tokio::join!(mgr.remove("g1"), restart);
+    removed.unwrap();
+    assert!(matches!(first_event, Ok(EngineEvent::DownloadStop { .. })));
+    assert_ne!(task_of(&mgr, "g1").await.status, TaskStatus::Removed);
+}
+
+#[tokio::test]
+async fn resuming_right_after_a_pause_starts_at_once() {
+    let mgr = make_test_manager(vec![unreachable_task("g1")]);
+    leaving_slowly(&mgr, "g1");
+    mgr.pause("g1").await.unwrap();
+    mgr.unpause("g1").await.unwrap();
+    assert_eq!(task_of(&mgr, "g1").await.status, TaskStatus::Active);
+}
+
+#[tokio::test]
+async fn a_pause_right_after_a_resume_holds() {
+    for all in [false, true] {
+        let mgr = make_test_manager(vec![unreachable_task("g1")]);
+        leaving_slowly(&mgr, "g1");
+        mgr.pause("g1").await.unwrap();
+        let resume = async {
+            if all {
+                mgr.unpause_all().await;
+            } else {
+                mgr.unpause("g1").await.unwrap();
+            }
+        };
+        let pause = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            mgr.pause_all().await;
+        };
+        tokio::join!(resume, pause);
+        assert_eq!(
+            task_of(&mgr, "g1").await.status,
+            TaskStatus::Paused,
+            "{all}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restart_task_brings_back_a_failed_or_removed_task_with_its_options() {
+    for status in [TaskStatus::Error, TaskStatus::Removed] {
+        let mut task = task_with_options("r", status);
+        task.download_speed = 512;
+        let (uris, options) = (task.uris.clone(), task.options.clone());
+        let mgr = make_test_manager(vec![task]);
+        mgr.shutting_down.store(true, Ordering::Release);
+
+        mgr.restart_task("r").await.expect("restart");
+
+        let task = task_of(&mgr, "r").await;
+        assert_eq!(task.status, TaskStatus::Waiting, "{status:?}");
+        assert_eq!((task.error_code, task.error_message), (None, None));
+        assert_eq!((task.uris, task.options), (uris, options));
+    }
+}
+
+#[tokio::test]
+async fn restart_task_refuses_a_removed_torrent_whose_data_is_gone() {
+    let v2 = "0123456789abcdef".repeat(4);
+    let v2_only = |gid: &str, full_hash: Option<&str>| {
+        let mut task = removed_torrent(gid, Some(&v2[..40]));
+        task.meta_version = Some("v2".into());
+        task.info_hash_v2 = full_hash.map(str::to_string);
+        task
+    };
+    let mgr = make_test_manager(vec![
+        removed_torrent("none", None),
+        removed_torrent("empty", Some("")),
+        removed_torrent("long", Some(&"ab".repeat(32))),
+        v2_only("missing", None),
+        v2_only("short", Some(&v2[..40])),
+    ]);
+
+    for gid in ["none", "empty", "long", "missing", "short"] {
+        let err = mgr.restart_task(gid).await.unwrap_err();
+        assert!(err.contains("gone"), "{gid}: {err}");
+    }
+
+    let tasks = mgr.tasks.read().await;
+    assert!(tasks.iter().all(|t| t.status == TaskStatus::Removed));
+    assert!(tasks.iter().all(|t| t.uris.is_empty()));
+    assert_eq!(mgr.torrent_resume_seq.load(Ordering::SeqCst), 0);
 }

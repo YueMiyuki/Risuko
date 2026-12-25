@@ -1,14 +1,23 @@
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+mod bt;
+mod files;
 mod naming;
+mod new;
 mod peer;
 mod status;
+mod usenet;
 
+pub use bt::{BeforeCheck, TaskFileStamp, TaskResumeRecord};
+pub use files::{ChunkProgress, DownloadFile, FileUri, MirrorStat, MirrorState, UriStatus};
 pub use naming::without_part_suffix;
+pub use new::generate_gid;
 pub use peer::PeerInfo;
 pub use status::StatusKeys;
+pub use usenet::{
+    UsenetRepairFailure, UsenetTaskData, UsenetTaskFile, UsenetTaskOptions, UsenetTaskSegment,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -67,6 +76,15 @@ pub enum TaskKind {
 }
 
 impl TaskKind {
+    // The networks where one file comes from many peers at once
+    pub(crate) fn is_swarm(self) -> bool {
+        matches!(self, Self::Adc | Self::Gnutella | Self::G2 | Self::Slsk)
+    }
+
+    pub(crate) fn is_p2p(self) -> bool {
+        self.is_swarm() || matches!(self, Self::Torrent | Self::Ed2k)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Http => "http",
@@ -82,121 +100,6 @@ impl TaskKind {
             Self::G2 => "g2",
             Self::Slsk => "slsk",
         }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsenetTaskOptions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cleanup_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub archive_limits: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsenetTaskFile {
-    pub name: String,
-    pub subject: String,
-    #[serde(default)]
-    pub groups: Vec<String>,
-    #[serde(default)]
-    pub segments: Vec<UsenetTaskSegment>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsenetTaskSegment {
-    pub number: u32,
-    pub bytes: u64,
-    pub message_id: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsenetTaskData {
-    pub options: UsenetTaskOptions,
-    #[serde(default)]
-    pub files: Vec<UsenetTaskFile>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsenetRepairFailure {
-    pub needed_blocks: u32,
-    pub available_blocks: u32,
-    pub partials_retained: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskFileStamp {
-    pub path: Vec<String>,
-    pub length: u64,
-    pub modified_secs: u64,
-    pub modified_nanos: u32,
-}
-
-impl TaskFileStamp {
-    pub fn from_stamps(stamps: &[risuko_bt::create::FileStamp]) -> Vec<Self> {
-        stamps
-            .iter()
-            .map(Self::from_stamp)
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default()
-    }
-
-    fn from_stamp(stamp: &risuko_bt::create::FileStamp) -> Option<Self> {
-        let since = stamp.modified.duration_since(std::time::UNIX_EPOCH).ok()?;
-        Some(Self {
-            path: stamp.path.clone(),
-            length: stamp.length,
-            modified_secs: since.as_secs(),
-            modified_nanos: since.subsec_nanos(),
-        })
-    }
-
-    fn to_stamp(&self) -> Option<risuko_bt::create::FileStamp> {
-        if self.modified_nanos >= 1_000_000_000 {
-            return None;
-        }
-        let modified = std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(
-            self.modified_secs,
-            self.modified_nanos,
-        ))?;
-        Some(risuko_bt::create::FileStamp {
-            path: self.path.clone(),
-            length: self.length,
-            modified,
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskResumeRecord {
-    pub pieces: String,
-    pub disk_state: String,
-}
-
-impl TaskResumeRecord {
-    pub fn from_record(record: &risuko_bt::ResumeRecord) -> Self {
-        Self {
-            pieces: BASE64.encode(&record.pieces),
-            disk_state: hex::encode(record.disk_state),
-        }
-    }
-
-    fn to_record(&self) -> Option<risuko_bt::ResumeRecord> {
-        let mut disk_state = [0; 32];
-        hex::decode_to_slice(&self.disk_state, &mut disk_state).ok()?;
-        Some(risuko_bt::ResumeRecord {
-            pieces: BASE64.decode(&self.pieces).ok()?,
-            disk_state,
-        })
     }
 }
 
@@ -226,112 +129,6 @@ mod as_text {
     ) -> Result<T, D::Error> {
         let text = std::borrow::Cow::<str>::deserialize(deserializer)?;
         Ok(text.parse().unwrap_or_default())
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DownloadFile {
-    #[serde(with = "as_text")]
-    pub index: usize,
-    pub path: String,
-    #[serde(with = "as_text")]
-    pub length: u64,
-    #[serde(with = "as_text")]
-    pub completed_length: u64,
-    #[serde(with = "as_text")]
-    pub selected: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub uris: Vec<FileUri>,
-}
-
-impl DownloadFile {
-    pub fn only(path: String, length: u64, uris: &[String]) -> Self {
-        Self {
-            index: 1,
-            path,
-            length,
-            completed_length: 0,
-            selected: true,
-            uris: uris.iter().cloned().map(FileUri::waiting).collect(),
-        }
-    }
-
-    pub fn has_all_bytes(&self) -> bool {
-        self.length > 0 && self.completed_length >= self.length
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum UriStatus {
-    Used,
-    #[default]
-    Waiting,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileUri {
-    pub uri: String,
-    pub status: UriStatus,
-}
-
-impl FileUri {
-    pub fn waiting(uri: String) -> Self {
-        Self {
-            uri,
-            status: UriStatus::Waiting,
-        }
-    }
-
-    pub fn used(uri: String) -> Self {
-        Self {
-            uri,
-            status: UriStatus::Used,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct ChunkProgress {
-    #[serde(rename = "completedLength", with = "as_text")]
-    pub completed: u64,
-    #[serde(rename = "totalLength", with = "as_text")]
-    pub total: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MirrorState {
-    Active,
-    #[default]
-    Idle,
-    Failing,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct MirrorStat {
-    pub uri: String,
-    #[serde(rename = "completedLength", with = "as_text")]
-    pub completed: u64,
-    #[serde(rename = "downloadSpeed", with = "as_text")]
-    pub speed: u64,
-    #[serde(with = "as_text")]
-    pub connections: u32,
-    #[serde(rename = "status")]
-    pub state: MirrorState,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BeforeCheck {
-    pub status: TaskStatus,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub seeding: bool,
-}
-
-impl BeforeCheck {
-    pub(crate) fn was_finished(self) -> bool {
-        self.seeding || self.status == TaskStatus::Complete
     }
 }
 
@@ -500,254 +297,7 @@ impl DownloadTask {
             TaskKind::Torrent => true,
         }
     }
-
-    pub(crate) fn verified_files(&self) -> Vec<risuko_bt::create::FileStamp> {
-        self.bt_file_stamps
-            .iter()
-            .map(TaskFileStamp::to_stamp)
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default()
-    }
-
-    pub fn known_files(&self) -> risuko_bt::KnownFiles {
-        let stamps = self.verified_files();
-        if !stamps.is_empty() {
-            return risuko_bt::KnownFiles::Complete(stamps);
-        }
-        self.bt_resume
-            .as_ref()
-            .and_then(TaskResumeRecord::to_record)
-            .map_or_else(Default::default, risuko_bt::KnownFiles::Resumed)
-    }
-
-    pub(crate) fn forget_known_files(&mut self) {
-        self.bt_file_stamps.clear();
-        self.bt_resume = None;
-    }
-
-    pub fn has_initialized_bt_files(&self) -> bool {
-        self.bt_files_initialized
-            || !self.bt_initialized_files.is_empty()
-            || self.completed_length > 0
-            || !self.bt_file_stamps.is_empty()
-    }
-
-    pub(crate) fn has_new_initialized_bt_files(&self, owned: &[usize]) -> bool {
-        !owned.is_empty()
-            && (!self.bt_files_initialized
-                || owned
-                    .iter()
-                    .any(|idx| !self.bt_initialized_files.contains(idx)))
-    }
-
-    pub(crate) fn record_initialized_bt_files(&mut self, owned: &[usize]) -> bool {
-        if owned.is_empty() {
-            return false;
-        }
-        let mut changed = !self.bt_files_initialized;
-        if self.bt_initialized_files != owned {
-            let prev_len = self.bt_initialized_files.len();
-            self.bt_initialized_files.extend_from_slice(owned);
-            self.bt_initialized_files.sort_unstable();
-            self.bt_initialized_files.dedup();
-            changed |= self.bt_initialized_files.len() != prev_len;
-        }
-        self.bt_files_initialized = true;
-        changed
-    }
-
-    pub(crate) fn needs_path_check(&self) -> bool {
-        self.bt_paths_unchecked || !self.has_initialized_bt_files()
-    }
-
-    pub(crate) fn rechecks_finished_files(&self) -> bool {
-        self.bt_recheck.is_some_and(BeforeCheck::was_finished)
-    }
-
-    // A check that is resumed by hand no longer ends in a pause
-    pub(crate) fn resume_check(&mut self) {
-        if let Some(before) = self.bt_recheck.as_mut() {
-            if before.status != TaskStatus::Complete {
-                before.status = TaskStatus::Active;
-            }
-        }
-    }
-
-    fn blank(
-        gid: String,
-        kind: TaskKind,
-        dir: String,
-        tag: Option<String>,
-        options: Map<String, Value>,
-    ) -> Self {
-        Self {
-            gid,
-            kind,
-            dir,
-            tag,
-            options,
-            created_at: now_ms(),
-            ..Default::default()
-        }
-    }
-
-    fn named_by_options(mut self) -> Self {
-        let out = self.options.get("out").and_then(Value::as_str);
-        self.out = out.unwrap_or_default().to_string();
-        self
-    }
-
-    fn listing(mut self, path: String) -> Self {
-        if !self.uris.is_empty() {
-            self.files = vec![DownloadFile::only(path, self.total_length, &self.uris)];
-        }
-        self
-    }
-
-    fn path_or_link(&self, name: &str) -> String {
-        if name.is_empty() {
-            self.uris.first().cloned().unwrap_or_default()
-        } else {
-            format!("{}/{name}", self.dir)
-        }
-    }
-
-    pub(crate) fn final_path_or_link(&self) -> String {
-        self.path_or_link(self.out.strip_suffix(".part").unwrap_or(&self.out))
-    }
-
-    pub fn new_http(
-        gid: String,
-        uris: Vec<String>,
-        dir: String,
-        tag: Option<String>,
-        options: Map<String, Value>,
-    ) -> Self {
-        Self::new_file_download(gid, TaskKind::Http, uris, dir, tag, options)
-    }
-
-    pub fn new_ftp(
-        gid: String,
-        uri: String,
-        dir: String,
-        tag: Option<String>,
-        options: Map<String, Value>,
-    ) -> Self {
-        Self::new_file_download(gid, TaskKind::Ftp, vec![uri], dir, tag, options)
-    }
-
-    fn new_file_download(
-        gid: String,
-        kind: TaskKind,
-        uris: Vec<String>,
-        dir: String,
-        tag: Option<String>,
-        options: Map<String, Value>,
-    ) -> Self {
-        let mut task = Self::blank(gid, kind, dir, tag, options).named_by_options();
-        task.uris = uris;
-        let path = task.final_path_or_link();
-        task.listing(path)
-    }
-
-    pub fn new_media(
-        gid: String,
-        uri: String,
-        dir: String,
-        tag: Option<String>,
-        options: Map<String, Value>,
-    ) -> Self {
-        let mut task = Self::blank(gid, TaskKind::Media, dir, tag, options).named_by_options();
-        task.uris = vec![uri];
-        let path = task.path_or_link(&task.out);
-        task.listing(path)
-    }
-
-    pub fn new_torrent(
-        gid: String,
-        dir: String,
-        tag: Option<String>,
-        options: Map<String, Value>,
-    ) -> Self {
-        Self::blank(gid, TaskKind::Torrent, dir, tag, options).named_by_options()
-    }
-
-    pub fn new_metalink(
-        gid: String,
-        dir: String,
-        tag: Option<String>,
-        options: Map<String, Value>,
-        files: Vec<DownloadFile>,
-    ) -> Self {
-        Self {
-            files,
-            ..Self::blank(gid, TaskKind::Metalink, dir, tag, options)
-        }
-    }
-
-    pub fn new_usenet(
-        gid: String,
-        dir: String,
-        tag: Option<String>,
-        title: Option<String>,
-        options: Map<String, Value>,
-        files: Vec<DownloadFile>,
-    ) -> Self {
-        Self {
-            out: title.unwrap_or_default(),
-            files,
-            ..Self::blank(gid, TaskKind::Usenet, dir, tag, options)
-        }
-    }
-
-    pub fn new_simple_protocol(
-        gid: String,
-        kind: TaskKind,
-        uri: String,
-        out_hint: String,
-        size_hint: u64,
-        dir: String,
-        tag: Option<String>,
-        options: Map<String, Value>,
-    ) -> Self {
-        let mut task = Self::blank(gid, kind, dir, tag, options);
-        if out_hint.is_empty() {
-            task = task.named_by_options();
-        } else {
-            task.out = out_hint;
-        }
-        let path = task.path_or_link(&task.out);
-        task.uris = vec![uri];
-        task.total_length = size_hint;
-        task.listing(path)
-    }
-
-    pub fn with_usenet_data(mut self, usenet: UsenetTaskData) -> Self {
-        self.usenet = Some(usenet);
-        self
-    }
-
-    pub fn drop_usenet_articles(&mut self) {
-        if let Some(usenet) = self.usenet.as_mut() {
-            for file in &mut usenet.files {
-                file.segments = Vec::new();
-            }
-        }
-    }
-
-    pub fn usenet_articles_dropped(&self) -> bool {
-        self.usenet.as_ref().is_some_and(|usenet| {
-            !usenet.files.is_empty() && usenet.files.iter().all(|file| file.segments.is_empty())
-        })
-    }
 }
-
-pub fn generate_gid() -> String {
-    use rand::RngExt;
-    format!("{:016x}", rand::rng().random::<u64>())
-}
-
-use crate::engine::util::now_ms;
 
 #[cfg(test)]
 mod tests;

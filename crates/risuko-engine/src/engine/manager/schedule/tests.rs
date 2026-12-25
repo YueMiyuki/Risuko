@@ -334,83 +334,6 @@ async fn a_waiting_task_the_queue_cannot_start_does_not_push_back_a_running_one(
 }
 
 #[tokio::test]
-async fn move_tasks_moves_the_block_next_to_the_target() {
-    let mgr = make_test_manager(vec![
-        make_task("a", TaskStatus::Paused),
-        make_task("b", TaskStatus::Paused),
-        make_task("c", TaskStatus::Paused),
-        make_task("d", TaskStatus::Paused),
-    ]);
-
-    mgr.move_tasks(&["c".into(), "d".into()], "a", false)
-        .await
-        .unwrap();
-
-    let order: Vec<String> = mgr
-        .tasks
-        .read()
-        .await
-        .iter()
-        .map(|t| t.gid.clone())
-        .collect();
-    assert_eq!(order, vec!["c", "d", "a", "b"]);
-}
-
-#[tokio::test]
-async fn move_tasks_errors_when_target_is_stale() {
-    let mgr = make_test_manager(vec![
-        make_task("a", TaskStatus::Paused),
-        make_task("b", TaskStatus::Paused),
-    ]);
-
-    let err = mgr
-        .move_tasks(&["b".into()], "missing", false)
-        .await
-        .unwrap_err();
-    assert!(err.contains("target task missing not found"));
-
-    let order: Vec<String> = mgr
-        .tasks
-        .read()
-        .await
-        .iter()
-        .map(|t| t.gid.clone())
-        .collect();
-    assert_eq!(order, vec!["a", "b"]);
-}
-
-#[tokio::test]
-async fn move_tasks_rejects_missing_source_or_cross_group() {
-    let mgr = make_test_manager(vec![
-        make_task("a", TaskStatus::Paused),
-        make_task("b", TaskStatus::Waiting),
-        make_task("s", TaskStatus::Scheduled),
-        make_task("c", TaskStatus::Complete),
-    ]);
-
-    let missing = mgr
-        .move_tasks(&["a".into(), "gone".into()], "b", true)
-        .await
-        .unwrap_err();
-    assert!(missing.contains("not found"), "{missing}");
-
-    let cross = mgr.move_tasks(&["a".into()], "s", true).await.unwrap_err();
-    assert!(cross.contains("status groups"), "{cross}");
-
-    let stopped = mgr.move_tasks(&["a".into()], "c", true).await.unwrap_err();
-    assert!(stopped.contains("cannot be reordered"), "{stopped}");
-
-    let order: Vec<String> = mgr
-        .tasks
-        .read()
-        .await
-        .iter()
-        .map(|t| t.gid.clone())
-        .collect();
-    assert_eq!(order, vec!["a", "b", "s", "c"]);
-}
-
-#[tokio::test]
 async fn check_scheduled_promotes_due_and_flags_missed() {
     let now = crate::engine::util::now_secs();
     let mut due = make_task("due", TaskStatus::Scheduled);
@@ -456,79 +379,62 @@ async fn a_start_that_was_waiting_for_the_lock_gives_up_on_shutdown() {
     assert!(mgr.workers.gids().is_empty());
 }
 
-#[tokio::test]
-async fn change_position_set() {
-    let mgr = make_test_manager(vec![
-        make_task("w1", TaskStatus::Waiting),
-        make_task("w2", TaskStatus::Waiting),
-        make_task("w3", TaskStatus::Waiting),
-    ]);
-
-    let result = mgr.change_position("w3", 0, "POS_SET").await;
-    assert!(result.is_ok());
-
-    let waiting = mgr.tell_waiting(0, 10, &[]).await;
-    let arr = waiting.as_array().unwrap();
-    assert_eq!(arr[0].get("gid").unwrap(), "w3");
+async fn order_of(mgr: &TaskManager) -> Vec<String> {
+    let tasks = mgr.tasks.read().await;
+    tasks.iter().map(|t| t.gid.clone()).collect()
 }
 
 #[tokio::test]
-async fn change_position_cur() {
-    let mgr = make_test_manager(vec![
-        make_task("w1", TaskStatus::Waiting),
-        make_task("w2", TaskStatus::Waiting),
-        make_task("w3", TaskStatus::Waiting),
-    ]);
+async fn move_tasks_moves_the_block_next_to_the_target() {
+    let mgr = make_test_manager(["a", "b", "c", "d"].map(paused_task).into());
 
-    let result = mgr.change_position("w1", 1, "POS_CUR").await;
-    assert!(result.is_ok());
+    let moved = ["c".into(), "d".into()];
+    mgr.move_tasks(&moved, "a", false).await.unwrap();
 
-    let waiting = mgr.tell_waiting(0, 10, &[]).await;
-    let arr = waiting.as_array().unwrap();
-    assert_eq!(arr[0].get("gid").unwrap(), "w2");
-    assert_eq!(arr[1].get("gid").unwrap(), "w1");
+    assert_eq!(order_of(&mgr).await, ["c", "d", "a", "b"]);
+}
+
+fn paused_task(gid: &str) -> DownloadTask {
+    make_task(gid, TaskStatus::Paused)
 }
 
 #[tokio::test]
-async fn change_position_end() {
+async fn move_tasks_refuses_what_it_cannot_place() {
     let mgr = make_test_manager(vec![
-        make_task("w1", TaskStatus::Waiting),
-        make_task("w2", TaskStatus::Waiting),
-        make_task("w3", TaskStatus::Waiting),
+        make_task("a", TaskStatus::Paused),
+        make_task("b", TaskStatus::Waiting),
+        make_task("s", TaskStatus::Scheduled),
+        make_task("c", TaskStatus::Complete),
     ]);
 
-    let result = mgr.change_position("w1", 0, "POS_END").await;
-    assert!(result.is_ok());
-
-    let waiting = mgr.tell_waiting(0, 10, &[]).await;
-    let arr = waiting.as_array().unwrap();
-    assert_eq!(arr[0].get("gid").unwrap(), "w2");
-    assert_eq!(arr[1].get("gid").unwrap(), "w3");
-    assert_eq!(arr[2].get("gid").unwrap(), "w1");
+    for (moving, target, why) in [
+        (&["b"][..], "missing", "target task missing not found"),
+        (&["a", "gone"], "b", "not found"),
+        (&["a"], "s", "status groups"),
+        (&["a"], "c", "cannot be reordered"),
+    ] {
+        let moving: Vec<String> = moving.iter().map(|gid| gid.to_string()).collect();
+        let err = mgr.move_tasks(&moving, target, true).await.unwrap_err();
+        assert!(err.contains(why), "{err}");
+    }
+    assert_eq!(order_of(&mgr).await, ["a", "b", "s", "c"]);
 }
 
 #[tokio::test]
-async fn change_position_saturates_extreme_offsets() {
-    let mgr = make_test_manager(vec![
-        make_task("w1", TaskStatus::Waiting),
-        make_task("w2", TaskStatus::Waiting),
-        make_task("w3", TaskStatus::Waiting),
-    ]);
-    let order = || async {
-        let waiting = mgr.tell_waiting(0, 10, &[]).await;
-        waiting
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t.get("gid").unwrap().as_str().unwrap().to_string())
-            .collect::<Vec<_>>()
-    };
+async fn change_position_moves_within_the_queue_and_stops_at_its_ends() {
+    for (gid, offset, how, position, order) in [
+        ("w3", 0, "POS_SET", 0, ["w3", "w1", "w2"]),
+        ("w1", 1, "POS_CUR", 1, ["w2", "w1", "w3"]),
+        ("w1", 0, "POS_END", 2, ["w2", "w3", "w1"]),
+        ("w2", i64::MAX, "POS_CUR", 2, ["w1", "w3", "w2"]),
+        ("w2", i64::MIN, "POS_END", 0, ["w2", "w1", "w3"]),
+    ] {
+        let queue = ["w1", "w2", "w3"].map(|gid| make_task(gid, TaskStatus::Waiting));
+        let mgr = make_test_manager(queue.into());
 
-    let result = mgr.change_position("w2", i64::MAX, "POS_CUR").await;
-    assert_eq!(result.unwrap(), 2);
-    assert_eq!(order().await, ["w1", "w3", "w2"]);
+        let moved = mgr.change_position(gid, offset, how).await;
 
-    let result = mgr.change_position("w2", i64::MIN, "POS_END").await;
-    assert_eq!(result.unwrap(), 0);
-    assert_eq!(order().await, ["w2", "w1", "w3"]);
+        assert_eq!(moved.unwrap(), position, "{gid} {offset} {how}");
+        assert_eq!(order_of(&mgr).await, order, "{gid} {offset} {how}");
+    }
 }

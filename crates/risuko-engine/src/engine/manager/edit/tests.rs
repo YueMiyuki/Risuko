@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine::manager::test_support::*;
-use crate::engine::task::MirrorStat;
+use crate::engine::task::{MirrorStat, UriStatus};
 use base64::Engine as _;
 
 #[test]
@@ -220,44 +220,6 @@ async fn update_task_adding_mirrors_preserves_progress_flag() {
 }
 
 #[tokio::test]
-async fn update_task_rejects_uris_on_torrent() {
-    let mut task = DownloadTask::new_torrent("bt1".into(), "/dl".into(), None, Map::new());
-    task.status = TaskStatus::Paused;
-    let mgr = make_test_manager(vec![task]);
-
-    let err = mgr
-        .update_task(
-            "bt1",
-            TaskPatch {
-                uris: Some(vec!["https://example.com/x".into()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("uris on torrent");
-    assert!(err.contains("URI") || err.contains("torrent"));
-}
-
-#[tokio::test]
-async fn update_task_rejects_dir_on_torrent() {
-    let mut task = DownloadTask::new_torrent("bt2".into(), "/dl".into(), None, Map::new());
-    task.status = TaskStatus::Paused;
-    let mgr = make_test_manager(vec![task]);
-
-    let err = mgr
-        .update_task(
-            "bt2",
-            TaskPatch {
-                dir: Some("/elsewhere".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("dir on torrent");
-    assert!(err.contains("save path") || err.contains("torrent"));
-}
-
-#[tokio::test]
 async fn update_task_allows_unchanged_torrent_dir_and_uris() {
     let mut task = DownloadTask::new_torrent("bt-same".into(), "/dl".into(), None, Map::new());
     task.status = TaskStatus::Paused;
@@ -278,108 +240,6 @@ async fn update_task_allows_unchanged_torrent_dir_and_uris() {
         .await
         .expect("restating current torrent fields must be allowed");
     assert_eq!(outcome.trackers_added, 1);
-}
-
-#[tokio::test]
-async fn update_task_rejects_ftp_uri_on_http_task() {
-    let mut task = DownloadTask::new_http(
-        "http1".into(),
-        vec!["https://a.example/file.bin".into()],
-        "/dl".into(),
-        None,
-        Map::new(),
-    );
-    task.status = TaskStatus::Paused;
-    let mgr = make_test_manager(vec![task]);
-
-    let err = mgr
-        .update_task(
-            "http1",
-            TaskPatch {
-                uris: Some(vec!["ftp://example.com/file.bin".into()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("ftp on http");
-    assert!(err.to_ascii_lowercase().contains("scheme") || err.contains("Unsupported"));
-    let tasks = mgr.tasks.read().await;
-    let t = tasks.iter().find(|t| t.gid == "http1").unwrap();
-    assert_eq!(t.uris, vec!["https://a.example/file.bin".to_string()]);
-}
-
-#[tokio::test]
-async fn update_task_rejects_magnet_uri_on_http_task() {
-    let mut task = DownloadTask::new_http(
-        "http-magnet".into(),
-        vec!["https://a.example/file.bin".into()],
-        "/dl".into(),
-        None,
-        Map::new(),
-    );
-    task.status = TaskStatus::Paused;
-    let mgr = make_test_manager(vec![task]);
-
-    let err = mgr
-        .update_task(
-            "http-magnet",
-            TaskPatch {
-                uris: Some(vec![
-                    "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".into(),
-                ]),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("magnet on http");
-    assert!(err.to_ascii_lowercase().contains("scheme") || err.contains("Unsupported"));
-    let tasks = mgr.tasks.read().await;
-    let t = tasks.iter().find(|t| t.gid == "http-magnet").unwrap();
-    assert_eq!(t.kind, TaskKind::Http);
-    assert_eq!(t.uris, vec!["https://a.example/file.bin".to_string()]);
-}
-
-#[tokio::test]
-async fn update_task_rejects_multiline_uri() {
-    let mut task = DownloadTask::new_http(
-        "http-multiline".into(),
-        vec!["https://a.example/file.bin".into()],
-        "/dl".into(),
-        None,
-        Map::new(),
-    );
-    task.status = TaskStatus::Paused;
-    let mgr = make_test_manager(vec![task]);
-
-    let err = mgr
-        .update_task(
-            "http-multiline",
-            TaskPatch {
-                uris: Some(vec![
-                    "https://a.example/one.bin\nhttps://b.example/two.bin".into()
-                ]),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("multiline uri");
-    assert!(err.contains("line break"), "{err}");
-    let encoded = base64::engine::general_purpose::STANDARD
-        .encode("AAhttps://a.example/one.bin\nhttps://b.example/two.binZZ");
-    let thunder_err = mgr
-        .update_task(
-            "http-multiline",
-            TaskPatch {
-                uris: Some(vec![format!("thunder://{encoded}")]),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("thunder multiline uri");
-    assert!(thunder_err.contains("line break"), "{thunder_err}");
-    let tasks = mgr.tasks.read().await;
-    let t = tasks.iter().find(|t| t.gid == "http-multiline").unwrap();
-    assert_eq!(t.uris, vec!["https://a.example/file.bin".to_string()]);
 }
 
 #[tokio::test]
@@ -507,36 +367,6 @@ fn add_tracker_patch(url: &str) -> TaskPatch {
 }
 
 #[tokio::test]
-async fn update_task_refuses_new_trackers_on_a_private_torrent() {
-    let (mgr, _dir) = make_test_manager_with_engine().await;
-    let gid = paused_torrent_task(&mgr, "private-edit", true).await;
-
-    let err = mgr
-        .update_task(&gid, add_tracker_patch("http://b.example/announce"))
-        .await
-        .expect_err("a private torrent only announces to its metainfo trackers");
-    assert!(err.contains("Private torrents"), "{err}");
-
-    let tasks = mgr.tasks.read().await;
-    let task = tasks.iter().find(|t| t.gid == gid).unwrap();
-    assert_eq!(task.bt_announce_list, [["http://own.example/announce"]]);
-    assert!(!task.options.contains_key("bt-tracker"));
-}
-
-#[tokio::test]
-async fn update_task_refuses_new_trackers_on_a_private_torrent_not_yet_re_added() {
-    let (mgr, _dir) = make_test_manager_with_engine().await;
-    let gid = paused_torrent_task(&mgr, "private-restored", true).await;
-    mgr.torrent_ids.write().await.remove(&gid);
-
-    let err = mgr
-        .update_task(&gid, add_tracker_patch("http://b.example/announce"))
-        .await
-        .expect_err("the saved metainfo marks the torrent private");
-    assert!(err.contains("Private torrents"), "{err}");
-}
-
-#[tokio::test]
 async fn update_task_still_adds_trackers_to_a_public_torrent_with_an_engine() {
     let (mgr, _dir) = make_test_manager_with_engine().await;
     let gid = paused_torrent_task(&mgr, "public-edit", false).await;
@@ -556,46 +386,6 @@ async fn update_task_still_adds_trackers_to_a_public_torrent_with_an_engine() {
             ["http://b.example/announce"]
         ]
     );
-}
-
-#[tokio::test]
-async fn update_task_rejects_out_on_torrent() {
-    let mut task = DownloadTask::new_torrent("bt4".into(), "/dl".into(), None, Map::new());
-    task.status = TaskStatus::Paused;
-    task.out = "movie.mkv".into();
-    let mgr = make_test_manager(vec![task]);
-
-    let err = mgr
-        .update_task(
-            "bt4",
-            TaskPatch {
-                out: Some("renamed.mkv".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("out on torrent");
-    assert!(err.contains("file name") || err.contains("torrent"));
-
-    let mut opts = Map::new();
-    opts.insert("split".into(), Value::from(8));
-    opts.insert("out".into(), Value::String("renamed.mkv".into()));
-    let err = mgr
-        .update_task(
-            "bt4",
-            TaskPatch {
-                options: Some(opts),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("out option on torrent");
-    assert!(err.contains("file name") || err.contains("torrent"));
-
-    let tasks = mgr.tasks.read().await;
-    let t = tasks.iter().find(|t| t.gid == "bt4").unwrap();
-    assert_eq!(t.out, "movie.mkv");
-    assert!(t.options.get("split").is_none());
 }
 
 #[tokio::test]
@@ -732,35 +522,6 @@ async fn update_task_restarts_active_http_worker() {
 }
 
 #[tokio::test]
-async fn update_task_rejects_cleared_out_before_sanitize() {
-    let mut task = DownloadTask::new_http(
-        "empty-out".into(),
-        vec!["https://a.example/file.bin".into()],
-        "/dl".into(),
-        None,
-        Map::new(),
-    );
-    task.out = "file.bin".into();
-    task.status = TaskStatus::Paused;
-    let mgr = make_test_manager(vec![task]);
-
-    let err = mgr
-        .update_task(
-            "empty-out",
-            TaskPatch {
-                out: Some("   ".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("blank out");
-    assert!(err.contains("out must not be empty"));
-    let tasks = mgr.tasks.read().await;
-    let t = tasks.iter().find(|t| t.gid == "empty-out").unwrap();
-    assert_eq!(t.out, "file.bin");
-}
-
-#[tokio::test]
 async fn update_task_unsetting_restart_option_restarts_active_worker() {
     let mut opts = Map::new();
     opts.insert(
@@ -892,59 +653,6 @@ async fn update_task_restart_keeps_changes_made_while_the_worker_stops() {
         Some(&Value::String("12345".into()))
     );
     assert_eq!(t.completed_length, 4242);
-}
-
-#[tokio::test]
-async fn update_task_restart_reports_a_task_that_finished_meanwhile() {
-    let dl_dir = tempfile::TempDir::new().unwrap();
-    let mgr = make_manager_with_slow_exiting_worker("done1", &dl_dir).await;
-
-    let (outcome, ()) = tokio::join!(
-        mgr.update_task(
-            "done1",
-            TaskPatch {
-                out: Some("renamed.bin".into()),
-                ..Default::default()
-            },
-        ),
-        async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let mut tasks = mgr.tasks.write().await;
-            let t = tasks.iter_mut().find(|t| t.gid == "done1").unwrap();
-            t.status = TaskStatus::Complete;
-        }
-    );
-
-    let err = outcome.expect_err("finished task must not be edited");
-    assert!(err.contains("finished"), "err={err}");
-    let tasks = mgr.tasks.read().await;
-    let t = tasks.iter().find(|t| t.gid == "done1").unwrap();
-    assert_eq!(t.out, "file.bin");
-    assert_eq!(t.status, TaskStatus::Complete);
-}
-
-#[tokio::test]
-async fn update_task_restart_reports_a_task_removed_meanwhile() {
-    let dl_dir = tempfile::TempDir::new().unwrap();
-    let mgr = make_manager_with_slow_exiting_worker("gone1", &dl_dir).await;
-
-    let (outcome, ()) = tokio::join!(
-        mgr.update_task(
-            "gone1",
-            TaskPatch {
-                out: Some("renamed.bin".into()),
-                ..Default::default()
-            },
-        ),
-        async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            mgr.tasks.write().await.retain(|t| t.gid != "gone1");
-        }
-    );
-
-    let err = outcome.expect_err("removed task must not be edited");
-    assert!(err.contains("not found"), "err={err}");
-    assert!(mgr.tasks.read().await.iter().all(|t| t.gid != "gone1"));
 }
 
 #[test]
@@ -1300,64 +1008,141 @@ async fn update_task_reports_lost_progress_when_partial_cannot_be_moved() {
     assert!(!outcome.progress_preserved);
 }
 
-#[tokio::test]
-async fn change_option_rejects_dir_out_and_bt_create_subfolder_on_torrents() {
-    let mut task = DownloadTask::new_torrent("bt-opt".into(), "/dl".into(), None, Map::new());
-    task.status = TaskStatus::Paused;
-    let mgr = make_test_manager(vec![task]);
-
-    for (key, value) in [
-        ("dir", Value::String("/elsewhere".into())),
-        ("out", Value::String("renamed.bin".into())),
-        ("bt-create-subfolder", Value::Bool(false)),
-    ] {
-        let err = mgr
-            .change_option("bt-opt", task_options(&[(key, value)]))
-            .await
-            .unwrap_err();
-        assert!(err.contains("torrent"), "{key}: {err}");
+fn uris_patch(uri: &str) -> TaskPatch {
+    TaskPatch {
+        uris: Some(vec![uri.into()]),
+        ..Default::default()
     }
+}
 
-    let stored = task_of(&mgr, "bt-opt").await;
-    assert_eq!(stored.dir, "/dl");
-    assert!(!stored.options.contains_key("dir"));
-    assert!(!stored.options.contains_key("out"));
-    assert!(!stored.options.contains_key("bt-create-subfolder"));
+fn options_patch(key: &str, value: Value) -> TaskPatch {
+    TaskPatch {
+        options: Some(task_options(&[(key, value)])),
+        ..Default::default()
+    }
 }
 
 #[tokio::test]
-async fn update_task_rejects_bt_create_subfolder_on_torrent() {
-    let mut task = DownloadTask::new_torrent("bt-sub".into(), "/dl".into(), None, Map::new());
+async fn a_torrent_keeps_its_links_its_folder_and_its_names() {
+    let mut task = DownloadTask::new_torrent("bt".into(), "/dl".into(), None, Map::new());
     task.status = TaskStatus::Paused;
+    task.out = "movie.mkv".into();
     let mgr = make_test_manager(vec![task]);
+    let text = |s: &str| Value::String(s.into());
 
-    let err = mgr
-        .update_task(
-            "bt-sub",
-            TaskPatch {
-                options: Some(task_options(&[("bt-create-subfolder", Value::Bool(false))])),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        err.contains("subfolder") || err.contains("torrent"),
-        "{err}"
-    );
+    let refused = [
+        uris_patch("https://example.com/x"),
+        TaskPatch {
+            dir: Some("/elsewhere".into()),
+            ..Default::default()
+        },
+        TaskPatch {
+            out: Some("renamed.mkv".into()),
+            ..Default::default()
+        },
+        options_patch("out", text("renamed.mkv")),
+        options_patch("dir", Value::Null),
+        options_patch("bt-create-subfolder", Value::Bool(false)),
+    ];
+    for patch in refused {
+        let shown = format!("{patch:?}");
+        let err = mgr.update_task("bt", patch).await.expect_err(&shown);
+        assert!(err.to_lowercase().contains("torrent"), "{shown}: {err}");
+    }
+    for (key, value) in [
+        ("dir", text("/elsewhere")),
+        ("out", text("renamed.mkv")),
+        ("bt-create-subfolder", Value::Bool(false)),
+    ] {
+        let options = task_options(&[(key, value)]);
+        let err = mgr.change_option("bt", options).await.expect_err(key);
+        assert!(err.contains("torrent"), "{key}: {err}");
+    }
 
-    let err_null_dir = mgr
-        .update_task(
-            "bt-sub",
-            TaskPatch {
-                options: Some(task_options(&[("dir", Value::Null)])),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        err_null_dir.contains("save path") || err_null_dir.contains("torrent"),
-        "{err_null_dir}"
+    let stored = task_of(&mgr, "bt").await;
+    assert_eq!(
+        (stored.dir.as_str(), stored.out.as_str()),
+        ("/dl", "movie.mkv")
     );
+    assert!(stored.options.is_empty());
+}
+
+#[tokio::test]
+async fn an_edit_that_an_http_task_cannot_take_changes_nothing() {
+    let mut task = make_task("h", TaskStatus::Paused);
+    task.uris = vec!["https://a.example/file.bin".into()];
+    task.out = "file.bin".into();
+    let mgr = make_test_manager(vec![task]);
+    let two_lines = "https://a.example/one.bin\nhttps://b.example/two.bin";
+    let thunder = base64::engine::general_purpose::STANDARD.encode(format!("AA{two_lines}ZZ"));
+    let magnet = "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862";
+    let blank_out = TaskPatch {
+        out: Some("   ".into()),
+        ..Default::default()
+    };
+
+    for (patch, why) in [
+        (uris_patch("ftp://example.com/file.bin"), "Unsupported"),
+        (uris_patch(magnet), "Unsupported"),
+        (uris_patch(two_lines), "line break"),
+        (uris_patch(&format!("thunder://{thunder}")), "line break"),
+        (blank_out, "out must not be empty"),
+    ] {
+        let err = mgr.update_task("h", patch).await.expect_err(why);
+        assert!(err.contains(why) || err.contains("scheme"), "{why}: {err}");
+    }
+
+    let stored = task_of(&mgr, "h").await;
+    assert_eq!(stored.uris, ["https://a.example/file.bin"]);
+    assert_eq!(
+        (stored.kind, stored.out.as_str()),
+        (TaskKind::Http, "file.bin")
+    );
+}
+
+#[tokio::test]
+async fn a_private_torrent_takes_no_new_trackers() {
+    let (mgr, _dir) = make_test_manager_with_engine().await;
+    let gid = paused_torrent_task(&mgr, "private-edit", true).await;
+
+    for is_restored in [false, true] {
+        // Before the engine has it again, only the saved metainfo says that it is private
+        if is_restored {
+            mgr.torrent_ids.write().await.remove(&gid);
+        }
+        let patch = add_tracker_patch("http://b.example/announce");
+        let err = mgr.update_task(&gid, patch).await.unwrap_err();
+        assert!(err.contains("Private torrents"), "{err}");
+    }
+
+    let task = task_of(&mgr, &gid).await;
+    assert_eq!(task.bt_announce_list, [["http://own.example/announce"]]);
+    assert!(!task.options.contains_key("bt-tracker"));
+}
+
+#[tokio::test]
+async fn an_edit_is_refused_when_its_task_ends_while_the_worker_stops() {
+    for (is_removed, why) in [(false, "finished"), (true, "not found")] {
+        let dl_dir = tempfile::TempDir::new().unwrap();
+        let mgr = make_manager_with_slow_exiting_worker("g", &dl_dir).await;
+        let rename = TaskPatch {
+            out: Some("renamed.bin".into()),
+            ..Default::default()
+        };
+
+        let (outcome, ()) = tokio::join!(mgr.update_task("g", rename), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut tasks = mgr.tasks.write().await;
+            if is_removed {
+                tasks.clear();
+            } else {
+                tasks[0].status = TaskStatus::Complete;
+            }
+        });
+
+        let err = outcome.expect_err(why);
+        assert!(err.contains(why), "{err}");
+        let tasks = mgr.tasks.read().await;
+        assert!(tasks.iter().all(|t| t.out == "file.bin"));
+    }
 }

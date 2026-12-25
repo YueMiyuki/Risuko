@@ -188,11 +188,7 @@ impl TaskManager {
             if let Some(file) = task.files.first().filter(|f| !f.uris.is_empty()) {
                 return serde_json::json!(file.uris);
             }
-            let mut links: Vec<_> = task.uris.iter().cloned().map(FileUri::waiting).collect();
-            if let Some(first) = links.first_mut() {
-                first.status = UriStatus::Used;
-            }
-            serde_json::json!(links)
+            serde_json::json!(FileUri::list(&task.uris))
         })
         .await
         .ok_or_else(|| format!("GID {gid} not found"))

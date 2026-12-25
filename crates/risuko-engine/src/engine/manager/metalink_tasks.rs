@@ -16,13 +16,21 @@ struct MetalinkFile {
 }
 
 impl MetalinkFile {
-    async fn download(&self, clients: &http::ClientCache) -> Option<FileFailure> {
-        let is_file_transfer = file_transfer_mirror(&self.job.uris).is_some();
+    async fn download(
+        &self,
+        reserved: &[String],
+        clients: &http::ClientCache,
+    ) -> Option<FileFailure> {
+        let job = Job {
+            reserved_parts: reserved.to_vec(),
+            ..self.job.clone()
+        };
+        let is_file_transfer = file_transfer_mirror(&job.uris).is_some();
         let ended = if is_file_transfer {
-            crate::engine::ftp::run_ftp_download(&self.job).await
+            crate::engine::ftp::run_ftp_download(&job).await
         } else {
             let mirrors = http::MirrorTracker::default();
-            http::run_http_download(&self.job, &self.chunks, &mirrors, clients).await
+            http::run_http_download(&job, &self.chunks, &mirrors, clients).await
         };
         match ended {
             Ok(path) => {
@@ -120,7 +128,9 @@ impl Runner for MetalinkRunner {
     fn run(self: Arc<Self>, job: Job) -> BoxFuture<'static, Ended> {
         Box::pin(async move {
             let files = self.files.iter();
-            let downloads: Vec<_> = files.map(|file| file.download(&self.clients)).collect();
+            let downloads: Vec<_> = files
+                .map(|file| file.download(&job.reserved_parts, &self.clients))
+                .collect();
             let ended: Vec<Option<FileFailure>> = futures_util::stream::iter(downloads)
                 .buffer_unordered(metalink_file_concurrency(job.options()))
                 .collect()
@@ -177,14 +187,10 @@ fn job_for_file(
     cookies: &CookieStore,
 ) -> Job {
     let uris: Vec<String> = file.uris.iter().map(|uri| uri.uri.clone()).collect();
-    let path = Path::new(&file.path);
-    let out = path
+    let out = Path::new(&file.path)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let dir = safe_metalink_subdir(Path::new(&task_job.dir), path)
-        .map(|dir| dir.to_string_lossy().into_owned())
-        .unwrap_or_else(|| task_job.dir.clone());
     let mut options = task_job.options().clone();
     apply_stored_cookies(cookies, &uris, &mut options);
     options.insert("out".to_string(), out.clone().into());
@@ -197,33 +203,8 @@ fn job_for_file(
         progress: Progress::resuming(file.length, file.completed_length),
         cancel: task_job.cancel.child_token(),
         throttle: task_job.throttle.clone(),
-        ..Job::new(uris, &dir, options)
+        ..Job::new(uris, &task_job.dir, options)
     }
-}
-
-fn safe_metalink_subdir(base_dir: &Path, file_path: &Path) -> Option<PathBuf> {
-    let parent = file_path.parent()?;
-    let rel = parent.strip_prefix(base_dir).ok()?;
-    if rel.as_os_str().is_empty() {
-        return Some(base_dir.to_path_buf());
-    }
-    let mut cur = base_dir.to_path_buf();
-    for comp in rel.components() {
-        match comp {
-            std::path::Component::Normal(part) => {
-                cur.push(part);
-                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
-                        return None;
-                    }
-                }
-            }
-            std::path::Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    let _ = std::fs::create_dir_all(&cur);
-    Some(cur)
 }
 
 fn metalink_file_concurrency(options: &Map<String, Value>) -> usize {
