@@ -19,7 +19,7 @@ const BUFFERS_BYTES: usize = 8 << 20;
 
 // Two per connection: one filling while the other is written
 pub(super) fn buffer_size(connections: usize) -> usize {
-    (BUFFERS_BYTES / (2 * connections.max(1))).clamp(32 << 10, 1 << 20)
+    (BUFFERS_BYTES / (2 * connections.max(1))).clamp(32 << 10, 256 << 10)
 }
 
 pub(super) struct Counters {
