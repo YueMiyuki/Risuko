@@ -200,18 +200,10 @@ impl TaskManager {
             .ok_or_else(|| format!("GID {gid} not found"))
     }
 
-    pub async fn files_for_upload(
-        &self,
-        gid: &str,
-    ) -> Option<(Vec<UploadFileSnapshot>, String, Option<String>)> {
+    pub async fn files_for_upload(&self, gid: &str) -> Option<(Vec<UploadFileSnapshot>, String)> {
         let tasks = self.tasks.read().await;
         let task = self.tasks.find_task(&tasks, gid)?;
         let kind = task.kind.as_str().to_string();
-        let override_sink_id = task
-            .options
-            .get("upload-sink-id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
 
         let dir = std::path::Path::new(&task.dir);
         let snapshots = task
@@ -248,18 +240,13 @@ impl TaskManager {
                 if rel.is_empty() {
                     return None;
                 }
-                let category = local
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .and_then(crate::engine::upload::resolve_category);
                 Some(UploadFileSnapshot {
                     local_path: local,
                     remote_relative: rel,
-                    category,
                 })
             })
             .collect();
-        Some((snapshots, kind, override_sink_id))
+        Some((snapshots, kind))
     }
 
     pub async fn get_servers(&self, gid: &str) -> Result<Value, String> {

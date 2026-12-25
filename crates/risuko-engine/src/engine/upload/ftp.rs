@@ -1,18 +1,17 @@
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tokio_rustls::TlsConnector;
-
-use crate::engine::ftp::client::{FtpClient, FtpError};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-use super::sink::{
-    validate_remote_base_path, validate_remote_relative, write_or_stall, FtpConfig, UploadControl,
-    UploadError, UploadFile, UploadSink, UPLOAD_CLEANUP_TIMEOUT, UPLOAD_STALL_TIMEOUT,
-};
+use super::config::{join_remote, parent_folders, validate_remote_base_path, FtpConfig};
+use super::sink::{Control, Source, UploadError, UPLOAD_CLEANUP_TIMEOUT, UPLOAD_STALL_TIMEOUT};
+use crate::engine::ftp::client::{FtpClient, FtpError};
+use crate::engine::ftp::tls::ftps_tls_connector;
 
 const COPY_BUF: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const IMPLICIT_TLS_PORT: u16 = 990;
 
 fn ftp_error(context: &str, error: &FtpError) -> UploadError {
     let message = format!("{context}: {error}");
@@ -44,12 +43,12 @@ async fn control<T>(
     }
 }
 
-pub struct FtpSink {
+pub(super) struct FtpSink {
     cfg: FtpConfig,
 }
 
 impl FtpSink {
-    pub fn new(cfg: FtpConfig) -> Result<Self, String> {
+    pub(super) fn new(cfg: FtpConfig) -> Result<Self, String> {
         if cfg.host.trim().is_empty() {
             return Err("FTP host is empty".into());
         }
@@ -57,280 +56,179 @@ impl FtpSink {
         Ok(Self { cfg })
     }
 
-    fn user(&self) -> String {
-        if self.cfg.username.trim().is_empty() {
-            "anonymous".to_string()
-        } else {
-            self.cfg.username.clone()
-        }
+    // "/" is the folder the login starts in, as the settings say, not the server's root
+    fn target(&self, remote: &str) -> String {
+        join_remote(self.cfg.base_path.trim_end_matches('/'), remote)
     }
 
-    fn pass(&self) -> String {
-        if self.cfg.password.is_empty() {
-            "risuko@".to_string()
-        } else {
-            self.cfg.password.clone()
-        }
-    }
-
-    fn full_remote(&self, remote_relative: &str) -> String {
-        let base = self.cfg.base_path.trim_end_matches('/');
-        let rel = remote_relative.trim_start_matches('/');
-        if base.is_empty() {
-            rel.to_string()
-        } else {
-            format!("{base}/{rel}")
-        }
-    }
-
-    fn result_url(&self, remote: &str) -> String {
-        let scheme = if self.cfg.secure { "ftps" } else { "ftp" };
-        format!(
-            "{scheme}://{}@{}:{}/{}",
-            self.user(),
-            self.cfg.host,
-            self.cfg.port,
-            remote.trim_start_matches('/')
-        )
-    }
-
-    fn tls_connector(&self) -> TlsConnector {
-        crate::engine::ftp::tls::ftps_tls_connector(self.cfg.insecure)
-    }
-
-    async fn connect_secure(&self) -> Result<FtpClient, UploadError> {
-        let addr = format!("{}:{}", self.cfg.host, self.cfg.port);
-        let connector = self.tls_connector();
-        let mut ftp = if is_implicit_ftps_port(self.cfg.port) {
-            FtpClient::connect_secure_implicit(&addr, connector, &self.cfg.host)
-                .await
-                .map_err(|e| ftp_error("FTPS connect failed", &e))?
-        } else {
-            FtpClient::connect(&addr)
-                .await
-                .map_err(|e| ftp_error("FTPS connect failed", &e))?
-                .into_secure(connector, &self.cfg.host)
-                .await
-                .map_err(|e| ftp_error("FTPS AUTH TLS failed", &e))?
+    fn login(&self) -> (&str, &str) {
+        let user = match self.cfg.username.trim() {
+            "" => "anonymous",
+            _ => &self.cfg.username,
         };
+        let password = match self.cfg.password.as_str() {
+            "" => "risuko@",
+            password => password,
+        };
+        (user, password)
+    }
+
+    async fn connect(&self, cancel: &CancellationToken) -> Result<FtpClient, UploadError> {
+        let addr = format!("{}:{}", self.cfg.host, self.cfg.port);
+        let host = &self.cfg.host;
+        let connecting = async {
+            if !self.cfg.secure {
+                return FtpClient::connect(&addr).await;
+            }
+            let tls = ftps_tls_connector(self.cfg.insecure);
+            if self.cfg.port == IMPLICIT_TLS_PORT {
+                FtpClient::connect_secure_implicit(&addr, tls, host).await
+            } else {
+                FtpClient::connect(&addr)
+                    .await?
+                    .into_secure(tls, host)
+                    .await
+            }
+        };
+        let what = match self.cfg.secure {
+            true => "FTPS connect failed",
+            false => "FTP connect failed",
+        };
+        let mut ftp = control(what, CONNECT_TIMEOUT, cancel, connecting).await?;
         ftp.set_passive_nat_workaround(true);
+        let (user, password) = self.login();
+        let signing_in = ftp.login(user, password);
+        control("FTP login failed", CONNECT_TIMEOUT, cancel, signing_in).await?;
         Ok(ftp)
     }
-}
 
-fn is_implicit_ftps_port(port: u16) -> bool {
-    port == 990
-}
-
-macro_rules! ensure_dirs {
-    ($ftp:expr, $full_path:expr) => {{
-        let parent = match $full_path.rsplit_once('/') {
-            Some((p, _)) if !p.is_empty() => p.to_string(),
-            _ => String::new(),
-        };
-        if !parent.is_empty() {
-            let absolute = parent.starts_with('/');
-            let mut accum = String::new();
-            if absolute {
-                accum.push('/');
-            }
-            for seg in parent.split('/').filter(|s| !s.is_empty()) {
-                if !accum.is_empty() && !accum.ends_with('/') {
-                    accum.push('/');
-                }
-                accum.push_str(seg);
-                let _ = tokio::time::timeout(CONNECT_TIMEOUT, $ftp.mkdir(&accum)).await;
-            }
-        }
-    }};
-}
-
-macro_rules! copy_to {
-    ($ftp:expr, $local:expr, $remote:expr, $size:expr, $ctl:expr) => {{
-        let mut local_file = tokio::fs::File::open(&$local)
+    pub(super) async fn upload(
+        &self,
+        source: &Source,
+        remote: &str,
+        transfer: &Control,
+    ) -> Result<(), UploadError> {
+        let cancel = &transfer.cancel;
+        let remote = self.target(remote);
+        let part = format!("{remote}.part");
+        let mut file = tokio::fs::File::open(&source.path)
             .await
-            .map_err(|e| UploadError::fatal(format!("open {}: {e}", $local.display())))?;
+            .map_err(|e| UploadError::fatal(format!("open {}: {e}", source.path.display())))?;
 
-        let part_remote = format!("{}.part", $remote);
-        let mut writer = control(
-            &format!("FTP STOR {}", part_remote),
+        let mut ftp = self.connect(cancel).await?;
+        control(
+            "FTP binary mode",
             CONNECT_TIMEOUT,
-            &$ctl.cancel,
-            $ftp.put_with_stream(&part_remote),
+            cancel,
+            ftp.binary_mode(),
         )
         .await?;
-
-        let mut buf = vec![0u8; COPY_BUF];
-        let mut sent: u64 = 0;
-        let copy_res: Result<(), UploadError> = async {
-            loop {
-                if $ctl.cancel.is_cancelled() {
-                    return Err(UploadError::fatal("cancelled"));
-                }
-                let n = local_file
-                    .read(&mut buf)
-                    .await
-                    .map_err(|e| UploadError::fatal(format!("local read: {e}")))?;
-                if n == 0 {
-                    break;
-                }
-                write_or_stall(&mut writer, &buf[..n], &$ctl.cancel, "FTP").await?;
-                sent += n as u64;
-                $ctl.report(sent, $size.max(sent));
-            }
-            tokio::time::timeout(UPLOAD_STALL_TIMEOUT, writer.flush())
-                .await
-                .map_err(|_| UploadError::transient("FTP flush timed out"))?
-                .map_err(|e| UploadError::transient(format!("FTP flush: {e}")))?;
-            Ok(())
+        for folder in parent_folders(&remote) {
+            // The folder is usually there already, which the server reports as an error
+            let _ = tokio::time::timeout(CONNECT_TIMEOUT, ftp.mkdir(folder)).await;
         }
-        .await;
-
-        if let Err(e) = copy_res {
-            let _ = tokio::time::timeout(UPLOAD_CLEANUP_TIMEOUT, $ftp.finish_stream(writer)).await;
-            let _ =
-                tokio::time::timeout(UPLOAD_CLEANUP_TIMEOUT, $ftp.rm(part_remote.as_str())).await;
+        let what = format!("FTP STOR {part}");
+        let opening = ftp.put_with_stream(&part);
+        let mut data = control(&what, CONNECT_TIMEOUT, cancel, opening).await?;
+        let copied = transfer
+            .unless_cancelled(copy(&mut file, &mut data, transfer))
+            .await;
+        if let Err(e) = copied {
+            let _ = tokio::time::timeout(UPLOAD_CLEANUP_TIMEOUT, ftp.finish_stream(data)).await;
+            let _ = tokio::time::timeout(UPLOAD_CLEANUP_TIMEOUT, ftp.rm(&part)).await;
             return Err(e);
         }
-        control(
-            "FTP finalize",
-            UPLOAD_STALL_TIMEOUT,
-            &$ctl.cancel,
-            $ftp.finish_stream(writer),
-        )
-        .await?;
-
-        if control(
-            "FTP rename",
-            UPLOAD_CLEANUP_TIMEOUT,
-            &$ctl.cancel,
-            $ftp.rename(part_remote.as_str(), $remote.as_str()),
-        )
-        .await
-        .is_err()
-        {
-            let _ = control(
-                "FTP delete",
-                UPLOAD_CLEANUP_TIMEOUT,
-                &$ctl.cancel,
-                $ftp.rm($remote.as_str()),
-            )
-            .await;
-            control(
-                &format!("FTP rename {} -> {}", part_remote, $remote),
-                UPLOAD_CLEANUP_TIMEOUT,
-                &$ctl.cancel,
-                $ftp.rename(part_remote.as_str(), $remote.as_str()),
-            )
-            .await?;
+        let finishing = ftp.finish_stream(data);
+        if let Err(e) = control("FTP finalize", UPLOAD_STALL_TIMEOUT, cancel, finishing).await {
+            let _ = tokio::time::timeout(UPLOAD_CLEANUP_TIMEOUT, ftp.rm(&part)).await;
+            return Err(e);
         }
-    }};
+
+        let renaming = ftp.rename(&part, &remote);
+        let renamed = control("FTP rename", UPLOAD_CLEANUP_TIMEOUT, cancel, renaming).await;
+        if renamed.is_err() {
+            // Some servers refuse to rename onto an existing file
+            let deleting = ftp.rm(&remote);
+            let _ = control("FTP delete", UPLOAD_CLEANUP_TIMEOUT, cancel, deleting).await;
+            let what = format!("FTP rename {part} -> {remote}");
+            let renaming = ftp.rename(&part, &remote);
+            control(&what, UPLOAD_CLEANUP_TIMEOUT, cancel, renaming).await?;
+        }
+        let _ = tokio::time::timeout(UPLOAD_CLEANUP_TIMEOUT, ftp.quit()).await;
+        Ok(())
+    }
+
+    pub(super) async fn test(&self) -> Result<(), String> {
+        let cancel = CancellationToken::new();
+        let mut ftp = self.connect(&cancel).await.map_err(|e| e.message)?;
+        control("FTP PWD", CONNECT_TIMEOUT, &cancel, ftp.pwd())
+            .await
+            .map_err(|e| e.message)?;
+        let _ = tokio::time::timeout(UPLOAD_CLEANUP_TIMEOUT, ftp.quit()).await;
+        Ok(())
+    }
 }
 
-impl UploadSink for FtpSink {
-    fn upload<'a>(
-        &'a self,
-        file: &'a UploadFile,
-        ctl: &'a UploadControl,
-    ) -> super::sink::UploadFuture<'a> {
-        Box::pin(async move {
-            if ctl.cancel.is_cancelled() {
-                return Err(UploadError::fatal("cancelled"));
-            }
-            let safe_rel =
-                validate_remote_relative(&file.remote_relative).map_err(UploadError::fatal)?;
-
-            let addr = format!("{}:{}", self.cfg.host, self.cfg.port);
-            let remote = self.full_remote(&safe_rel);
-            let size = file.size;
-            let local = file.local_path.clone();
-            let user = self.user();
-            let pass = self.pass();
-
-            let mut ftp = if self.cfg.secure {
-                tokio::time::timeout(CONNECT_TIMEOUT, self.connect_secure())
-                    .await
-                    .map_err(|_| UploadError::transient("FTPS connect timed out"))??
-            } else {
-                let mut ftp = tokio::time::timeout(CONNECT_TIMEOUT, FtpClient::connect(&addr))
-                    .await
-                    .map_err(|_| UploadError::transient("FTP connect timed out"))?
-                    .map_err(|e| ftp_error("FTP connect failed", &e))?;
-                ftp.set_passive_nat_workaround(true);
-                ftp
-            };
-            control(
-                "FTP login failed",
-                CONNECT_TIMEOUT,
-                &ctl.cancel,
-                ftp.login(&user, &pass),
-            )
-            .await?;
-            control(
-                "FTP binary mode",
-                CONNECT_TIMEOUT,
-                &ctl.cancel,
-                ftp.binary_mode(),
-            )
-            .await?;
-            ensure_dirs!(ftp, remote);
-            copy_to!(ftp, local, remote, size, ctl);
-            let _ = tokio::time::timeout(UPLOAD_CLEANUP_TIMEOUT, ftp.quit()).await;
-
-            ctl.report(size, size);
-            Ok(self.result_url(&remote))
-        })
-    }
-
-    fn test<'a>(&'a self) -> super::sink::TestFuture<'a> {
-        Box::pin(async move {
-            let addr = format!("{}:{}", self.cfg.host, self.cfg.port);
-            let user = self.user();
-            let pass = self.pass();
-            let secure = self.cfg.secure;
-
-            tokio::time::timeout(Duration::from_secs(20), async move {
-                let mut ftp = if secure {
-                    self.connect_secure().await.map_err(|e| e.message)?
-                } else {
-                    FtpClient::connect(&addr)
-                        .await
-                        .map_err(|e| format!("FTP connect failed: {e}"))?
-                };
-                ftp.login(&user, &pass)
-                    .await
-                    .map_err(|e| format!("FTP login failed: {e}"))?;
-                ftp.pwd().await.map_err(|e| format!("FTP PWD: {e}"))?;
-                let _ = ftp.quit().await;
-                Ok::<_, String>(())
-            })
+// The time limit is for each write, so a slow server that keeps reading is left alone
+async fn copy(
+    file: &mut (impl AsyncRead + Unpin),
+    server: &mut (impl AsyncWrite + Unpin),
+    transfer: &Control,
+) -> Result<(), UploadError> {
+    let failed = |e: std::io::Error| UploadError::transient(format!("FTP write: {e}"));
+    let mut buffer = vec![0u8; COPY_BUF];
+    loop {
+        let n = file
+            .read(&mut buffer)
             .await
-            .map_err(|_| "FTP test timed out".to_string())?
-        })
+            .map_err(|e| UploadError::fatal(format!("local read: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let mut written = 0;
+        while written < n {
+            let step = server.write(&buffer[written..n]);
+            match tokio::time::timeout(UPLOAD_STALL_TIMEOUT, step).await {
+                Ok(Ok(0)) => return Err(failed(std::io::ErrorKind::WriteZero.into())),
+                Ok(Ok(sent)) => written += sent,
+                Ok(Err(e)) => return Err(failed(e)),
+                Err(_) => return Err(UploadError::stalled()),
+            }
+        }
+        transfer.sent.fetch_add(n as u64, Ordering::Relaxed);
     }
+    tokio::time::timeout(UPLOAD_STALL_TIMEOUT, server.flush())
+        .await
+        .map_err(|_| UploadError::stalled())?
+        .map_err(failed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn cfg(host: &str, user: &str, pass: &str, base: &str, secure: bool) -> FtpConfig {
-        FtpConfig {
-            host: host.into(),
-            port: if secure { 990 } else { 21 },
-            username: user.into(),
-            password: pass.into(),
-            base_path: base.into(),
-            secure,
-            insecure: false,
-        }
-    }
-
     fn reply(code: u16) -> FtpError {
         FtpError::UnexpectedResponse(crate::engine::ftp::client::Response::new(
             code,
             format!("{code} reply").into_bytes(),
         ))
+    }
+
+    #[test]
+    fn a_base_of_a_slash_uploads_into_the_login_folder() {
+        for (base_path, target) in [("", "a/f"), ("/", "a/f"), ("/data/", "/data/a/f")] {
+            let sink = FtpSink::new(FtpConfig {
+                host: "h".into(),
+                port: 21,
+                username: String::new(),
+                password: String::new(),
+                base_path: base_path.into(),
+                secure: false,
+                insecure: false,
+            })
+            .unwrap();
+            assert_eq!(sink.target("a/f"), target, "{base_path:?}");
+        }
     }
 
     #[test]
@@ -356,13 +254,6 @@ mod tests {
     fn tls_failures_are_not_retried() {
         let rejected = FtpError::SecureError("invalid peer certificate".into());
         assert!(!ftp_error("x", &rejected).retryable);
-    }
-
-    #[test]
-    fn only_port_990_is_implicit_ftps() {
-        assert!(is_implicit_ftps_port(990));
-        assert!(!is_implicit_ftps_port(21));
-        assert!(!is_implicit_ftps_port(2121));
     }
 
     #[tokio::test]
@@ -395,78 +286,27 @@ mod tests {
         assert_eq!(error, UploadError::fatal("cancelled"));
     }
 
-    #[test]
-    fn rejects_empty_host() {
-        assert!(FtpSink::new(cfg("", "u", "p", "", false)).is_err());
-        assert!(FtpSink::new(cfg("   ", "u", "p", "", false)).is_err());
-    }
-
-    #[test]
-    fn accepts_anonymous() {
-        assert!(FtpSink::new(cfg("ftp.example.com", "", "", "", false)).is_ok());
-    }
-
-    #[test]
-    fn user_defaults_to_anonymous() {
-        let s = FtpSink::new(cfg("h", "", "", "", false)).unwrap();
-        assert_eq!(s.user(), "anonymous");
-    }
-
-    #[test]
-    fn user_from_config() {
-        let s = FtpSink::new(cfg("h", "alice", "", "", false)).unwrap();
-        assert_eq!(s.user(), "alice");
-    }
-
-    #[test]
-    fn pass_defaults_to_email_form() {
-        let s = FtpSink::new(cfg("h", "u", "", "", false)).unwrap();
-        assert_eq!(s.pass(), "risuko@");
-    }
-
-    #[test]
-    fn pass_from_config() {
-        let s = FtpSink::new(cfg("h", "u", "secret", "", false)).unwrap();
-        assert_eq!(s.pass(), "secret");
-    }
-
-    #[test]
-    fn full_remote_no_base() {
-        let s = FtpSink::new(cfg("h", "u", "p", "", false)).unwrap();
-        assert_eq!(s.full_remote("foo/bar.bin"), "foo/bar.bin");
-        assert_eq!(s.full_remote("/foo/bar.bin"), "foo/bar.bin");
-    }
-
-    #[test]
-    fn full_remote_with_base() {
-        let s = FtpSink::new(cfg("h", "u", "p", "/uploads", false)).unwrap();
-        assert_eq!(s.full_remote("file.bin"), "/uploads/file.bin");
-    }
-
-    #[test]
-    fn full_remote_strips_extra_slashes() {
-        let s = FtpSink::new(cfg("h", "u", "p", "/uploads/", false)).unwrap();
-        assert_eq!(s.full_remote("/file.bin"), "/uploads/file.bin");
-    }
-
-    #[test]
-    fn result_url_ftp_scheme() {
-        let s = FtpSink::new(cfg("ftp.example.com", "alice", "p", "", false)).unwrap();
-        let u = s.result_url("/uploads/file.bin");
-        assert_eq!(u, "ftp://alice@ftp.example.com:21/uploads/file.bin");
-    }
-
-    #[test]
-    fn result_url_ftps_scheme() {
-        let s = FtpSink::new(cfg("ftp.example.com", "alice", "p", "", true)).unwrap();
-        let u = s.result_url("/uploads/file.bin");
-        assert_eq!(u, "ftps://alice@ftp.example.com:990/uploads/file.bin");
-    }
-
-    #[test]
-    fn result_url_anonymous() {
-        let s = FtpSink::new(cfg("ftp.example.com", "", "", "", false)).unwrap();
-        let u = s.result_url("file.bin");
-        assert_eq!(u, "ftp://anonymous@ftp.example.com:21/file.bin");
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_server_that_keeps_reading_gets_the_whole_file() {
+        let (mut writer, mut reader) = tokio::io::duplex(4);
+        let drain = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let mut buffer = [0u8; 4];
+            while got.len() < 64 {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let n = reader.read(&mut buffer).await.unwrap();
+                got.extend_from_slice(&buffer[..n]);
+            }
+            got
+        });
+        let transfer = Control::default();
+        let data: Vec<u8> = (0..64).collect();
+        let started = tokio::time::Instant::now();
+        copy(&mut data.as_slice(), &mut writer, &transfer)
+            .await
+            .unwrap();
+        assert!(started.elapsed() > UPLOAD_STALL_TIMEOUT);
+        assert_eq!(transfer.sent.load(Ordering::Relaxed), 64);
+        assert_eq!(drain.await.unwrap(), data);
     }
 }

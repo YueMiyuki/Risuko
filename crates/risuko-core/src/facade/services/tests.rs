@@ -52,7 +52,7 @@ async fn a_cloud_upload_after_the_last_download_keeps_the_computer_awake() {
     };
 
     core.upload_sinks
-        .enqueue_for_file("g", movie, "movie.bin".into(), None, "http", None, true)
+        .enqueue_for_file("g", movie, "movie.bin".into(), "http", true)
         .await;
     assert_eq!(awake().await, Ok(true));
     core.stop_engine().await.unwrap();

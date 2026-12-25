@@ -181,8 +181,7 @@ pub async fn start_engine(
                             let mgr = mgr_for_uploads.clone();
                             let gid_owned = event.gid().to_string();
                             tokio::spawn(async move {
-                                let Some((files, kind, override_id)) =
-                                    mgr.files_for_upload(&gid_owned).await
+                                let Some((files, kind)) = mgr.files_for_upload(&gid_owned).await
                                 else {
                                     return;
                                 };
@@ -192,9 +191,7 @@ pub async fn start_engine(
                                             &gid_owned,
                                             f.local_path,
                                             f.remote_relative,
-                                            f.category,
                                             &kind,
-                                            override_id.clone(),
                                             seeding,
                                         )
                                         .await;
