@@ -52,5 +52,6 @@
 	"status-completed": "Completed",
 	"status-terminated": "Terminated",
 	"status-error": "Failed",
-	"status-cancelled": "Cancelled"
+	"status-cancelled": "Cancelled",
+	"folder-not-full": "Choose the folder with its full path"
 }

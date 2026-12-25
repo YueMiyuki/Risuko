@@ -52,5 +52,6 @@
 	"status-completed": "已完成",
 	"status-terminated": "已中断",
 	"status-error": "失败",
-	"status-cancelled": "已取消"
+	"status-cancelled": "已取消",
+	"folder-not-full": "请填写文件夹的完整路径"
 }

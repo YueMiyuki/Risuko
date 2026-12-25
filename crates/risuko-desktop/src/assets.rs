@@ -33,6 +33,7 @@ gpui_kit::assets::icon_assets!(
         Package,
         Pencil,
         Plug,
+        Power,
         Radio,
         RotateCcw,
         SearchX,

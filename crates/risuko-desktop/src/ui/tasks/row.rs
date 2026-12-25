@@ -32,7 +32,7 @@ pub fn row_height(style: RowStyle) -> f32 {
     }
 }
 
-fn mark_of(task: &TaskView) -> IconName {
+pub fn mark_of(task: &TaskView) -> IconName {
     if task.files > 1 {
         IconName::Folder
     } else if task.protocol == "Magnet" {
@@ -42,7 +42,7 @@ fn mark_of(task: &TaskView) -> IconName {
     }
 }
 
-fn toggle_mark(state: TaskState) -> IconName {
+pub fn toggle_mark(state: TaskState) -> IconName {
     match state {
         TaskState::Seeding => IconName::Square,
         TaskState::Active | TaskState::Checking => IconName::Pause,
@@ -104,7 +104,7 @@ fn amount(task: &TaskView) -> Option<String> {
     }
 }
 
-fn caption(task: &TaskView, t: &I18n) -> (String, bool) {
+pub fn caption(task: &TaskView, t: &I18n) -> (String, bool) {
     if let Some(error) = task.error.as_ref().and_then(|error| error_text(error, t)) {
         return (error, true);
     }

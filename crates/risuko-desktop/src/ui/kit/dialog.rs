@@ -16,6 +16,7 @@ pub struct Sheet {
     id: ElementId,
     title: SharedString,
     width: f32,
+    mark: Option<AnyElement>,
     text: Option<SharedString>,
     body: Vec<AnyElement>,
     start: Vec<AnyElement>,
@@ -28,6 +29,7 @@ impl Sheet {
             id: id.into(),
             title: title.into(),
             width: 400.,
+            mark: None,
             text: None,
             body: Vec::new(),
             start: Vec::new(),
@@ -37,6 +39,12 @@ impl Sheet {
 
     pub fn width(mut self, width: f32) -> Self {
         self.width = width;
+        self
+    }
+
+    // A picture above the title, with both centred
+    pub fn mark(mut self, mark: impl IntoElement) -> Self {
+        self.mark = Some(mark.into_any_element());
         self
     }
 
@@ -65,6 +73,7 @@ impl ParentElement for Sheet {
 impl RenderOnce for Sheet {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
+        let is_centred = self.mark.is_some();
         v_flex()
             .id(self.id)
             .role(Role::Dialog)
@@ -83,6 +92,8 @@ impl RenderOnce for Sheet {
             .child(
                 v_flex()
                     .gap(gap::PEER)
+                    .when(is_centred, |el| el.items_center().text_center())
+                    .children(self.mark)
                     .child(
                         div()
                             .text_size(sp(15.))
@@ -105,8 +116,11 @@ impl RenderOnce for Sheet {
                     h_flex()
                         .flex_row_dir(cx)
                         .justify_between()
+                        .when(is_centred, |el| el.justify_center())
                         .gap(gap::PEER)
-                        .child(h_flex().flex_row_dir(cx).children(self.start))
+                        .when(!is_centred, |el| {
+                            el.child(h_flex().flex_row_dir(cx).children(self.start))
+                        })
                         .child(
                             h_flex()
                                 .flex_row_dir(cx)

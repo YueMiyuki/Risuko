@@ -34,12 +34,12 @@ use crate::ui::shared::{core, i18n, prefs, tr};
 use crate::ui::spacing::inset;
 use crate::ui::theme::Palette;
 
-pub use acts::{delete, run as act_on, run_batch, Batch};
+pub use acts::{delete, name_of, run as act_on, run_batch, toggle_label, Batch};
 use detail::DetailPanel;
 pub use feed::{may_follow, TaskFeed};
 use flight::Flight;
 use gesture::Gesture;
-pub use row::error_text;
+pub use row::{caption, color_of, error_text, mark_of, speed_text, toggle_mark};
 use row::{row, row_height};
 use selection::Selection;
 
