@@ -84,15 +84,14 @@ async fn an_alarm_starts_only_what_is_due() {
     };
 
     core.stop_engine().await.unwrap();
-    core.hold_resume();
-    core.start_engine().await.unwrap();
+    core.wake(false).await.unwrap();
     assert_eq!(core.scheduled_starts().await.unwrap(), [start]);
     assert!(is_paused().await);
 
-    core.start_engine().await.unwrap();
+    core.wake(false).await.unwrap();
     assert!(is_paused().await, "a second start changes nothing");
 
-    core.release_resume().await.unwrap();
+    core.wake(true).await.unwrap();
     assert!(!is_paused().await);
     test.stop().await;
 }

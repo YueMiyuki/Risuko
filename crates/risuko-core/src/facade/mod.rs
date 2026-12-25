@@ -449,20 +449,19 @@ impl RisukoCore {
         })
     }
 
-    pub fn hold_resume(&self) {
-        self.resume_held.store(true, Ordering::SeqCst);
-    }
-
-    pub async fn release_resume(self: &Arc<Self>) -> Result<(), String> {
+    // An Android alarm starts the engine too, and only opening the app resumes the rest
+    pub async fn wake(self: &Arc<Self>, is_opened: bool) -> Result<(), String> {
         let _turn = self.engine_changes.lock().await;
-        let was_held = self.resume_held.swap(false, Ordering::SeqCst);
-        if engine::get_manager().await.is_none() {
-            return self.start_engine_locked().await;
+        let is_running = engine::get_manager().await.is_some();
+        if is_opened {
+            let was_held = self.resume_held.swap(false, Ordering::SeqCst);
+            if is_running && was_held && self.resumes_at_launch() {
+                return self.resume_all().await;
+            }
+        } else if !is_running {
+            self.resume_held.store(true, Ordering::SeqCst);
         }
-        if was_held && self.resumes_at_launch() {
-            self.resume_all().await?;
-        }
-        Ok(())
+        self.start_engine_locked().await
     }
 
     pub fn engine_version(&self) -> Value {
