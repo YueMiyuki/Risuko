@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use super::RangeSet;
+use crate::engine::util::{flush_file, move_to_free_name};
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -82,24 +83,13 @@ pub(crate) async fn finalize_part(
     out_path: &Path,
     auto_rename: bool,
 ) -> Result<PathBuf, String> {
-    let (final_path, reserved) = match (auto_rename, out_path.parent(), out_path.file_name()) {
-        (true, Some(dir), Some(name)) => (
-            crate::engine::util::reserve_unique_path(dir, &name.to_string_lossy())?,
-            true,
-        ),
-        _ => (out_path.to_path_buf(), false),
-    };
-    let published = match crate::engine::util::flush_file(part_path).await {
-        Ok(()) => tokio::fs::rename(part_path, &final_path).await,
-        Err(error) => Err(error),
-    };
-    if let Err(error) = published {
-        if reserved {
-            let _ = tokio::fs::remove_file(&final_path).await;
-        }
-        return Err(format!("io: {error}"));
+    let failed = |error: std::io::Error| format!("io: {error}");
+    flush_file(part_path).await.map_err(failed)?;
+    if let (true, Some(dir), Some(name)) = (auto_rename, out_path.parent(), out_path.file_name()) {
+        return move_to_free_name(part_path, dir, &name.to_string_lossy());
     }
-    Ok(final_path)
+    std::fs::rename(part_path, out_path).map_err(failed)?;
+    Ok(out_path.to_path_buf())
 }
 
 #[cfg(test)]

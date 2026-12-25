@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::util::reserve_unique_path;
+use super::util::move_to_free_name;
 
 pub(crate) const PART_SUFFIX: &str = ".part";
 
@@ -26,17 +26,11 @@ pub(crate) fn finalize(
     can_auto_rename: bool,
 ) -> Result<PathBuf, String> {
     let name = without_part_suffix(name);
-    let target = if can_auto_rename {
-        reserve_unique_path(dir, name)?
-    } else {
-        dir.join(name)
-    };
-    if let Err(e) = fs::rename(part, &target) {
-        if can_auto_rename {
-            let _ = fs::remove_file(&target);
-        }
-        return Err(format!("Failed to rename: {e}"));
+    if can_auto_rename {
+        return move_to_free_name(part, dir, name);
     }
+    let target = dir.join(name);
+    fs::rename(part, &target).map_err(|e| format!("Failed to rename: {e}"))?;
     Ok(target)
 }
 

@@ -6,6 +6,7 @@ pub mod limiter;
 pub mod md4;
 pub mod net;
 pub mod rc4;
+mod rename;
 pub mod sync;
 pub mod time;
 pub mod uuid;
@@ -19,5 +20,6 @@ pub use filename::{
 pub use io::{mark_sparse, pread_exact, pwrite_all, sync_all, sync_data, sync_path};
 pub use net::is_public_ipv4;
 pub use rc4::Rc4;
+pub use rename::{is_taken, rename_noreplace};
 pub use time::{now_ms, now_secs};
 pub use uuid::{format_uuid_v4, format_uuid_v4_simple};

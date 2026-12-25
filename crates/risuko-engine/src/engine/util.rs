@@ -45,6 +45,23 @@ pub(crate) fn reserve_unique_path(dir: &Path, name: &str) -> Result<PathBuf, Str
     Err("Failed to reserve output filename".to_string())
 }
 
+pub(crate) fn move_to_free_name(from: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
+    for candidate in numbered_paths(dir, name) {
+        match risuko_util::rename_noreplace(from, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if risuko_util::is_taken(&e, &candidate) => {}
+            // Not every file system can refuse to overwrite
+            Err(_) => break,
+        }
+    }
+    let target = reserve_unique_path(dir, name)?;
+    std::fs::rename(from, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&target);
+        format!("Failed to rename: {e}")
+    })?;
+    Ok(target)
+}
+
 pub(crate) fn is_cross_device_error(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::CrossesDevices
 }

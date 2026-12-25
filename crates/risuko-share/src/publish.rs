@@ -1,5 +1,5 @@
 use crate::{
-    stage::{is_taken, rename_noreplace, Stage, STAGE_PREFIX},
+    stage::{Stage, STAGE_PREFIX},
     util::Cancel,
 };
 use anyhow::{Context as _, Result};
@@ -11,6 +11,7 @@ use iroh_blobs::{
     Hash,
 };
 use n0_future::{stream, BufferedStreamExt as _, StreamExt as _, TryStreamExt};
+use risuko_util::{is_taken, rename_noreplace};
 use std::{
     collections::HashMap,
     io,
