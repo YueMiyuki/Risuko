@@ -16,7 +16,7 @@ use crate::cloud_sync::{
     PUSH_DELAY_MS, STATS_CATEGORY, USENET_PROFILES_KEY,
 };
 use crate::config_keys::{all_sync_category_ids, categories_for_key, SYNC_REGISTRY};
-use crate::runtime_policies::{CoreEvent, RuntimePolicies};
+use crate::policies::{CoreEvent, Policies};
 
 impl RisukoCore {
     pub fn auth_snapshot(&self) -> AuthStateSnapshot {
@@ -36,7 +36,7 @@ impl RisukoCore {
         let (token, user) = self.auth.verify_otp(email, code).await?;
         self.save_preference(json!({ "cloud-sync-token": token }), true)
             .await?;
-        self.policies.emit(CoreEvent::AuthChanged);
+        self.policies.tell(CoreEvent::AuthChanged);
         Ok(user)
     }
 
@@ -50,7 +50,7 @@ impl RisukoCore {
             let _ = self
                 .save_preference(json!({ "cloud-sync-token": tok }), true)
                 .await;
-            self.policies.emit(CoreEvent::AuthChanged);
+            self.policies.tell(CoreEvent::AuthChanged);
         }
         outcome
     }
@@ -69,7 +69,7 @@ impl RisukoCore {
             true,
         )
         .await?;
-        self.policies.emit(CoreEvent::AuthChanged);
+        self.policies.tell(CoreEvent::AuthChanged);
         Ok(())
     }
 
@@ -377,7 +377,7 @@ impl RisukoCore {
         for cat_id in selected {
             assert_gen()?;
             if cat_id == STATS_CATEGORY {
-                self.policies.flush_stats().await;
+                self.policies.recorder.flush().await;
                 let remote_raw = remote
                     .settings
                     .get(STATS_CATEGORY)
@@ -856,7 +856,7 @@ fn parse_string_vec_map(val: Option<&Value>) -> HashMap<String, Vec<String>> {
 
 pub(super) fn clear_persisted_token_if_matches(
     config: &Mutex<ConfigManager>,
-    policies: &RuntimePolicies,
+    policies: &Policies,
     expected_token: &str,
 ) {
     if let Ok(mut cfg) = config.lock() {
@@ -871,7 +871,7 @@ pub(super) fn clear_persisted_token_if_matches(
             let _ = cfg.set_user_config_map(&m);
         }
     }
-    policies.emit(CoreEvent::AuthChanged);
+    policies.tell(CoreEvent::AuthChanged);
 }
 
 fn stats_has_data(obj: &Map<String, Value>) -> bool {

@@ -6,35 +6,32 @@ use std::time::Duration;
 
 use risuko_engine::config::ConfigManager;
 use risuko_engine::engine;
+use risuko_engine::engine::manager::TaskManager;
 use risuko_engine::engine::options::EngineOptions;
 use risuko_engine::engine::stats::DownloadStatsManager;
 use risuko_engine::engine::upload::UploadSinkManager;
 use risuko_engine::traits::StorageBackend;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 use self::sync::clear_persisted_token_if_matches;
 use crate::cloud_auth::{CloudAuthClient, DEFAULT_SYNC_SERVER_URL};
 use crate::cloud_sync::CloudSyncHttp;
-use crate::completion_script::ApprovalStore;
 use crate::i18n::I18n;
 use crate::logging;
 use crate::paths::AppPaths;
+use crate::policies::{CoreEvent, Policies};
 use crate::preferences::TrackerCache;
-use crate::runtime_policies::{
-    parse_u64, task_display_name, CoreEvent, CoreEventSink, MissedScheduleItem, RuntimePolicies,
-};
 use crate::share_service::ShareService;
 use crate::storage::AppStorage;
-use crate::torrent_ops::TorrentCreateState;
+use crate::torrent_create::TorrentCreator;
 use crate::usenet_ops::VaultCredentialResolver;
 use crate::utils::speed_limit::{effective_global_speed_options, EngineMode};
 use crate::vault::VaultManager;
 use crate::{slsk_ops, upload_ops};
 
+mod add;
 mod cleanup;
-mod detail;
 mod services;
 mod settings;
 mod sync;
@@ -43,99 +40,14 @@ mod tasks;
 mod test_support;
 #[cfg(test)]
 mod tests;
+mod views;
+
+pub use add::{read_torrent_file, AddedFile, TaskOptions, TorrentContent, TorrentFile};
 
 const LEGACY_SESSION_FILENAME: &str = "download.session";
 const ENGINE_VERSION: &str = concat!("risuko-engine/", env!("CARGO_PKG_VERSION"));
-const TASK_PAGE_SIZE: usize = 5_000;
-const MAX_TASK_SCAN: usize = 50_000;
-const MAX_NZB_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_METALINK_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MEDIA_INFO_TIMEOUT_SECS: u64 = 30;
 const AUTO_SYNC_TRACKER_INTERVAL_MS: u64 = 12 * 60 * 60 * 1000;
 const RUNTIME_STOP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoveTaskOutcome {
-    pub file_cleanup_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TaskViewFilter {
-    All,
-    Active,
-    Waiting,
-    Scheduled,
-    Completed,
-    Stopped,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TaskSortBy {
-    Default,
-    Name,
-    Size,
-    Time,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskCounts {
-    pub all: usize,
-    pub active: usize,
-    pub waiting: usize,
-    #[serde(default)]
-    pub paused: usize,
-    pub scheduled: usize,
-    #[serde(default)]
-    pub missed: usize,
-    pub completed: usize,
-    pub stopped: usize,
-    #[serde(default)]
-    pub checking: usize,
-}
-
-impl TaskCounts {
-    pub fn pending_waiting(&self) -> usize {
-        self.waiting.saturating_sub(self.paused)
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskListSnapshot {
-    pub tasks: Vec<Value>,
-    pub counts: TaskCounts,
-    pub tags: Vec<String>,
-    pub download_speed: u64,
-    pub upload_speed: u64,
-    pub overall_progress: f64,
-    #[serde(default)]
-    pub tab_total_bytes: u64,
-    #[serde(default)]
-    pub tab_completed_bytes: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskDetailSnapshot {
-    pub task: Value,
-    pub peers: Vec<Value>,
-    pub options: Value,
-    pub download_history: Vec<u64>,
-    pub upload_history: Vec<u64>,
-    pub piece_grid: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BatchAddResult {
-    pub path: String,
-    pub gid: Option<String>,
-    pub error: Option<String>,
-}
 
 pub struct RisukoCore {
     runtime: Option<tokio::runtime::Runtime>,
@@ -146,13 +58,12 @@ pub struct RisukoCore {
     pub stats: Arc<DownloadStatsManager>,
     pub upload_sinks: Arc<UploadSinkManager>,
     pub vault: Arc<VaultManager>,
-    pub approvals: Arc<ApprovalStore>,
-    pub torrent_create: Arc<TorrentCreateState>,
+    pub torrent_create: Arc<TorrentCreator>,
     pub tracker_cache: Arc<TrackerCache>,
     pub auth: Arc<CloudAuthClient>,
     pub sync_http: Arc<CloudSyncHttp>,
     pub share: Arc<ShareService>,
-    pub policies: Arc<RuntimePolicies>,
+    pub policies: Arc<Policies>,
     i18n: Mutex<I18n>,
     pub last_clipboard_self_write: Mutex<Option<String>>,
     sync_generation: AtomicU64,
@@ -274,15 +185,15 @@ impl RisukoCore {
             .get("saved-credentials")
             .cloned();
 
-        let approvals = Arc::new(ApprovalStore::open_in(&paths.config_dir));
         let config = Arc::new(Mutex::new(config_mgr));
-        let policies = RuntimePolicies::new(config.clone(), stats.clone(), approvals.clone());
-        let event_sink: Arc<dyn risuko_engine::traits::EventSink> = Arc::new(CoreEventSink::new(
-            policies.clone(),
-            runtime.handle().clone(),
-        ));
-        let upload_sinks = Arc::new(UploadSinkManager::new(storage, event_sink));
-        policies.set_upload_sinks(upload_sinks.clone());
+        let policies = Policies::new(
+            config.clone(),
+            stats.clone(),
+            &paths.config_dir,
+            runtime.handle(),
+        );
+        let upload_sinks = Arc::new(UploadSinkManager::new(storage, policies.clone()));
+        policies.watch_uploads(&upload_sinks);
         if let Err(e) = upload_sinks.load() {
             tracing::warn!("Failed to load upload sinks: {e}");
         }
@@ -305,8 +216,7 @@ impl RisukoCore {
             stats,
             upload_sinks,
             vault: vault.clone(),
-            approvals,
-            torrent_create: Arc::new(TorrentCreateState::default()),
+            torrent_create: Arc::new(TorrentCreator::default()),
             tracker_cache: Arc::new(TrackerCache::default()),
             auth: Arc::new(CloudAuthClient::with_pending_file(
                 sync_server,
@@ -368,18 +278,18 @@ impl RisukoCore {
         }
 
         let core_weak = Arc::downgrade(&core);
-        policies.set_stats_recorded_hook(Arc::new(move || {
+        policies.recorder.on_recorded(move || {
             if let Some(c) = core_weak.upgrade() {
                 c.mark_stats_changed_for_sync();
             }
-        }));
+        });
 
         let share_bg = share;
         let policies_bg = policies;
         core.runtime().spawn(async move {
             while let Some(env) = share_rx.recv().await {
                 share_bg.apply_event(env);
-                policies_bg.emit(CoreEvent::ShareUpdated);
+                policies_bg.tell(CoreEvent::ShareUpdated);
             }
         });
 
@@ -390,12 +300,8 @@ impl RisukoCore {
         self.runtime().handle().clone()
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+    pub fn subscribe(&self) -> mpsc::UnboundedReceiver<CoreEvent> {
         self.policies.subscribe()
-    }
-
-    pub fn subscribe_lossless(&self) -> mpsc::UnboundedReceiver<CoreEvent> {
-        self.policies.subscribe_lossless()
     }
 
     pub fn i18n(&self) -> I18n {
@@ -480,11 +386,8 @@ impl RisukoCore {
             let cfg = self.config.lock().map_err(|e| e.to_string())?;
             ConfigManager::with_dir(cfg.config_dir().to_path_buf()).map_err(|e| e.to_string())?
         };
-        let sink: Arc<dyn risuko_engine::traits::EventSink> = Arc::new(CoreEventSink::new(
-            self.policies.clone(),
-            self.runtime().handle().clone(),
-        ));
-        engine::start_engine(&config_snapshot, sink, Some(self.upload_sinks.clone()))
+        let uploads = Some(self.upload_sinks.clone());
+        engine::start_engine(&config_snapshot, self.policies.clone(), uploads)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -499,34 +402,9 @@ impl RisukoCore {
             if !self.resume_held.load(Ordering::SeqCst) && self.resumes_at_launch() {
                 let _ = mgr.unpause_all().await;
             }
-            let stat = mgr.get_global_stat().await;
-            let pending = parse_u64(stat.get("numWaiting"))
-                .saturating_sub(parse_u64(stat.get("numPaused")))
-                .saturating_sub(parse_u64(stat.get("numScheduled")));
-            if parse_u64(stat.get("numActive")) > 0
-                || pending > 0
-                || self.policies.has_pending_upload_jobs().await
-            {
-                self.policies.ensure_active_sampler(&self.runtime_handle());
-            }
-            let missed = self.get_missed_schedules().await.unwrap_or_default();
-            if !missed.is_empty() {
-                let items: Vec<MissedScheduleItem> = missed
-                    .iter()
-                    .filter_map(|t| {
-                        let gid = t.get("gid").and_then(Value::as_str)?.to_string();
-                        let name = task_display_name(t, &gid);
-                        let start_at = parse_u64(t.get("scheduledAt").or_else(|| t.get("startAt")));
-                        Some(MissedScheduleItem {
-                            gid,
-                            name,
-                            start_at,
-                        })
-                    })
-                    .collect();
-                let gids = items.iter().map(|i| i.gid.clone()).collect();
-                self.policies
-                    .emit(CoreEvent::MissedSchedules { gids, items });
+            let tasks = self.missed_schedules().await.unwrap_or_default();
+            if !tasks.is_empty() {
+                self.policies.tell(CoreEvent::MissedSchedules { tasks });
             }
         }
 
@@ -539,7 +417,7 @@ impl RisukoCore {
                 if let Some(token) = startup_token {
                     match core_arc.auth.fetch_me().await {
                         Ok(Some(_)) => {
-                            core_arc.policies.emit(CoreEvent::AuthChanged);
+                            core_arc.policies.tell(CoreEvent::AuthChanged);
                             if core_arc.is_auto_sync_enabled() {
                                 let _ = core_arc.sync_on_startup().await;
                             }
@@ -558,7 +436,7 @@ impl RisukoCore {
                 }
             });
         }
-        self.policies.emit(CoreEvent::TaskListChanged);
+        self.policies.refresh();
         Ok(())
     }
 
@@ -582,7 +460,7 @@ impl RisukoCore {
             return self.start_engine_locked().await;
         }
         if was_held && self.resumes_at_launch() {
-            self.unpause_all().await?;
+            self.resume_all().await?;
         }
         Ok(())
     }
@@ -595,8 +473,8 @@ impl RisukoCore {
     }
 
     pub async fn stop_engine(&self) -> Result<(), String> {
-        self.policies.cancel_shutdown_countdown();
-        self.policies.flush_stats().await;
+        self.policies.cancel_shutdown();
+        self.policies.recorder.flush().await;
         match tokio::time::timeout(Duration::from_secs(15), engine::stop_engine()).await {
             Ok(res) => res.map_err(|e| e.to_string()),
             Err(_) => {
@@ -630,7 +508,7 @@ impl RisukoCore {
     pub async fn reset_session(self: &Arc<Self>) -> Result<(), String> {
         let _turn = self.engine_changes.lock().await;
         if let Some(mgr) = engine::get_manager().await {
-            self.policies.mark_all_ui_pauses();
+            self.policies.expect_pause_of_all();
             mgr.pause_all().await;
             mgr.purge_download_result().await;
         }
@@ -646,9 +524,7 @@ impl RisukoCore {
     }
 }
 
-pub(crate) fn into_array(value: Value) -> Vec<Value> {
-    match value {
-        Value::Array(items) => items,
-        _ => Vec::new(),
-    }
+pub(crate) async fn manager() -> Result<Arc<TaskManager>, String> {
+    let manager = engine::get_manager().await;
+    manager.ok_or_else(|| "Engine not running".to_string())
 }

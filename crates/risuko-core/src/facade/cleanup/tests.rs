@@ -1,179 +1,316 @@
-use super::*;
-use crate::facade::test_support::core_open_to_websites;
-use crate::ENGINE_TESTS;
-use serde_json::{json, Map};
+use std::cell::RefCell;
+use std::fs;
+use std::path::Path;
+
+use risuko_engine::engine::{UsedPaths, CHUNK_META_SUFFIX, RESUME_META_SUFFIX};
+use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+
+use super::*;
+use crate::facade::test_support::{serve, until, Served, TestCore};
+
+struct Folder(tempfile::TempDir);
+
+impl Folder {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+
+    fn with(self, files: &[&str]) -> Self {
+        for name in files {
+            let path = self.path(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"0123456789").unwrap();
+        }
+        self
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.path(name).exists()
+    }
+
+    fn task(&self, kind: TaskKind, status: TaskStatus, files: &[&str]) -> DownloadTask {
+        let file = |name: &&str| DownloadFile {
+            path: self.path(name).to_string_lossy().into_owned(),
+            length: 10,
+            completed_length: 10,
+            selected: true,
+            ..Default::default()
+        };
+        DownloadTask {
+            dir: self.0.path().to_string_lossy().into_owned(),
+            kind,
+            status,
+            completed_length: 10,
+            files: files.iter().map(file).collect(),
+            bt_name: files[0].split_once('/').map(|(folder, _)| folder.into()),
+            bt_files_initialized: true,
+            ..Default::default()
+        }
+    }
+
+    fn torrent(&self, files: &[&str]) -> FileCleanup {
+        plan(&self.task(TaskKind::Torrent, TaskStatus::Active, files))
+    }
+
+    fn delete(&self, cleanup: FileCleanup, used: &[&str]) -> Option<String> {
+        let used = used
+            .iter()
+            .map(|name| self.path(name).to_string_lossy().into_owned());
+        let used: Vec<String> = used.collect();
+        let others = || UsedPaths {
+            unfinished: used.clone(),
+            ..Default::default()
+        };
+        Trash::new(others, remove_for_good).delete(&[cleanup])
+    }
+}
+
+fn plan(task: &DownloadTask) -> FileCleanup {
+    plan_file_cleanup(task, Reached::default())
+}
+
+fn remove_for_good(paths: &[PathBuf]) -> Result<(), String> {
+    for path in paths {
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    Ok(())
+}
 
 #[test]
-fn deleting_keeps_a_torrent_folder_that_holds_another_tasks_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let pack = dir.path().join("Pack");
-    std::fs::create_dir(&pack).unwrap();
-    let file = |name: &str| {
-        let path = pack.join(name);
-        std::fs::write(&path, b"data").unwrap();
-        path.to_string_lossy().into_owned()
-    };
-    let (mine, more, theirs) = (file("a.bin"), file("c.bin"), file("b.bin"));
-    let task = json!({
-        "dir": dir.path().to_string_lossy(),
-        "kind": "torrent",
-        "status": "active",
-        "bittorrent": { "info": { "name": "Pack" } },
-        "files": [{ "path": mine }, { "path": more }],
-    });
+fn a_torrent_loses_only_its_own_files() {
+    let files = ["Pack/a.bin", "Pack/c.bin", "Pack/theirs.bin", "Pack.part"];
+    let dir = Folder::new().with(&files);
+    let cleanup = dir.torrent(&["Pack/a.bin", "Pack/c.bin"]);
+    assert_eq!(dir.delete(cleanup, &["Pack/theirs.bin"]), None);
+    assert_eq!(files.map(|name| dir.has(name)), [false, false, true, true]);
 
-    let mut handed_over = Vec::new();
-    let others = || engine::UsedPaths {
-        unfinished: vec![theirs.clone()],
+    let dir = Folder::new().with(&["Release/keep.txt", "Release.part/a", "Release.part/b"]);
+    let cleanup = dir.torrent(&["Release.part/a", "Release.part/b"]);
+    assert_eq!(dir.delete(cleanup, &[]), None);
+    assert!(!dir.has("Release.part") && dir.has("Release/keep.txt"));
+}
+
+#[test]
+fn a_torrent_that_never_wrote_keeps_the_files_that_were_there() {
+    let dir = Folder::new().with(&["old.iso", "Pack/a.bin", "Pack/b.bin"]);
+    for files in [&["old.iso"][..], &["Pack/a.bin", "Pack/b.bin"]] {
+        let mut task = dir.task(TaskKind::Torrent, TaskStatus::Error, files);
+        task.bt_files_initialized = false;
+        task.completed_length = 0;
+        let cleanup = plan(&task);
+        assert!(!cleanup.replaces_files);
+        assert_eq!(dir.delete(cleanup, &[]), None);
+        assert!(files.iter().all(|name| dir.has(name)));
+    }
+}
+
+#[test]
+fn an_unfinished_download_keeps_the_file_whose_name_it_wants() {
+    let deletes_file = |kind, status, bytes, length| {
+        let dir = Folder::new().with(&["film.mkv", "film.mkv.part"]);
+        let mut task = dir.task(kind, status, &["film.mkv"]);
+        task.completed_length = bytes;
+        task.files[0].completed_length = bytes;
+        task.files[0].length = length;
+        assert_eq!(dir.delete(plan(&task), &[]), None);
+        assert!(!dir.has("film.mkv.part"), "{kind:?} {bytes}");
+        !dir.has("film.mkv")
+    };
+    use TaskKind::*;
+    for kind in [
+        Http, Ftp, Ed2k, M3u8, Adc, Gnutella, G2, Metalink, Usenet, Media,
+    ] {
+        for bytes in [0, 5, 10] {
+            let is_own = match kind {
+                Media => bytes > 0,
+                Metalink | Usenet => bytes == 10,
+                _ => false,
+            };
+            assert_eq!(
+                deletes_file(kind, TaskStatus::Error, bytes, 10),
+                is_own,
+                "{kind:?} {bytes}"
+            );
+        }
+        assert!(deletes_file(kind, TaskStatus::Complete, 10, 10), "{kind:?}");
+    }
+    assert!(
+        !deletes_file(Metalink, TaskStatus::Error, 12, 12),
+        "of another length"
+    );
+}
+
+#[test]
+fn a_usenet_download_leaves_no_partial_files_or_records() {
+    let files = [
+        "README.download.part",
+        "README.part.resume.json",
+        "film.mkv",
+        "film.mkv.resume.json",
+    ];
+    let dir = Folder::new().with(&files);
+    let mut task = dir.task(TaskKind::Usenet, TaskStatus::Error, &["README", "film.mkv"]);
+    task.files[0].completed_length = 0;
+    assert_eq!(dir.delete(plan(&task), &["film.mkv"]), None);
+    assert_eq!(files.map(|name| dir.has(name)), [false, false, true, true]);
+    assert_eq!(dir.delete(plan(&task), &[]), None);
+    assert!(!files.iter().any(|name| dir.has(name)));
+}
+
+#[test]
+fn only_tasks_that_wrote_their_files_replace_an_older_one() {
+    let dir = Folder::new();
+    let replaces = |kind, status| plan(&dir.task(kind, status, &["a"])).replaces_files;
+    assert!(replaces(TaskKind::Http, TaskStatus::Complete));
+    assert!(!replaces(TaskKind::Http, TaskStatus::Error));
+    assert!(!replaces(TaskKind::Media, TaskStatus::Complete));
+    assert!(!replaces(TaskKind::Usenet, TaskStatus::Complete));
+    let mut task = dir.task(TaskKind::Torrent, TaskStatus::Active, &["a"]);
+    task.seeder = true;
+    assert!(plan(&task).replaces_files);
+    let options = TaskManager::seed_in_place_options("/");
+    task.options = options;
+    assert!(!plan(&task).replaces_files);
+}
+
+#[test]
+fn many_tasks_keep_the_files_of_one_added_meanwhile() {
+    let dir = Folder::new();
+    let packs: Vec<[String; 2]> = (0..=200)
+        .map(|i| ["a", "b"].map(|file| format!("Pack{i}/{file}")))
+        .collect();
+    let mut cleanups = Vec::new();
+    for [a, b] in &packs {
+        let dir = &dir;
+        for name in [a, b] {
+            fs::create_dir_all(dir.path(name).parent().unwrap()).unwrap();
+            fs::write(dir.path(name), b"data").unwrap();
+        }
+        cleanups.push(dir.torrent(&[a, b]));
+    }
+    let [kept, removed] = packs.last().unwrap();
+    let added = RefCell::new(Vec::new());
+    let others = || UsedPaths {
+        unfinished: added.borrow().clone(),
         ..Default::default()
     };
-    let error = trash_deleted_files(others, &[plan_file_cleanup(task)], |paths| {
-        handed_over.push(paths.to_vec());
-        for path in paths {
-            std::fs::remove_file(path).unwrap();
-        }
-        Ok(())
-    });
-
-    assert_eq!(error, None);
-    assert_eq!(
-        handed_over,
-        vec![vec![PathBuf::from(&mine), PathBuf::from(&more)]]
-    );
-    assert!(Path::new(&theirs).exists());
+    let remove = |paths: &[PathBuf]| {
+        added.replace(vec![dir.path(kept).to_string_lossy().into_owned()]);
+        remove_for_good(paths)
+    };
+    assert_eq!(Trash::new(others, remove).delete(&cleanups), None);
+    assert!(packs[..200].iter().all(|[a, _]| !dir.has(a)));
+    assert!(dir.has(kept) && !dir.has(removed));
 }
 
 #[test]
-fn an_unfinished_download_does_not_delete_the_file_whose_name_it_wants() {
-    let dir = tempfile::tempdir().unwrap();
-    let [file, part] = ["film.mkv", "film.mkv.part"].map(|name| dir.path().join(name));
-    for path in [&file, &part] {
-        std::fs::write(path, b"0123456789").unwrap();
-    }
-    let deleted = |kind: &str, status: &str, bytes: u64| {
-        let plan = plan_file_cleanup(json!({
-            "dir": dir.path().to_string_lossy(),
-            "kind": kind,
-            "status": status,
-            "completedLength": bytes.to_string(),
-            "files": [{
-                "path": file.to_string_lossy(),
-                "length": "10",
-                "completedLength": bytes.to_string(),
-            }],
-        }));
-        let mut handed_over = Vec::new();
-        trash_deleted_files(engine::UsedPaths::default, &[plan], |paths| {
-            handed_over.extend_from_slice(paths);
-            Ok(())
-        });
-        handed_over
-    };
-    let only_part = vec![part.clone()];
-    let both = vec![file.clone(), part.clone()];
-    let single = ["http", "ftp", "ed2k", "m3u8", "adc", "gnutella", "g2"];
-    for kind in single.into_iter().chain(["metalink", "usenet", "media"]) {
-        let has_own_file = |bytes| match kind {
-            "media" => bytes > 0,
-            "metalink" | "usenet" => bytes == 10,
-            _ => false,
-        };
-        for bytes in [0, 5, 10] {
-            let expected = if has_own_file(bytes) {
-                &both
-            } else {
-                &only_part
-            };
-            assert_eq!(&deleted(kind, "error", bytes), expected, "{kind} {bytes}");
+fn a_locked_file_does_not_hold_up_the_others() {
+    let names: Vec<String> = (0..450).map(|i| format!("{i}.bin")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let records = [7, 8].map(|i| format!("{i}.bin{RESUME_META_SUFFIX}"));
+    let dir = Folder::new()
+        .with(&names)
+        .with(&records.each_ref().map(String::as_str));
+    let locked = dir.path("7.bin");
+    let mut batches = Vec::new();
+    let cleanup = plan(&dir.task(TaskKind::Metalink, TaskStatus::Complete, &names));
+    let remove = |paths: &[PathBuf]| {
+        batches.push(paths.len());
+        if paths.contains(&locked) {
+            return Err("locked".to_string());
         }
-        assert_eq!(deleted(kind, "complete", 10), both, "{kind}");
-    }
-
-    std::fs::write(&file, b"another file").unwrap();
-    assert_eq!(deleted("metalink", "error", 10), only_part);
-    assert_eq!(deleted("metalink", "complete", 10), both);
+        remove_for_good(paths)
+    };
+    let error = Trash::new(UsedPaths::default, remove).delete(&[cleanup]);
+    assert_eq!(error.as_deref(), Some("locked"));
+    assert_eq!(batches.len(), 1 + 200 + 2);
+    assert_eq!(names.iter().filter(|name| dir.has(name)).count(), 1);
+    assert_eq!(records.map(|name| dir.has(&name)), [true, false]);
 }
 
-fn own_final_names(plan: &FileCleanup) -> Vec<PathBuf> {
-    let own = plan
-        .targets
-        .iter()
-        .filter(|target| target.owns_final_name());
-    own.map(|target| PathBuf::from(&target.path)).collect()
+#[test]
+fn copies_of_the_torrent_go_and_nothing_that_looks_like_them() {
+    let hash = "ab".repeat(20);
+    let copies = [
+        format!("{hash}.torrent"),
+        format!("[metadata]{hash}.torrent"),
+    ];
+    let others = [
+        format!("{hash}.torrent.part"),
+        format!("{hash}.torrent{CHUNK_META_SUFFIX}"),
+    ];
+    let dir = Folder::new().with(&["a.bin"]);
+    let dir = dir.with(&copies.each_ref().map(String::as_str));
+    let dir = dir.with(&others.each_ref().map(String::as_str));
+    let mut task = dir.task(TaskKind::Torrent, TaskStatus::Complete, &["a.bin"]);
+    task.info_hash = Some(hash);
+    assert_eq!(dir.delete(plan(&task), &[]), None);
+    assert_eq!(copies.map(|name| dir.has(&name)), [false; 2]);
+    assert_eq!(others.map(|name| dir.has(&name)), [true; 2]);
+}
+
+fn served(name: &'static str, length: usize) -> Served {
+    let body = b"data".to_vec();
+    Served { name, length, body }
 }
 
 #[tokio::test]
-async fn deleting_includes_a_file_that_finished_just_before_the_stop() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let _turn = ENGINE_TESTS.lock().await;
-    let tmp = tempfile::tempdir().unwrap();
-    let (core, _) = core_open_to_websites(&tmp).await;
-    core.start_engine().await.unwrap();
-    let mgr = engine::get_manager().await.unwrap();
-    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = server.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = server.accept().await {
-            tokio::spawn(async move {
-                let mut head = [0u8; 2048];
-                let read = stream.read(&mut head).await.unwrap_or(0);
-                let is_done = head[..read].starts_with(b"GET /done.bin");
-                let length = if is_done { 4 } else { 1000 };
-                let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\ndata");
-                let _ = stream.write_all(answer.as_bytes()).await;
-                std::future::pending::<()>().await;
-            });
-        }
-    });
-    let file =
-        |name: &str| format!("<file name=\"{name}\"><url>http://{address}/{name}</url></file>");
+async fn a_file_that_finished_just_before_the_stop_is_deleted() {
+    let test = TestCore::start().await;
+    let server = serve(vec![served("done.bin", 4), served("slow.bin", 1000)]).await;
+    let file = |name| format!(r#"<file name="{name}"><url>http://{server}/{name}</url></file>"#);
     let metalink = format!(
-        "<metalink xmlns=\"urn:ietf:params:xml:ns:metalink\">{}{}</metalink>",
+        r#"<metalink xmlns="urn:ietf:params:xml:ns:metalink">{}{}</metalink>"#,
         file("done.bin"),
         file("slow.bin"),
     );
-    let folder = json!(tmp.path().to_string_lossy());
-    let options = [("dir", folder), ("split", json!("1"))];
-    let options = options.map(|(key, value)| (key.to_string(), value));
-    let gid = mgr
-        .add_metalink_task(metalink.into_bytes(), Map::from_iter(options))
-        .await
-        .unwrap();
-    let done = tmp.path().join("done.bin");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while !done.exists() {
-        assert!(tokio::time::Instant::now() < deadline, "never finished");
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    let options = test.options(json!({}));
+    let gid = test
+        .mgr
+        .add_metalink_task(metalink.into_bytes(), options)
+        .await;
+    let gid = gid.unwrap();
+    let done = test.dir.path().join("done.bin");
+    until("done.bin", async || done.exists()).await;
+    let removed = test
+        .core
+        .remove_tasks(std::slice::from_ref(&gid), true)
+        .await;
+    assert_eq!(removed, Ok(None));
+    assert!(!done.exists());
+    assert_eq!(test.status(&gid).await, None);
 
-    let plan = core.remove_task_internal(&gid, true).await.unwrap();
-
-    assert_eq!(own_final_names(&plan.unwrap()), [done]);
-    assert!(mgr.tell_status_detail(&gid).await.is_err());
-    let _ = core.stop_engine().await;
+    let gid = test
+        .add(format!("http://{server}/done.bin"), json!({}))
+        .await;
+    until("a finished task", async || {
+        test.status(&gid).await == Some(TaskStatus::Complete)
+    })
+    .await;
+    assert!(done.exists());
+    test.mgr.remove(&gid).await.unwrap();
+    assert_eq!(test.core.remove_tasks(&[gid], true).await, Ok(None));
+    assert!(!done.exists());
+    test.stop().await;
 }
 
 #[tokio::test]
-async fn deleting_an_nzb_that_was_added_again_keeps_the_files_of_the_first_one() {
-    let _turn = ENGINE_TESTS.lock().await;
-    let tmp = tempfile::tempdir().unwrap();
-    let (core, _) = core_open_to_websites(&tmp).await;
-    core.start_engine().await.unwrap();
-    let mgr = engine::get_manager().await.unwrap();
+async fn an_nzb_added_again_keeps_the_files_of_the_first_one() {
+    let test = TestCore::start().await;
     let nzb = r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1" subject="&quot;done.bin&quot; yEnc (1/1)"><groups><group>a.b</group></groups><segments><segment bytes="9" number="1">done@t</segment></segments></file></nzb>"#;
-    let options = [
-        ("pause", "true".into()),
-        ("dir", tmp.path().to_string_lossy()),
-    ];
-    let options = options.map(|(key, value)| (key.to_string(), json!(value)));
-    let gid = mgr
-        .add_nzb_task(nzb.into(), Map::from_iter(options))
-        .await
-        .unwrap();
-    let done = tmp.path().join("done.bin");
-    std::fs::write(&done, b"data").unwrap();
+    let options = test.options(json!({ "pause": "true" }));
+    let gid = test.mgr.add_nzb_task(nzb.into(), options).await.unwrap();
+    let done = test.dir.path().join("done.bin");
+    fs::write(&done, b"data").unwrap();
     let listed = [&1u32.to_be_bytes()[..], &9u64.to_be_bytes(), b"done@t\0"].concat();
     let hash = Sha256::digest(listed);
     let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -183,554 +320,85 @@ async fn deleting_an_nzb_that_was_added_again_keeps_the_files_of_the_first_one()
         "completedBytes": 4,
         "expectedSize": 4,
     });
-    std::fs::write(engine::usenet_resume_path(&done), record.to_string()).unwrap();
-
-    let plan = core.remove_task_internal(&gid, true).await.unwrap();
-
-    assert_eq!(own_final_names(&plan.unwrap()), [] as [PathBuf; 0]);
-    let _ = core.stop_engine().await;
-}
-
-#[test]
-fn deleting_a_usenet_download_leaves_no_partial_files_or_records() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
-    for name in [
-        "README.download.part",
-        "README.part.resume.json",
-        "film.mkv",
-        "film.mkv.resume.json",
-    ] {
-        std::fs::write(path(name), b"data").unwrap();
-    }
-    let delete = |used: &[String]| {
-        let plan = plan_file_cleanup(json!({
-            "dir": dir.path().to_string_lossy(),
-            "kind": "usenet",
-            "status": "error",
-            "files": [
-                { "path": path("README"), "length": "10", "completedLength": "0" },
-                { "path": path("film.mkv"), "length": "10", "completedLength": "10" },
-            ],
-        }));
-        let others = || engine::UsedPaths {
-            finished: used.to_vec(),
-            ..Default::default()
-        };
-        let error = trash_deleted_files(others, &[plan], |paths| {
-            for path in paths {
-                std::fs::remove_file(path).unwrap();
-            }
-            Ok(())
-        });
-        assert_eq!(error, None);
-        let left = std::fs::read_dir(dir.path()).unwrap();
-        let mut left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
-        left.sort();
-        left
-    };
-    assert_eq!(
-        delete(&[path("film.mkv")]),
-        ["film.mkv", "film.mkv.resume.json"]
-    );
-    assert!(delete(&[]).is_empty());
-}
-
-#[test]
-fn a_cleanup_plan_knows_how_old_its_task_is() {
-    let plan = plan_file_cleanup(json!({
-        "kind": "torrent", "status": "active", "seeder": "true",
-        "infoHash": "ab", "createdAt": "1700000000000",
-    }));
-    assert!(plan.replaces_files);
-    assert_eq!(plan.created_at, 1_700_000_000_000);
-    assert_eq!(plan.info_hash.as_deref(), Some("ab"));
-    for (kind, status, replaces_files) in [
-        ("http", "complete", true),
-        ("http", "error", false),
-        ("media", "complete", false),
-        ("usenet", "complete", false),
-    ] {
-        let plan = plan_file_cleanup(json!({ "kind": kind, "status": status }));
-        assert_eq!(plan.replaces_files, replaces_files, "{kind} {status}");
-    }
-}
-
-#[test]
-fn deleting_many_tasks_keeps_the_files_of_one_added_meanwhile() {
-    let dir = tempfile::tempdir().unwrap();
-    let files_of = |name: &str| -> [String; 2] {
-        let folder = dir.path().join(name);
-        std::fs::create_dir(&folder).unwrap();
-        ["a.bin", "b.bin"].map(|file| {
-            std::fs::write(folder.join(file), b"data").unwrap();
-            folder.join(file).to_string_lossy().into_owned()
-        })
-    };
-    let plan = |name: &str, files: &[String]| {
-        plan_file_cleanup(json!({
-            "dir": dir.path().to_string_lossy(),
-            "kind": "torrent",
-            "status": "active",
-            "bittorrent": { "info": { "name": name } },
-            "files": files.iter().map(|path| json!({ "path": path })).collect::<Vec<_>>(),
-        }))
-    };
-    let packs: Vec<(String, [String; 2])> = (0..=200)
-        .map(|i| format!("Pack{i}"))
-        .map(|name| (name.clone(), files_of(&name)))
-        .collect();
-    let [single, _] = files_of("Single");
-    let mut cleanups: Vec<_> = packs.iter().map(|(name, f)| plan(name, f)).collect();
-    cleanups.push(plan("Single", std::slice::from_ref(&single)));
-
-    let (_, last_pack) = packs.last().unwrap();
-    let added = RefCell::new(Vec::new());
-    let error = trash_deleted_files(
-        || engine::UsedPaths {
-            unfinished: added.borrow().clone(),
-            ..Default::default()
-        },
-        &cleanups,
-        |paths| {
-            added.replace(vec![last_pack[0].clone(), single.clone()]);
-            for path in paths {
-                if path.is_dir() {
-                    std::fs::remove_dir_all(path).unwrap();
-                } else {
-                    std::fs::remove_file(path).unwrap();
-                }
-            }
-            Ok(())
-        },
-    );
-
-    assert_eq!(error, None);
-    let left = |path: &String| Path::new(path).exists();
-    assert!(packs[..200].iter().all(|(_, files)| !left(&files[0])));
-    assert!(left(&last_pack[0]) && left(&single));
-    assert!(!left(&last_pack[1]));
-}
-
-#[test]
-fn uninitialized_torrent_cleanup_keeps_preexisting_files_and_folders() {
-    let dir = tempfile::tempdir().unwrap();
-    let single = dir.path().join("existing.iso");
-    std::fs::write(&single, b"keep single").unwrap();
-    let pack = dir.path().join("Pack");
-    let empty = pack.join("empty");
-    std::fs::create_dir_all(&empty).unwrap();
-    let a = pack.join("a.bin");
-    let b = pack.join("b.bin");
-    std::fs::write(&a, b"keep a").unwrap();
-    std::fs::write(&b, b"keep b").unwrap();
-
-    let single_plan = plan_file_cleanup(json!({
-        "dir": dir.path().to_string_lossy(),
-        "kind": "torrent",
-        "status": "error",
-        "btFilesInitialized": false,
-        "bittorrent": { "info": { "name": "existing.iso" } },
-        "files": [{ "path": single.to_string_lossy() }],
-    }));
-    let multi_plan = plan_file_cleanup(json!({
-        "dir": dir.path().to_string_lossy(),
-        "kind": "torrent",
-        "status": "error",
-        "btFilesInitialized": false,
-        "bittorrent": { "info": { "name": "Pack" } },
-        "files": [
-            { "path": a.to_string_lossy() },
-            { "path": b.to_string_lossy() },
-        ],
-    }));
-
-    assert!(own_final_names(&single_plan).is_empty());
-    assert!(!single_plan.replaces_files);
-    assert!(own_final_names(&multi_plan).is_empty());
-    assert!(multi_plan.root_folder.is_none());
-    assert!(multi_plan.empty_subdirs.is_empty());
-    assert!(!multi_plan.replaces_files);
-
-    let mut removed = Vec::new();
-    let err = trash_deleted_files(
-        engine::UsedPaths::default,
-        &[single_plan, multi_plan],
-        |paths| {
-            removed.extend_from_slice(paths);
-            Ok(())
-        },
-    );
-    assert_eq!(err, None);
-    assert!(removed.is_empty());
-    assert!(single.exists());
-    assert!(a.exists() && b.exists() && empty.exists() && pack.exists());
+    fs::write(engine::usenet_resume_path(&done), record.to_string()).unwrap();
+    assert_eq!(test.core.remove_tasks(&[gid], true).await, Ok(None));
+    assert!(done.exists());
+    test.stop().await;
 }
 
 #[tokio::test]
-async fn seed_in_place_torrent_protects_earlier_completed_download() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let seed_plan = plan_file_cleanup(json!({
-        "kind": "torrent",
-        "status": "active",
-        "seeder": "true",
-        "seedInPlace": true,
-        "btFilesInitialized": true,
-        "infoHash": "abcd",
-        "createdAt": "2000",
-    }));
-    assert!(!seed_plan.replaces_files);
-
-    let _turn = ENGINE_TESTS.lock().await;
-    let tmp = tempfile::tempdir().unwrap();
-    let (core, _) = core_open_to_websites(&tmp).await;
-    let content = vec![5u8; 32_768];
-    let payload = content.clone();
-    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = server.local_addr().unwrap();
-    tokio::spawn(async move {
-        if let Ok((mut stream, _)) = server.accept().await {
-            let mut req = [0u8; 1024];
-            let _ = stream.read(&mut req).await;
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                payload.len()
-            );
-            let _ = stream.write_all(head.as_bytes()).await;
-            let _ = stream.write_all(&payload).await;
-            let _ = stream.shutdown().await;
-        }
-    });
-
-    let dl_dir = tmp.path().join("dl");
-    std::fs::create_dir_all(&dl_dir).unwrap();
-    let http_opts = json!({
-        "dir": dl_dir.to_string_lossy(),
-        "out": "movie.bin",
-        "split": "1",
-    });
-    let http_gid = core
-        .add_uri(
-            vec![format!("http://{addr}/movie.bin")],
-            None,
-            Some(http_opts),
-        )
-        .await
-        .unwrap()
-        .remove(0);
-    let mgr = engine::get_manager().await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let st = mgr.tell_status_detail(&http_gid).await.unwrap();
-        if st["status"] == "complete" {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "http never finished"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let movie = dl_dir.join("movie.bin");
-    assert!(movie.exists());
-
-    let torrent_out = tmp.path().join("torrents");
-    std::fs::create_dir_all(&torrent_out).unwrap();
-    let request = serde_json::from_value(json!({
+async fn a_torrent_seeded_in_place_leaves_the_earlier_download() {
+    let test = TestCore::start().await;
+    let movie = Served {
+        name: "movie.bin",
+        length: 32_768,
+        body: vec![5; 32_768],
+    };
+    let server = serve(vec![movie]).await;
+    let gid = test
+        .add(format!("http://{server}/movie.bin"), json!({}))
+        .await;
+    until("the download", async || {
+        test.status(&gid).await == Some(TaskStatus::Complete)
+    })
+    .await;
+    let movie = test.dir.path().join("movie.bin");
+    let request = json!({
         "path": movie,
-        "outputDir": torrent_out,
+        "outputDir": test.dir.path(),
         "version": "v1",
-        "pieceLength": 16_384,
-    }))
-    .unwrap();
-    let torrent = core
-        .create_torrent("seed-in-place".into(), request, |_| {})
-        .await
-        .unwrap()
-        .output;
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let bt_opts = json!({
-        "dir": dl_dir.to_string_lossy(),
-        "risuko-seed-in-place": true,
-        "keep-seeding": "true",
+        "seed": true,
     });
-    let bt_gid = core
-        .add_torrent_files(vec![torrent], Some(bt_opts))
-        .await
-        .unwrap()
-        .remove(0)
-        .gid
-        .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let st = mgr.tell_status_detail(&bt_gid).await.unwrap();
-        if st["btFilesInitialized"] == json!(true)
-            && (st["seeder"] == "true" || st["status"] == "complete")
-        {
-            assert_eq!(st["seedInPlace"], json!(true));
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "bt never seeded: {st}"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-
-    core.remove_task(&bt_gid, true).await.unwrap();
+    let request = serde_json::from_value(request).unwrap();
+    let created = test
+        .core
+        .torrent_create
+        .create("a".into(), request, |_| {})
+        .await;
+    let gid = created.unwrap().gid.unwrap();
+    let seeds = |task: &DownloadTask| task.seeder && task.bt_files_initialized;
+    until("a seed", async || {
+        test.mgr.read_task(&gid, seeds).await == Some(true)
+    })
+    .await;
+    assert_eq!(test.core.remove_tasks(&[gid], true).await, Ok(None));
     assert!(movie.exists());
-    assert_eq!(std::fs::read(&movie).unwrap(), content);
-    let _ = core.stop_engine().await;
+    test.stop().await;
 }
 
-#[test]
-fn deleting_torrent_named_with_part_suffix_keeps_unrelated_stem() {
-    let dir = tempfile::tempdir().unwrap();
-    let unrelated = dir.path().join("Release");
-    std::fs::create_dir(&unrelated).unwrap();
-    std::fs::write(unrelated.join("keep.txt"), b"user").unwrap();
-    let folder = dir.path().join("Release.part");
-    std::fs::create_dir(&folder).unwrap();
-    let a = folder.join("a.bin");
-    let b = folder.join("b.bin");
-    std::fs::write(&a, b"1").unwrap();
-    std::fs::write(&b, b"2").unwrap();
-
-    let plan = plan_file_cleanup(json!({
-        "dir": dir.path().to_string_lossy(),
-        "kind": "torrent",
-        "status": "complete",
-        "bittorrent": { "info": { "name": "Release.part" } },
-        "files": [
-            { "path": a.to_string_lossy() },
-            { "path": b.to_string_lossy() },
-        ],
-    }));
-
-    let err = trash_deleted_files(engine::UsedPaths::default, &[plan], |paths| {
-        for path in paths {
-            if path.is_dir() {
-                std::fs::remove_dir_all(path).unwrap();
-            } else {
-                std::fs::remove_file(path).unwrap();
-            }
-        }
-        Ok(())
-    });
-
-    assert_eq!(err, None);
-    assert!(!folder.exists());
-    assert!(unrelated.exists());
-    assert!(unrelated.join("keep.txt").exists());
-}
-
-#[test]
-fn busy_torrent_folder_keeps_unrelated_part_sibling_and_deletes_own_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let pack = dir.path().join("Pack");
-    std::fs::create_dir(&pack).unwrap();
-    let pack_part = dir.path().join("Pack.part");
-    std::fs::write(&pack_part, b"unrelated sibling").unwrap();
-    let mine1 = pack.join("mine1.bin");
-    let mine2 = pack.join("mine2.bin");
-    let theirs = pack.join("theirs.bin");
-    for path in [&mine1, &mine2, &theirs] {
-        std::fs::write(path, b"data").unwrap();
+#[tokio::test]
+async fn a_running_download_keeps_the_torrent_folder_it_writes_to() {
+    let test = TestCore::start().await;
+    let server = serve(vec![served("other.bin", 1000)]).await;
+    let pack = test.dir.path().join("Pack");
+    let own = ["a.bin", "b.bin"].map(|name| pack.join(name));
+    fs::create_dir(&pack).unwrap();
+    for path in &own {
+        fs::write(path, b"1").unwrap();
     }
-
-    let plan = plan_file_cleanup(json!({
-        "dir": dir.path().to_string_lossy(),
-        "kind": "torrent",
-        "status": "complete",
-        "bittorrent": { "info": { "name": "Pack" } },
-        "files": [
-            { "path": mine1.to_string_lossy() },
-            { "path": mine2.to_string_lossy() },
-        ],
-    }));
-    let others = || engine::UsedPaths {
-        unfinished: vec![theirs.to_string_lossy().into_owned()],
+    test.add(format!("http://{server}/other.bin"), json!({ "dir": pack }))
+        .await;
+    until("a partial file", async || {
+        engine::is_part_claimed_within(&pack)
+    })
+    .await;
+    let file = |path: &PathBuf| DownloadFile {
+        path: path.to_string_lossy().into_owned(),
+        selected: true,
         ..Default::default()
     };
-    let err = trash_deleted_files(others, &[plan], |paths| {
-        for path in paths {
-            if path.is_dir() {
-                std::fs::remove_dir_all(path).unwrap();
-            } else {
-                std::fs::remove_file(path).unwrap();
-            }
-        }
-        Ok(())
-    });
-
-    assert_eq!(err, None);
-    assert!(pack.exists());
-    assert!(pack_part.exists());
-    assert!(theirs.exists());
-    assert!(!mine1.exists());
-    assert!(!mine2.exists());
-}
-
-#[tokio::test]
-async fn active_part_claim_inside_torrent_folder_protects_folder_from_whole_trash() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let _turn = ENGINE_TESTS.lock().await;
-    let tmp = tempfile::tempdir().unwrap();
-    let (core, _) = core_open_to_websites(&tmp).await;
-    let pack = tmp.path().join("Pack");
-    std::fs::create_dir_all(&pack).unwrap();
-    let mine1 = pack.join("mine1.bin");
-    let mine2 = pack.join("mine2.bin");
-    std::fs::write(&mine1, b"1").unwrap();
-    std::fs::write(&mine2, b"2").unwrap();
-
-    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = server.local_addr().unwrap();
-    let server_task = tokio::spawn(async move {
-        if let Ok((mut stream, _)) = server.accept().await {
-            let mut req = [0u8; 1024];
-            let _ = stream.read(&mut req).await;
-            let answer = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\ndata";
-            let _ = stream.write_all(answer.as_bytes()).await;
-            std::future::pending::<()>().await;
-        }
-    });
-
-    let opts = json!({
-        "dir": pack.to_string_lossy(),
-        "out": "other.bin",
-        "split": "1",
-    });
-    let http_gid = core
-        .add_uri(vec![format!("http://{addr}/other.bin")], None, Some(opts))
-        .await
-        .unwrap()
-        .remove(0);
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !engine::is_part_claimed_within(&pack) {
-        assert!(tokio::time::Instant::now() < deadline, "part never claimed");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    let plan = plan_file_cleanup(json!({
-        "dir": tmp.path().to_string_lossy(),
-        "kind": "torrent",
-        "status": "complete",
-        "bittorrent": { "info": { "name": "Pack" } },
-        "files": [
-            { "path": mine1.to_string_lossy() },
-            { "path": mine2.to_string_lossy() },
-        ],
-    }));
-    let err = trash_deleted_files(engine::UsedPaths::default, &[plan], |paths| {
-        for path in paths {
-            if path.is_dir() {
-                std::fs::remove_dir_all(path).unwrap();
-            } else {
-                std::fs::remove_file(path).unwrap();
-            }
-        }
-        Ok(())
-    });
-
-    assert_eq!(err, None);
-    assert!(pack.exists());
-    assert!(pack.join("other.bin.part").exists());
-    assert!(!mine1.exists());
-    assert!(!mine2.exists());
-
-    let _ = core.remove_task(&http_gid, false).await;
-    server_task.abort();
-    let _ = core.stop_engine().await;
-}
-
-#[tokio::test]
-async fn single_file_task_finishing_before_remove_deletes_final_file() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let dir = tempfile::tempdir().unwrap();
-    let synthetic = dir.path().join("raced.bin");
-    std::fs::write(&synthetic, b"0123456789").unwrap();
-    let mut active_task = json!({
-        "dir": dir.path().to_string_lossy(),
-        "kind": "http",
-        "status": "active",
-        "completedLength": "0",
-        "files": [{
-            "path": format!("{}.part", synthetic.to_string_lossy()),
-            "length": "10",
-            "completedLength": "0",
-        }],
-    });
-    let stopped_task = json!({
-        "status": "removed",
-        "completedBeforeRemove": true,
-        "completedLength": "10",
-        "files": [{
-            "path": synthetic.to_string_lossy(),
-            "length": "10",
-            "completedLength": "10",
-        }],
-    });
-    merge_stopped_task_detail(&mut active_task, stopped_task);
-    let plan = plan_file_cleanup(active_task);
-    assert_eq!(own_final_names(&plan), std::slice::from_ref(&synthetic));
-    assert!(plan.replaces_files);
-    let err = trash_deleted_files(engine::UsedPaths::default, &[plan], |paths| {
-        for path in paths {
-            std::fs::remove_file(path).unwrap();
-        }
-        Ok(())
-    });
-    assert_eq!(err, None);
-    assert!(!synthetic.exists());
-
-    let _turn = ENGINE_TESTS.lock().await;
-    let tmp = tempfile::tempdir().unwrap();
-    let (core, _) = core_open_to_websites(&tmp).await;
-    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = server.local_addr().unwrap();
-    tokio::spawn(async move {
-        if let Ok((mut stream, _)) = server.accept().await {
-            let mut req = [0u8; 1024];
-            let _ = stream.read(&mut req).await;
-            let answer = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone";
-            let _ = stream.write_all(answer.as_bytes()).await;
-            let _ = stream.shutdown().await;
-        }
-    });
-    let opts = json!({
-        "dir": tmp.path().to_string_lossy(),
-        "out": "done.bin",
-        "split": "1",
-    });
-    let gid = core
-        .add_uri(vec![format!("http://{addr}/done.bin")], None, Some(opts))
-        .await
-        .unwrap()
-        .remove(0);
-    let mgr = engine::get_manager().await.unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let st = mgr.tell_status_detail(&gid).await.unwrap();
-        if st["status"] == "complete" {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "never completed");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let done = tmp.path().join("done.bin");
-    assert!(done.exists());
-
-    mgr.remove(&gid).await.unwrap();
-    assert_eq!(
-        mgr.tell_status_detail(&gid).await.unwrap()["completedBeforeRemove"],
-        json!(true)
-    );
-    core.remove_task(&gid, true).await.unwrap();
-    assert!(!done.exists());
-    let _ = core.stop_engine().await;
+    let torrent = DownloadTask {
+        dir: test.dir.path().to_string_lossy().into_owned(),
+        kind: TaskKind::Torrent,
+        status: TaskStatus::Complete,
+        bt_name: Some("Pack".into()),
+        bt_files_initialized: true,
+        files: own.iter().map(file).collect(),
+        ..Default::default()
+    };
+    let mut trash = Trash::new(UsedPaths::default, remove_for_good);
+    assert_eq!(trash.delete(&[plan(&torrent)]), None);
+    assert_eq!(own.map(|path| path.exists()), [false; 2]);
+    assert!(Path::new(&pack.join("other.bin.part")).exists());
+    test.stop().await;
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::paths::AppPaths;
+use crate::policies::Sample;
 
 #[test]
 fn selected_sync_categories_defaults_empty_and_filters_invalid() {
@@ -421,12 +422,18 @@ async fn one_stats_flush_pushes_once() {
     let (addr, seen) = sync_server(200).await;
     let tmp = tempfile::tempdir().unwrap();
     let core = core_syncing(&tmp, addr, json!(["stats"])).await;
-    let task = [json!({ "gid": "a", "downloadSpeed": "5", "completedLength": "10" })];
+    let task = risuko_engine::engine::task::DownloadTask {
+        gid: "a".into(),
+        completed_length: 10,
+        download_speed: 5,
+        ..Default::default()
+    };
+    let task = [Sample::of(&task)];
 
-    core.policies.record_active_samples(&task).await;
-    core.policies.flush_stats().await;
+    core.policies.recorder.record(&task).await;
+    core.policies.recorder.flush().await;
     // Samples gathered before the push runs, as the one second sampler leaves them
-    core.policies.record_active_samples(&task).await;
+    core.policies.recorder.record(&task).await;
     tokio::time::timeout(Duration::from_secs(20), async {
         while seen.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;

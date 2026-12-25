@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use risuko_engine::config::ConfigManager;
 use risuko_engine::engine;
-use risuko_engine::engine::options::{json_bool, EngineOptions};
+use risuko_engine::engine::options::{json_bool, json_u64, EngineOptions};
 use risuko_engine::engine::rpc::ALLOW_ORIGIN_ALL_KEY;
 use serde_json::{json, Map, Value};
 
@@ -12,12 +12,12 @@ use super::{RisukoCore, AUTO_SYNC_TRACKER_INTERVAL_MS, LEGACY_SESSION_FILENAME};
 use crate::cloud_auth::normalize_sync_server_url;
 use crate::config_keys::{is_startup_only_key, is_system_key, is_user_key};
 use crate::i18n::I18n;
+use crate::policies::CoreEvent;
 use crate::preferences::{
     merge_tracker_lists, p2p_profile_value, prepare_preference_patch, record_history_directory,
     remove_history_directory, LIVE_TASK_OPTION_KEYS, MAX_HISTORY_DIRECTORIES,
     P2P_RUNTIME_OPTION_KEYS,
 };
-use crate::runtime_policies::{parse_u64, CoreEvent};
 use crate::search_index::{search_preferences, PreferenceSearchEntry};
 use crate::usenet_ops::{self};
 use crate::utils::speed_limit::{effective_global_speed_options, EngineMode};
@@ -80,11 +80,11 @@ impl RisukoCore {
                 .map_err(|error| error.to_string())
                 .and_then(|cleared| cleared)
         };
-        self.approvals.clear();
+        self.policies.scripts.forget_answers();
         let _ = self.stats.clear().await;
         self.auth.set_server_url(None);
         self.auth.clear_local();
-        self.policies.emit(CoreEvent::AuthChanged);
+        self.policies.tell(CoreEvent::AuthChanged);
         if let Ok(mut i18n) = self.i18n.lock() {
             *i18n = I18n::new("auto");
         }
@@ -306,13 +306,8 @@ impl RisukoCore {
                     }
                 }
                 if !live_task_opts.is_empty() {
-                    let active = mgr.tell_active(&["gid".into()]).await;
-                    if let Some(arr) = active.as_array() {
-                        for item in arr {
-                            if let Some(gid) = item.get("gid").and_then(Value::as_str) {
-                                let _ = mgr.change_option(gid, live_task_opts.clone()).await;
-                            }
-                        }
+                    for gid in mgr.active_gids().await {
+                        let _ = mgr.change_option(&gid, live_task_opts.clone()).await;
                     }
                 }
             }
@@ -323,19 +318,15 @@ impl RisukoCore {
                 *guard = I18n::new(&locale);
             }
         }
-        if user_updates.contains_key("prevent-sleep-while-downloading") {
-            self.policies.sync_sleep_inhibit();
-        }
         if user_updates.get("auto-retry").and_then(json_bool) == Some(false) {
-            self.policies.cancel_all_retries();
-            self.policies.ensure_active_sampler(&self.runtime_handle());
+            self.policies.forget_all_retries();
         }
-        if user_updates
-            .get("auto-detect-low-speed-tasks")
-            .and_then(json_bool)
-            == Some(false)
+        let changes_policies = |key: &str| user_updates.contains_key(key);
+        if ["auto-retry", "prevent-sleep-while-downloading"]
+            .into_iter()
+            .any(changes_policies)
         {
-            self.policies.clear_low_speed_state();
+            self.policies.refresh();
         }
         let mut emit_auth_changed = false;
         if let Some(url) = server_url_changed {
@@ -346,7 +337,7 @@ impl RisukoCore {
             self.auth.set_token(tok.as_str().map(str::to_string));
         }
         if emit_auth_changed {
-            self.policies.emit(CoreEvent::AuthChanged);
+            self.policies.tell(CoreEvent::AuthChanged);
         }
 
         if user_updates.contains_key("engine-mode")
@@ -515,7 +506,10 @@ impl RisukoCore {
                 .get("auto-sync-tracker")
                 .and_then(json_bool)
                 .unwrap_or(true);
-            let last = parse_u64(u.get("last-sync-tracker-time"));
+            let last = u
+                .get("last-sync-tracker-time")
+                .and_then(json_u64)
+                .unwrap_or(0);
             let srcs: Vec<String> = u
                 .get("tracker-source")
                 .and_then(Value::as_array)

@@ -1,314 +1,241 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use risuko_engine::engine::slsk;
+use risuko_engine::engine::task::{DownloadTask, TaskKind};
+use risuko_engine::engine::torrent::disk_component;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TorrentTrashTargets {
-    pub folder: Option<String>,
-    pub files: Vec<String>,
+const IGNORES_CASE: bool = cfg!(windows);
+
+struct Folder {
+    path: String,
+    ignores_case: bool,
 }
 
-fn is_unc_prefix(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() >= 3
-        && (bytes[0] == b'\\' || bytes[0] == b'/')
-        && (bytes[1] == b'\\' || bytes[1] == b'/')
-        && bytes[2] != b'\\'
-        && bytes[2] != b'/'
+impl Folder {
+    fn new(path: &str) -> Self {
+        Self {
+            path: normalize(path.trim()),
+            ignores_case: IGNORES_CASE,
+        }
+    }
+
+    fn holds(&self, path: &str) -> bool {
+        let path = normalize(path);
+        if path.split('/').any(|part| part == "..") {
+            return false;
+        }
+        if self.path.is_empty() {
+            return !path.is_empty();
+        }
+        let dir = self.path.trim_end_matches('/');
+        let Some((start, rest)) = path.split_at_checked(dir.len()) else {
+            return false;
+        };
+        let is_same = if self.ignores_case {
+            start.eq_ignore_ascii_case(dir)
+        } else {
+            start == dir
+        };
+        is_same && rest.len() > 1 && rest.starts_with('/')
+    }
 }
 
 fn normalize(path: &str) -> String {
-    let unc = is_unc_prefix(path);
-    let mut out = String::with_capacity(path.len());
-    let rest = if unc {
-        out.push_str("//");
-        &path[2..]
-    } else {
-        path
+    let is_slash = |c: char| matches!(c, '/' | '\\');
+    let slashes = path.chars().take_while(|c| is_slash(*c)).count();
+    // Two slashes at the start name a Windows server
+    let start = match slashes {
+        0 => "",
+        2 if path.len() > 2 => "//",
+        _ => "/",
     };
-    let mut prev_slash = false;
-    for ch in rest.chars() {
-        let mapped = if ch == '\\' { '/' } else { ch };
-        if mapped == '/' {
-            if !prev_slash {
-                out.push('/');
-            }
-            prev_slash = true;
-        } else {
-            out.push(mapped);
-            prev_slash = false;
-        }
-    }
-    let min_len = if unc { 2 } else { 1 };
-    while out.len() > min_len && out.ends_with('/') {
-        out.pop();
-    }
-    out
+    let parts = path.split(is_slash).filter(|part| !part.is_empty());
+    let parts: Vec<&str> = parts.collect();
+    format!("{start}{}", parts.join("/"))
 }
 
-fn is_child_name(name: &str) -> bool {
-    !name.trim().is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
-}
-
-fn climbs(path: &str) -> bool {
-    normalize(path).split('/').any(|segment| segment == "..")
-}
-
-fn is_inside_base_with_case(path: &str, base: &str, case_insensitive: bool) -> bool {
-    if climbs(path) {
-        return false;
-    }
-    let norm = normalize(path);
-    if base.is_empty() {
-        return !norm.is_empty();
-    }
-    let base_norm = normalize(base);
-    let (norm_cmp, base_cmp) = if case_insensitive {
-        (norm.to_ascii_lowercase(), base_norm.to_ascii_lowercase())
-    } else {
-        (norm, base_norm)
-    };
-    if norm_cmp == base_cmp {
-        return false;
-    }
-    let prefix = if base_cmp == "/" {
-        "/".to_string()
-    } else {
-        format!("{base_cmp}/")
-    };
-    norm_cmp.starts_with(&prefix)
-}
-
-fn is_inside_base(path: &str, base: &str) -> bool {
-    is_inside_base_with_case(path, base, cfg!(windows))
-}
-
-pub fn torrent_trash_targets(
-    dir: &str,
-    folder_name: &str,
-    file_paths: &[String],
-) -> TorrentTrashTargets {
-    let base = normalize(dir);
-    let mut seen = HashSet::new();
-    let mut files = Vec::new();
-    for path in file_paths {
-        let trimmed = path.trim();
-        if trimmed.is_empty() || !is_inside_base(trimmed, &base) {
-            continue;
-        }
-        if !seen.insert(trimmed.to_string()) {
-            continue;
-        }
-        files.push(trimmed.to_string());
-    }
-
-    let folder = if is_child_name(folder_name) && !base.is_empty() {
-        format!("{base}/{folder_name}")
-    } else {
-        String::new()
-    };
-    let all_inside = !folder.is_empty()
-        && !files.is_empty()
-        && files.iter().all(|path| is_inside_base(path, &folder));
-
-    TorrentTrashTargets {
-        folder: if all_inside { Some(folder) } else { None },
-        files,
-    }
-}
-
-pub fn trash_targets_for_task(task: &Value) -> Vec<String> {
-    let dir = task
-        .get("dir")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    let base = normalize(dir);
-    let mut seen = HashSet::new();
-    let mut targets = Vec::new();
+pub(super) fn own_paths(task: &DownloadTask, has_final_files: bool) -> Vec<String> {
+    let dir = Folder::new(&task.dir);
     // Until it finishes, a Soulseek task owns its partial file and not whatever has its final name
-    let slsk_finished = task.get("status").and_then(Value::as_str) == Some("complete")
-        || task.get("completedBeforeRemove").and_then(Value::as_bool) == Some(true);
-    if task.get("kind").and_then(Value::as_str) == Some("slsk") && !slsk_finished {
-        return unfinished_slsk_part(task, dir)
-            .filter(|part| is_inside_base(part, &base))
-            .into_iter()
-            .collect();
+    if task.kind == TaskKind::Slsk && !has_final_files {
+        let part = task
+            .link()
+            .and_then(|link| slsk::partial_path_for_uri(link, task.dir.trim()));
+        let part = part.map(|part| part.to_string_lossy().into_owned());
+        return part.filter(|part| dir.holds(part)).into_iter().collect();
     }
-    if let Some(arr) = task.get("files").and_then(Value::as_array) {
-        for f in arr {
-            if f.get("selected").and_then(Value::as_str) == Some("false") {
-                continue;
-            }
-            let Some(raw) = f.get("path").and_then(Value::as_str) else {
-                continue;
-            };
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || !is_inside_base(trimmed, &base) {
-                continue;
-            }
-            if seen.insert(trimmed.to_string()) {
-                targets.push(trimmed.to_string());
-            }
-        }
-    }
-    targets
+    let mut seen = HashSet::new();
+    let selected = task.files.iter().filter(|file| file.selected);
+    selected
+        .map(|file| file.path.trim())
+        .filter(|path| dir.holds(path) && seen.insert(*path))
+        .map(String::from)
+        .collect()
 }
 
-fn unfinished_slsk_part(task: &Value, dir: &str) -> Option<String> {
-    let uri = task.pointer("/files/0/uris/0/uri")?.as_str()?;
-    let part = risuko_engine::engine::slsk::partial_path_for_uri(uri, dir)?;
-    Some(part.to_string_lossy().into_owned())
+pub(super) fn own_folder(task: &DownloadTask) -> Option<PathBuf> {
+    let name = disk_component(task.bt_name.as_deref()?.trim());
+    let is_plain = !matches!(name.as_str(), "" | "." | "..") && !name.contains(['/', '\\']);
+    let dir = Folder::new(&task.dir);
+    if task.files.len() < 2 || !is_plain || dir.path.is_empty() {
+        return None;
+    }
+    let folder = Folder::new(&format!("{}/{name}", dir.path));
+    let mut paths = task.files.iter().map(|file| file.path.trim());
+    let holds_all = paths.all(|path| folder.holds(path));
+    holds_all.then(|| folder.path.into())
 }
 
-pub fn empty_subdirs_for_task(task: &Value) -> Vec<PathBuf> {
-    let dir = task
-        .get("dir")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    if dir.is_empty() {
+pub(super) fn folders_above(paths: &[String], dir: &str) -> Vec<PathBuf> {
+    let dir = Folder::new(dir);
+    if dir.path.is_empty() {
         return Vec::new();
     }
-    let base_norm = normalize(dir);
-    let mut dirs = BTreeSet::new();
-    for target in trash_targets_for_task(task) {
-        let mut cur = Path::new(&target).parent();
-        while let Some(parent) = cur {
-            let norm = normalize(&parent.to_string_lossy());
-            if norm.is_empty() || !is_inside_base(&norm, &base_norm) {
-                break;
-            }
-            dirs.insert((std::cmp::Reverse(norm.len()), parent.to_path_buf()));
-            cur = parent.parent();
+    let mut folders = BTreeSet::new();
+    for path in paths {
+        let parents = Path::new(path).ancestors().skip(1);
+        for parent in parents.take_while(|parent| dir.holds(&parent.to_string_lossy())) {
+            folders.insert((Reverse(parent.as_os_str().len()), parent.to_path_buf()));
         }
     }
-    dirs.into_iter().map(|(_, p)| p).collect()
+    folders.into_iter().map(|(_, folder)| folder).collect()
+}
+
+// Other clients and older versions keep a copy of the torrent next to its files
+pub(super) fn torrent_copies(task: &DownloadTask) -> Vec<PathBuf> {
+    let files = task.files.iter();
+    let links = files.clone().flat_map(|file| &file.uris);
+    let links = links.map(|link| &link.uri).chain(&task.uris);
+    let hashes: BTreeSet<String> = links
+        .filter_map(|link| hash_in_magnet(link))
+        .chain(task.info_hash.iter().map(|hash| hash.to_ascii_lowercase()))
+        .collect();
+    let parents = files.filter_map(|file| Path::new(file.path.trim()).parent());
+    let dirs: BTreeSet<&Path> = parents
+        .chain([Path::new(task.dir.trim())])
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+    let copies = |dir: &Path| {
+        let names = |hash| {
+            [
+                format!("{hash}.torrent"),
+                format!("[metadata]{hash}.torrent"),
+            ]
+        };
+        let names = hashes.iter().flat_map(names);
+        names.map(|name| dir.join(name)).collect::<Vec<_>>()
+    };
+    dirs.into_iter().flat_map(copies).collect()
+}
+
+fn hash_in_magnet(link: &str) -> Option<String> {
+    const TOPIC: &str = "urn:btih:";
+    let start = link.to_ascii_lowercase().find(TOPIC)? + TOPIC.len();
+    let hash = link[start..].split(['&', '#', ' ']).next()?;
+    let hash = hash.parse::<risuko_bt::Id20>().ok()?;
+    Some(hash.to_hex())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use risuko_engine::engine::task::{DownloadFile, FileUri};
 
-    #[test]
-    fn returns_folder_only_when_all_files_live_inside_subfolder() {
-        let t = torrent_trash_targets(
-            "/downloads",
-            "Album",
-            &[
-                "/downloads/Album/01.flac".to_string(),
-                "/downloads/Album/02.flac".to_string(),
-            ],
-        );
-        assert_eq!(t.folder.as_deref(), Some("/downloads/Album"));
+    fn task(kind: TaskKind, paths: &[&str]) -> DownloadTask {
+        let file = |path: &&str| DownloadFile::only(path.to_string(), 1, &[]);
+        DownloadTask {
+            kind,
+            dir: "/downloads".into(),
+            files: paths.iter().map(file).collect(),
+            ..Default::default()
+        }
     }
 
     #[test]
-    fn never_trashes_download_root_or_escaping_paths() {
-        let t = torrent_trash_targets(
-            "/downloads",
-            "..",
-            &[
-                "/downloads".to_string(),
-                "/downloads/../etc/passwd".to_string(),
-                "/downloads/file.bin".to_string(),
-            ],
-        );
-        assert_eq!(t.folder, None);
-        assert_eq!(t.files, vec!["/downloads/file.bin"]);
-
-        let single_escape = json!({
-            "dir": "/downloads",
-            "files": [{"path": "/downloads/../secret.txt"}]
-        });
-        assert!(trash_targets_for_task(&single_escape).is_empty());
+    fn a_torrent_owns_its_folder_only_when_it_holds_all_its_files() {
+        let folder = |name: &str, paths: &[&str]| {
+            own_folder(&DownloadTask {
+                bt_name: Some(name.into()),
+                ..task(TaskKind::Torrent, paths)
+            })
+        };
+        let inside = ["/downloads/Album/01.flac", "/downloads/Album/02.flac"];
+        assert_eq!(folder("Album", &inside), Some("/downloads/Album".into()));
+        assert_eq!(folder("Album", &inside[..1]), None);
+        assert_eq!(folder("Album", &[inside[0], "/downloads/02.flac"]), None);
+        assert_eq!(folder("..", &["/downloads/a", "/downloads/../b"]), None);
     }
 
     #[test]
-    fn torrent_trash_returns_individual_files_not_parent_folder() {
-        let task = json!({
-            "dir": "/downloads",
-            "bittorrent": { "info": { "name": "Album" } },
-            "files": [
-                {"path": "/downloads/Album/disc1/01.flac", "selected": "true"},
-                {"path": "/downloads/Album/02.flac", "selected": "true"},
-                {"path": "/downloads/Album/03.flac", "selected": "false"}
-            ]
-        });
+    fn only_chosen_files_below_the_download_folder_are_listed() {
+        let mut album = task(
+            TaskKind::Torrent,
+            &[
+                "/downloads/Album/disc1/01.flac",
+                "/downloads/Album/02.flac",
+                "/downloads/Album/03.flac",
+                "/downloads/../secret.txt",
+                "/downloads",
+            ],
+        );
+        album.files[2].selected = false;
+        let own = own_paths(&album, true);
         assert_eq!(
-            trash_targets_for_task(&task),
-            vec![
-                "/downloads/Album/disc1/01.flac".to_string(),
-                "/downloads/Album/02.flac".to_string(),
-            ]
+            own,
+            ["/downloads/Album/disc1/01.flac", "/downloads/Album/02.flac"]
         );
         assert_eq!(
-            empty_subdirs_for_task(&task),
-            vec![
-                PathBuf::from("/downloads/Album/disc1"),
-                PathBuf::from("/downloads/Album"),
-            ]
+            folders_above(&own, &album.dir),
+            ["/downloads/Album/disc1", "/downloads/Album"].map(PathBuf::from)
         );
     }
 
     #[test]
     fn an_unfinished_soulseek_task_never_targets_a_file_with_its_final_name() {
-        let mut task = json!({
-            "kind": "slsk",
-            "status": "paused",
-            "dir": "/downloads",
-            "files": [{
-                "path": "/downloads/song.mp3",
-                "uris": [{"uri": "slsk://bob/Music/song.mp3?size=3"}]
-            }]
-        });
-        let targets = trash_targets_for_task(&task);
-        assert_eq!(targets.len(), 1);
-        assert!(targets[0].contains("song.mp3.") && targets[0].ends_with(".part"));
-
-        task["status"] = json!("complete");
-        assert_eq!(trash_targets_for_task(&task), ["/downloads/song.mp3"]);
-
-        task["status"] = json!("active");
-        task["completedBeforeRemove"] = json!(true);
-        assert_eq!(trash_targets_for_task(&task), ["/downloads/song.mp3"]);
+        let mut song = task(TaskKind::Slsk, &["/downloads/song.mp3"]);
+        let link = "slsk://bob/Music/song.mp3?size=3".to_string();
+        song.files[0].uris = vec![FileUri::waiting(link)];
+        let own = own_paths(&song, false);
+        assert_eq!(own.len(), 1);
+        assert!(own[0].contains("song.mp3.") && own[0].ends_with(".part"));
+        assert_eq!(own_paths(&song, true), ["/downloads/song.mp3"]);
     }
 
     #[test]
-    fn preserves_windows_unc_prefix_and_case_insensitive_base_checks() {
-        assert_eq!(
-            normalize(r"\\server\share\downloads\file.bin"),
-            "//server/share/downloads/file.bin"
-        );
+    fn copies_of_a_torrent_are_named_after_its_hash() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let magnet = format!("magnet:?dn=x&xt=urn:btih:{}&tr=y", hash.to_uppercase());
+        let copies = torrent_copies(&DownloadTask {
+            uris: vec![magnet, "magnet:?xt=urn:btih:nothing".into()],
+            ..task(TaskKind::Torrent, &["/downloads/Album/01.flac"])
+        });
+        let names = [
+            format!("{hash}.torrent"),
+            format!("[metadata]{hash}.torrent"),
+        ];
+        let expected = ["/downloads", "/downloads/Album"].map(Path::new);
+        let expected = expected
+            .iter()
+            .flat_map(|dir| names.iter().map(|name| dir.join(name)));
+        assert_eq!(copies, expected.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn windows_paths_are_compared_like_windows_does() {
+        let server = r"\\server\share\downloads\file.bin";
+        assert_eq!(normalize(server), "//server/share/downloads/file.bin");
         assert_eq!(normalize(r"\\server\share\"), "//server/share");
         assert_eq!(normalize("///downloads///a.bin"), "/downloads/a.bin");
 
-        let unc = torrent_trash_targets(
-            r"\\server\share\dl",
-            "Album",
-            &[r"\\server\share\dl\Album\01.flac".to_string()],
-        );
-        assert_eq!(unc.folder.as_deref(), Some("//server/share/dl/Album"));
-        assert_eq!(unc.files, vec![r"\\server\share\dl\Album\01.flac"]);
-
-        assert!(is_inside_base_with_case(
-            r"c:\downloads\Album\track.flac",
-            r"C:\Downloads",
-            true
-        ));
-        assert!(!is_inside_base_with_case(
-            r"c:\downloads",
-            r"C:\Downloads",
-            true
-        ));
-        assert!(!is_inside_base_with_case(
-            r"c:\downloads\Album\track.flac",
-            r"C:\Downloads",
-            false
-        ));
+        let folder = |ignores_case| Folder {
+            ignores_case,
+            ..Folder::new(r"C:\Downloads")
+        };
+        let track = r"c:\downloads\Album\track.flac";
+        assert!(folder(true).holds(track) && !folder(false).holds(track));
+        assert!(!folder(true).holds(r"c:\downloads"));
+        assert!(Folder::new("/").holds("/a") && !Folder::new("/").holds("/"));
     }
 }

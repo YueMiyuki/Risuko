@@ -6,12 +6,11 @@ use risuko_engine::engine::upload::{UploadRule, UploadSinkRecord};
 use risuko_engine::engine::usenet::{UsenetCredentials, UsenetProviderProfile};
 use serde_json::{json, Map, Value};
 
-use super::RisukoCore;
-use crate::completion_script::{run_script, ScriptPair, ScriptRunResult};
+use super::{manager, RisukoCore};
 use crate::cookie_ops::{self, CookieEntryView, ImportedCookies, RetryWithCookiesPayload};
 use crate::health::{self, HealthPlatformContext, HealthReport};
 use crate::logging::{self, LogFileSummary, LogReadResult};
-use crate::runtime_policies::CoreEvent;
+use crate::policies::CoreEvent;
 use crate::share_service::{ResolvedShareSession, ShareTransfer};
 use crate::usenet_ops::{self};
 use crate::{slsk_ops, slsk_view, upload_ops};
@@ -48,7 +47,7 @@ impl RisukoCore {
         gid: &str,
         payload: RetryWithCookiesPayload,
     ) -> Result<(), String> {
-        self.policies.mark_cloudflare_retried(gid);
+        self.policies.mark_retried_with_cookies(gid);
         cookie_ops::retry_with_cookies(gid, payload).await
     }
 
@@ -56,27 +55,19 @@ impl RisukoCore {
         cookie_ops::capture_user_agent().await
     }
 
-    pub fn skip_cloudflare_host(&self, host: &str) {
-        self.policies.skip_cloudflare_host(host);
-    }
-
-    pub fn clear_cloudflare_retried(&self, gid: &str) {
-        self.policies.clear_cloudflare_retried(gid);
-    }
-
     pub async fn slsk_status(&self) -> Result<slsk_view::Status, String> {
-        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let mgr = manager().await?;
         slsk_view::decode(mgr.slsk_status().await)
     }
 
     pub async fn slsk_search(&self, query: &str) -> Result<Value, String> {
-        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let mgr = manager().await?;
         mgr.slsk_search(query, std::time::Duration::from_secs(8), 400)
             .await
     }
 
     pub async fn slsk_search_start(&self, query: &str) -> Result<u64, String> {
-        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let mgr = manager().await?;
         mgr.slsk_search_start(query).await
     }
 
@@ -85,7 +76,7 @@ impl RisukoCore {
         id: u64,
         cursor: usize,
     ) -> Result<slsk_view::SearchPoll, String> {
-        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let mgr = manager().await?;
         slsk_view::decode(mgr.slsk_search_poll(id, cursor)?)
     }
 
@@ -102,14 +93,11 @@ impl RisukoCore {
         files: Vec<(String, u64)>,
         folder: Option<&str>,
     ) -> Result<usize, String> {
-        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let mgr = manager().await?;
         let gids = mgr
             .slsk_download_files(user, files, folder, Map::new())
             .await?;
-        let _ = mgr.save_session().await;
-        if !gids.is_empty() {
-            self.policies.ensure_active_sampler(&self.runtime_handle());
-        }
+        self.policies.refresh();
         Ok(gids.len())
     }
 
@@ -118,7 +106,7 @@ impl RisukoCore {
         user: &str,
         request: u64,
     ) -> Result<Vec<engine::slsk::RemoteDir>, String> {
-        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let mgr = manager().await?;
         mgr.slsk_browse_dirs(user, request).await
     }
 
@@ -133,7 +121,7 @@ impl RisukoCore {
     }
 
     pub async fn slsk_download(&self, user: &str, path: &str, size: u64) -> Result<String, String> {
-        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let mgr = manager().await?;
         let uri = engine::slsk::SlskTarget {
             username: user.to_string(),
             path: path.to_string(),
@@ -143,18 +131,14 @@ impl RisukoCore {
         let gid = mgr
             .add_legacy_p2p_task(engine::task::TaskKind::Slsk, &uri, Map::new())
             .await?;
-        let _ = mgr.save_session().await;
-        self.policies.ensure_active_sampler(&self.runtime_handle());
+        self.policies.refresh();
         Ok(gid)
     }
 
     pub async fn slsk_download_folder(&self, user: &str, folder: &str) -> Result<usize, String> {
-        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let mgr = manager().await?;
         let gids = mgr.slsk_download_folder(user, folder, Map::new()).await?;
-        let _ = mgr.save_session().await;
-        if !gids.is_empty() {
-            self.policies.ensure_active_sampler(&self.runtime_handle());
-        }
+        self.policies.refresh();
         Ok(gids.len())
     }
 
@@ -308,7 +292,7 @@ impl RisukoCore {
         &self,
         query: DownloadStatsQuery,
     ) -> Result<DownloadStatsView, String> {
-        self.policies.flush_stats().await;
+        self.policies.recorder.flush().await;
         self.stats.query(query).await
     }
 
@@ -316,7 +300,7 @@ impl RisukoCore {
         &self,
         preset: crate::stats_timeline::StatsPreset,
     ) -> Result<crate::stats_timeline::StatsTimelineView, String> {
-        self.policies.flush_stats().await;
+        self.policies.recorder.flush().await;
         let now = chrono::Local::now();
         let query = crate::stats_timeline::query_for_preset_at(preset, now);
         let raw = self.stats.query(query).await?;
@@ -366,9 +350,9 @@ impl RisukoCore {
     }
 
     pub async fn share_start_send(&self, paths: Vec<PathBuf>) -> Result<ShareTransfer, String> {
-        let announce = || self.policies.emit(CoreEvent::ShareUpdated);
+        let announce = || self.policies.tell(CoreEvent::ShareUpdated);
         let res = self.share.start_send(&self.auth, paths, announce).await;
-        self.policies.emit(CoreEvent::ShareUpdated);
+        self.policies.tell(CoreEvent::ShareUpdated);
         res
     }
 
@@ -389,93 +373,25 @@ impl RisukoCore {
             .share
             .start_receive(&self.auth, session, dest_dir)
             .await;
-        self.policies.emit(CoreEvent::ShareUpdated);
+        self.policies.tell(CoreEvent::ShareUpdated);
         res
     }
 
     pub async fn share_cancel(&self, id: &str) -> Result<(), String> {
         let res = self.share.cancel(&self.auth, id).await;
-        self.policies.emit(CoreEvent::ShareUpdated);
+        self.policies.tell(CoreEvent::ShareUpdated);
         res
     }
 
     pub fn share_cancel_pending_receive(&self, share_id: &str) {
         self.share.cancel_pending_receive(share_id);
-        self.policies.emit(CoreEvent::ShareUpdated);
+        self.policies.tell(CoreEvent::ShareUpdated);
     }
 
     pub fn share_remove(&self, id: &str) {
         self.share.cancel_in_runtime(self.runtime().handle(), id);
         self.share.remove_transfer(id);
-        self.policies.emit(CoreEvent::ShareUpdated);
-    }
-
-    pub async fn is_completion_script_approved(&self, command: &str, args: &str) -> bool {
-        let pair = ScriptPair::new(command, args);
-        !pair.command.is_empty()
-            && !pair.too_long()
-            && self.approvals.is_approved_async(&pair).await
-    }
-
-    pub fn approve_completion_script(&self, command: &str, args: &str) -> Result<(), String> {
-        self.approvals.approve(&ScriptPair::new(command, args))
-    }
-
-    pub async fn approve_and_run_completion_script(
-        &self,
-        command: &str,
-        args: &str,
-    ) -> Result<(), String> {
-        let pair = ScriptPair::new(command, args);
-        self.approvals.approve(&pair)?;
-        self.policies.run_pending_scripts_for_pair(&pair).await;
-        Ok(())
-    }
-
-    pub fn decline_completion_script(&self, command: &str, args: &str) {
-        let pair = ScriptPair::new(command, args);
-        self.approvals.decline(&pair);
-        self.policies.discard_pending_scripts_for_pair(&pair);
-    }
-
-    pub async fn test_completion_script(
-        &self,
-        command: &str,
-        args: &str,
-        timeout_ms: Option<u64>,
-    ) -> ScriptRunResult {
-        let pair = ScriptPair::new(command, args);
-        if pair.command.is_empty() {
-            return ScriptRunResult {
-                success: false,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: "command is empty".to_string(),
-                duration_ms: 0,
-                timed_out: false,
-                message: Some("command is empty".to_string()),
-            };
-        }
-        if pair.too_long() || !self.approvals.is_approved_async(&pair).await {
-            return ScriptRunResult {
-                success: false,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: "Completion script is not approved".to_string(),
-                duration_ms: 0,
-                timed_out: false,
-                message: Some("Completion script is not approved".to_string()),
-            };
-        }
-        run_script(
-            &pair.command,
-            &pair.args,
-            "/tmp/risuko-test-file",
-            "0000000000000000000000000000000000000000",
-            "complete",
-            timeout_ms,
-        )
-        .await
+        self.policies.tell(CoreEvent::ShareUpdated);
     }
 }
 

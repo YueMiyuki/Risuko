@@ -43,10 +43,8 @@ async fn a_cloud_upload_after_the_last_download_keeps_the_computer_awake() {
     let mut awake = async || {
         let changed = async {
             loop {
-                if let CoreEvent::DownloadActivityChanged { downloading } =
-                    events.recv().await.unwrap()
-                {
-                    break downloading;
+                if let CoreEvent::KeepAwake { awake } = events.recv().await.unwrap() {
+                    break awake;
                 }
             }
         };
