@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
+use risuko_bt::create::CreatedTorrent;
+use risuko_engine::engine::manager::TaskManager;
 use risuko_engine::standalone::{StandaloneConfig, StandaloneEngine};
 
 use crate::args::{DownloadArgs, PauseArgs, RemoveArgs, ResumeArgs, ServeArgs, StatusArgs};
@@ -13,6 +16,7 @@ type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 const START_HINT: &str = "Start the app or use `risuko serve` first.";
 const GID_CHARS: usize = 16;
+const SEED_ANSWER_WAIT: Duration = Duration::from_secs(4);
 const DOH_KEYS: [&str; 5] = [
     "doh-enable",
     "doh-url",
@@ -81,6 +85,84 @@ pub async fn connect_or_start_engine(
         None => rpc_client(host, rpc_port, engine.rpc_secret.clone()),
     };
     Ok((client, Some(engine)))
+}
+
+pub async fn seed_created_torrent(
+    host: &EngineHost,
+    rpc_port: u16,
+    rpc_secret: Option<String>,
+    created: &CreatedTorrent,
+) -> CliResult<(String, Option<StandaloneEngine>)> {
+    let dir = created.seed_dir.to_string_lossy();
+    let (client, headless_engine) =
+        connect_or_start_engine(host, rpc_port, rpc_secret, Some(&dir)).await?;
+    let Some(engine) = headless_engine else {
+        return Ok((seed_over_rpc(&client, created).await?, None));
+    };
+    match seed_in_own_engine(&engine, created).await {
+        Ok(gid) => Ok((gid, Some(engine))),
+        Err(e) => {
+            crate::signal::exit_on_next_signal();
+            engine.stop().await;
+            Err(e.into())
+        }
+    }
+}
+
+// Not over RPC, which refuses files that are already there
+async fn seed_in_own_engine(
+    engine: &StandaloneEngine,
+    created: &CreatedTorrent,
+) -> Result<String, String> {
+    let dir = created.seed_dir.to_string_lossy();
+    let manager = &engine.manager;
+    let gid = manager
+        .seed_created_torrent(created.bytes.clone(), &dir, created.stamps.clone())
+        .await?;
+    let keys = ["status".to_string(), "errorMessage".to_string()];
+    let Some(error) = seeding_error(&manager.tell_status(&gid, &keys).await?) else {
+        return Ok(gid);
+    };
+    let _ = manager.remove(&gid).await;
+    let _ = manager.remove_download_result(&gid).await;
+    Err(error)
+}
+
+fn seeding_error(status: &Value) -> Option<String> {
+    let error = status["errorMessage"].as_str().unwrap_or("unknown error");
+    (status["status"] == "error").then(|| error.to_string())
+}
+
+async fn seed_over_rpc(client: &RpcClient, created: &CreatedTorrent) -> CliResult<String> {
+    let options = TaskManager::seed_in_place_options(&created.seed_dir.to_string_lossy());
+    let gid = add_torrent(client, &created.bytes, &options).await?;
+    if gid.is_empty() {
+        return Err("Failed to get task GID from engine".into());
+    }
+    let deadline = Instant::now() + SEED_ANSWER_WAIT;
+    loop {
+        let keys = json!(["status", "errorMessage", "completedLength"]);
+        let status = client
+            .call("risuko.tellStatus", vec![json!(gid), keys])
+            .await?;
+        if let Some(error) = seeding_error(&status) {
+            // The refused task would keep the app from seeding this torrent
+            for method in ["risuko.remove", "risuko.removeDownloadResult"] {
+                let _ = client.call(method, vec![json!(gid)]).await;
+            }
+            return Err(format!(
+                "The running Risuko did not take the files ({error}); create the torrent in the app to seed it from there"
+            )
+            .into());
+        }
+        let has_data = status["completedLength"]
+            .as_str()
+            .is_some_and(|done| done != "0");
+        if has_data || Instant::now() >= deadline {
+            return Ok(gid);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 pub async fn add_torrent(
@@ -443,6 +525,91 @@ mod tests {
         );
     }
 
+    fn created_torrent(dir: &std::path::Path, name: &str) -> CreatedTorrent {
+        let file = dir.join(name);
+        std::fs::write(&file, name.repeat(9_000)).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let options = Default::default();
+        risuko_bt::create::create_torrent(&file, &options, |_, _| {}, &stop).unwrap()
+    }
+
+    async fn quiet_engine(dir: &std::path::Path, extra: Value) -> (StandaloneEngine, u16) {
+        let mut config = json!({
+            "dir": dir,
+            "bt-enable-upnp": false,
+            "bt-enable-lsd": false,
+            "enable-dht": false,
+            "ed2k-enable-kad": false,
+            "ed2k-enable-upload": false,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            config[key] = value.clone();
+        }
+        std::fs::write(dir.join("system.json"), config.to_string()).unwrap();
+        let port = {
+            let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            free.local_addr().unwrap().port()
+        };
+        let engine = StandaloneEngine::start(StandaloneConfig {
+            config_dir: dir.to_path_buf(),
+            rpc_port: Some(port),
+            enable_rpc: true,
+            require_download_dir: false,
+            headless_policies: false,
+        })
+        .await
+        .unwrap();
+        (engine, port)
+    }
+
+    #[tokio::test]
+    async fn our_own_engine_seeds_a_created_torrent_and_a_running_one_says_it_will_not() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (engine, port) = quiet_engine(temp.path(), json!({})).await;
+        let client = RpcClient::new_with_host("127.0.0.1", port, engine.rpc_secret.clone());
+
+        let ours = created_torrent(temp.path(), "ours.bin");
+        let gid = seed_in_own_engine(&engine, &ours).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let status = client
+                .call("risuko.tellStatus", vec![json!(gid)])
+                .await
+                .unwrap();
+            if status["seeder"] == "true" {
+                assert_eq!(status["completedLength"], ours.total_length.to_string());
+                break;
+            }
+            assert!(Instant::now() < deadline, "never seeded: {status}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let theirs = created_torrent(temp.path(), "theirs.bin");
+        let refusal = seed_over_rpc(&client, &theirs).await;
+        let refusal = refusal.unwrap_err().to_string();
+        assert!(
+            refusal.contains("create the torrent in the app"),
+            "{refusal}"
+        );
+        seed_in_own_engine(&engine, &theirs)
+            .await
+            .expect("the refused task must not be in the way");
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_torrent_that_cannot_be_seeded_is_reported() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (engine, _) =
+            quiet_engine(temp.path(), json!({"p2p-proxy": "nonsense://nowhere"})).await;
+        let created = created_torrent(temp.path(), "ours.bin");
+        let error = seed_in_own_engine(&engine, &created).await.unwrap_err();
+        assert!(error.contains("Torrent engine"), "{error}");
+        assert_eq!(engine.manager.tell_stopped(0, 9, &[]).await, json!([]));
+        assert!(temp.path().join("ours.bin").is_file());
+        engine.stop().await;
+    }
+
     #[tokio::test]
     async fn a_chosen_folder_switches_routing_off_for_the_own_engine() {
         use risuko_engine::config::defaults;
@@ -471,6 +638,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(manager.preview_routing("disk.iso").await.dir, rule_dir);
+        assert_eq!(manager.preview_routing("disk.iso.part").await.dir, rule_dir);
         assert_eq!(manager.preview_routing("film.mkv").await.dir, category_dir);
 
         manager

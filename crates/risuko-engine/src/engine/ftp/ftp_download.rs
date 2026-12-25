@@ -110,7 +110,7 @@ macro_rules! ftp_transfer {
                         restart_from_zero = true;
                         None
                     }
-                    Err(e) => return Err(format!("FTP RETR failed: {e}")),
+                    Err(e) => return Err(retr_error(&e)),
                 }
             };
             if restart_from_zero {
@@ -119,7 +119,7 @@ macro_rules! ftp_transfer {
                 data_stream = Some(
                     control_step($read_timeout, $ftp.retr_as_stream(remote_path))
                         .await?
-                        .map_err(|e| format!("FTP RETR failed: {e}"))?,
+                        .map_err(|e| retr_error(&e))?,
                 );
             }
             let mut data_stream = data_stream.expect("data stream initialized");
@@ -166,16 +166,21 @@ macro_rules! ftp_transfer {
             let finished = control_step($read_timeout, $ftp.finish_stream(data_stream))
                 .await
                 .and_then(|done| done.map_err(|e| e.to_string()));
-            if let Err(e) = finished {
-                if remote_size > 0 && bytes_downloaded == remote_size {
-                    tracing::warn!("FTP finalize failed after a complete transfer: {e}");
-                } else {
+            if let Err(e) = &finished {
+                if remote_size == 0 {
                     return Err(format!("FTP finalize failed: {e}"));
                 }
+                tracing::warn!("FTP finalize failed: {e}");
             }
-            if remote_size > 0 && bytes_downloaded != remote_size {
+            if remote_size > 0 && bytes_downloaded > remote_size {
                 return Err(format!(
-                    "FTP incomplete transfer: got {bytes_downloaded} of {remote_size} bytes"
+                    "FTP size mismatch: got {bytes_downloaded} of {remote_size} bytes"
+                ));
+            }
+            if remote_size > 0 && bytes_downloaded < remote_size {
+                let reply = finished.err().map(|e| format!(" ({e})")).unwrap_or_default();
+                return Err(format!(
+                    "FTP incomplete transfer: got {bytes_downloaded} of {remote_size} bytes{reply}"
                 ));
             }
 
@@ -272,6 +277,19 @@ fn non_transient_refusal(error: &FtpError) -> bool {
     response.body.first() != Some(&b'4')
 }
 
+fn retr_error(error: &FtpError) -> String {
+    let dropped = match error {
+        FtpError::ConnectionError(_) => true,
+        FtpError::UnexpectedResponse(response) => response.body.first() == Some(&b'4'),
+        _ => false,
+    };
+    if dropped {
+        format!("FTP data connection failed: {error}")
+    } else {
+        format!("FTP RETR failed: {error}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ftp_ftps_download(
     parsed: &FtpUri,
@@ -347,16 +365,22 @@ pub async fn run_ftp_ftps_download(
         throttle: &throttle,
         read_timeout,
     };
-    retry_transient(options, &cancel_token, || ftp_attempt(&job)).await?;
+    retry_transient(options, &cancel_token, &completed, || async {
+        // the back-off can be long, and a failed attempt leaves its last speed behind
+        ftp_attempt(&job)
+            .await
+            .inspect_err(|_| speed.store(0, Ordering::Relaxed))
+    })
+    .await?;
 
-    let bytes_done = completed.load(Ordering::Relaxed);
-    if total.load(Ordering::Relaxed) == 0 {
-        total.store(bytes_done, Ordering::Relaxed);
-    }
+    total.store(completed.load(Ordering::Relaxed), Ordering::Relaxed);
     speed.store(0, Ordering::Relaxed);
     connections.store(0, Ordering::Relaxed);
 
     crate::engine::http::verify_checksum_option(&output.part_path, options).await?;
+    crate::engine::util::flush_file(&output.part_path)
+        .await
+        .map_err(|e| format!("Failed to flush output: {e}"))?;
     if cancel_token.is_cancelled() {
         return Err("Download cancelled".to_string());
     }
@@ -651,7 +675,9 @@ pub(super) fn is_transient_error(error: &str) -> bool {
         "FTP connect failed",
         "FTP proxy",
         "FTP incomplete",
+        "FTP size mismatch",
         "FTP control timed out",
+        "FTP data connection failed",
         "FTPS explicit connect failed",
         "FTPS implicit connect failed",
         "FTPS proxy",
@@ -667,6 +693,7 @@ pub(super) fn is_transient_error(error: &str) -> bool {
 pub(super) async fn retry_transient<F, Fut>(
     options: &Map<String, Value>,
     cancel_token: &CancellationToken,
+    completed: &AtomicU64,
     mut attempt: F,
 ) -> Result<(), String>
 where
@@ -674,8 +701,10 @@ where
     Fut: Future<Output = Result<(), String>>,
 {
     let max_tries = option_u64(options, "max-tries").unwrap_or(5);
-    let wait = Duration::from_secs(option_u64(options, "retry-wait").unwrap_or(0).max(1));
+    let retry_wait = option_u64(options, "retry-wait").filter(|&secs| secs > 0);
     let mut tries: u64 = 0;
+    // a high-water mark, so a server that restarts from 0 each time still runs out of tries
+    let mut furthest = completed.load(Ordering::Relaxed);
     loop {
         if cancel_token.is_cancelled() {
             return Err("Download cancelled".to_string());
@@ -703,6 +732,12 @@ where
             }
             Err(error) => error,
         };
+        let reached = completed.load(Ordering::Relaxed);
+        // a file growing on the server overshoots further each time, which is not progress
+        if reached > furthest && !error.starts_with("FTP size mismatch") {
+            furthest = reached;
+            tries = 0;
+        }
         tries += 1;
         if !is_transient_error(&error) || (max_tries != 0 && tries >= max_tries) {
             return Err(error);
@@ -710,6 +745,7 @@ where
         if cancel_token.is_cancelled() {
             return Err("Download cancelled".to_string());
         }
+        let wait = Duration::from_secs(retry_wait.unwrap_or_else(|| (1 << tries.min(5)).min(30)));
         tracing::warn!("Transfer attempt {tries} failed ({error}), retrying in {wait:?}");
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
@@ -794,7 +830,13 @@ async fn proxy_bridge(
             Ok(Ok(mut local)) => match proxy.connect_tcp(&host, port).await {
                 Ok(mut tunneled) => {
                     let _ = ready_tx.send(Ok(()));
-                    let _ = tokio::io::copy_bidirectional(&mut local, &mut tunneled).await;
+                    let _ = tokio::io::copy_bidirectional_with_sizes(
+                        &mut local,
+                        &mut tunneled,
+                        8 * 1024,
+                        64 * 1024,
+                    )
+                    .await;
                 }
                 Err(error) => {
                     let _ = ready_tx.send(Err(io::Error::other(error.to_string())));
@@ -1021,13 +1063,224 @@ mod tests {
         options.insert("max-tries".into(), Value::from(2));
         let token = CancellationToken::new();
         let calls = std::sync::atomic::AtomicU32::new(0);
-        let result = retry_transient(&options, &token, || {
+        let result = retry_transient(&options, &token, &AtomicU64::new(0), || {
             calls.fetch_add(1, Ordering::Relaxed);
             async { Err("FTP login failed: 530".to_string()) }
         })
         .await;
         assert!(result.is_err());
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_resets_the_retry_budget() {
+        let mut options = Map::new();
+        options.insert("max-tries".into(), Value::from(2));
+        let completed = AtomicU64::new(0);
+        let calls = AtomicU32::new(0);
+        let result = retry_transient(&options, &CancellationToken::new(), &completed, || {
+            let call = calls.fetch_add(1, Ordering::Relaxed) + 1;
+            completed.store(u64::from(call.min(6)), Ordering::Relaxed);
+            async move {
+                if call < 6 {
+                    Err("FTP read error: reset".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls.load(Ordering::Relaxed), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_from_zero_that_gets_no_further_runs_out_of_tries() {
+        let completed = AtomicU64::new(0);
+        let calls = AtomicU32::new(0);
+        let started = tokio::time::Instant::now();
+        let result = retry_transient(&Map::new(), &CancellationToken::new(), &completed, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            completed.store(100, Ordering::Relaxed);
+            async { Err("FTP read error: reset".to_string()) }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
+        assert_eq!(started.elapsed().as_secs(), 2 + 4 + 8 + 16);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_explicit_retry_wait_is_used_as_given() {
+        let mut options = Map::new();
+        options.insert("retry-wait".into(), Value::from(3));
+        options.insert("max-tries".into(), Value::from(3));
+        let started = tokio::time::Instant::now();
+        let result = retry_transient(
+            &options,
+            &CancellationToken::new(),
+            &AtomicU64::new(0),
+            || async { Err("FTP read error: reset".to_string()) },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(started.elapsed().as_secs(), 3 + 3);
+    }
+
+    #[test]
+    fn a_dropped_data_connection_is_retried_but_a_refusal_is_not() {
+        use super::super::client::Response;
+        let reply = |code: u16| {
+            FtpError::UnexpectedResponse(Response::new(code, format!("{code} no").into_bytes()))
+        };
+        let reset = FtpError::ConnectionError(io::Error::from(io::ErrorKind::ConnectionReset));
+        assert!(is_transient_error(&retr_error(&reset)));
+        assert!(is_transient_error(&retr_error(&reply(425))));
+        assert!(!is_transient_error(&retr_error(&reply(550))));
+        assert!(!is_transient_error(&retr_error(&FtpError::BadResponse)));
+        assert!(!is_transient_error(&retr_error(&FtpError::InvalidAddress(
+            "bad path".into()
+        ))));
+    }
+
+    async fn flaky_ftp_server(listener: TcpListener, body: &'static [u8], growing: bool) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        for session in 0..=u32::MAX {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = socket.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut data_listener = None;
+            let mut offset = 0;
+            writer.write_all(b"220 ready\r\n").await.unwrap();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let (command, argument) = line.split_once(' ').unwrap_or((&line, ""));
+                let reply = match command {
+                    "USER" => "331 password please".to_string(),
+                    "PASS" => "230 in".to_string(),
+                    "TYPE" => "200 binary".to_string(),
+                    "SIZE" if growing => format!("213 {}", session + 1),
+                    "SIZE" => format!("213 {}", body.len()),
+                    "REST" => {
+                        offset = argument.parse().unwrap();
+                        "350 restarting".to_string()
+                    }
+                    "PASV" => {
+                        let data = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let port = data.local_addr().unwrap().port();
+                        data_listener = Some(data);
+                        format!("227 (127,0,0,1,{},{})", port >> 8, port & 255)
+                    }
+                    "RETR" if session == 0 && !growing => "425 no data connection".to_string(),
+                    "RETR" => {
+                        let (mut data, _) = data_listener.take().unwrap().accept().await.unwrap();
+                        writer.write_all(b"150 sending\r\n").await.unwrap();
+                        let (end, done) = if growing {
+                            (session as usize + 2, "226 done")
+                        } else if session == 1 {
+                            (body.len() / 2, "426 transfer aborted")
+                        } else {
+                            (body.len(), "226 done")
+                        };
+                        data.write_all(&body[offset..end]).await.unwrap();
+                        drop(data);
+                        done.to_string()
+                    }
+                    "QUIT" => "221 bye".to_string(),
+                    _ => "550 no".to_string(),
+                };
+                writer
+                    .write_all(format!("{reply}\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_download_resumes_by_itself() {
+        const BODY: &[u8] = b"0123456789abcdefghij";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(flaky_ftp_server(listener, BODY, false));
+        let parsed =
+            super::super::parse_ftp_uri(&format!("ftp://127.0.0.1:{port}/file.bin")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let speed = Arc::new(AtomicU64::new(999));
+        let download = |max_tries: u64| {
+            let mut options = Map::new();
+            options.insert("retry-wait".into(), Value::from(1));
+            options.insert("max-tries".into(), Value::from(max_tries));
+            let speed = Arc::clone(&speed);
+            let parsed = &parsed;
+            let dir = dir.path().to_str().unwrap();
+            async move {
+                let counter = || Arc::new(AtomicU64::new(0));
+                run_ftp_ftps_download(
+                    parsed,
+                    dir,
+                    "",
+                    &options,
+                    counter(),
+                    counter(),
+                    speed,
+                    Arc::new(AtomicU32::new(0)),
+                    CancellationToken::new(),
+                    Arc::new(SpeedLimiter::new(0)),
+                    Arc::new(SpeedLimiter::new(0)),
+                    Arc::new(risuko_util::sync::Mutex::new(None)),
+                )
+                .await
+            }
+        };
+
+        assert!(download(1).await.is_err());
+        assert_eq!(speed.load(Ordering::Relaxed), 0);
+
+        let path = tokio::time::timeout(Duration::from_secs(20), download(5))
+            .await
+            .expect("download hung")
+            .unwrap();
+
+        assert_eq!(fs::read(path).unwrap(), BODY);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_file_that_grows_on_every_attempt_runs_out_of_tries() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(flaky_ftp_server(listener, &[0; 4096], true));
+        let parsed =
+            super::super::parse_ftp_uri(&format!("ftp://127.0.0.1:{port}/file.log")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = Map::new();
+        options.insert("retry-wait".into(), Value::from(1));
+        options.insert("max-tries".into(), Value::from(3));
+        let counter = || Arc::new(AtomicU64::new(0));
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_ftp_ftps_download(
+                &parsed,
+                dir.path().to_str().unwrap(),
+                "",
+                &options,
+                counter(),
+                counter(),
+                counter(),
+                Arc::new(AtomicU32::new(0)),
+                CancellationToken::new(),
+                Arc::new(SpeedLimiter::new(0)),
+                Arc::new(SpeedLimiter::new(0)),
+                Arc::new(risuko_util::sync::Mutex::new(None)),
+            ),
+        )
+        .await
+        .expect("the same file was downloaded over and over");
+
+        assert!(result.is_err());
+        server.abort();
     }
 
     #[tokio::test]
@@ -1041,7 +1294,12 @@ mod tests {
         });
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            retry_transient(&options, &token, std::future::pending::<Result<(), String>>),
+            retry_transient(
+                &options,
+                &token,
+                &AtomicU64::new(0),
+                std::future::pending::<Result<(), String>>,
+            ),
         )
         .await
         .expect("a cancelled attempt kept running");
@@ -1296,7 +1554,7 @@ mod tests {
         let completed = AtomicU64::new(0);
         let speed = AtomicU64::new(0);
 
-        let result = retry_transient(&options, &token, || {
+        let result = retry_transient(&options, &token, &AtomicU64::new(0), || {
             let part_path = part_path.clone();
             let token = token.clone();
             let throttle = &throttle;
@@ -1348,7 +1606,7 @@ mod tests {
         });
 
         let flag = Arc::clone(&finished_during_grace);
-        let result = retry_transient(&options, &token, || {
+        let result = retry_transient(&options, &token, &AtomicU64::new(0), || {
             let started_tx = started_tx.lock().unwrap().take();
             let finish_rx = finish_rx.lock().unwrap().take();
             let flag = Arc::clone(&flag);

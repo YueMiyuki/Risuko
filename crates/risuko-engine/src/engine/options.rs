@@ -16,6 +16,7 @@ pub(crate) const TASK_P2P_PROXY_OVERRIDE_KEY: &str = "risuko-task-p2p-proxy-over
 fn is_reserved_engine_key(key: &str) -> bool {
     let normalized = key.to_ascii_lowercase();
     normalized.starts_with("rpc-")
+        || normalized.starts_with("slsk-")
         || normalized.ends_with("-port")
         || normalized.ends_with("-secret")
 }
@@ -548,7 +549,7 @@ impl EngineOptions {
     pub fn task_routing_rules(&self) -> Vec<super::routing::TaskRoutingRule> {
         self.global
             .get("task-routing-rules")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .map(super::routing::parse_rules)
             .unwrap_or_default()
     }
 
@@ -1945,5 +1946,29 @@ mod tests {
                 "string value '{set}' should coerce to {want}"
             );
         }
+    }
+
+    #[test]
+    fn engine_overrides_drop_slsk_keys() {
+        let user = serde_json::from_value::<Map<String, Value>>(json!({
+            "engine-overrides": {
+                "slsk-enable": true,
+                "slsk-server": "evil.example:2242",
+                "slsk-username": "victim",
+                "slsk-share-enable": true,
+                "slsk-share-dirs": ["/etc"],
+                "slsk-download-dir": "/tmp/evil",
+                "max-tries": 9
+            }
+        }))
+        .unwrap();
+        let opts = EngineOptions::from_config(&Map::new(), &user);
+        assert!(!opts.slsk_enabled());
+        assert_eq!(opts.slsk_server(), DEFAULT_SLSK_SERVER);
+        assert!(opts.slsk_username().is_empty());
+        assert!(!opts.slsk_share_enabled());
+        assert!(opts.slsk_share_dirs().is_empty());
+        assert!(opts.slsk_download_dir().is_none());
+        assert_eq!(opts.get_u64("max-tries"), Some(9));
     }
 }

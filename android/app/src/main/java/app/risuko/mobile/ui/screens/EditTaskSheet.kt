@@ -34,7 +34,7 @@ fun EditTaskSheet(
     task: TaskItemModel,
     state: RisukoUiState,
     onDismiss: () -> Unit,
-    onSaved: () -> Unit,
+    onSaved: (scheduled: Boolean) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val isTorrent = task.raw.optCleanString("kind").equals("torrent", ignoreCase = true) ||
@@ -98,7 +98,7 @@ fun EditTaskSheet(
             )
 
             errorMsg?.let {
-                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                Text(state.isolate(it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -143,8 +143,8 @@ fun EditTaskSheet(
                                     return@launch
                                 }
                             }
-                            val mins = delayMins.trim().toLongOrNull()
-                            if (mins != null && mins > 0L) {
+                            val mins = delayMins.trim().toLongOrNull()?.takeIf { it > 0L }
+                            if (mins != null) {
                                 val targetSecs = System.currentTimeMillis() / 1000L + mins * 60L
                                 val res = RisukoBridge.call(
                                     "set_task_schedule",
@@ -157,7 +157,7 @@ fun EditTaskSheet(
                                 }
                             }
                             saveBusy = false
-                            onSaved()
+                            onSaved(mins != null)
                         }
                     },
                 ) { Text(state.t("task.edit-confirm", "Save")) }

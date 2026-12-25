@@ -9,7 +9,7 @@ use tokio::task::JoinSet;
 use tokio::time::{timeout, Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::hub::{Hub, HubError, HubEvent, Identity, PLAIN, SECURE};
+use super::hub::{Hub, HubError, HubEvent, Identity, MAX_HOLD_SECS, PLAIN, SECURE};
 use super::net::Security;
 use super::peer::{Peer, PeerError};
 use super::proto;
@@ -18,13 +18,15 @@ use super::types::{
 };
 use crate::engine::blockcheck::{self, BlockChecks, PartFile};
 use crate::engine::gnutella::peer::{finalize_part, part_path_for};
-use crate::engine::gnutella::swarm::{map_path_for, prepare, write_map, Plan};
+use crate::engine::gnutella::swarm::{map_path_for, prepare, rate_since, write_map, Plan};
 use crate::engine::options::EngineOptions;
 
 const MAX_WORKERS: usize = 4;
 const MAX_FAILURES: u32 = 3;
 const MAX_SEARCHES: u32 = 3;
 const MAX_HUB_RECONNECTS: u32 = 3;
+const STEADY_SESSION: Duration = Duration::from_secs(60);
+const KICK_WAIT: Duration = Duration::from_secs(120);
 const MAX_NICK_TRIES: u32 = 4;
 
 #[derive(Clone, Copy)]
@@ -36,6 +38,8 @@ pub(super) struct Tuning {
     pub retry_base: Duration,
     pub body_timeout: Duration,
     pub tick: Duration,
+    pub steady_session: Duration,
+    pub kick_wait: Duration,
 }
 
 impl Default for Tuning {
@@ -48,6 +52,8 @@ impl Default for Tuning {
             retry_base: Duration::from_secs(5),
             body_timeout: Duration::from_secs(60),
             tick: Duration::from_millis(500),
+            steady_session: STEADY_SESSION,
+            kick_wait: KICK_WAIT,
         }
     }
 }
@@ -156,6 +162,7 @@ struct Source {
     state: State,
     failures: u32,
     plain_only: bool,
+    rate: Option<u64>,
 }
 
 impl Source {
@@ -183,6 +190,7 @@ struct Report {
     sid: String,
     exit: Exit,
     served: bool,
+    rate: Option<u64>,
 }
 
 struct Target {
@@ -192,19 +200,27 @@ struct Target {
     port: u16,
     security: Security,
     token: String,
+    rate: Option<u64>,
 }
 
 async fn work(shared: Arc<Shared>, target: Target) -> Report {
     let mut served = false;
-    let exit = serve(&shared, &target, &mut served).await;
+    let mut rate = target.rate;
+    let exit = serve(&shared, &target, &mut served, &mut rate).await;
     Report {
         sid: target.sid,
         exit,
         served,
+        rate,
     }
 }
 
-async fn serve(shared: &Shared, target: &Target, served: &mut bool) -> Exit {
+async fn serve(
+    shared: &Shared,
+    target: &Target,
+    served: &mut bool,
+    rate: &mut Option<u64>,
+) -> Exit {
     let opened = tokio::select! {
         _ = shared.cancel.cancelled() => return Exit::Cancelled,
         opened = Peer::open(
@@ -256,12 +272,18 @@ async fn serve(shared: &Shared, target: &Target, served: &mut bool) -> Exit {
         if shared.cancel.is_cancelled() {
             return Exit::Cancelled;
         }
-        let claimed = shared.plan().claim(shared.segment(), None, None);
+        let claimed = shared
+            .plan()
+            .claim_paced(*rate, shared.segment(), None, None);
         let Some(claim) = claimed else {
             return Exit::Idle;
         };
         let mut received = 0u64;
+        let started = Instant::now();
         let result = fetch(shared, &mut peer, &mut file, claim, &mut buf, &mut received).await;
+        if received > 0 {
+            *rate = Some(rate_since(received, started));
+        }
         let flushed = file.flush().await;
         if flushed.is_err() {
             shared.completed.fetch_sub(received, Ordering::Relaxed);
@@ -355,19 +377,27 @@ async fn connect_hub(
     identity: &mut Identity,
     proxy: &risuko_http::ProxyConnector,
     cancel: &CancellationToken,
-) -> Result<Hub, String> {
+) -> Result<Hub, HubError> {
     for _ in 0..MAX_NICK_TRIES {
         let connected = tokio::select! {
-            _ = cancel.cancelled() => return Err("cancelled".into()),
+            _ = cancel.cancelled() => return Err(HubError::Cancelled),
             connected = Hub::connect(info, identity, proxy) => connected,
         };
         match connected {
             Ok(hub) => return Ok(hub),
             Err(HubError::NickTaken) => *identity = identity.renamed(),
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(error),
         }
     }
-    Err(HubError::NickTaken.to_string())
+    Err(HubError::NickTaken)
+}
+
+fn kick_wait(hold: Option<i64>, default: Duration) -> Option<Duration> {
+    match hold {
+        Some(secs @ 0..=MAX_HOLD_SECS) => Some(Duration::from_secs(secs as u64)),
+        Some(_) => None,
+        None => Some(default),
+    }
 }
 
 async fn next_event(hub: &mut Option<Hub>) -> Result<HubEvent, HubError> {
@@ -391,10 +421,11 @@ pub(super) async fn download(
 ) -> Result<PathBuf, String> {
     let tuning = job.tuning;
     let part_path = part_path_for(job.out_path);
-    let map_id = format!("urn:tree:tiger:{}", job.tth);
+    let map_id = map_id(&job.tth);
     let done = prepare(&part_path, job.size, &map_id)
         .await
         .map_err(|error| error.to_string())?;
+    write_map(&part_path, job.size, &map_id, &done).await;
     completed.store(done.total(), Ordering::Relaxed);
     let mut saved_total = done.total();
     let shared = Arc::new(Shared {
@@ -419,11 +450,23 @@ pub(super) async fn download(
             .eq_ignore_ascii_case(&job.tth);
         shared.suspect.store(!checked_whole, Ordering::Relaxed);
     }
-    let mut hub = if checked_whole {
-        None
-    } else {
-        Some(connect_hub(&job.hub, &mut job.identity, &proxy, &cancel).await?)
-    };
+    let mut hub = None;
+    let mut reconnect_at = Instant::now();
+    let mut last_error: Option<String> = None;
+    let mut ban: Option<String> = None;
+    if !checked_whole {
+        match connect_hub(&job.hub, &mut job.identity, &proxy, &cancel).await {
+            Ok(connected) => hub = Some(connected),
+            Err(error) => {
+                let hold = error.hold();
+                let Some(wait) = hold.and_then(|_| kick_wait(hold, tuning.kick_wait)) else {
+                    return Err(error.to_string());
+                };
+                reconnect_at = Instant::now() + wait.max(tuning.retry_base);
+                last_error = Some(error.to_string());
+            }
+        }
+    }
     let mut sources: HashMap<String, Source> = HashMap::new();
     let mut senders: HashMap<String, u32> = HashMap::new();
     let mut running: JoinSet<Report> = JoinSet::new();
@@ -432,8 +475,7 @@ pub(super) async fn download(
     let mut searches = 0u32;
     let mut last_search: Option<Instant> = None;
     let mut reconnects = 0u32;
-    let mut reconnect_at = Instant::now();
-    let mut last_error: Option<String> = None;
+    let mut joined = hub.is_some().then(Instant::now);
     let mut unreachable = false;
     let mut tick = tokio::time::interval(tuning.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -450,24 +492,46 @@ pub(super) async fn download(
         }
         let now = Instant::now();
 
+        // judged when the session is lost, so a hub that drops every login still runs out
+        if hub.is_none()
+            && joined
+                .take()
+                .is_some_and(|at| now.duration_since(at) >= tuning.steady_session)
+        {
+            reconnects = 0;
+        }
         if hub.is_none() && reconnects < MAX_HUB_RECONNECTS && now >= reconnect_at {
             reconnects += 1;
             match connect_hub(&job.hub, &mut job.identity, &proxy, &cancel).await {
                 Ok(connected) => {
                     hub = Some(connected);
+                    joined = Some(Instant::now());
                     sources.retain(|_, source| matches!(source.state, State::Active));
                     last_search = None;
                     searches = searches.min(MAX_SEARCHES - 1);
                 }
                 Err(error) => {
-                    reconnect_at = now + tuning.retry_base * 2u32.pow(reconnects - 1);
-                    last_error = Some(error);
+                    let backoff = tuning.retry_base * 2u32.pow(reconnects - 1);
+                    last_error = Some(error.to_string());
+                    match error.hold() {
+                        None if reconnects == MAX_HUB_RECONNECTS => {}
+                        None => reconnect_at = now + backoff,
+                        hold => match kick_wait(hold, tuning.kick_wait) {
+                            Some(wait) => reconnect_at = Instant::now() + wait.max(backoff),
+                            None => {
+                                reconnects = MAX_HUB_RECONNECTS;
+                                ban.clone_from(&last_error);
+                            }
+                        },
+                    }
                 }
             }
         }
-        if hub.is_none() && running.is_empty() && reconnects >= MAX_HUB_RECONNECTS {
-            break Err(last_error
-                .take()
+        // A retry of the whole download must not come back before the hub allows it
+        let out_of_tries = reconnects >= MAX_HUB_RECONNECTS && now >= reconnect_at;
+        if hub.is_none() && running.is_empty() && out_of_tries {
+            break Err(ban
+                .or(last_error)
                 .unwrap_or_else(|| "the connection to the hub was lost".into()));
         }
 
@@ -581,6 +645,7 @@ pub(super) async fn download(
                             state: State::Idle(Instant::now()),
                             failures: 0,
                             plain_only: false,
+                            rate: None,
                         });
                     }
                 }
@@ -598,7 +663,8 @@ pub(super) async fn download(
                             source.state = State::Active;
                             let fresh = senders.len() as u32;
                             let sender = *senders.entry(user.cid).or_insert(fresh);
-                            running.spawn(work(shared.clone(), Target { sender, sid, host, port, security, token }));
+                            let rate = source.rate;
+                            running.spawn(work(shared.clone(), Target { sender, sid, host, port, security, token, rate }));
                         }
                     }
                 }
@@ -633,6 +699,17 @@ pub(super) async fn download(
                     hub = None;
                     last_error = Some(error.to_string());
                     reconnect_at = Instant::now();
+                    if let HubError::Rejected { hold, .. } = error {
+                        // Coming straight back after a kick gets a client banned
+                        joined = None;
+                        match kick_wait(hold, tuning.kick_wait) {
+                            Some(wait) => reconnect_at += wait,
+                            None => {
+                                reconnects = MAX_HUB_RECONNECTS;
+                                ban.clone_from(&last_error);
+                            }
+                        }
+                    }
                 }
             },
             joined = running.join_next(), if !running.is_empty() => {
@@ -647,6 +724,7 @@ pub(super) async fn download(
                     }
                     continue;
                 };
+                source.rate = report.rate;
                 if report.served {
                     source.failures = 0;
                 }
@@ -710,6 +788,15 @@ fn out_path(dir: &str, name: &str, tth: &str) -> PathBuf {
     PathBuf::from(dir).join(crate::engine::util::safe_filename(name, "adc-download"))
 }
 
+fn map_id(tth: &str) -> String {
+    format!("urn:tree:tiger:{tth}")
+}
+
+pub(crate) fn content_for_uri(uri: &str) -> Option<(u64, String)> {
+    let file = parse_dchub_file_uri(uri)?;
+    Some((file.file_size, map_id(&file.tth?)))
+}
+
 pub(crate) fn partial_path_for_uri(uri: &str, dir: &str) -> Option<PathBuf> {
     let file = parse_dchub_file_uri(uri)?;
     let tth = file.tth?;
@@ -757,7 +844,7 @@ pub async fn run_adc_download(
         size: file.file_size,
         out_path: &target,
         auto_rename: opts.get_bool("auto-file-renaming").unwrap_or(true),
-        identity: Identity::for_this_run(),
+        identity: Identity::new(rand::random()),
         tuning: Tuning::default(),
     };
     let transfer = download(job, completed.clone(), connections, cancel_token, proxy);
@@ -802,6 +889,13 @@ mod tests {
         password: bool,
         refuse_secure: bool,
         silent: bool,
+        drops: usize,
+        stay: Duration,
+        farewell: &'static str,
+        greeting: &'static str,
+        refused: std::ops::Range<usize>,
+        refusal: &'static str,
+        ends_after_request: bool,
     }
 
     struct MockHub {
@@ -809,11 +903,13 @@ mod tests {
         logins: Arc<AtomicUsize>,
         searches: Arc<AtomicUsize>,
         protocols: Arc<Mutex<Vec<String>>>,
+        ids: Arc<Mutex<Vec<String>>>,
     }
 
     #[derive(Clone, Default)]
     struct PeerBehaviour {
         slots_full: usize,
+        slots_full_at: Option<usize>,
         not_available: bool,
         cut_after: Option<usize>,
         corrupt: bool,
@@ -863,7 +959,9 @@ mod tests {
             logins: Arc::new(AtomicUsize::new(0)),
             searches: Arc::new(AtomicUsize::new(0)),
             protocols: Arc::new(Mutex::new(Vec::new())),
+            ids: Arc::new(Mutex::new(Vec::new())),
         };
+        let ids = mock.ids.clone();
         let (logins, searches, protocols) = (
             mock.logins.clone(),
             mock.searches.clone(),
@@ -877,6 +975,7 @@ mod tests {
                 let (users, tth, behaviour) = (users.clone(), tth.clone(), behaviour.clone());
                 let (logins, searches, protocols) =
                     (logins.clone(), searches.clone(), protocols.clone());
+                let ids = ids.clone();
                 tokio::spawn(async move {
                     let Some(hello) = read_line(&mut sock).await else {
                         return;
@@ -894,6 +993,8 @@ mod tests {
                         "{info}"
                     );
                     let login = logins.fetch_add(1, Ordering::Relaxed);
+                    let id = info.split(' ').find_map(|word| word.strip_prefix("ID"));
+                    ids.lock().unwrap().push(id.unwrap().to_string());
                     if login < behaviour.nick_taken {
                         let _ = sock.write_all(b"ISTA 222 Nick\\staken\n").await;
                         return;
@@ -903,6 +1004,12 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         return;
                     }
+                    if behaviour.refused.contains(&login) {
+                        tokio::time::sleep(behaviour.stay).await;
+                        let _ = sock.write_all(behaviour.refusal.as_bytes()).await;
+                        return;
+                    }
+                    let _ = sock.write_all(behaviour.greeting.as_bytes()).await;
                     for user in &users {
                         let mut line =
                             format!("BINF {} ID{}CID NIuser\\s{}", user.sid, user.sid, user.sid);
@@ -918,6 +1025,14 @@ mod tests {
                         let _ = sock.write_all(line.as_bytes()).await;
                     }
                     let _ = sock.write_all(format!("{info}\n").as_bytes()).await;
+                    if login < behaviour.drops {
+                        tokio::time::sleep(behaviour.stay).await;
+                        let _ = sock.write_all(behaviour.farewell.as_bytes()).await;
+                        // Windows drops the farewell when the socket closes with something unread
+                        let _ = sock.shutdown().await;
+                        while read_line(&mut sock).await.is_some() {}
+                        return;
+                    }
                     while let Some(line) = read_line(&mut sock).await {
                         let words: Vec<&str> = line.split(' ').collect();
                         if words[0] == "FSCH" {
@@ -951,8 +1066,12 @@ mod tests {
                                 format!("DCTM {sid} AAAB {protocol} {} {token}\n", user.port)
                             };
                             let _ = sock.write_all(reply.as_bytes()).await;
+                            if behaviour.ends_after_request {
+                                break;
+                            }
                         }
                     }
+                    let _ = sock.write_all(behaviour.farewell.as_bytes()).await;
                 });
             }
         });
@@ -1008,7 +1127,7 @@ mod tests {
                         let start: u64 = words[3].parse().unwrap();
                         let len: u64 = words[4].parse().unwrap();
                         let turn = asked.fetch_add(1, Ordering::Relaxed);
-                        if turn < behaviour.slots_full {
+                        if turn < behaviour.slots_full || behaviour.slots_full_at == Some(turn) {
                             let _ = sock.write_all(b"CSTA 153 Slots\\sfull\n").await;
                             continue;
                         }
@@ -1062,6 +1181,8 @@ mod tests {
             retry_base: Duration::from_millis(10),
             body_timeout: Duration::from_secs(2),
             tick: Duration::from_millis(20),
+            steady_session: Duration::from_secs(60),
+            kick_wait: Duration::from_millis(10),
         }
     }
 
@@ -1573,6 +1694,347 @@ mod tests {
         .await;
         assert!(old.unwrap_err().contains("NMDC"));
         assert_eq!(total, 42);
+    }
+
+    #[tokio::test]
+    async fn downloads_from_one_hub_log_in_with_their_own_identity() {
+        let data = sample(40);
+        let source = peer(data.clone(), PeerBehaviour::default()).await;
+        let hub = hub(
+            vec![user("AAAC", &source)],
+            tth_of(&data),
+            40,
+            HubBehaviour::default(),
+        )
+        .await;
+        let uri = format!(
+            "adc://127.0.0.1:{}/?TTH={}&xl=40&dn=a.bin",
+            hub.port,
+            tth_of(&data)
+        );
+        let opts = EngineOptions::from_config(&serde_json::Map::new(), &serde_json::Map::new());
+        for _ in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            run_adc_download(
+                &uri,
+                dir.path().to_str().unwrap(),
+                &opts,
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU32::new(0)),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        }
+        let ids = hub.ids.lock().unwrap().clone();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[tokio::test]
+    async fn a_hub_session_that_lasted_does_not_use_up_the_reconnects() {
+        let data = sample(40);
+        let source = peer(data.clone(), PeerBehaviour::default()).await;
+        let flaky = hub(
+            vec![user("AAAC", &source)],
+            tth_of(&data),
+            40,
+            HubBehaviour {
+                drops: 5,
+                stay: Duration::from_millis(80),
+                ..HubBehaviour::default()
+            },
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let tuning = Tuning {
+            steady_session: Duration::from_millis(40),
+            ..fast()
+        };
+        run(&flaky, &data, &dir.path().join("f.bin"), tuning)
+            .await
+            .unwrap();
+        assert_eq!(flaky.logins.load(Ordering::Relaxed), 6);
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_drops_every_login_is_given_up_on() {
+        let data = sample(40);
+        let hub = hub(
+            Vec::new(),
+            tth_of(&data),
+            40,
+            HubBehaviour {
+                drops: usize::MAX,
+                ..HubBehaviour::default()
+            },
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let err = timeout(Duration::from_secs(5), run(&hub, &data, &out, fast()))
+            .await
+            .expect("the reconnects run out")
+            .unwrap_err();
+        assert!(err.contains("hub"), "{err}");
+        assert_eq!(hub.logins.load(Ordering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    async fn a_kicked_session_waits_before_it_comes_back_and_stays_away_when_told() {
+        for (farewell, logins) in [
+            ("IQUI AAAB MSspam\n", 4),
+            ("IQUI AAAB TL0 MSspam\n", 4),
+            ("IQUI AAAB TL-1 MSspam\n", 1),
+            ("ISTA 231 banned TL86400\n", 1),
+        ] {
+            let data = sample(40);
+            let behaviour = HubBehaviour {
+                drops: usize::MAX,
+                stay: Duration::from_millis(80),
+                farewell,
+                ..HubBehaviour::default()
+            };
+            let hub = hub(Vec::new(), tth_of(&data), 40, behaviour).await;
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("f.bin");
+            let tuning = Tuning {
+                steady_session: Duration::from_millis(40),
+                result_wait: Duration::from_secs(5),
+                ..fast()
+            };
+            let err = timeout(Duration::from_secs(5), run(&hub, &data, &out, tuning))
+                .await
+                .expect("kicks use up the reconnects")
+                .unwrap_err();
+            assert!(err.contains("spam") || err.contains("banned"), "{err}");
+            assert_eq!(hub.logins.load(Ordering::Relaxed), logins, "{farewell}");
+        }
+
+        let secs = |secs| Some(Duration::from_secs(secs));
+        assert_eq!(kick_wait(None, KICK_WAIT), secs(120));
+        assert_eq!(kick_wait(Some(30), KICK_WAIT), secs(30));
+        assert_eq!(kick_wait(Some(600), KICK_WAIT), secs(600));
+        assert_eq!(kick_wait(Some(601), KICK_WAIT), None);
+    }
+
+    fn is_a_ban(error: &str) -> bool {
+        let code = crate::engine::error_code::classify_error(error, "adc").to_string();
+        code == "560" && crate::engine::is_permanent_error(Some(&code))
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_waits_as_long_as_the_hub_says() {
+        let data = sample(40);
+        let source = peer(data.clone(), PeerBehaviour::default()).await;
+        let slow_login = Duration::from_millis(500);
+        for drops in [0, 1] {
+            let behaviour = HubBehaviour {
+                drops,
+                refused: drops..drops + 1,
+                refusal: "ISTA 232 banned TL1\n",
+                stay: slow_login,
+                greeting: "IQUI ZZZZ MSbye\n",
+                ..HubBehaviour::default()
+            };
+            let hub = hub(vec![user("AAAC", &source)], tth_of(&data), 40, behaviour).await;
+            let dir = tempfile::tempdir().unwrap();
+            let tuning = Tuning {
+                result_wait: Duration::from_secs(5),
+                ..fast()
+            };
+            let started = Instant::now();
+            run(&hub, &data, &dir.path().join("f.bin"), tuning)
+                .await
+                .unwrap();
+            let waits = slow_login * (drops as u32 + 1) + Duration::from_secs(1);
+            assert!(started.elapsed() >= waits, "{drops}");
+            assert_eq!(hub.logins.load(Ordering::Relaxed), drops + 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_download_does_not_end_before_the_hub_may_be_asked_again() {
+        let data = sample(40);
+        let last = MAX_HUB_RECONNECTS as usize;
+        let behaviour = HubBehaviour {
+            drops: last,
+            refused: last..usize::MAX,
+            refusal: "ISTA 232 full TL1\n",
+            ..HubBehaviour::default()
+        };
+        let hub = hub(Vec::new(), tth_of(&data), 40, behaviour).await;
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let err = run(&hub, &data, &dir.path().join("f.bin"), fast())
+            .await
+            .unwrap_err();
+        assert!(err.contains("full"), "{err}");
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert_eq!(hub.logins.load(Ordering::Relaxed), last + 1);
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_wants_to_be_left_alone_is_not_asked_again() {
+        for (refused, refusal, farewell, logins) in [
+            (0..usize::MAX, "ISTA 231 banned\n", "", 1),
+            (0..usize::MAX, "ISTA 232 no\\sproxy TL86400\n", "", 1),
+            (0..usize::MAX, "IQUI AAAB TL-1 MSbanned\n", "", 1),
+            (
+                1..usize::MAX,
+                "ISTA 232 banned TL-1\n",
+                "IQUI AAAB TL0\n",
+                2,
+            ),
+        ] {
+            let data = sample(40);
+            let behaviour = HubBehaviour {
+                drops: usize::MAX,
+                farewell,
+                refused,
+                refusal,
+                ..HubBehaviour::default()
+            };
+            let hub = hub(Vec::new(), tth_of(&data), 40, behaviour).await;
+            let dir = tempfile::tempdir().unwrap();
+            let err = run(&hub, &data, &dir.path().join("f.bin"), fast())
+                .await
+                .unwrap_err();
+            assert!(is_a_ban(&err), "{err}");
+            assert_eq!(hub.logins.load(Ordering::Relaxed), logins, "{refusal}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ban_during_a_transfer_is_still_the_reason_after_the_transfer_failed() {
+        let data = sample(40);
+        let source = peer(
+            data.clone(),
+            PeerBehaviour {
+                cut_after: Some(4),
+                ..PeerBehaviour::default()
+            },
+        )
+        .await;
+        let behaviour = HubBehaviour {
+            ends_after_request: true,
+            farewell: "IQUI AAAB TL-1 MSspam\n",
+            ..HubBehaviour::default()
+        };
+        let hub = hub(vec![user("AAAC", &source)], tth_of(&data), 40, behaviour).await;
+        let dir = tempfile::tempdir().unwrap();
+        let err = run(&hub, &data, &dir.path().join("f.bin"), fast())
+            .await
+            .unwrap_err();
+        assert_eq!(source.requests().len(), 1);
+        assert!(is_a_ban(&err), "{err}");
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_hub_can_be_cancelled() {
+        let data = sample(40);
+        let behaviour = HubBehaviour {
+            refused: 0..usize::MAX,
+            refusal: "ISTA 232 banned TL600\n",
+            ..HubBehaviour::default()
+        };
+        let hub = hub(Vec::new(), tth_of(&data), 40, behaviour).await;
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!(
+            "adc://127.0.0.1:{}/?TTH={}&xl=40&dn=a.bin",
+            hub.port,
+            tth_of(&data)
+        );
+        let options = EngineOptions::from_config(&serde_json::Map::new(), &serde_json::Map::new());
+        let cancel = CancellationToken::new();
+        let waiting = run_adc_download(
+            &uri,
+            dir.path().to_str().unwrap(),
+            &options,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU32::new(0)),
+            cancel.clone(),
+        );
+        tokio::pin!(waiting);
+        while hub.logins.load(Ordering::Relaxed) == 0 {
+            let step = timeout(Duration::from_millis(20), &mut waiting).await;
+            assert!(step.is_err(), "{step:?}");
+        }
+        assert!(timeout(Duration::from_millis(200), &mut waiting)
+            .await
+            .is_err());
+        assert_eq!(hub.logins.load(Ordering::Relaxed), 1);
+        cancel.cancel();
+        let stopped = timeout(Duration::from_secs(5), waiting).await.unwrap();
+        assert_eq!(stopped.unwrap_err(), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn a_user_starts_with_a_small_piece_and_keeps_its_pace_when_asked_again() {
+        const HALF: u64 = 512 * 1024;
+        let data = sample(6 * 1024 * 1024);
+        let source = peer(
+            data.clone(),
+            PeerBehaviour {
+                slots_full_at: Some(1),
+                ..PeerBehaviour::default()
+            },
+        )
+        .await;
+        let hub = hub(
+            vec![user("AAAC", &source)],
+            tth_of(&data),
+            data.len() as u64,
+            HubBehaviour::default(),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let tuning = Tuning {
+            segment: 4 * 1024 * 1024,
+            body_timeout: Duration::from_secs(30),
+            ..fast()
+        };
+        run(&hub, &data, &dir.path().join("f.bin"), tuning)
+            .await
+            .unwrap();
+        assert_eq!(
+            source.requests(),
+            vec![(0, HALF), (HALF, 9 * HALF), (9 * HALF, 12 * HALF)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partial_names_its_file_before_the_hub_is_reached() {
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let data = sample(40);
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!(
+            "adc://127.0.0.1:{port}/?TTH={}&xl=40&dn=a.bin",
+            tth_of(&data)
+        );
+        run_adc_download(
+            &uri,
+            dir.path().to_str().unwrap(),
+            &EngineOptions::from_config(&serde_json::Map::new(), &serde_json::Map::new()),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU32::new(0)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        let map = std::fs::read(map_path_for(&dir.path().join("a.bin.part"))).unwrap();
+        let (size, urn) = content_for_uri(&uri).unwrap();
+        let done = crate::engine::gnutella::swarm::read_map(&map, size, &urn).unwrap();
+        assert_eq!(done.total(), 0);
     }
 
     #[tokio::test]

@@ -19,17 +19,19 @@ use serde_json::json;
 
 use crate::shell::{protocol_handlers, ShellBus, ShellCommand};
 use crate::ui::motion::rtl_icon;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
-use crate::ui::widgets::{pill_badge, BtnSize, IconBtn, UiBtn};
+use crate::ui::widgets::{narrow_control, pill_badge, BtnSize, IconBtn, UiBtn};
 use crate::ui::{control_input, control_select, control_textarea, prompt_directory};
 
 use super::helpers::{
-    cfg_u64, checkbox_row, field_column, fields_row, pref_banner, section_card, SectionHeaderSpec,
+    cfg_u64, checkbox_row, field_column, fields_row, pending_checkbox_row, pref_banner,
+    section_card, SectionHeaderSpec,
 };
 use super::state::{set_input_value, set_textarea_value, PrefModal};
-use super::PreferencesView;
+use super::{PreferencesView, SlskPasswordState};
 
 impl PreferencesView {
     pub(super) fn render_adv_ed2k(
@@ -62,9 +64,11 @@ impl PreferencesView {
             .child(field_column(
                 t.t("preferences.ed2k-kad-port"),
                 Some(t.t("preferences.ed2k-kad-port-tips")),
-                control_input(&self.adv_inputs.ed2k_kad_port, palette)
-                    .w(px(160.))
-                    .into_any_element(),
+                narrow_control(
+                    px(160.),
+                    control_input(&self.adv_inputs.ed2k_kad_port, palette, cx),
+                    cx,
+                ),
                 palette,
             ))
             .child(self.draft_checkbox_row(
@@ -97,17 +101,6 @@ impl PreferencesView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let save_btn = UiBtn::new("slsk-password-save", t.t("preferences.slsk-password-save"))
-            .size(BtnSize::Sm)
-            .on_click(cx.listener(|v, _, w, cx| v.save_slsk_password(w, cx)))
-            .render(palette, cx);
-        let forget_btn = UiBtn::new(
-            "slsk-password-forget",
-            t.t("preferences.slsk-password-forget"),
-        )
-        .size(BtnSize::Sm)
-        .on_click(cx.listener(|v, _, w, cx| v.forget_slsk_password(w, cx)))
-        .render(palette, cx);
         let body = v_flex()
             .w_full()
             .gap(gap::GROUP)
@@ -119,43 +112,116 @@ impl PreferencesView {
                 palette,
                 cx,
             ))
+            .child(self.render_slsk_account_fields(t, palette, cx))
+            .child(self.render_slsk_download_fields(t, palette, cx))
+            .child(self.render_slsk_share_fields(t, palette, cx));
+
+        section_card(
+            SectionHeaderSpec {
+                icon: IconName::Server,
+                title: t.t("preferences.slsk"),
+                subtitle: None,
+                highlighted: self.highlight_starts_with("preferences.slsk"),
+                action: None,
+            },
+            body,
+            palette,
+            cx,
+        )
+    }
+
+    fn render_slsk_account_fields(
+        &self,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let busy = self.slsk_password_state == SlskPasswordState::Busy;
+        let save_btn = UiBtn::new("slsk-password-save", t.t("preferences.slsk-password-save"))
+            .size(BtnSize::Sm)
+            .loading(busy)
+            .disabled(busy)
+            .on_click(cx.listener(|v, _, w, cx| v.save_slsk_password(w, cx)))
+            .render(palette, cx);
+        let forget_btn = UiBtn::new(
+            "slsk-password-forget",
+            t.t("preferences.slsk-password-forget"),
+        )
+        .size(BtnSize::Sm)
+        .disabled(busy)
+        .on_click(cx.listener(|v, _, w, cx| v.forget_slsk_password(w, cx)))
+        .render(palette, cx);
+        let badge = match self.slsk_password_state {
+            SlskPasswordState::Saved => Some(pill_badge(
+                t.t("preferences.slsk-password-status-saved"),
+                palette.success,
+                palette.success.opacity(0.14),
+            )),
+            SlskPasswordState::Unset => Some(pill_badge(
+                t.t("preferences.slsk-password-status-unset"),
+                palette.text_3,
+                palette.surface_2,
+            )),
+            SlskPasswordState::Unknown | SlskPasswordState::Busy => None,
+        };
+        v_flex()
+            .w_full()
+            .gap(gap::GROUP)
             .child(
                 fields_row(cx)
                     .child(field_column(
                         t.t("preferences.slsk-username"),
                         None,
-                        control_input(&self.adv_inputs.slsk_username, palette).into_any_element(),
+                        control_input(&self.adv_inputs.slsk_username, palette, cx)
+                            .into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("preferences.slsk-password"),
                         Some(t.t("preferences.slsk-password-tips")),
-                        control_input(&self.adv_inputs.slsk_password, palette).into_any_element(),
+                        control_input(&self.adv_inputs.slsk_password, palette, cx)
+                            .mask_toggle()
+                            .into_any_element(),
                         palette,
                     )),
             )
             .child(
                 h_flex()
                     .flex_row_dir(cx)
+                    .items_center()
+                    .flex_wrap()
                     .gap(gap::PEER)
                     .child(save_btn)
-                    .child(forget_btn),
+                    .child(forget_btn)
+                    .children(badge),
             )
             .child(field_column(
                 t.t("preferences.slsk-server"),
                 Some(t.t("preferences.slsk-server-tips")),
-                control_input(&self.adv_inputs.slsk_server, palette).into_any_element(),
+                control_input(&self.adv_inputs.slsk_server, palette, cx).into_any_element(),
                 palette,
             ))
             .child(field_column(
                 t.t("preferences.slsk-listen-port"),
                 Some(t.t("preferences.slsk-listen-port-tips")),
-                control_input(&self.adv_inputs.slsk_port, palette)
-                    .w(px(160.))
-                    .into_any_element(),
+                narrow_control(
+                    px(160.),
+                    control_input(&self.adv_inputs.slsk_port, palette, cx),
+                    cx,
+                ),
                 palette,
             ))
-            .child(self.render_slsk_download_fields(t, palette, cx))
+    }
+
+    fn render_slsk_share_fields(
+        &self,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        v_flex()
+            .w_full()
+            .gap(gap::GROUP)
             .child(self.draft_checkbox_row(
                 "cb-slsk-share",
                 "slsk-share-enable",
@@ -175,29 +241,16 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("preferences.slsk-upload-slots"),
                         Some(t.t("preferences.slsk-upload-slots-tips")),
-                        control_input(&self.adv_inputs.slsk_slots, palette).into_any_element(),
+                        control_input(&self.adv_inputs.slsk_slots, palette, cx).into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("preferences.slsk-max-queued-per-user"),
                         Some(t.t("preferences.slsk-max-queued-per-user-tips")),
-                        control_input(&self.adv_inputs.slsk_queue, palette).into_any_element(),
+                        control_input(&self.adv_inputs.slsk_queue, palette, cx).into_any_element(),
                         palette,
                     )),
-            );
-
-        section_card(
-            SectionHeaderSpec {
-                icon: IconName::Server,
-                title: t.t("preferences.slsk"),
-                subtitle: None,
-                highlighted: self.highlight_starts_with("preferences.slsk"),
-                action: None,
-            },
-            body,
-            palette,
-            cx,
-        )
+            )
     }
 
     fn render_slsk_download_fields(
@@ -216,11 +269,11 @@ impl PreferencesView {
                     .flex_row_dir(cx)
                     .w_full()
                     .gap(gap::PEER)
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(control_input(&self.adv_inputs.slsk_dir, palette)),
-                    )
+                    .child(div().flex_1().min_w_0().child(control_input(
+                        &self.adv_inputs.slsk_dir,
+                        palette,
+                        cx,
+                    )))
                     .child(
                         UiBtn::new(
                             "slsk-dir-browse",
@@ -241,6 +294,35 @@ impl PreferencesView {
                 palette,
                 cx,
             ))
+    }
+
+    pub(super) fn refresh_slsk_password_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.slsk_password_state == SlskPasswordState::Busy {
+            return;
+        }
+        spawn_core_result(
+            &self.core,
+            |c| async move { Ok::<bool, String>(c.slsk_has_password_async().await) },
+            window,
+            cx,
+            |v, res, _, cx| {
+                if v.slsk_password_state == SlskPasswordState::Busy {
+                    return;
+                }
+                if let Ok(saved) = res {
+                    v.slsk_password_state = if saved {
+                        SlskPasswordState::Saved
+                    } else {
+                        SlskPasswordState::Unset
+                    };
+                    cx.notify();
+                }
+            },
+        );
     }
 
     fn pick_slsk_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -264,13 +346,21 @@ impl PreferencesView {
     }
 
     // Anything typed while the keychain was busy is kept
-    fn clear_slsk_password_if(&mut self, was: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn clear_slsk_password_if(
+        &mut self,
+        was: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.adv_inputs.slsk_password.read(cx).value() == was {
             set_input_value(&self.adv_inputs.slsk_password, "", window, cx);
         }
     }
 
     fn save_slsk_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slsk_password_state == SlskPasswordState::Busy {
+            return;
+        }
         let password = self.adv_inputs.slsk_password.read(cx).value().to_string();
         if password.is_empty() {
             toast::warning(
@@ -280,50 +370,73 @@ impl PreferencesView {
             );
             return;
         }
+        let prev = self.slsk_password_state;
+        self.slsk_password_state = SlskPasswordState::Busy;
+        cx.notify();
         let typed = password.clone();
         spawn_core_result(
             &self.core,
-            move |c| async move { c.slsk_save_password(&password) },
+            move |c| async move { c.slsk_save_password(&password).await },
             window,
             cx,
-            move |v, res, w, cx| match res {
-                Ok(store) => {
-                    v.clear_slsk_password_if(&typed, w, cx);
-                    match store {
-                        PasswordStore::Keychain => toast::success(
-                            v.core.i18n().t("preferences.slsk-password-saved"),
-                            w,
-                            cx,
-                        ),
-                        PasswordStore::File => toast::warning(
-                            v.core.i18n().t("preferences.slsk-password-saved-file"),
-                            w,
-                            cx,
-                        ),
+            move |v, res, w, cx| {
+                match res {
+                    Ok(store) => {
+                        v.slsk_password_state = SlskPasswordState::Saved;
+                        v.clear_slsk_password_if(&typed, w, cx);
+                        match store {
+                            PasswordStore::Keychain => toast::success(
+                                v.core.i18n().t("preferences.slsk-password-saved"),
+                                w,
+                                cx,
+                            ),
+                            PasswordStore::File => toast::warning(
+                                v.core.i18n().t("preferences.slsk-password-saved-file"),
+                                w,
+                                cx,
+                            ),
+                        }
+                    }
+                    Err(e) => {
+                        v.slsk_password_state = prev;
+                        toast::error(e, w, cx);
                     }
                 }
-                Err(e) => toast::error(e, w, cx),
+                cx.notify();
             },
         );
     }
 
     fn forget_slsk_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.slsk_password_state == SlskPasswordState::Busy {
+            return;
+        }
+        let prev = self.slsk_password_state;
+        self.slsk_password_state = SlskPasswordState::Busy;
+        cx.notify();
         let typed = self.adv_inputs.slsk_password.read(cx).value().to_string();
         spawn_core_result(
             &self.core,
             move |c| async move { c.slsk_forget_password().await },
             window,
             cx,
-            move |v, res, w, cx| match res {
-                Ok(()) => {
-                    v.clear_slsk_password_if(&typed, w, cx);
-                    toast::success(
-                        v.core.i18n().t("preferences.slsk-password-forgotten"),
-                        w,
-                        cx,
-                    );
+            move |v, res, w, cx| {
+                match res {
+                    Ok(()) => {
+                        v.slsk_password_state = SlskPasswordState::Unset;
+                        v.clear_slsk_password_if(&typed, w, cx);
+                        toast::success(
+                            v.core.i18n().t("preferences.slsk-password-forgotten"),
+                            w,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        v.slsk_password_state = prev;
+                        toast::error(e, w, cx);
+                    }
                 }
-                Err(e) => toast::error(e, w, cx),
+                cx.notify();
             },
         );
     }
@@ -342,13 +455,13 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("preferences.ftp-username"),
                         None,
-                        control_input(&self.adv_inputs.ftp_user, palette).into_any_element(),
+                        control_input(&self.adv_inputs.ftp_user, palette, cx).into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("preferences.ftp-password"),
                         None,
-                        control_input(&self.adv_inputs.ftp_passwd, palette)
+                        control_input(&self.adv_inputs.ftp_passwd, palette, cx)
                             .content_type(InputContentType::Password)
                             .mask_toggle()
                             .into_any_element(),
@@ -360,14 +473,14 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("preferences.sftp-private-key"),
                         None,
-                        control_input(&self.adv_inputs.sftp_private_key, palette)
+                        control_input(&self.adv_inputs.sftp_private_key, palette, cx)
                             .into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("preferences.sftp-key-passphrase"),
                         None,
-                        control_input(&self.adv_inputs.sftp_passphrase, palette)
+                        control_input(&self.adv_inputs.sftp_passphrase, palette, cx)
                             .content_type(InputContentType::Password)
                             .mask_toggle()
                             .into_any_element(),
@@ -566,10 +679,7 @@ impl PreferencesView {
             field_column(
                 t.t("preferences.m3u8-output-format-label"),
                 None,
-                div()
-                    .w(px(200.))
-                    .child(control_select(&self.adv_selects.m3u8_format))
-                    .into_any_element(),
+                narrow_control(px(200.), control_select(&self.adv_selects.m3u8_format), cx),
                 palette,
             ),
             palette,
@@ -595,7 +705,7 @@ impl PreferencesView {
             field_column(
                 t.t("preferences.media-format"),
                 Some(t.t("preferences.media-format-tips")),
-                control_input(&self.adv_inputs.media_format, palette).into_any_element(),
+                control_input(&self.adv_inputs.media_format, palette, cx).into_any_element(),
                 palette,
             ),
             palette,
@@ -619,10 +729,7 @@ impl PreferencesView {
             .child(field_column(
                 t.t("preferences.rpc-host"),
                 None,
-                div()
-                    .w(px(280.))
-                    .child(control_select(&self.adv_selects.rpc_host))
-                    .into_any_element(),
+                narrow_control(px(280.), control_select(&self.adv_selects.rpc_host), cx),
                 palette,
             ))
             .when(exposed, |el| {
@@ -631,6 +738,7 @@ impl PreferencesView {
                     t.t("preferences.rpc-host-exposed-tips"),
                     palette.warning,
                     palette.warning_soft,
+                    cx,
                 ))
             })
             .child(self.render_adv_rpc_port_and_secret(t, palette, cx))
@@ -677,7 +785,7 @@ impl PreferencesView {
             .w_full()
             .items_center()
             .gap(gap::PEER)
-            .child(control_input(&self.adv_inputs.rpc_port, palette).flex_1())
+            .child(control_input(&self.adv_inputs.rpc_port, palette, cx).flex_1())
             .child(
                 IconBtn::new("roll-rpc-port", IconName::Dices)
                     .input_addon()
@@ -694,7 +802,7 @@ impl PreferencesView {
             .items_center()
             .gap(gap::PEER)
             .child(
-                control_input(&self.adv_inputs.rpc_secret, palette)
+                control_input(&self.adv_inputs.rpc_secret, palette, cx)
                     .content_type(InputContentType::Password)
                     .mask_toggle()
                     .flex_1(),
@@ -735,7 +843,8 @@ impl PreferencesView {
             .gap(gap::GROUP)
             .child(
                 h_flex()
-                    .id("rpc-wiki-link")
+                    .flex_row_dir(cx)
+                    .id("rpc-docs-link")
                     .gap(gap::BOUND)
                     .items_center()
                     .cursor_pointer()
@@ -743,7 +852,7 @@ impl PreferencesView {
                     .text_color(palette.primary)
                     .on_click(cx.listener(|v, _, w, cx| {
                         toast::open_url(
-                            "https://github.com/YueMiyuki/Risuko/wiki/RPC",
+                            "https://risuko.app/docs/architecture/rpc",
                             &v.core.i18n(),
                             w,
                             cx,
@@ -808,7 +917,7 @@ impl PreferencesView {
                 .w_full()
                 .items_center()
                 .gap(gap::PEER)
-                .child(control_input(&self.adv_inputs.pbh_port, palette).flex_1())
+                .child(control_input(&self.adv_inputs.pbh_port, palette, cx).flex_1())
                 .child(
                     IconBtn::new("roll-pbh-port", IconName::Dices)
                         .input_addon()
@@ -825,7 +934,7 @@ impl PreferencesView {
                 .items_center()
                 .gap(gap::PEER)
                 .child(
-                    control_input(&self.adv_inputs.pbh_secret, palette)
+                    control_input(&self.adv_inputs.pbh_secret, palette, cx)
                         .content_type(InputContentType::Password)
                         .mask_toggle()
                         .flex_1(),
@@ -859,7 +968,10 @@ impl PreferencesView {
             div()
                 .text_size(sp(11.))
                 .text_color(palette.text_3)
-                .child(t.t_args("preferences.pbh-endpoint-hint", &[("port", &port_val)])),
+                .child(paragraph(t.t_args(
+                    "preferences.pbh-endpoint-hint",
+                    &[("port", &port_val)],
+                ))),
         );
         section_card(
             SectionHeaderSpec {
@@ -892,7 +1004,7 @@ impl PreferencesView {
                 .w_full()
                 .items_center()
                 .gap(gap::PEER)
-                .child(control_input(input, palette).flex_1())
+                .child(control_input(input, palette, cx).flex_1())
                 .child(
                     IconBtn::new(id, IconName::Dices)
                         .input_addon()
@@ -951,16 +1063,16 @@ impl PreferencesView {
     ) -> Div {
         let mut body = v_flex().w_full().gap(gap::BOUND);
         for (group, _) in protocol_handlers::PROTOCOL_GROUPS {
-            let checked = self
-                .default_clients
-                .groups
-                .get(group)
-                .copied()
-                .unwrap_or(false);
+            let id = SharedString::from(format!("proto-{group}"));
+            let title = t.t(&format!("preferences.protocols-{group}"));
+            let Some(checked) = self.default_clients.groups.get(group).copied() else {
+                body = body.child(pending_checkbox_row(id, title, palette));
+                continue;
+            };
             let group_s = group.to_string();
             body = body.child(checkbox_row(
-                SharedString::from(format!("proto-{group}")),
-                t.t(&format!("preferences.protocols-{group}")),
+                id,
+                title,
                 None,
                 checked,
                 palette,
@@ -1051,7 +1163,7 @@ impl PreferencesView {
                 highlighted: self.is_highlighted("preferences.cookies"),
                 action: None,
             },
-            control_input(&self.adv_inputs.load_cookies, palette),
+            control_input(&self.adv_inputs.load_cookies, palette, cx),
             palette,
             cx,
         )
@@ -1214,7 +1326,7 @@ impl PreferencesView {
         let body = v_flex()
             .w_full()
             .gap(gap::PEER)
-            .child(control_input(&self.adv_inputs.netrc_path, palette))
+            .child(control_input(&self.adv_inputs.netrc_path, palette, cx))
             .child(self.draft_checkbox_row(
                 "cb-no-netrc",
                 "no-netrc",
@@ -1457,6 +1569,7 @@ impl PreferencesView {
     ) {
         match protocol_handlers::set_default_client(&group, enabled) {
             Ok(next) => {
+                self.default_clients_seq += 1;
                 self.default_clients = next;
                 let mut off: Vec<String> = self
                     .config
@@ -1483,8 +1596,7 @@ impl PreferencesView {
                     t.t("preferences.protocols-change-failed")
                 };
                 toast::error(msg, window, cx);
-                self.default_clients = protocol_handlers::query_default_clients();
-                cx.notify();
+                self.refresh_default_clients(window, cx);
             }
         }
     }

@@ -14,10 +14,11 @@ use risuko_core::i18n::I18n;
 use risuko_core::preferences::{default_usenet_archive_limits, UsenetArchiveLimits};
 use serde_json::{json, Value};
 
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
-use crate::ui::widgets::{pill_badge, BtnSize, IconBtn, ModalFrame, UiBtn};
+use crate::ui::widgets::{narrow_control, pill_badge, BtnSize, IconBtn, ModalFrame, UiBtn};
 use crate::ui::{control_input, control_select};
 
 use super::helpers::{
@@ -136,7 +137,7 @@ impl PreferencesView {
                     div()
                         .text_size(sp(12.))
                         .text_color(palette.text_3)
-                        .child(t.t("preferences.usenet-no-profiles-tips")),
+                        .child(paragraph(t.t("preferences.usenet-no-profiles-tips"))),
                 )
                 .child(
                     UiBtn::new("usenet-empty-add", t.t("preferences.usenet-add-profile"))
@@ -355,13 +356,11 @@ impl PreferencesView {
         let body = field_column(
             t.t("preferences.usenet-cleanup-action"),
             Some(desc),
-            div()
-                .w(px(280.))
-                .child(
-                    control_select(&self.adv_selects.usenet_cleanup)
-                        .id("pref-select-usenet-cleanup"),
-                )
-                .into_any_element(),
+            narrow_control(
+                px(280.),
+                control_select(&self.adv_selects.usenet_cleanup).id("pref-select-usenet-cleanup"),
+                cx,
+            ),
             palette,
         );
         section_card(
@@ -418,6 +417,7 @@ impl PreferencesView {
                 ),
                 palette.warning,
                 palette.warning_soft,
+                cx,
             ));
         }
 
@@ -444,13 +444,13 @@ impl PreferencesView {
                             div()
                                 .text_size(sp(11.5))
                                 .text_color(palette.text_3)
-                                .child(summary1),
+                                .child(paragraph(summary1)),
                         )
                         .child(
                             div()
                                 .text_size(sp(11.5))
                                 .text_color(palette.text_3)
-                                .child(summary2),
+                                .child(paragraph(summary2)),
                         ),
                 )
                 .child(
@@ -516,21 +516,21 @@ impl PreferencesView {
                             t.t("preferences.usenet-unit-entries")
                         ),
                         None,
-                        control_input(&self.usenet_inputs.limit_max_entries, palette)
+                        control_input(&self.usenet_inputs.limit_max_entries, palette, cx)
                             .into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         format!("{} (GiB)", t.t("preferences.usenet-max-expanded")),
                         None,
-                        control_input(&self.usenet_inputs.limit_max_expanded, palette)
+                        control_input(&self.usenet_inputs.limit_max_expanded, palette, cx)
                             .into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         format!("{} (GiB)", t.t("preferences.usenet-max-entry")),
                         None,
-                        control_input(&self.usenet_inputs.limit_max_entry, palette)
+                        control_input(&self.usenet_inputs.limit_max_entry, palette, cx)
                             .into_any_element(),
                         palette,
                     )),
@@ -540,14 +540,14 @@ impl PreferencesView {
                     .child(field_column(
                         format!("{} (: 1)", t.t("preferences.usenet-max-ratio")),
                         None,
-                        control_input(&self.usenet_inputs.limit_max_ratio, palette)
+                        control_input(&self.usenet_inputs.limit_max_ratio, palette, cx)
                             .into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         format!("{} (GiB)", t.t("preferences.usenet-free-space-reserve")),
                         None,
-                        control_input(&self.usenet_inputs.limit_free_reserve, palette)
+                        control_input(&self.usenet_inputs.limit_free_reserve, palette, cx)
                             .into_any_element(),
                         palette,
                     ))
@@ -558,7 +558,7 @@ impl PreferencesView {
                             t.t("preferences.usenet-unit-hours")
                         ),
                         None,
-                        control_input(&self.usenet_inputs.limit_max_hours, palette)
+                        control_input(&self.usenet_inputs.limit_max_hours, palette, cx)
                             .into_any_element(),
                         palette,
                     )),
@@ -573,9 +573,10 @@ impl PreferencesView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .text_size(sp(11.))
                             .text_color(palette.text_3)
-                            .child(t.t("preferences.usenet-limits-hard-cap")),
+                            .child(paragraph(t.t("preferences.usenet-limits-hard-cap"))),
                     )
                     .child(
                         h_flex()
@@ -630,7 +631,7 @@ impl PreferencesView {
                 div()
                     .text_size(sp(12.))
                     .text_color(palette.text_3)
-                    .child(tips),
+                    .child(paragraph(tips)),
             )
             .child(self.render_usenet_dialog_endpoint_fields(t, palette, cx))
             .child(self.render_usenet_dialog_auth_and_limits(t, palette, cx));
@@ -641,6 +642,7 @@ impl PreferencesView {
                 err.clone(),
                 palette.danger,
                 palette.danger_soft,
+                cx,
             ));
         }
 
@@ -668,7 +670,7 @@ impl PreferencesView {
 
         ModalFrame::new("usenet-profile-dialog", px(500.), title, body)
             .footer(footer)
-            .render(palette)
+            .render(palette, cx)
             .into_any_element()
     }
 
@@ -684,7 +686,7 @@ impl PreferencesView {
             .child(field_column(
                 t.t("preferences.usenet-profile-name"),
                 None,
-                control_input(&self.usenet_inputs.name, palette).into_any_element(),
+                control_input(&self.usenet_inputs.name, palette, cx).into_any_element(),
                 palette,
             ))
             .child(
@@ -692,13 +694,13 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("preferences.usenet-profile-host"),
                         None,
-                        control_input(&self.usenet_inputs.host, palette).into_any_element(),
+                        control_input(&self.usenet_inputs.host, palette, cx).into_any_element(),
                         palette,
                     ))
                     .child(div().w(px(100.)).flex_shrink_0().child(field_column(
                         t.t("preferences.usenet-profile-port"),
                         None,
-                        control_input(&self.usenet_inputs.port, palette).into_any_element(),
+                        control_input(&self.usenet_inputs.port, palette, cx).into_any_element(),
                         palette,
                     ))),
             )
@@ -739,13 +741,13 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("preferences.usenet-username"),
                         None,
-                        control_input(&self.usenet_inputs.username, palette).into_any_element(),
+                        control_input(&self.usenet_inputs.username, palette, cx).into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("preferences.usenet-password"),
                         None,
-                        control_input(&self.usenet_inputs.password, palette)
+                        control_input(&self.usenet_inputs.password, palette, cx)
                             .content_type(InputContentType::Password)
                             .mask_toggle()
                             .into_any_element(),
@@ -761,7 +763,7 @@ impl PreferencesView {
                         .text_size(sp(11.5))
                         .text_color(palette.text_3)
                         .child(Icon::new(IconName::KeyRound).size(px(12.)))
-                        .child(t.t("preferences.usenet-credentials-saved-tips")),
+                        .child(paragraph(t.t("preferences.usenet-credentials-saved-tips"))),
                 );
             }
         }
@@ -771,13 +773,13 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("preferences.usenet-priority"),
                         Some(t.t("preferences.usenet-priority-tips")),
-                        control_input(&self.usenet_inputs.priority, palette).into_any_element(),
+                        control_input(&self.usenet_inputs.priority, palette, cx).into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("preferences.usenet-max-connections"),
                         Some(t.t("preferences.usenet-max-connections-tips")),
-                        control_input(&self.usenet_inputs.max_connections, palette)
+                        control_input(&self.usenet_inputs.max_connections, palette, cx)
                             .into_any_element(),
                         palette,
                     )),
@@ -802,7 +804,7 @@ impl PreferencesView {
                                 div()
                                     .text_size(sp(11.5))
                                     .text_color(palette.text_3)
-                                    .child(t.t("preferences.usenet-enabled-tips")),
+                                    .child(paragraph(t.t("preferences.usenet-enabled-tips"))),
                             ),
                     )
                     .child(
@@ -845,7 +847,7 @@ impl PreferencesView {
                 div()
                     .text_size(sp(11.5))
                     .text_color(palette.text_2)
-                    .child(t.t("preferences.usenet-plain-warning")),
+                    .child(paragraph(t.t("preferences.usenet-plain-warning"))),
             )
             .child(
                 Checkbox::new("usenet-dlg-allow-plain")

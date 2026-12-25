@@ -10,15 +10,16 @@ use tokio::io::AsyncWriteExt;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use super::decrypt::{decrypt_segment, fetch_decryption_key, iv_from_sequence};
+use super::decrypt::{fetch_decryption_key, iv_from_sequence, SegmentDecryptor, KEY_UNREACHABLE};
 use super::download::RequestHeaders;
-use super::parser::Segment;
+use super::parser::{waiting_can_help, Segment};
 use crate::engine::speed_limiter::SpeedLimiter;
 
 const SEGMENT_MAX_RETRIES: u32 = 5;
 const MAX_ENCRYPTED_SEGMENT_BYTES: usize = 512 << 20;
 const SEGMENT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 const KEY_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const KEY_TIMED_OUT: &str = "Decryption key fetch timed out";
 const PROGRESS_FILENAME: &str = ".m3u8.progress";
 
 pub struct ProgressState {
@@ -68,6 +69,7 @@ impl ProgressState {
 #[derive(Debug)]
 enum AttemptError {
     Retryable(String),
+    Network(String),
     Fatal(String),
     Cancelled,
 }
@@ -103,27 +105,23 @@ fn unique_temp_path(output_path: &Path) -> PathBuf {
     output_path.with_file_name(name)
 }
 
-fn write_decrypted_segment(
+struct PartialFile(PathBuf);
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn commit_segment(
+    part: PartialFile,
     out_path: &Path,
-    plaintext: &[u8],
     cancel_token: &CancellationToken,
 ) -> Result<(), AttemptError> {
     if cancel_token.is_cancelled() {
         return Err(AttemptError::Cancelled);
     }
-    let tmp_path = unique_temp_path(out_path);
-    if let Err(e) = std::fs::write(&tmp_path, plaintext) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("Failed to write segment: {e}").into());
-    }
-    if cancel_token.is_cancelled() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(AttemptError::Cancelled);
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, out_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("Failed to finalize segment: {e}").into());
-    }
+    std::fs::rename(&part.0, out_path).map_err(|e| format!("Failed to finalize segment: {e}"))?;
     Ok(())
 }
 
@@ -169,6 +167,10 @@ impl SegmentStats {
         let done_segments = self.done_segments.fetch_add(1, Ordering::Relaxed) + 1;
         estimate_total(done_bytes, done_segments, total_segments)
     }
+}
+
+fn segment_sequence(media_sequence: u64, index: usize) -> u128 {
+    u128::from(media_sequence) + index as u128
 }
 
 fn estimate_total(done_bytes: u64, done_segments: u64, total_segments: u64) -> u64 {
@@ -271,7 +273,7 @@ pub(super) async fn download_segments(
             let ctx = ctx.clone();
             let segment = segments[index].clone();
             let seg_path = segment_paths[index].clone();
-            let seq = media_sequence + index as u64;
+            let seq = segment_sequence(media_sequence, index);
             let worker_cancel = run_cancel.clone();
             running.spawn(async move {
                 ctx.connections.fetch_add(1, Ordering::Relaxed);
@@ -337,7 +339,7 @@ async fn cancel_and_drain(
 async fn download_single_segment(
     ctx: &SegmentCtx,
     segment: &Segment,
-    sequence_number: u64,
+    sequence_number: u128,
     output_path: &Path,
     cancel_token: &CancellationToken,
 ) -> Result<u64, String> {
@@ -348,7 +350,7 @@ async fn download_single_segment(
             return Err("cancelled".to_string());
         }
         let mut added: u64 = 0;
-        match attempt_segment_download(
+        let (message, offline) = match attempt_segment_download(
             ctx,
             segment,
             sequence_number,
@@ -371,22 +373,29 @@ async fn download_single_segment(
                 crate::engine::util::atomic_saturating_sub(&ctx.completed, added);
                 return Err(format!("Segment {} failed: {message}", segment.url));
             }
-            Err(AttemptError::Retryable(message)) => {
-                crate::engine::util::atomic_saturating_sub(&ctx.completed, added);
-                retries += 1;
-                if retries >= SEGMENT_MAX_RETRIES {
-                    return Err(format!(
-                        "Segment {} failed after {SEGMENT_MAX_RETRIES} retries: {message}",
-                        segment.url
-                    ));
-                }
-                let delay = std::time::Duration::from_millis(500 * 2u64.pow(retries - 1));
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = cancel_token.cancelled() => return Err("cancelled".to_string()),
-                }
-            }
+            Err(AttemptError::Retryable(message)) => (message, false),
+            Err(AttemptError::Network(message)) => (message, true),
+        };
+        crate::engine::util::atomic_saturating_sub(&ctx.completed, added);
+        retries += 1;
+        if retries >= SEGMENT_MAX_RETRIES {
+            return Err(format!(
+                "Segment {} failed after {SEGMENT_MAX_RETRIES} retries: {message}",
+                segment.url
+            ));
         }
+        tokio::select! {
+            _ = tokio::time::sleep(retry_delay(retries, offline)) => {}
+            _ = cancel_token.cancelled() => return Err("cancelled".to_string()),
+        }
+    }
+}
+
+fn retry_delay(retries: u32, offline: bool) -> std::time::Duration {
+    if offline {
+        std::time::Duration::from_secs(1 << retries)
+    } else {
+        std::time::Duration::from_millis(500 * 2u64.pow(retries - 1))
     }
 }
 
@@ -408,7 +417,7 @@ fn encrypted_segment_too_large() -> AttemptError {
 async fn attempt_segment_download(
     ctx: &SegmentCtx,
     segment: &Segment,
-    sequence_number: u64,
+    sequence_number: u128,
     output_path: &Path,
     added: &mut u64,
     cancel_token: &CancellationToken,
@@ -418,6 +427,45 @@ async fn attempt_segment_download(
     }
 
     let client = &ctx.client;
+    let encryption = segment
+        .encryption
+        .as_ref()
+        .filter(|enc| enc.method == "AES-128");
+    // fetched before the body, which is decrypted as it arrives and must not wait on a second request
+    let mut decryptor = match encryption {
+        Some(enc) => {
+            let cell = ctx.key_cache.lock().await.cell(&enc.key_uri);
+            let key = tokio::select! {
+                res = key_from_cell(&cell, async {
+                    tokio::time::timeout(
+                        KEY_FETCH_TIMEOUT,
+                        fetch_decryption_key(&enc.key_uri, client, &ctx.headers),
+                    )
+                    .await
+                    .map_err(|_| KEY_TIMED_OUT.to_string())?
+                }) => res.map_err(|e| {
+                    if e == KEY_TIMED_OUT || e.starts_with(KEY_UNREACHABLE) {
+                        AttemptError::Network(e)
+                    } else {
+                        AttemptError::Retryable(e)
+                    }
+                })?,
+                _ = cancel_token.cancelled() => return Err(AttemptError::Cancelled),
+            };
+            let iv = match &enc.iv {
+                Some(iv_bytes) => {
+                    let mut iv = [0u8; 16];
+                    let len = iv_bytes.len().min(16);
+                    iv[16 - len..].copy_from_slice(&iv_bytes[..len]);
+                    iv
+                }
+                None => iv_from_sequence(sequence_number),
+            };
+            Some(SegmentDecryptor::new(key, iv))
+        }
+        None => None,
+    };
+
     let mut request = client
         .get(&segment.url)
         .headers(ctx.headers.for_url(&segment.url));
@@ -433,8 +481,14 @@ async fn attempt_segment_download(
 
     let resp = tokio::select! {
         res = tokio::time::timeout(SEGMENT_IDLE_TIMEOUT, request.send()) => {
-            res.map_err(|_| "Segment request timed out".to_string())?
-                .map_err(|e| format!("Segment request failed: {e}"))?
+            res.map_err(|_| AttemptError::Network("Segment request timed out".into()))?
+                .map_err(|e| {
+                    let message = format!("Segment request failed: {e}");
+                    match waiting_can_help(&e) {
+                        true => AttemptError::Network(message),
+                        false => AttemptError::Retryable(message),
+                    }
+                })?
         }
         _ = cancel_token.cancelled() => return Err(AttemptError::Cancelled),
     };
@@ -456,48 +510,41 @@ async fn attempt_segment_download(
         }
     }
 
-    let encryption = segment
-        .encryption
-        .as_ref()
-        .filter(|enc| enc.method == "AES-128");
-
     let expected = expected_body_len(remaining, resp.content_length());
-    if encryption.is_some() && expected > MAX_ENCRYPTED_SEGMENT_BYTES as u64 {
+    if decryptor.is_some() && expected > MAX_ENCRYPTED_SEGMENT_BYTES as u64 {
         return Err(encrypted_segment_too_large());
     }
-    let capacity = expected.min(64 << 20) as usize;
     let mut stream = resp.bytes_stream();
-    let mut file = if encryption.is_none() {
-        if cancel_token.is_cancelled() {
-            return Err(AttemptError::Cancelled);
-        }
-        Some(tokio::io::BufWriter::with_capacity(
-            256 * 1024,
-            tokio::fs::File::create(output_path)
-                .await
-                .map_err(|e| format!("Failed to create segment file: {e}"))?,
-        ))
+    if cancel_token.is_cancelled() {
+        return Err(AttemptError::Cancelled);
+    }
+    // plaintext goes to a temporary file until the padding has been checked
+    let part = decryptor
+        .is_some()
+        .then(|| PartialFile(unique_temp_path(output_path)));
+    let write_failed = if part.is_some() {
+        "Failed to write segment"
     } else {
-        None
+        "Failed to create segment file"
     };
-    let mut ciphertext: Vec<u8> = if encryption.is_some() {
-        Vec::with_capacity(capacity)
-    } else {
-        Vec::new()
-    };
+    let file = tokio::fs::File::create(part.as_ref().map_or(output_path, |p| &p.0))
+        .await
+        .map_err(|e| format!("{write_failed}: {e}"))?;
+    let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut bytes_written: u64 = 0;
 
     loop {
         let next_chunk = tokio::select! {
             res = tokio::time::timeout(SEGMENT_IDLE_TIMEOUT, stream.next()) => {
-                res.map_err(|_| "Segment body stalled".to_string())?
+                res.map_err(|_| AttemptError::Network("Segment body stalled".into()))?
             }
             _ = cancel_token.cancelled() => return Err(AttemptError::Cancelled),
         };
         let Some(chunk) = next_chunk else {
             break;
         };
-        let chunk = chunk.map_err(|e| format!("Failed to read segment body: {e}"))?;
+        let chunk = chunk
+            .map_err(|e| AttemptError::Network(format!("Failed to read segment body: {e}")))?;
         let mut chunk = &chunk[..];
         if let Some(left) = remaining.as_mut() {
             let keep = chunk
@@ -508,22 +555,24 @@ async fn attempt_segment_download(
         }
         let len = chunk.len();
         tokio::select! {
-            _ = ctx.throttle.acquire(len) => {}
+            _ = ctx.throttle.acquire_sliced(len) => {}
             _ = cancel_token.cancelled() => return Err(AttemptError::Cancelled),
         }
 
-        if encryption.is_some() {
-            if ciphertext.len() + len > MAX_ENCRYPTED_SEGMENT_BYTES {
-                return Err(encrypted_segment_too_large());
+        let data = match decryptor.as_mut() {
+            Some(decryptor) => {
+                if decryptor.ciphertext_len() + len > MAX_ENCRYPTED_SEGMENT_BYTES {
+                    return Err(encrypted_segment_too_large());
+                }
+                decryptor.push(chunk)?
             }
-            ciphertext.extend_from_slice(chunk);
-        } else if let Some(ref mut writer) = file {
-            writer
-                .write_all(chunk)
-                .await
-                .map_err(|e| format!("Failed to write segment: {e}"))?;
-            bytes_written += len as u64;
-        }
+            None => chunk,
+        };
+        writer
+            .write_all(data)
+            .await
+            .map_err(|e| format!("Failed to write segment: {e}"))?;
+        bytes_written += data.len() as u64;
         ctx.completed.fetch_add(len as u64, Ordering::Relaxed);
         *added += len as u64;
         if remaining == Some(0) {
@@ -531,50 +580,26 @@ async fn attempt_segment_download(
         }
     }
 
-    if let Some(enc) = encryption {
-        if cancel_token.is_cancelled() {
-            return Err(AttemptError::Cancelled);
-        }
-        let cell = ctx.key_cache.lock().await.cell(&enc.key_uri);
-        let key = tokio::select! {
-            res = key_from_cell(&cell, async {
-                tokio::time::timeout(
-                    KEY_FETCH_TIMEOUT,
-                    fetch_decryption_key(&enc.key_uri, client, &ctx.headers),
-                )
-                .await
-                .map_err(|_| "Decryption key fetch timed out".to_string())?
-            }) => res?,
-            _ = cancel_token.cancelled() => return Err(AttemptError::Cancelled),
-        };
-        let iv = match &enc.iv {
-            Some(iv_bytes) => {
-                let mut iv = [0u8; 16];
-                let len = iv_bytes.len().min(16);
-                iv[16 - len..].copy_from_slice(&iv_bytes[..len]);
-                iv
-            }
-            None => iv_from_sequence(sequence_number),
-        };
-        let out_path = output_path.to_path_buf();
-        let decrypt_cancel = cancel_token.clone();
-        // Join the blocking decrypt/write task to completion so cancellation
-        // cannot leave a detached write racing with a resumed attempt
-        bytes_written = tokio::task::spawn_blocking(move || -> Result<u64, AttemptError> {
-            if decrypt_cancel.is_cancelled() {
-                return Err(AttemptError::Cancelled);
-            }
-            let plaintext = decrypt_segment(ciphertext, &key, &iv)?;
-            write_decrypted_segment(&out_path, &plaintext, &decrypt_cancel)?;
-            Ok(plaintext.len() as u64)
-        })
-        .await
-        .map_err(|e| format!("Segment decrypt task failed: {e}"))??;
-    } else if let Some(mut writer) = file {
+    if let Some(decryptor) = decryptor.as_mut() {
+        let tail = decryptor.finish()?;
         writer
-            .flush()
+            .write_all(tail)
             .await
-            .map_err(|e| format!("Failed to flush segment: {e}"))?;
+            .map_err(|e| format!("Failed to write segment: {e}"))?;
+        bytes_written += tail.len() as u64;
+    }
+    let flush_failed = if part.is_some() {
+        "Failed to write segment"
+    } else {
+        "Failed to flush segment"
+    };
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("{flush_failed}: {e}"))?;
+    if let Some(part) = part {
+        drop(writer);
+        commit_segment(part, output_path, cancel_token)?;
     }
 
     Ok(bytes_written)
@@ -644,12 +669,13 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_encrypted_segment_fails_at_once_without_retries() {
         let (port, requests) = serve_ok_head(MAX_ENCRYPTED_SEGMENT_BYTES as u64 + 1).await;
+        let (key_port, _) = serve_and_record(&[7u8; 16]).await;
         let message = fail_one_segment(Segment {
             url: format!("http://127.0.0.1:{port}/seg.ts"),
             byte_range: None,
             encryption: Some(super::super::parser::EncryptionInfo {
                 method: "AES-128".into(),
-                key_uri: format!("http://127.0.0.1:{port}/key"),
+                key_uri: format!("http://127.0.0.1:{key_port}/key"),
                 iv: None,
             }),
         })
@@ -824,15 +850,21 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 
+    fn part_with(seg_path: &Path, data: &[u8]) -> PartialFile {
+        let part = PartialFile(unique_temp_path(seg_path));
+        std::fs::write(&part.0, data).unwrap();
+        part
+    }
+
     #[test]
-    fn write_decrypted_segment_skips_output_when_cancelled() {
+    fn commit_segment_skips_output_when_cancelled() {
         let dir = tempfile::tempdir().unwrap();
         let seg_path = dir.path().join("seg_000000.ts");
         std::fs::write(&seg_path, b"new-attempt-data").unwrap();
         let cancel = CancellationToken::new();
         cancel.cancel();
 
-        let result = write_decrypted_segment(&seg_path, b"stale-data", &cancel);
+        let result = commit_segment(part_with(&seg_path, b"stale-data"), &seg_path, &cancel);
         assert!(matches!(result, Err(AttemptError::Cancelled)));
         assert_eq!(std::fs::read(&seg_path).unwrap(), b"new-attempt-data");
         let entries: Vec<_> = std::fs::read_dir(dir.path())
@@ -843,19 +875,236 @@ mod tests {
     }
 
     #[test]
-    fn write_decrypted_segment_replaces_atomically_when_not_cancelled() {
+    fn commit_segment_replaces_atomically_when_not_cancelled() {
         let dir = tempfile::tempdir().unwrap();
         let seg_path = dir.path().join("seg_000000.ts");
         std::fs::write(&seg_path, b"old-data").unwrap();
         let cancel = CancellationToken::new();
 
-        write_decrypted_segment(&seg_path, b"fresh-data", &cancel).unwrap();
+        commit_segment(part_with(&seg_path, b"fresh-data"), &seg_path, &cancel).unwrap();
         assert_eq!(std::fs::read(&seg_path).unwrap(), b"fresh-data");
         let entries: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries.len(), 1);
+    }
+
+    type Requests = Arc<StdMutex<Vec<String>>>;
+
+    async fn serve_route(
+        reply: impl Fn(&str, usize) -> Option<(u16, Vec<u8>)> + Send + 'static,
+    ) -> (String, Requests) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let requests = Requests::default();
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0u8; 4096];
+                let n = stream.read(&mut head).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&head[..n]);
+                let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+                let nth = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(path.clone());
+                    seen.iter().filter(|p| **p == path).count()
+                };
+                let Some((status, body)) = reply(&path, nth) else {
+                    continue;
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+        (base, requests)
+    }
+
+    fn segment_at(base: &str, encrypted: bool) -> Segment {
+        Segment {
+            url: format!("{base}/seg"),
+            byte_range: None,
+            encryption: encrypted.then(|| super::super::parser::EncryptionInfo {
+                method: "AES-128".into(),
+                key_uri: format!("{base}/key"),
+                iv: Some(vec![2u8; 16]),
+            }),
+        }
+    }
+
+    async fn fetch_one(segment: Segment, dir: PathBuf) -> Result<Vec<u8>, String> {
+        let headers = RequestHeaders::new(&serde_json::Map::new(), &segment.url);
+        let (paths, _) = download_segments(
+            &[segment],
+            0,
+            &dir,
+            &Client::builder().build().unwrap(),
+            &headers,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU32::new(0)),
+            CancellationToken::new(),
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+            1,
+        )
+        .await?;
+        std::fs::read(&paths[0]).map_err(|e| e.to_string())
+    }
+
+    fn encrypt(plain: &[u8]) -> Vec<u8> {
+        use aes::cipher::{block_padding::Pkcs7, BlockModeEncrypt, KeyIvInit};
+        let mut buf = plain.to_vec();
+        buf.resize(plain.len() + 16, 0);
+        cbc::Encryptor::<aes::Aes128>::new(&[1u8; 16].into(), &[2u8; 16].into())
+            .encrypt_padded::<Pkcs7>(&mut buf, plain.len())
+            .unwrap()
+            .to_vec()
+    }
+
+    fn leftovers(dir: &Path) -> Vec<std::fs::DirEntry> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn encrypted_segments_are_decrypted_while_they_download() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let plain: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        let ciphertext = encrypt(&plain);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (finish_body, rest_wanted) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut rest_wanted = Some(rest_wanted);
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0u8; 4096];
+                let n = stream.read(&mut head).await.unwrap_or(0);
+                let is_key = head[..n].starts_with(b"GET /key");
+                let body = if is_key {
+                    vec![1u8; 16]
+                } else {
+                    ciphertext.clone()
+                };
+                let wait = if is_key { None } else { rest_wanted.take() };
+                tokio::spawn(async move {
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let split = body.len().min(600_000);
+                    let _ = stream.write_all(&body[..split]).await;
+                    if let Some(wait) = wait {
+                        let _ = wait.await;
+                    }
+                    let _ = stream.write_all(&body[split..]).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let download = tokio::spawn(fetch_one(segment_at(&base, true), dir.path().to_path_buf()));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            // On Windows the folder listing tells the size of an open file too late
+            while !leftovers(dir.path())
+                .iter()
+                .any(|e| std::fs::metadata(e.path()).is_ok_and(|m| m.len() >= 256 * 1024))
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("plaintext must reach the disk before the body has ended");
+        finish_body.send(()).unwrap();
+
+        assert_eq!(download.await.unwrap().unwrap(), plain);
+        assert!(leftovers(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_damaged_encrypted_segment_leaves_no_file_behind() {
+        let (base, _) = serve_route(|path, _| {
+            let body = if path == "/key" { 16 } else { 200_001 };
+            Some((200, vec![1u8; body]))
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let download = fetch_one(segment_at(&base, true), dir.path().to_path_buf());
+        let early = tokio::time::timeout(std::time::Duration::from_millis(400), download).await;
+        assert!(early.is_err(), "the first attempt is retried");
+        assert!(!dir.path().join("seg_000000.ts").exists());
+        assert!(leftovers(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_key_request_does_not_cost_a_segment_download() {
+        let plain = b"segment".to_vec();
+        let ciphertext = encrypt(&plain);
+        let (base, requests) = serve_route(move |path, nth| match (path, nth) {
+            ("/key", 1) => Some((500, Vec::new())),
+            ("/key", _) => Some((200, vec![1u8; 16])),
+            _ => Some((200, ciphertext.clone())),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let written = fetch_one(segment_at(&base, true), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(written, plain);
+        assert_eq!(*requests.lock().unwrap(), ["/key", "/key", "/seg"]);
+    }
+
+    #[tokio::test]
+    async fn an_error_status_is_retried_after_half_a_second() {
+        let (base, requests) = serve_route(|_, nth| match nth {
+            1 => Some((503, Vec::new())),
+            _ => Some((200, b"ok".to_vec())),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        fetch_one(segment_at(&base, false), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(1500));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_is_retried_after_two_seconds() {
+        let (base, requests) = serve_route(|_, nth| match nth {
+            1 => None,
+            _ => Some((200, b"ok".to_vec())),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        fetch_one(segment_at(&base, false), dir.path().to_path_buf())
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(1900));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn retry_waits_ride_out_thirty_seconds_without_a_network() {
+        let offline: u64 = (1..SEGMENT_MAX_RETRIES)
+            .map(|n| retry_delay(n, true).as_secs())
+            .sum();
+        assert_eq!(offline, 30);
+        let answered: u128 = (1..SEGMENT_MAX_RETRIES)
+            .map(|n| retry_delay(n, false).as_millis())
+            .sum();
+        assert_eq!(answered, 7500);
     }
 
     #[tokio::test]
@@ -887,5 +1136,15 @@ mod tests {
         started.notified().await;
         cancel_and_drain(&cancel, &mut running).await;
         assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn segment_sequence_does_not_overflow_past_u64_max() {
+        let seq = segment_sequence(u64::MAX, 3);
+        assert_eq!(seq, u128::from(u64::MAX) + 3);
+        let iv = iv_from_sequence(seq);
+        assert_eq!(iv[7], 1);
+        assert_eq!(iv[8..15], [0u8; 7]);
+        assert_eq!(iv[15], 2);
     }
 }

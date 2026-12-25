@@ -390,6 +390,19 @@ mod tests {
     }
 
     #[test]
+    fn live_rates_and_connections_do_not_change_the_saved_bytes() {
+        let idle = make_http_task("live", TaskStatus::Active);
+        let mut busy = idle.clone();
+        busy.download_speed = 1;
+        busy.upload_speed = 2;
+        busy.connections = 3;
+        assert_eq!(
+            SessionManager::encode(&[idle]).unwrap(),
+            SessionManager::encode(&[busy]).unwrap()
+        );
+    }
+
+    #[test]
     fn encode_skips_removed_tasks_and_runtime_peers() {
         let mut live = make_http_task("live", TaskStatus::Active);
         live.peers.push(crate::engine::task::PeerInfo {

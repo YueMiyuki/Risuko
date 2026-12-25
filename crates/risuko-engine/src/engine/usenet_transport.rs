@@ -84,6 +84,23 @@ impl NntpError {
             | Self::ArticleTooLarge => FailoverClass::Permanent,
         }
     }
+
+    pub(crate) fn as_refused_login(&self) -> Option<Self> {
+        Some(match self {
+            Self::Timeout => Self::Timeout,
+            Self::Io(error) => Self::Io(io::Error::new(error.kind(), error.to_string())),
+            Self::Tls(message) => Self::Tls(message.clone()),
+            Self::ServiceUnavailable { code, message } => Self::ServiceUnavailable {
+                code: *code,
+                message: message.clone(),
+            },
+            Self::AuthenticationFailed { code, message } => Self::AuthenticationFailed {
+                code: *code,
+                message: message.clone(),
+            },
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,7 +379,7 @@ impl NntpConnection {
                     "NNTP server closed the connection",
                 )));
             }
-            let newline = available.iter().position(|byte| *byte == b'\n');
+            let newline = memchr::memchr(b'\n', available);
             let take = newline.map_or(available.len(), |index| index + 1);
             unpaid += take;
             received.record(take as u64);
@@ -481,7 +498,7 @@ impl NntpConnection {
                 }
                 return Ok(());
             }
-            let newline = available.iter().position(|byte| *byte == b'\n');
+            let newline = memchr::memchr(b'\n', available);
             let take = newline.map_or(available.len(), |index| index + 1);
             if line.len().saturating_add(take) > MAX_LINE {
                 return Err(NntpError::ResponseTooLong);
@@ -1277,11 +1294,11 @@ mod tests {
         let mut p = profile("plain", 0);
         p.port = port;
         let mut connection = NntpConnection::connect(&p, None).await.unwrap();
+        let start = std::time::Instant::now();
         connection.set_throttle(Throttle::new(
             Arc::new(risuko_bt::limiter::RateLimiter::unlimited()),
             Arc::new(risuko_bt::limiter::RateLimiter::new(64 * 1024)),
         ));
-        let start = std::time::Instant::now();
         let article = connection.article("id@example").await.unwrap();
         assert_eq!(article.len(), 96 * 1023);
         assert!(

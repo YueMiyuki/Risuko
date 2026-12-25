@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
 use risuko_slsk::{
@@ -10,7 +10,8 @@ use risuko_slsk::{
 };
 use risuko_util::limiter::{RateLimiter, Throttle};
 use serde_json::{json, Map, Value};
-use sha1::{Digest, Sha1};
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify, RwLock as AsyncRwLock};
 use tokio_util::sync::CancellationToken;
 
@@ -32,9 +33,15 @@ const SEARCH_MAX_RESPONSES: usize = 6000;
 const SEARCH_MAX_TOTAL_FILES: usize = 80_000;
 const SEARCH_KEEP: usize = 6;
 const POLL_BATCH: usize = 250;
+const MAX_BROWSE_CANCELS: usize = 256;
+const MAX_LOCAL_DEPTH: usize = 16;
 
 pub trait SlskCredentialResolver: Send + Sync {
     fn password(&self) -> Option<String>;
+
+    fn has_password_hint(&self) -> Option<bool> {
+        None
+    }
 }
 
 static RESOLVER: RwLock<Option<Arc<dyn SlskCredentialResolver>>> = RwLock::new(None);
@@ -55,12 +62,26 @@ pub(crate) fn ensure_file_credential_resolver(config_dir: &Path) {
 }
 
 fn resolved_password() -> Option<String> {
-    RESOLVER
+    let resolver = RESOLVER
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
+        .clone();
+    resolver
         .and_then(|resolver| resolver.password())
         .filter(|password| !password.is_empty())
+}
+
+fn has_password_fast() -> bool {
+    let resolver = RESOLVER
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    match resolver {
+        Some(resolver) => resolver
+            .has_password_hint()
+            .unwrap_or_else(|| resolver.password().is_some_and(|p| !p.is_empty())),
+        None => false,
+    }
 }
 
 pub struct FileCredentialResolver {
@@ -79,35 +100,16 @@ impl SlskCredentialResolver for FileCredentialResolver {
     fn password(&self) -> Option<String> {
         let data = std::fs::read_to_string(&self.path).ok()?;
         let value: Value = serde_json::from_str(&data).ok()?;
-        value.get("password")?.as_str().map(str::to_string)
+        value
+            .get("password")?
+            .as_str()
+            .filter(|password| !password.is_empty())
+            .map(str::to_string)
     }
-}
 
-static LOADING: LazyLock<tokio::sync::watch::Sender<bool>> =
-    LazyLock::new(|| tokio::sync::watch::channel(false).0);
-
-pub struct SecretsLoading(());
-
-impl SecretsLoading {
-    pub fn begin() -> Self {
-        LOADING.send_replace(true);
-        Self(())
+    fn has_password_hint(&self) -> Option<bool> {
+        Some(self.password().is_some())
     }
-}
-
-impl Drop for SecretsLoading {
-    fn drop(&mut self) {
-        LOADING.send_replace(false);
-    }
-}
-
-async fn secrets_loaded() {
-    let mut loading = LOADING.subscribe();
-    let _ = tokio::time::timeout(
-        Duration::from_secs(20),
-        loading.wait_for(|loading| !*loading),
-    )
-    .await;
 }
 
 pub fn partial_path_for_uri(uri: &str, dir: &str) -> Option<PathBuf> {
@@ -206,15 +208,19 @@ pub struct Suspended<'a> {
     _live: tokio::sync::MutexGuard<'a, Live>,
 }
 
+type PhaseMap = HashMap<String, (String, Arc<StdMutex<DownloadPhase>>)>;
+
 pub struct SlskRuntime {
     options: Arc<AsyncRwLock<EngineOptions>>,
     searches: StdMutex<SearchBook>,
     config_dir: PathBuf,
     shares: Arc<SharedIndex>,
     live: Mutex<Live>,
-    phases: StdMutex<HashMap<String, Arc<StdMutex<DownloadPhase>>>>,
+    connect_cancel: StdMutex<CancellationToken>,
+    phases: StdMutex<PhaseMap>,
     upload_limiter: Arc<RateLimiter>,
     browse_cancels: StdMutex<HashMap<(String, u64), CancellationToken>>,
+    next_browse_id: AtomicU64,
     closed: CancellationToken,
     share_now: Notify,
     keeping_share: AtomicBool,
@@ -222,21 +228,39 @@ pub struct SlskRuntime {
 }
 
 fn fingerprint(options: &EngineOptions, password: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    password.hash(&mut hasher);
-    format!(
-        "{}|{}|{}|{}|{:?}|{}|{:x}",
+    let mut hasher = Sha256::new();
+    for field in [
         options.slsk_server(),
         options.slsk_username(),
-        options.slsk_port(),
-        options.slsk_enabled(),
+        options.slsk_port().to_string(),
+        options.slsk_enabled().to_string(),
         options
-            .p2p_proxy_connector()
-            .map(|p| p.proxy().map(|p| format!("{p:?}"))),
-        options.get_str("p2p-no-proxy").unwrap_or(""),
-        hasher.finish()
-    )
+            .get_str("p2p-proxy")
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        options
+            .get_str("p2p-no-proxy")
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        password.to_string(),
+    ] {
+        hasher.update((field.len() as u64).to_le_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+struct PhaseGuard<'a> {
+    runtime: &'a SlskRuntime,
+    gid: String,
+}
+
+impl Drop for PhaseGuard<'_> {
+    fn drop(&mut self) {
+        lock_std(&self.runtime.phases).remove(&self.gid);
+    }
 }
 
 impl SlskRuntime {
@@ -251,8 +275,10 @@ impl SlskRuntime {
             config_dir,
             shares: SharedIndex::new(),
             live: Mutex::new(Live::default()),
+            connect_cancel: StdMutex::new(CancellationToken::new()),
             phases: StdMutex::new(HashMap::new()),
             browse_cancels: StdMutex::new(HashMap::new()),
+            next_browse_id: AtomicU64::new(1 << 62),
             upload_limiter,
             closed: CancellationToken::new(),
             share_now: Notify::new(),
@@ -261,34 +287,32 @@ impl SlskRuntime {
         })
     }
 
-    fn share_roots(&self, options: &EngineOptions) -> Result<Vec<PathBuf>, String> {
-        if !options.slsk_share_enabled() {
-            return Ok(Vec::new());
+    fn share_roots(&self, options: &EngineOptions) -> Vec<PathBuf> {
+        if !options.slsk_enabled() || !options.slsk_share_enabled() {
+            return Vec::new();
         }
         let config = self.config_dir.canonicalize().ok();
         let mut roots = Vec::new();
         for dir in options.slsk_share_dirs() {
-            let root = risuko_slsk::validate_root(Path::new(&dir))?;
-            if let Some(config) = &config {
-                if root.starts_with(config) || config.starts_with(&root) {
-                    return Err(format!(
-                        "{dir} contains the app's settings and saved logins and cannot be shared"
-                    ));
+            let path = PathBuf::from(&dir);
+            if let (Some(config), Ok(canonical)) = (&config, path.canonicalize()) {
+                if canonical.starts_with(config) || config.starts_with(&canonical) {
+                    tracing::warn!(
+                        "[slsk] Skipping shared folder {dir}: contains app settings and saved logins"
+                    );
+                    continue;
                 }
             }
-            roots.push(root);
+            roots.push(path);
         }
-        Ok(roots)
+        roots
     }
 
     async fn rescan(&self) -> risuko_slsk::ShareCounts {
         // The ticket comes first, so a later one always carries settings at least as new
         let ticket = self.shares.ticket();
         let options = self.options.read().await.clone();
-        let roots = self.share_roots(&options).unwrap_or_else(|error| {
-            tracing::warn!("[slsk] Sharing disabled: {error}");
-            Vec::new()
-        });
+        let roots = self.share_roots(&options);
         let shares = self.shares.clone();
         let counts = tokio::task::spawn_blocking(move || shares.rescan_as(ticket, &roots))
             .await
@@ -303,7 +327,6 @@ impl SlskRuntime {
     }
 
     async fn password() -> Option<String> {
-        secrets_loaded().await;
         tokio::task::spawn_blocking(resolved_password)
             .await
             .ok()
@@ -311,17 +334,25 @@ impl SlskRuntime {
     }
 
     pub async fn apply(self: &Arc<Self>) {
-        let counts = self.rescan().await;
+        let _ = self.rescan().await;
         let mut live = self.live.lock().await;
         let options = self.options.read().await.clone();
+        if !options.slsk_enabled() {
+            if let Some(session) = live.session.take() {
+                session.shutdown();
+            }
+            live.failed = None;
+            live.rejected = false;
+            return;
+        }
         if let Some(session) = live.session.clone() {
             let unchanged = Self::password()
                 .await
                 .is_some_and(|password| live.fingerprint == fingerprint(&options, &password));
-            if options.slsk_enabled() && unchanged {
+            if session.is_alive() && unchanged {
                 session.set_upload_slots(options.slsk_upload_slots());
                 session.set_max_queued_per_user(options.slsk_queue_per_user());
-                session.set_sharing(counts.files > 0);
+                session.set_sharing(options.slsk_share_enabled() && !self.shares.is_empty());
             } else {
                 session.shutdown();
                 live.session = None;
@@ -402,6 +433,7 @@ impl SlskRuntime {
 
     // Nothing signs in while the guard lives, for changes to the route a session would take
     pub async fn suspend(&self) -> Suspended<'_> {
+        lock_std(&self.connect_cancel).cancel();
         let mut live = self.live.lock().await;
         if let Some(session) = live.session.take() {
             session.shutdown();
@@ -409,8 +441,19 @@ impl SlskRuntime {
         Suspended { _live: live }
     }
 
+    pub fn upload_speed(&self) -> u64 {
+        let Ok(live) = self.live.try_lock() else {
+            return 0;
+        };
+        live.session
+            .as_ref()
+            .filter(|session| session.is_alive())
+            .map_or(0, Session::upload_speed)
+    }
+
     pub async fn session(&self) -> Result<Session, String> {
         const STOPPING: &str = "Soulseek: the engine is stopping";
+        const INTERRUPTED: &str = "Soulseek: sign-in was interrupted";
         let mut live = self.live.lock().await;
         if self.closed.is_cancelled() {
             return Err(STOPPING.into());
@@ -441,7 +484,14 @@ impl SlskRuntime {
                 return Err(message.clone());
             }
         }
-        self.rescan().await;
+        let attempt = CancellationToken::new();
+        *lock_std(&self.connect_cancel) = attempt.clone();
+        tokio::select! {
+            biased;
+            () = self.closed.cancelled() => return Err(STOPPING.into()),
+            () = attempt.cancelled() => return Err(INTERRUPTED.into()),
+            _ = self.rescan() => {}
+        }
         let proxy = options.p2p_proxy_connector()?;
         let config = SessionConfig {
             username,
@@ -461,6 +511,7 @@ impl SlskRuntime {
         let connected = tokio::select! {
             biased;
             () = self.closed.cancelled() => return Err(STOPPING.into()),
+            () = attempt.cancelled() => return Err(INTERRUPTED.into()),
             connected = Session::connect(config) => connected,
         };
         match connected {
@@ -480,25 +531,26 @@ impl SlskRuntime {
         }
     }
 
-    fn phase_for(&self, uri: &str) -> Arc<StdMutex<DownloadPhase>> {
-        self.phases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(uri.to_string())
-            .or_default()
-            .clone()
-    }
-
-    fn forget_phase(&self, uri: &str) {
-        self.phases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(uri);
+    fn register_phase(
+        &self,
+        gid: &str,
+        uri: &str,
+    ) -> (Arc<StdMutex<DownloadPhase>>, PhaseGuard<'_>) {
+        let phase = Arc::new(StdMutex::new(DownloadPhase::default()));
+        lock_std(&self.phases).insert(gid.to_string(), (uri.to_string(), phase.clone()));
+        (
+            phase,
+            PhaseGuard {
+                runtime: self,
+                gid: gid.to_string(),
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub async fn download(
         &self,
+        gid: &str,
         uri: &str,
         dir: &str,
         out: &str,
@@ -527,29 +579,30 @@ impl SlskRuntime {
         let part = part_path(dir, &target);
         let keep_existing = options.get_bool("auto-file-renaming").unwrap_or(true);
         let final_path = out_path(dir, &target, out);
-        let phase = self.phase_for(uri);
+        let (phase, _phase_guard) = self.register_phase(gid, uri);
+        let received = Arc::new(AtomicU64::new(0));
         let job = DownloadJob {
             target,
             part_path: part,
             final_path,
             keep_existing,
             total,
-            completed: completed.clone(),
-            phase: phase.clone(),
+            completed,
+            phase,
             throttle,
             cancel,
         };
         connections.store(1, Ordering::Relaxed);
-        let transfer = session.download(job);
+        let transfer = session.download_with_received(job, Some(received.clone()));
         tokio::pin!(transfer);
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut previous = completed.load(Ordering::Relaxed);
+        let mut previous = 0u64;
         let result = loop {
             tokio::select! {
                 result = &mut transfer => break result,
                 _ = interval.tick() => {
-                    let current = completed.load(Ordering::Relaxed);
+                    let current = received.load(Ordering::Relaxed);
                     speed.store(current.saturating_sub(previous), Ordering::Relaxed);
                     previous = current;
                 }
@@ -557,7 +610,6 @@ impl SlskRuntime {
         };
         speed.store(0, Ordering::Relaxed);
         connections.store(0, Ordering::Relaxed);
-        self.forget_phase(uri);
         result.map_err(|error| error.to_string())
     }
 
@@ -569,8 +621,12 @@ impl SlskRuntime {
         let mut results = Vec::new();
         let mut files = 0usize;
         while files < limit {
-            let Ok(Some(mut response)) = tokio::time::timeout_at(deadline, stream.rx.recv()).await
-            else {
+            let next = tokio::select! {
+                biased;
+                () = self.closed.cancelled() => break,
+                res = tokio::time::timeout_at(deadline, stream.rx.recv()) => res,
+            };
+            let Ok(Some(mut response)) = next else {
                 break;
             };
             response.files.truncate(limit - files);
@@ -587,12 +643,25 @@ impl SlskRuntime {
     }
 
     pub async fn browse(&self, user: &str) -> Result<Value, String> {
-        let dirs = self.browse_dirs(user, 0).await?;
+        let request = self.next_browse_id.fetch_add(1, Ordering::Relaxed);
+        let dirs = self.browse_dirs(user, request).await?;
         Ok(dirs_json(user, &dirs))
     }
 
     fn browse_token(&self, user: &str, request: u64) -> CancellationToken {
-        lock_std(&self.browse_cancels)
+        let mut cancels = lock_std(&self.browse_cancels);
+        if cancels.len() >= MAX_BROWSE_CANCELS
+            && !cancels.contains_key(&(user.to_string(), request))
+        {
+            cancels.retain(|_, token| !token.is_cancelled());
+            if cancels.len() >= MAX_BROWSE_CANCELS {
+                let oldest = cancels.keys().min_by_key(|(_, id)| *id).cloned();
+                if let Some(key) = oldest {
+                    cancels.remove(&key);
+                }
+            }
+        }
+        cancels
             .entry((user.to_string(), request))
             .or_default()
             .clone()
@@ -610,6 +679,7 @@ impl SlskRuntime {
         let result = tokio::select! {
             biased;
             () = cancel.cancelled() => Err("cancelled".to_string()),
+            () = self.closed.cancelled() => Err("Soulseek: the engine is stopping".to_string()),
             result = browse => result,
         };
         lock_std(&self.browse_cancels).remove(&(user.to_string(), request));
@@ -633,7 +703,7 @@ impl SlskRuntime {
     pub async fn start_search(&self, query: &str) -> Result<u64, String> {
         let session = self.session().await?;
         let mut stream = session.search(query).map_err(|error| error.to_string())?;
-        let cancel = CancellationToken::new();
+        let cancel = self.closed.child_token();
         let run = Arc::new(StdMutex::new(SearchRun {
             query: query.trim().to_string(),
             state: SearchState::Running,
@@ -736,6 +806,7 @@ impl SlskRuntime {
         user: &str,
         folder: &str,
     ) -> Result<Vec<RemoteFile>, String> {
+        let folder = folder.trim_end_matches('\\');
         let prefix = format!("{folder}\\");
         let direct = self.folder(user, folder).await;
         if let Ok(files) = &direct {
@@ -767,28 +838,55 @@ impl SlskRuntime {
             .is_some_and(|session| session.cancel_upload(user, path))
     }
 
+    fn download_phases_json(&self) -> Vec<Value> {
+        let mut items: Vec<(String, String, DownloadPhase)> = lock_std(&self.phases)
+            .iter()
+            .map(|(gid, (uri, phase))| {
+                let phase = *lock_std(phase);
+                (gid.clone(), uri.clone(), phase)
+            })
+            .collect();
+        items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        items
+            .into_iter()
+            .map(|(_, uri, phase)| {
+                json!({ "uri": uri, "phase": phase_name(phase), "queuePosition": match phase {
+                    DownloadPhase::Queued(place) => json!(place),
+                    _ => Value::Null,
+                }})
+            })
+            .collect()
+    }
+
     pub async fn status(&self, options: &EngineOptions) -> Value {
         let counts = self.shares.counts();
+        let enabled = options.slsk_enabled();
+        let transfers = self.download_phases_json();
+        let has_password = tokio::task::spawn_blocking(has_password_fast)
+            .await
+            .unwrap_or(false);
         let mut status = json!({
-            "enabled": options.slsk_enabled(),
+            "enabled": enabled,
             "username": options.slsk_username(),
             "server": options.slsk_server(),
-            "hasPassword": tokio::task::spawn_blocking(resolved_password).await.ok().flatten().is_some(),
-            "sharing": options.slsk_share_enabled(),
-            "sharedFiles": counts.files,
-            "sharedFolders": counts.folders,
-            "unreadableShares": counts.unreadable,
+            "hasPassword": has_password,
+            "sharing": enabled && options.slsk_share_enabled(),
+            "sharedFiles": if enabled { counts.files } else { 0 },
+            "sharedFolders": if enabled { counts.folders } else { 0 },
+            "unreadableShares": if enabled { counts.unreadable } else { 0 },
             "uploadSlots": options.slsk_upload_slots(),
-            "state": if options.slsk_enabled() { "idle" } else { "disabled" },
+            "state": if enabled { "idle" } else { "disabled" },
             "uploads": [],
+            "downloads": transfers,
         });
+        if !enabled {
+            return status;
+        }
         let Some(map) = status.as_object_mut() else {
             return status;
         };
         let Ok(live) = self.live.try_lock() else {
-            if options.slsk_enabled() {
-                map.insert("state".into(), "connecting".into());
-            }
+            map.insert("state".into(), "connecting".into());
             return status;
         };
         if let Some((_, _, message)) = &live.failed {
@@ -827,22 +925,6 @@ impl SlskRuntime {
                     .unwrap_or_else(|| "disconnected".into())),
             );
         }
-        let transfers: Vec<Value> = self
-            .phases
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .map(|(uri, phase)| {
-                let phase = *phase
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                json!({ "uri": uri, "phase": phase_name(phase), "queuePosition": match phase {
-                    DownloadPhase::Queued(place) => json!(place),
-                    _ => Value::Null,
-                }})
-            })
-            .collect();
-        map.insert("downloads".into(), transfers.into());
         status
     }
 }
@@ -887,6 +969,7 @@ fn file_json(user: &str, file: &RemoteFile) -> Value {
 }
 
 pub fn within_folder(files: Vec<RemoteFile>, folder: &str) -> Vec<RemoteFile> {
+    let folder = folder.trim_end_matches('\\');
     let prefix = format!("{folder}\\");
     files
         .into_iter()
@@ -955,6 +1038,7 @@ fn local_dir_within(
     let name = parts.pop().unwrap_or(file_path);
     let components: Vec<&str> = match folder {
         Some(folder) => {
+            let folder = folder.trim_end_matches('\\');
             let top = folder.rsplit('\\').next().unwrap_or(folder);
             let below = file_path
                 .strip_prefix(folder)
@@ -971,6 +1055,13 @@ fn local_dir_within(
     };
     let mut sanitized: Vec<String> = components.into_iter().map(sanitize_component).collect();
     let used = base_dir.len() + sanitize_component(name).len() + PATH_SLACK;
+    let max_depth = ((budget.saturating_sub(used)) / 9).clamp(1, MAX_LOCAL_DEPTH);
+    if sanitized.len() > max_depth {
+        let head = sanitized[..max_depth - 1].to_vec();
+        let tail = sanitized[max_depth - 1..].join("_");
+        sanitized = head;
+        sanitized.push(sanitize_component(&tail));
+    }
     let spent: usize = sanitized.iter().map(|part| part.len() + 1).sum();
     if used + spent > budget && !sanitized.is_empty() {
         let each = (budget.saturating_sub(used) / sanitized.len())
@@ -1000,6 +1091,7 @@ pub fn folder_download_plan(
     files: &[RemoteFile],
     base_dir: &str,
 ) -> Vec<(String, String, String)> {
+    let folder = folder.trim_end_matches('\\');
     let prefix = format!("{folder}\\");
     files
         .iter()
@@ -1023,6 +1115,32 @@ pub fn folder_download_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::LazyLock;
+
+    static RESOLVER_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+        LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    struct ResolverGuard {
+        prev: Option<Arc<dyn SlskCredentialResolver>>,
+    }
+
+    impl ResolverGuard {
+        fn install(next: Option<Arc<dyn SlskCredentialResolver>>) -> Self {
+            let mut guard = RESOLVER
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = std::mem::replace(&mut *guard, next);
+            Self { prev }
+        }
+    }
+
+    impl Drop for ResolverGuard {
+        fn drop(&mut self) {
+            *RESOLVER
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = self.prev.take();
+        }
+    }
 
     fn target_of(user: &str, path: &str) -> SlskTarget {
         SlskTarget {
@@ -1039,6 +1157,13 @@ mod tests {
                 .map(|(key, value)| (key.to_string(), value.clone()))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn fingerprint_reflects_proxy_credential_changes() {
+        let a = options_with(&[("p2p-proxy", json!("socks5://user:pass1@127.0.0.1:1080"))]);
+        let b = options_with(&[("p2p-proxy", json!("socks5://user:pass2@127.0.0.1:1080"))]);
+        assert_ne!(fingerprint(&a, "pw"), fingerprint(&b, "pw"));
     }
 
     #[test]
@@ -1087,8 +1212,10 @@ mod tests {
     }
 
     // A server that accepts and never answers, so a sign-in stays in flight
-    async fn silent_server(dir: &Path) -> (tokio::net::TcpListener, Arc<SlskRuntime>) {
-        set_credential_resolver(Some(Arc::new(FixedPassword)));
+    async fn silent_server(
+        dir: &Path,
+    ) -> (tokio::net::TcpListener, Arc<SlskRuntime>, ResolverGuard) {
+        let guard = ResolverGuard::install(Some(Arc::new(FixedPassword)));
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = server.local_addr().unwrap().to_string();
         let options = options_with(&[
@@ -1102,13 +1229,14 @@ mod tests {
             Arc::new(RateLimiter::unlimited()),
             Arc::new(AsyncRwLock::new(options)),
         );
-        (server, runtime)
+        (server, runtime, guard)
     }
 
     #[tokio::test]
     async fn sharing_signs_in_again_when_no_session_is_left() {
+        let _lock = RESOLVER_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let (server, runtime) = silent_server(dir.path()).await;
+        let (server, runtime, _guard) = silent_server(dir.path()).await;
         runtime.apply().await;
         tokio::time::timeout(Duration::from_secs(5), server.accept())
             .await
@@ -1142,16 +1270,19 @@ mod tests {
         stream
     }
 
-    async fn retrying_server(dir: &Path) -> (tokio::net::TcpListener, Arc<SlskRuntime>) {
-        let (server, mut runtime) = silent_server(dir).await;
+    async fn retrying_server(
+        dir: &Path,
+    ) -> (tokio::net::TcpListener, Arc<SlskRuntime>, ResolverGuard) {
+        let (server, mut runtime, guard) = silent_server(dir).await;
         Arc::get_mut(&mut runtime).unwrap().share_retry = Duration::from_millis(100);
-        (server, runtime)
+        (server, runtime, guard)
     }
 
     #[tokio::test]
     async fn sharing_comes_back_after_the_connection_is_lost() {
+        let _lock = RESOLVER_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let (server, runtime) = retrying_server(dir.path()).await;
+        let (server, runtime, _guard) = retrying_server(dir.path()).await;
         runtime.sign_in_to_share().await;
         drop(accept_login(&server, &[]).await);
         let _second = accept_login(&server, &[]).await;
@@ -1160,8 +1291,9 @@ mod tests {
 
     #[tokio::test]
     async fn sharing_stays_off_after_signing_in_from_another_location() {
+        let _lock = RESOLVER_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let (server, runtime) = retrying_server(dir.path()).await;
+        let (server, runtime, _guard) = retrying_server(dir.path()).await;
         runtime.sign_in_to_share().await;
         let _connection = accept_login(&server, &[41]).await;
         assert!(
@@ -1174,8 +1306,9 @@ mod tests {
 
     #[tokio::test]
     async fn closing_abandons_a_sign_in_that_is_still_waiting() {
+        let _lock = RESOLVER_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let (server, runtime) = silent_server(dir.path()).await;
+        let (server, runtime, _guard) = silent_server(dir.path()).await;
         let signing_in = tokio::spawn({
             let runtime = runtime.clone();
             async move { runtime.session().await.map(drop) }
@@ -1188,6 +1321,26 @@ mod tests {
         assert!(error.contains("stopping"), "{error}");
         assert!(runtime.session().await.is_err());
         assert!(runtime.live.lock().await.session.is_none());
+    }
+
+    #[tokio::test]
+    async fn suspending_interrupts_an_in_flight_sign_in() {
+        let _lock = RESOLVER_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (server, runtime, _guard) = silent_server(dir.path()).await;
+        let signing_in = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.session().await.map(drop) }
+        });
+        let _connection = server.accept().await.unwrap();
+        let route = tokio::time::timeout(Duration::from_secs(2), runtime.suspend())
+            .await
+            .expect("suspend waited for the sign-in");
+        drop(route);
+        let error = signing_in.await.unwrap().unwrap_err();
+        assert!(error.contains("interrupted"), "{error}");
+        assert!(runtime.live.lock().await.failed.is_none());
+        runtime.close().await;
     }
 
     #[tokio::test]
@@ -1231,6 +1384,18 @@ mod tests {
             runtime.browse_dirs("bob", 1).await.unwrap_err(),
             "cancelled"
         );
+    }
+
+    #[tokio::test]
+    async fn disabled_status_never_surfaces_a_stale_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime(dir.path());
+        runtime.live.lock().await.failed = Some((Instant::now(), "fp".into(), "old error".into()));
+        let status = runtime
+            .status(&options_with(&[("slsk-enable", json!(false))]))
+            .await;
+        assert_eq!(status["state"], "disabled");
+        assert!(status.get("error").is_none());
     }
 
     fn runtime(dir: &Path) -> Arc<SlskRuntime> {
@@ -1347,6 +1512,10 @@ mod tests {
         assert_eq!(relative.components().count(), 3);
         let again = local_dir_within(base, &path, Some(&folder), false, 240);
         assert_eq!(dir, again);
+
+        let deep = format!("{}\\song.flac", vec!["sub"; 40].join("\\"));
+        let deep_dir = local_dir_within(base, &deep, Some("sub"), false, 240);
+        assert!(deep_dir.to_string_lossy().len() + 20 <= 240, "{deep_dir:?}");
     }
 
     #[test]
@@ -1471,7 +1640,7 @@ mod tests {
     }
 
     #[test]
-    fn credential_file_resolver_reads_the_password_only() {
+    fn credential_file_resolver_reads_non_empty_password_only() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(CREDENTIALS_FILE),
@@ -1480,6 +1649,8 @@ mod tests {
         .unwrap();
         let resolver = FileCredentialResolver::new(dir.path());
         assert_eq!(resolver.password().as_deref(), Some("pw"));
+        std::fs::write(dir.path().join(CREDENTIALS_FILE), r#"{"password":""}"#).unwrap();
+        assert_eq!(resolver.password(), None);
         assert_eq!(FileCredentialResolver::new("/missing").password(), None);
     }
 }

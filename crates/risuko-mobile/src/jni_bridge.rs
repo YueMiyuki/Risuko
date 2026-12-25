@@ -4,11 +4,10 @@ use std::sync::{Arc, Once, OnceLock};
 
 use jni::errors::LogErrorAndDefault;
 use jni::objects::{Global, JClass, JObject, JString};
-use jni::sys::{jint, jstring, JNI_VERSION_1_6};
+use jni::sys::{jboolean, jint, jstring, JNI_VERSION_1_6};
 use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue, JavaVM};
 use risuko_core::RisukoCore;
 use serde_json::{json, Value};
-use tokio::sync::broadcast::error::RecvError;
 
 use crate::dispatch::dispatch_call;
 
@@ -143,6 +142,7 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'lo
     files_dir: JString<'local>,
     cache_dir: JString<'local>,
     default_download_dir: JString<'local>,
+    opened: jboolean,
 ) -> jstring {
     env.with_env(|env| -> jni::errors::Result<jstring> {
         init_android_runtime(env, &class, app_context);
@@ -154,7 +154,13 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'lo
             default_download_dir.try_to_string(env)?
         };
 
-        if CORE.get().is_some() {
+        if let Some(core) = CORE.get() {
+            let core = core.clone();
+            core.runtime_handle().spawn(async move {
+                if let Err(err) = crate::ensure_warm_engine(&core, opened).await {
+                    tracing::error!("Android engine start failed: {err}");
+                }
+            });
             return env
                 .new_string(json!({ "ok": true, "alreadyInitialized": true }).to_string())
                 .map(|js| js.into_raw());
@@ -174,24 +180,20 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'lo
             }
         };
 
-        let mut rx = core.subscribe();
+        let _ = CORE.set(core.clone());
+
+        let mut events = core.subscribe_lossless();
         core.runtime_handle().spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        if let Ok(text) = serde_json::to_string(&ev) {
-                            emit_core_event_to_kotlin(&text);
-                        }
-                    }
-                    Err(RecvError::Lagged(n)) => {
-                        tracing::warn!("Android core event channel lagged by {n} events");
-                        emit_core_event_to_kotlin(r#"{"kind":"task-list-changed"}"#);
-                    }
-                    Err(RecvError::Closed) => break,
+            while let Some(event) = events.recv().await {
+                if let Ok(text) = serde_json::to_string(&event) {
+                    emit_core_event_to_kotlin(&text);
                 }
             }
         });
 
+        if !opened {
+            core.hold_resume();
+        }
         let start_core = core.clone();
         core.runtime_handle().spawn(async move {
             if let Err(err) = start_core.start_engine().await {
@@ -199,7 +201,6 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'lo
             }
         });
 
-        let _ = CORE.set(core);
         env.new_string(json!({ "ok": true }).to_string())
             .map(|js| js.into_raw())
     })
@@ -244,7 +245,7 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeCall<'lo
             .runtime_handle()
             .block_on(async move { dispatch_call(&core, &method_str, effective_params).await });
         let out = match result {
-            Ok(val) => json!({ "ok": val }),
+            Ok(val) => Value::Object(serde_json::Map::from_iter([("ok".to_string(), val)])),
             Err(err) => json!({ "err": err }),
         };
         env.new_string(out.to_string()).map(|js| js.into_raw())

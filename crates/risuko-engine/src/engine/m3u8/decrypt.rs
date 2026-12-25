@@ -1,10 +1,11 @@
-use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, KeyIvInit};
+use risuko_util::aes128_cbc_decrypt_in_place;
 
 use super::download::RequestHeaders;
-
-type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
+use super::parser::waiting_can_help;
 
 const MAX_KEY_BYTES: usize = 1024;
+const DECRYPT_CHUNK_BYTES: usize = 64 * 1024;
+pub(super) const KEY_UNREACHABLE: &str = "Failed to fetch decryption key";
 
 pub(super) async fn fetch_decryption_key(
     key_uri: &str,
@@ -16,7 +17,10 @@ pub(super) async fn fetch_decryption_key(
         .headers(headers.for_url(key_uri))
         .send()
         .await
-        .map_err(|e| format!("Failed to fetch decryption key: {e}"))?;
+        .map_err(|e| match waiting_can_help(&e) {
+            true => format!("{KEY_UNREACHABLE}: {e}"),
+            false => format!("Could not request the decryption key: {e}"),
+        })?;
 
     if !resp.status().is_success() {
         return Err(format!("Key fetch failed with status {}", resp.status()));
@@ -39,38 +43,112 @@ pub(super) async fn fetch_decryption_key(
     Ok(key)
 }
 
-pub fn iv_from_sequence(sequence_number: u64) -> [u8; 16] {
-    let val = sequence_number as u128;
-    val.to_be_bytes()
+pub fn iv_from_sequence(sequence_number: u128) -> [u8; 16] {
+    sequence_number.to_be_bytes()
 }
 
-pub fn decrypt_segment(
-    mut data: Vec<u8>,
-    key: &[u8; 16],
-    iv: &[u8; 16],
-) -> Result<Vec<u8>, String> {
-    if data.is_empty() {
-        return Ok(data);
+pub(super) struct SegmentDecryptor {
+    key: [u8; 16],
+    iv: [u8; 16],
+    buffer: Vec<u8>,
+    plain: usize,
+    received: usize,
+}
+
+impl SegmentDecryptor {
+    pub fn new(key: [u8; 16], iv: [u8; 16]) -> Self {
+        Self {
+            key,
+            iv,
+            buffer: Vec::new(),
+            plain: 0,
+            received: 0,
+        }
     }
 
-    if !data.len().is_multiple_of(16) {
-        return Err(format!(
-            "Ciphertext length {} is not a multiple of 16",
-            data.len()
-        ));
+    pub fn ciphertext_len(&self) -> usize {
+        self.received
     }
 
-    let plain_len = Aes128CbcDec::new(key.into(), iv.into())
-        .decrypt_padded::<Pkcs7>(&mut data)
-        .map_err(|e| format!("AES decryption failed: {e}"))?
-        .len();
-    data.truncate(plain_len);
-    Ok(data)
+    // the last block is always held back, since only it carries the padding
+    pub fn push(&mut self, data: &[u8]) -> Result<&[u8], String> {
+        self.buffer.drain(..std::mem::take(&mut self.plain));
+        self.buffer.extend_from_slice(data);
+        self.received += data.len();
+        if self.buffer.len() >= DECRYPT_CHUNK_BYTES {
+            let ready = (self.buffer.len() - 1) / 16 * 16;
+            self.plain = self.decrypt(ready, false)?;
+        }
+        Ok(&self.buffer[..self.plain])
+    }
+
+    pub fn finish(&mut self) -> Result<&[u8], String> {
+        self.buffer.drain(..std::mem::take(&mut self.plain));
+        if !self.received.is_multiple_of(16) {
+            return Err(format!(
+                "Ciphertext length {} is not a multiple of 16",
+                self.received
+            ));
+        }
+        if !self.buffer.is_empty() {
+            self.plain = self.decrypt(self.buffer.len(), true)?;
+        }
+        Ok(&self.buffer[..self.plain])
+    }
+
+    fn decrypt(&mut self, len: usize, unpad: bool) -> Result<usize, String> {
+        aes128_cbc_decrypt_in_place(&mut self.buffer[..len], &self.key, &mut self.iv, unpad)
+            .map_err(|e| format!("AES decryption failed: {e}"))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aes::cipher::block_padding::Pkcs7;
+
+    fn decrypt_segment(data: Vec<u8>, key: &[u8; 16], iv: &[u8; 16]) -> Result<Vec<u8>, String> {
+        let mut decryptor = SegmentDecryptor::new(*key, *iv);
+        let mut plain = decryptor.push(&data)?.to_vec();
+        plain.extend_from_slice(decryptor.finish()?);
+        Ok(plain)
+    }
+
+    #[test]
+    fn decrypting_in_pieces_matches_the_plaintext() {
+        use aes::cipher::{BlockModeEncrypt, KeyIvInit};
+        let (key, iv) = ([1u8; 16], [2u8; 16]);
+        let chunk = DECRYPT_CHUNK_BYTES;
+        for len in [
+            0,
+            1,
+            15,
+            16,
+            chunk - 16,
+            chunk - 1,
+            chunk,
+            chunk + 1,
+            3 * chunk + 5,
+        ] {
+            let plain: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut buf = plain.clone();
+            buf.resize(len + 16, 0);
+            let ciphertext = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &iv.into())
+                .encrypt_padded::<Pkcs7>(&mut buf, len)
+                .unwrap()
+                .to_vec();
+            for piece in [1, 17, 4096, chunk, 100_003] {
+                let mut decryptor = SegmentDecryptor::new(key, iv);
+                let mut out = Vec::new();
+                for data in ciphertext.chunks(piece) {
+                    out.extend_from_slice(decryptor.push(data).unwrap());
+                    assert!(decryptor.buffer.len() < chunk + piece + 16);
+                }
+                out.extend_from_slice(decryptor.finish().unwrap());
+                assert_eq!(out, plain, "length {len}, pieces of {piece}");
+            }
+        }
+    }
 
     async fn serve_body(len: usize) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -112,6 +190,10 @@ mod tests {
         let iv = iv_from_sequence(256);
         assert_eq!(iv[14], 1);
         assert_eq!(iv[15], 0);
+
+        let iv = iv_from_sequence(u128::from(u64::MAX) + 1);
+        assert_eq!(iv[7], 1);
+        assert_eq!(iv[8..16], [0u8; 8]);
     }
 
     #[test]

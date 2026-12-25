@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use md5::{Digest, Md5};
@@ -25,13 +25,15 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const INDIRECT_TIMEOUT: Duration = Duration::from_secs(25);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
+const SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const PING_EVERY: Duration = Duration::from_secs(120);
 const SIGNED_IN_ELSEWHERE: &str = "signed in from another location";
 const MAJOR_VERSION: u32 = 177;
 const MINOR_VERSION: u32 = 1;
 const MAX_QUERY: usize = 256;
 const MAX_SEARCH_HITS: usize = 100;
-const MAX_PEERS: usize = 256;
+pub(crate) const MAX_PEERS: usize = 256;
+const SEARCH_CHANNEL_CAP: usize = 256;
 const PARENT_HANDSHAKE: Duration = Duration::from_secs(30);
 const PARENT_IDLE: Duration = Duration::from_secs(5 * 60);
 
@@ -73,13 +75,20 @@ impl std::fmt::Debug for SessionConfig {
 }
 
 struct Pending {
-    tx: Option<oneshot::Sender<BoxedIo>>,
+    tx: Option<oneshot::Sender<(BoxedIo, Option<IpAddr>)>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PeerAddr {
+    Online(SocketAddr),
+    NoPort(IpAddr),
+    Offline,
 }
 
 pub(crate) enum DlEvent {
     Place(u32),
     Granted { token: u32, size: u64 },
-    File(BoxedIo),
+    File { token: u32, stream: BoxedIo },
     Denied(String),
     Failed,
     LinkLost,
@@ -120,24 +129,26 @@ pub(crate) struct ActiveUpload {
     pub real: PathBuf,
     pub link: PeerLink,
     pub sent: Arc<AtomicU64>,
-    pub progress: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
+    pub speed: Arc<AtomicU64>,
     pub cancel: CancellationToken,
 }
+
+type FolderWaiter = oneshot::Sender<Result<Vec<RemoteDir>, String>>;
 
 #[derive(Default)]
 pub(crate) struct State {
     pub peers: HashMap<String, Vec<PeerLink>>,
+    pub peer_ips: HashMap<String, IpAddr>,
     pending: HashMap<u32, Pending>,
-    addr_waiters: HashMap<String, Vec<oneshot::Sender<Option<SocketAddr>>>>,
-    pub searches: HashMap<u32, mpsc::UnboundedSender<SearchResponse>>,
+    addr_waiters: HashMap<String, Vec<(u64, oneshot::Sender<PeerAddr>)>>,
+    pub searches: HashMap<u32, mpsc::Sender<SearchResponse>>,
     pub browses: HashMap<String, Browse>,
-    pub folders: HashMap<u32, oneshot::Sender<Result<Vec<RemoteDir>, String>>>,
+    pub folders: HashMap<(String, u32), FolderWaiter>,
     pub downloads: HashMap<(String, String), DlSlot>,
-    pub dl_tokens: HashMap<u32, (String, String)>,
+    pub dl_tokens: HashMap<(String, u32), String>,
     pub queue: VecDeque<QueuedUpload>,
     pub active: HashMap<u64, ActiveUpload>,
     pub up_waiters: HashMap<u32, oneshot::Sender<Result<(), String>>>,
-    pub offline: HashSet<String>,
 }
 
 pub(crate) struct Inner {
@@ -156,20 +167,96 @@ pub(crate) struct Inner {
     pub avg_upload_speed: AtomicU32,
     has_parent: AtomicBool,
     trying_parent: AtomicBool,
+    parent_cancel: Mutex<CancellationToken>,
     inbound: Semaphore,
+    connect_backs: Arc<Semaphore>,
     listen_error: Mutex<Option<String>>,
     listening_on: Mutex<Option<u16>>,
-    pub peer_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub peer_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     search_replies: Arc<Semaphore>,
+    share_replies: Arc<Semaphore>,
+    pub parse_permits: Arc<Semaphore>,
+}
+
+struct SessionOwner {
+    inner: Arc<Inner>,
+}
+
+impl Drop for SessionOwner {
+    fn drop(&mut self) {
+        self.inner.close_with("shut down");
+    }
 }
 
 #[derive(Clone)]
 pub struct Session {
-    pub(crate) inner: Arc<Inner>,
+    owner: Arc<SessionOwner>,
+}
+
+impl Session {
+    pub(crate) fn inner(&self) -> &Arc<Inner> {
+        &self.owner.inner
+    }
 }
 
 fn ipv4(value: u32) -> IpAddr {
     IpAddr::V4(Ipv4Addr::from(value))
+}
+
+fn parse_server_addr(server: &str) -> Result<(String, u16), SlskError> {
+    let invalid = || SlskError::Invalid("the server must be host:port".into());
+    let (host, port) = server.rsplit_once(':').ok_or_else(invalid)?;
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(invalid)?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+        .trim();
+    if host.is_empty() || host.contains(['[', ']']) {
+        return Err(invalid());
+    }
+    Ok((host.to_string(), port))
+}
+
+struct AddrWaiterGuard {
+    inner: Arc<Inner>,
+    user: String,
+    id: u64,
+}
+
+impl Drop for AddrWaiterGuard {
+    fn drop(&mut self) {
+        let mut state = lock(&self.inner.state);
+        if let Some(waiters) = state.addr_waiters.get_mut(&self.user) {
+            waiters.retain(|(id, _)| *id != self.id);
+            if waiters.is_empty() {
+                state.addr_waiters.remove(&self.user);
+            }
+        }
+    }
+}
+
+struct FolderWaiterGuard {
+    inner: Arc<Inner>,
+    key: (String, u32),
+}
+
+impl Drop for FolderWaiterGuard {
+    fn drop(&mut self) {
+        lock(&self.inner.state).folders.remove(&self.key);
+    }
+}
+
+struct ResetFlag(Arc<AtomicBool>);
+
+impl Drop for ResetFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Inner {
@@ -190,20 +277,29 @@ impl Inner {
         &self.cfg.username
     }
 
-    async fn peer_address(&self, user: &str) -> Option<SocketAddr> {
+    pub fn listening_port(&self) -> Option<u16> {
+        *lock(&self.listening_on)
+    }
+
+    async fn peer_address(self: &Arc<Self>, user: &str) -> Option<PeerAddr> {
+        let id = self.new_id();
         let (tx, rx) = oneshot::channel();
         lock(&self.state)
             .addr_waiters
             .entry(user.to_string())
             .or_default()
-            .push(tx);
+            .push((id, tx));
+        let _guard = AddrWaiterGuard {
+            inner: self.clone(),
+            user: user.to_string(),
+            id,
+        };
         self.send_server(Writer::new().str(user).frame32(3));
-        timeout(CONNECT_TIMEOUT, rx).await.ok()?.ok()?
+        timeout(CONNECT_TIMEOUT, rx).await.ok()?.ok()
     }
 
-    fn unreachable(&self, user: &str, reported: Option<&SocketAddr>) -> SlskError {
-        let offline = lock(&self.state).offline.contains(user);
-        unreachable_error(user, offline, reported.map(SocketAddr::ip), self.public_ip)
+    fn unreachable(&self, user: &str, reported: Option<IpAddr>, offline: bool) -> SlskError {
+        unreachable_error(user, offline, reported, self.public_ip)
     }
 
     async fn connect_direct(&self, addr: SocketAddr) -> Result<BoxedIo, SlskError> {
@@ -222,24 +318,39 @@ impl Inner {
         self: &Arc<Self>,
         user: &str,
         kind: &'static str,
-    ) -> Result<BoxedIo, SlskError> {
-        let token = self.new_token();
-        let (tx, mut rx) = oneshot::channel();
-        lock(&self.state)
-            .pending
-            .insert(token, Pending { tx: Some(tx) });
-        let _guard = PendingGuard {
-            inner: self.clone(),
-            token,
+    ) -> Result<(BoxedIo, Option<IpAddr>), SlskError> {
+        let can_indirect = self.listening_port().is_some();
+        let (mut rx, _guard) = if can_indirect {
+            let token = self.new_token();
+            let (tx, rx) = oneshot::channel();
+            lock(&self.state)
+                .pending
+                .insert(token, Pending { tx: Some(tx) });
+            self.send_server(Writer::new().u32(token).str(user).str(kind).frame32(18));
+            (
+                Some(rx),
+                Some(PendingGuard {
+                    inner: self.clone(),
+                    token,
+                }),
+            )
+        } else {
+            (None, None)
         };
-        self.send_server(Writer::new().u32(token).str(user).str(kind).frame32(18));
         let reported = OnceLock::new();
         let direct = async {
-            let addr = self
-                .peer_address(user)
-                .await
-                .ok_or_else(|| self.unreachable(user, None))?;
-            let _ = reported.set(addr);
+            let addr = match self.peer_address(user).await {
+                Some(PeerAddr::Online(addr)) => {
+                    let _ = reported.set(addr.ip());
+                    addr
+                }
+                Some(PeerAddr::NoPort(ip)) => {
+                    let _ = reported.set(ip);
+                    return Err(self.unreachable(user, Some(ip), false));
+                }
+                Some(PeerAddr::Offline) => return Err(SlskError::UserOffline(user.to_string())),
+                None => return Err(self.unreachable(user, None, false)),
+            };
             tracing::debug!("[slsk] the server reports {user} at {addr}");
             let mut stream = self.connect_direct(addr).await?;
             let init = Writer::new()
@@ -247,14 +358,16 @@ impl Inner {
                 .str(kind)
                 .u32(0)
                 .frame8(1);
-            stream.write_all(&init).await?;
-            Ok::<_, SlskError>(stream)
+            timeout(CONNECT_TIMEOUT, stream.write_all(&init))
+                .await
+                .map_err(|_| SlskError::Timeout("sending peer greeting"))??;
+            Ok::<_, SlskError>((stream, Some(addr.ip())))
         };
         tokio::pin!(direct);
         let deadline = sleep(INDIRECT_TIMEOUT);
         tokio::pin!(deadline);
         let mut direct_done = false;
-        let mut indirect_done = false;
+        let mut indirect_done = rx.is_none();
         loop {
             tokio::select! {
                 result = &mut direct, if !direct_done => {
@@ -265,20 +378,25 @@ impl Inner {
                         Err(error) => tracing::debug!("[slsk] dialling {user} failed: {error}"),
                     }
                     if indirect_done {
-                        return Err(self.unreachable(user, reported.get()));
+                        return Err(self.unreachable(user, reported.get().copied(), false));
                     }
                 }
-                result = &mut rx, if !indirect_done => {
+                result = async {
+                    match &mut rx {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                }, if !indirect_done => {
                     indirect_done = true;
                     if let Ok(stream) = result {
                         return Ok(stream);
                     }
                     tracing::debug!("[slsk] {user} could not connect back");
                     if direct_done {
-                        return Err(self.unreachable(user, reported.get()));
+                        return Err(self.unreachable(user, reported.get().copied(), false));
                     }
                 }
-                () = &mut deadline => return Err(self.unreachable(user, reported.get())),
+                () = &mut deadline => return Err(self.unreachable(user, reported.get().copied(), false)),
                 () = self.closed.cancelled() => return Err(SlskError::Disconnected),
             }
         }
@@ -297,7 +415,13 @@ impl Inner {
         if code == CODE_SHARE_LIST {
             return self.on_shared_list(user, frame);
         }
-        let payload = &frame[4..];
+        if code == 9 {
+            return self.on_search_response(frame);
+        }
+        if code == 37 {
+            return self.on_folder_response(user, frame);
+        }
+        let payload = &frame[8..];
         let result = match code {
             CODE_SHARE_LIST_REQUEST => {
                 self.on_list_request(link);
@@ -307,15 +431,13 @@ impl Inner {
                 self.on_user_info_request(link);
                 Ok(())
             }
-            9 => self.on_search_response(payload),
             36 => self.on_folder_request(link, payload),
-            37 => self.on_folder_response(payload),
             CODE_TRANSFER_REQUEST => self.on_transfer_request(user, link, payload),
             CODE_TRANSFER_RESPONSE => self.on_transfer_response(payload),
             CODE_QUEUE_UPLOAD => self.on_queue_upload(user, link, payload),
-            CODE_PLACE_RESPONSE => self.on_place_response(user, payload),
-            CODE_UPLOAD_FAILED => self.on_upload_failed(user, payload),
-            CODE_UPLOAD_DENIED => self.on_upload_denied(user, payload),
+            CODE_PLACE_RESPONSE => self.on_place_response(user, link, payload),
+            CODE_UPLOAD_FAILED => self.on_upload_failed(user, link, payload),
+            CODE_UPLOAD_DENIED => self.on_upload_denied(user, link, payload),
             CODE_PLACE_REQUEST => self.on_place_request(user, link, payload),
             _ => Ok(()),
         };
@@ -325,6 +447,13 @@ impl Inner {
     }
 
     fn on_list_request(self: &Arc<Self>, link: &PeerLink) {
+        if link.list_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Ok(permit) = self.share_replies.clone().try_acquire_owned() else {
+            link.list_in_flight.store(false, Ordering::Release);
+            return;
+        };
         let shares = if self.sharing.load(Ordering::Relaxed) {
             self.cfg.shares.clone()
         } else {
@@ -332,16 +461,13 @@ impl Inner {
         };
         let link = link.clone();
         tokio::task::spawn_blocking(move || {
-            link.send(
-                Writer::new()
-                    .raw(&shares.listing())
-                    .frame32(CODE_SHARE_LIST),
-            );
+            let _permit = permit;
+            let _reset = ResetFlag(link.list_in_flight.clone());
+            link.send_shared(shares.listing_frame(CODE_SHARE_LIST));
         });
     }
 
     fn on_user_info_request(&self, link: &PeerLink) {
-        let sharing = self.sharing.load(Ordering::Relaxed);
         let slots = self.slots.load(Ordering::Relaxed);
         let (queued, busy) = {
             let state = lock(&self.state);
@@ -353,40 +479,92 @@ impl Inner {
             .u32(slots as u32)
             .u32(queued)
             .bool(busy < slots)
-            .u32(u32::from(sharing));
+            .u32(0);
         link.send(body.frame32(16));
     }
 
-    fn on_search_response(&self, payload: &[u8]) -> Result<(), SlskError> {
-        let response = parse_search_response(payload)?;
-        if let Some(tx) = lock(&self.state).searches.get(&response.token) {
-            let _ = tx.send(response);
+    fn on_search_response(self: &Arc<Self>, frame: Vec<u8>) {
+        if lock(&self.state).searches.is_empty() {
+            return;
         }
-        Ok(())
+        let Ok(permit) = self.parse_permits.clone().try_acquire_owned() else {
+            return;
+        };
+        let inner = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let Ok(response) = parse_search_response(&frame[8..]) else {
+                return;
+            };
+            if let Some(tx) = lock(&inner.state).searches.get(&response.token) {
+                let _ = tx.try_send(response);
+            }
+        });
     }
 
-    fn on_folder_request(&self, link: &PeerLink, payload: &[u8]) -> Result<(), SlskError> {
+    fn on_folder_request(
+        self: &Arc<Self>,
+        link: &PeerLink,
+        payload: &[u8],
+    ) -> Result<(), SlskError> {
         let mut reader = Reader::new(payload);
         let token = reader.u32()?;
         let folder = reader.str()?;
-        let body = if self.sharing.load(Ordering::Relaxed) {
-            self.cfg.shares.encode_folder(token, &folder)
-        } else {
-            SharedIndex::new().encode_folder(token, &folder)
-        };
-        link.send(Writer::new().raw(&body).frame32(37));
-        Ok(())
-    }
-
-    fn on_folder_response(&self, payload: &[u8]) -> Result<(), SlskError> {
-        let (token, _, dirs) = parse_folder_contents(payload)?;
-        if let Some(waiter) = lock(&self.state).folders.remove(&token) {
-            let _ = waiter.send(Ok(dirs));
+        if link.folder_in_flight.swap(true, Ordering::AcqRel) {
+            return Ok(());
         }
+        let Ok(permit) = self.share_replies.clone().try_acquire_owned() else {
+            link.folder_in_flight.store(false, Ordering::Release);
+            return Ok(());
+        };
+        let shares = if self.sharing.load(Ordering::Relaxed) {
+            self.cfg.shares.clone()
+        } else {
+            SharedIndex::new()
+        };
+        let link = link.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _reset = ResetFlag(link.folder_in_flight.clone());
+            let body = shares.encode_folder(token, &folder);
+            link.send(Writer::new().raw(&body).frame32(37));
+        });
         Ok(())
     }
 
-    fn on_upload_denied(&self, user: &str, payload: &[u8]) -> Result<(), SlskError> {
+    fn on_folder_response(self: &Arc<Self>, user: &str, frame: Vec<u8>) {
+        let expecting = lock(&self.state)
+            .folders
+            .keys()
+            .any(|(owner, _)| owner == user);
+        if !expecting {
+            return;
+        }
+        let Ok(permit) = self.parse_permits.clone().try_acquire_owned() else {
+            return;
+        };
+        let inner = self.clone();
+        let user = user.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let Ok((token, _, dirs)) = parse_folder_contents(&frame[8..]) else {
+                return;
+            };
+            if let Some(waiter) = lock(&inner.state).folders.remove(&(user, token)) {
+                let _ = waiter.send(Ok(dirs));
+            }
+        });
+    }
+
+    fn on_upload_denied(
+        &self,
+        user: &str,
+        link: &PeerLink,
+        payload: &[u8],
+    ) -> Result<(), SlskError> {
+        if !lock(&self.state).peer_matches_verified(user, link.remote_ip) {
+            return Ok(());
+        }
         let mut reader = Reader::new(payload);
         let path = reader.str()?;
         let reason = reader.str()?;
@@ -394,13 +572,29 @@ impl Inner {
         Ok(())
     }
 
-    fn on_upload_failed(&self, user: &str, payload: &[u8]) -> Result<(), SlskError> {
+    fn on_upload_failed(
+        &self,
+        user: &str,
+        link: &PeerLink,
+        payload: &[u8],
+    ) -> Result<(), SlskError> {
+        if !lock(&self.state).peer_matches_verified(user, link.remote_ip) {
+            return Ok(());
+        }
         let path = Reader::new(payload).str()?;
         self.dl_event(user, &path, DlEvent::Failed);
         Ok(())
     }
 
-    fn on_place_response(&self, user: &str, payload: &[u8]) -> Result<(), SlskError> {
+    fn on_place_response(
+        &self,
+        user: &str,
+        link: &PeerLink,
+        payload: &[u8],
+    ) -> Result<(), SlskError> {
+        if !lock(&self.state).peer_matches_verified(user, link.remote_ip) {
+            return Ok(());
+        }
         let mut reader = Reader::new(payload);
         let path = reader.str()?;
         let place = reader.u32()?;
@@ -431,20 +625,26 @@ impl Inner {
         kind: &str,
         stream: BoxedIo,
         origin: LinkOrigin,
+        remote_ip: Option<IpAddr>,
     ) {
         match kind {
             "P" => {
-                let full = {
+                let allowed = {
                     let state = lock(&self.state);
-                    state.peers.len() >= MAX_PEERS && !state.peers.contains_key(&user)
+                    let ip_ok = origin != LinkOrigin::Accepted
+                        || state.peer_matches_verified(&user, remote_ip);
+                    let space = state.peers.len() < MAX_PEERS
+                        || state.peers.contains_key(&user)
+                        || state.peers.keys().any(|other| !state.in_use(other));
+                    ip_ok && space
                 };
-                if !full {
-                    self.adopt_peer(user, stream, origin);
+                if allowed {
+                    self.adopt_peer(user, stream, origin, remote_ip);
                 }
             }
             "F" => {
                 let inner = self.clone();
-                tokio::spawn(async move { inner.on_file_stream(user, stream).await });
+                tokio::spawn(async move { inner.on_file_stream(user, remote_ip, stream).await });
             }
             _ => {}
         }
@@ -454,6 +654,7 @@ impl Inner {
         let Ok(_permit) = self.inbound.try_acquire() else {
             return;
         };
+        let remote_ip = stream.peer_addr().ok().map(|addr| addr.ip());
         let init = async {
             let frame = read_frame_max(&mut stream, MAX_INIT_FRAME).await?;
             let mut reader = Reader::new(&frame);
@@ -476,7 +677,7 @@ impl Inner {
         match identity {
             Some((user, kind)) => {
                 tracing::debug!("[slsk] {user} connected to us ({kind})");
-                self.handle_stream(user, &kind, stream, LinkOrigin::Accepted);
+                self.handle_stream(user, &kind, stream, LinkOrigin::Accepted, remote_ip);
             }
             None => {
                 let pending = lock(&self.state)
@@ -488,7 +689,7 @@ impl Inner {
                     pending.is_some()
                 );
                 if let Some(tx) = pending {
-                    let _ = tx.send(stream);
+                    let _ = tx.send((stream, remote_ip));
                 }
             }
         }
@@ -500,6 +701,7 @@ impl Inner {
         kind: String,
         addr: SocketAddr,
         token: u32,
+        _permit: tokio::sync::OwnedSemaphorePermit,
     ) {
         if kind != "P" && kind != "F" {
             self.send_server(Writer::new().u32(token).str(&user).frame32(1001));
@@ -507,14 +709,23 @@ impl Inner {
         }
         let connected = async {
             let mut stream = self.connect_direct(addr).await?;
-            stream
-                .write_all(&Writer::new().u32(token).frame8(0))
-                .await?;
+            timeout(
+                CONNECT_TIMEOUT,
+                stream.write_all(&Writer::new().u32(token).frame8(0)),
+            )
+            .await
+            .map_err(|_| SlskError::Timeout("sending firewall pierce"))??;
             Ok::<_, SlskError>(stream)
         };
         tracing::debug!("[slsk] {user} asks us to connect to {addr} ({kind})");
         match connected.await {
-            Ok(stream) => self.handle_stream(user, &kind, stream, LinkOrigin::ConnectBack),
+            Ok(stream) => self.handle_stream(
+                user,
+                &kind,
+                stream,
+                LinkOrigin::ConnectBack,
+                Some(addr.ip()),
+            ),
             Err(error) => {
                 tracing::debug!("[slsk] connecting back to {user} failed: {error}");
                 self.send_server(Writer::new().u32(token).str(&user).frame32(1001));
@@ -592,18 +803,21 @@ impl Inner {
                 let user = reader.str()?;
                 let ip = reader.u32()?;
                 let port = reader.u32()?;
-                let addr = (ip != 0 && port != 0 && port <= 65535)
-                    .then(|| SocketAddr::new(ipv4(ip), port as u16));
+                let addr = if ip == 0 {
+                    PeerAddr::Offline
+                } else if port != 0 && port <= 65535 {
+                    PeerAddr::Online(SocketAddr::new(ipv4(ip), port as u16))
+                } else {
+                    PeerAddr::NoPort(ipv4(ip))
+                };
                 let waiters = {
                     let mut state = lock(&self.state);
-                    if ip == 0 {
-                        state.offline.insert(user.clone());
-                    } else {
-                        state.offline.remove(&user);
+                    if ip != 0 {
+                        state.record_peer_ip(user.clone(), ipv4(ip));
                     }
                     state.addr_waiters.remove(&user).unwrap_or_default()
                 };
-                for waiter in waiters {
+                for (_, waiter) in waiters {
                     let _ = waiter.send(addr);
                 }
             }
@@ -613,11 +827,21 @@ impl Inner {
                 let ip = reader.u32()?;
                 let port = reader.u32()?;
                 let token = reader.u32()?;
-                if port == 0 || port > 65535 {
+                if ip == 0 || port == 0 || port > 65535 {
+                    self.send_server(Writer::new().u32(token).str(&user).frame32(1001));
                     return Ok(());
                 }
-                let addr = SocketAddr::new(ipv4(ip), port as u16);
-                tokio::spawn(self.clone().on_connect_to_peer(user, kind, addr, token));
+                let Ok(permit) = self.connect_backs.clone().try_acquire_owned() else {
+                    self.send_server(Writer::new().u32(token).str(&user).frame32(1001));
+                    return Ok(());
+                };
+                let ip_addr = ipv4(ip);
+                lock(&self.state).record_peer_ip(user.clone(), ip_addr);
+                let addr = SocketAddr::new(ip_addr, port as u16);
+                tokio::spawn(
+                    self.clone()
+                        .on_connect_to_peer(user, kind, addr, token, permit),
+                );
             }
             26 => {
                 let user = reader.str()?;
@@ -661,30 +885,45 @@ impl Inner {
             }
         }
         if !candidates.is_empty() && !self.trying_parent.swap(true, Ordering::AcqRel) {
-            tokio::spawn(self.clone().run_parent(candidates));
+            let cancel = lock(&self.parent_cancel).clone();
+            tokio::spawn(self.clone().run_parent(candidates, cancel));
         }
         Ok(())
     }
 
-    async fn run_parent(self: Arc<Self>, candidates: Vec<SocketAddr>) {
+    async fn run_parent(self: Arc<Self>, candidates: Vec<SocketAddr>, cancel: CancellationToken) {
+        let mut lost_parent = false;
         for addr in candidates {
-            if self.closed.is_cancelled() {
+            if self.closed.is_cancelled()
+                || cancel.is_cancelled()
+                || !self.sharing.load(Ordering::Relaxed)
+            {
                 break;
             }
             let Ok(mut stream) = self.connect_direct(addr).await else {
                 continue;
             };
             let init = Writer::new().str(self.username()).str("D").u32(0).frame8(1);
-            if stream.write_all(&init).await.is_err() {
+            if !matches!(
+                timeout(CONNECT_TIMEOUT, stream.write_all(&init)).await,
+                Ok(Ok(()))
+            ) {
                 continue;
             }
-            self.parent_session(&mut stream).await;
+            self.parent_session(&mut stream, &cancel).await;
             if self.has_parent.swap(false, Ordering::AcqRel) {
-                self.announce_root();
+                lost_parent = true;
                 break;
             }
         }
         self.trying_parent.store(false, Ordering::Release);
+        if lost_parent
+            && !self.closed.is_cancelled()
+            && !cancel.is_cancelled()
+            && self.sharing.load(Ordering::Relaxed)
+        {
+            self.announce_root();
+        }
     }
 
     fn announce_root(&self) {
@@ -693,7 +932,7 @@ impl Inner {
         self.send_server(Writer::new().str(self.username()).frame32(127));
     }
 
-    async fn parent_session(self: &Arc<Self>, stream: &mut BoxedIo) {
+    async fn parent_session(self: &Arc<Self>, stream: &mut BoxedIo, cancel: &CancellationToken) {
         loop {
             let wait = if self.has_parent.load(Ordering::Relaxed) {
                 PARENT_IDLE
@@ -702,6 +941,7 @@ impl Inner {
             };
             let frame = tokio::select! {
                 frame = timeout(wait, read_frame(stream)) => frame,
+                () = cancel.cancelled() => return,
                 () = self.closed.cancelled() => return,
             };
             let Ok(Ok(frame)) = frame else { return };
@@ -749,6 +989,15 @@ impl Inner {
     pub fn close_with(&self, reason: &str) {
         lock(&self.close_reason).get_or_insert_with(|| reason.to_string());
         self.closed.cancel();
+        let mut state = lock(&self.state);
+        state.searches.clear();
+        state.folders.clear();
+        state.pending.clear();
+        state.addr_waiters.clear();
+        state.up_waiters.clear();
+        for (_, browse) in state.browses.drain() {
+            browse.cancel.cancel();
+        }
     }
 
     pub fn advertise_shares(&self) {
@@ -808,7 +1057,7 @@ fn login_frame(user: &str, password: &str) -> Vec<u8> {
 }
 
 pub struct SearchStream {
-    pub rx: mpsc::UnboundedReceiver<SearchResponse>,
+    pub rx: mpsc::Receiver<SearchResponse>,
     token: u32,
     inner: Arc<Inner>,
 }
@@ -832,18 +1081,17 @@ impl Session {
                 "missing username or password".into(),
             ));
         }
-        let (host, port) = cfg
-            .server
-            .rsplit_once(':')
-            .and_then(|(host, port)| Some((host.to_string(), port.parse::<u16>().ok()?)))
-            .ok_or_else(|| SlskError::Invalid("the server must be host:port".into()))?;
+        let (host, port) = parse_server_addr(&cfg.server)?;
         let mut stream = timeout(CONNECT_TIMEOUT * 2, cfg.proxy.connect_tcp(&host, port))
             .await
             .map_err(|_| SlskError::Timeout("connecting to the Soulseek server"))?
             .map_err(|error| SlskError::Io(std::io::Error::other(error.to_string())))?;
-        stream
-            .write_all(&login_frame(&cfg.username, &cfg.password))
-            .await?;
+        timeout(
+            LOGIN_TIMEOUT,
+            stream.write_all(&login_frame(&cfg.username, &cfg.password)),
+        )
+        .await
+        .map_err(|_| SlskError::Timeout("sending the login request"))??;
         let reply = timeout(LOGIN_TIMEOUT, read_frame(&mut stream))
             .await
             .map_err(|_| SlskError::Timeout("waiting for the login reply"))??;
@@ -879,11 +1127,15 @@ impl Session {
             avg_upload_speed: AtomicU32::new(0),
             has_parent: AtomicBool::new(false),
             trying_parent: AtomicBool::new(false),
+            parent_cancel: Mutex::new(CancellationToken::new()),
             inbound: Semaphore::new(128),
+            connect_backs: Arc::new(Semaphore::new(64)),
             listen_error: Mutex::new(None),
             listening_on: Mutex::new(None),
             peer_locks: Mutex::new(HashMap::new()),
             search_replies: Arc::new(Semaphore::new(16)),
+            share_replies: Arc::new(Semaphore::new(8)),
+            parse_permits: Arc::new(Semaphore::new(4)),
         });
         // A caller that stops waiting must not leave a signed in session behind
         let abandoned = inner.closed.clone().drop_guard();
@@ -897,7 +1149,10 @@ impl Session {
                 tokio::select! {
                     frame = server_rx.recv() => {
                         let Some(frame) = frame else { break };
-                        if server_writer.write_all(&frame).await.is_err() {
+                        if !matches!(
+                            timeout(SERVER_WRITE_TIMEOUT, server_writer.write_all(&frame)).await,
+                            Ok(Ok(()))
+                        ) {
                             writer_inner.close_with("connection to the server was lost");
                             break;
                         }
@@ -937,16 +1192,20 @@ impl Session {
             }
         });
 
-        let session = Self { inner };
+        let session = Self {
+            owner: Arc::new(SessionOwner { inner }),
+        };
         session.start_listener().await;
-        let inner = &session.inner;
+        let inner = session.inner();
         let advertised = (*lock(&inner.listening_on)).unwrap_or(0);
         inner.send_server(Writer::new().u32(u32::from(advertised)).frame32(2));
         inner.send_server(Writer::new().u32(2).frame32(28));
         inner.advertise_shares();
-        inner.send_server(Writer::new().bool(true).frame32(71));
-        inner.send_server(Writer::new().u32(0).frame32(126));
-        inner.send_server(Writer::new().str(inner.username()).frame32(127));
+        if sharing {
+            inner.announce_root();
+        } else {
+            inner.send_server(Writer::new().bool(false).frame32(71));
+        }
         inner.send_server(Writer::new().bool(false).frame32(100));
         crate::uploads::spawn_scheduler(inner.clone());
         abandoned.disarm();
@@ -954,33 +1213,32 @@ impl Session {
     }
 
     async fn start_listener(&self) {
-        let Some(port) = self.inner.cfg.listen_port else {
+        let inner = self.inner();
+        let Some(port) = inner.cfg.listen_port else {
             return;
         };
-        if self.inner.cfg.proxy.has_proxy() {
-            *lock(&self.inner.listen_error) =
+        if inner.cfg.proxy.has_proxy() {
+            *lock(&inner.listen_error) =
                 Some("not listening while a P2P proxy is configured".into());
             return;
         }
         match TcpListener::bind(("0.0.0.0", port)).await {
             Ok(listener) => {
-                *lock(&self.inner.listening_on) =
-                    listener.local_addr().ok().map(|addr| addr.port());
-                tokio::spawn(self.inner.clone().serve_listener(listener));
+                *lock(&inner.listening_on) = listener.local_addr().ok().map(|addr| addr.port());
+                tokio::spawn(inner.clone().serve_listener(listener));
             }
             Err(error) => {
-                *lock(&self.inner.listen_error) =
-                    Some(format!("cannot listen on port {port}: {error}"));
+                *lock(&inner.listen_error) = Some(format!("cannot listen on port {port}: {error}"));
             }
         }
     }
 
     pub fn username(&self) -> &str {
-        &self.inner.cfg.username
+        &self.inner().cfg.username
     }
 
     pub fn is_alive(&self) -> bool {
-        !self.inner.closed.is_cancelled()
+        !self.inner().closed.is_cancelled()
     }
 
     pub fn signed_in_elsewhere(&self) -> bool {
@@ -988,19 +1246,19 @@ impl Session {
     }
 
     pub fn close_reason(&self) -> Option<String> {
-        lock(&self.inner.close_reason).clone()
+        lock(&self.inner().close_reason).clone()
     }
 
     pub fn listening_port(&self) -> Option<u16> {
-        *lock(&self.inner.listening_on)
+        self.inner().listening_port()
     }
 
     pub fn listen_error(&self) -> Option<String> {
-        lock(&self.inner.listen_error).clone()
+        lock(&self.inner().listen_error).clone()
     }
 
     pub fn shutdown(&self) {
-        self.inner.close_with("shut down");
+        self.inner().close_with("shut down");
     }
 
     pub fn search(&self, query: &str) -> Result<SearchStream, SlskError> {
@@ -1013,15 +1271,15 @@ impl Session {
         if !self.is_alive() {
             return Err(SlskError::Disconnected);
         }
-        let token = self.inner.new_token();
-        let (tx, rx) = mpsc::unbounded_channel();
-        lock(&self.inner.state).searches.insert(token, tx);
-        self.inner
-            .send_server(Writer::new().u32(token).str(query).frame32(26));
+        let inner = self.inner();
+        let token = inner.new_token();
+        let (tx, rx) = mpsc::channel(SEARCH_CHANNEL_CAP);
+        lock(&inner.state).searches.insert(token, tx);
+        inner.send_server(Writer::new().u32(token).str(query).frame32(26));
         Ok(SearchStream {
             rx,
             token,
-            inner: self.inner.clone(),
+            inner: inner.clone(),
         })
     }
 
@@ -1030,15 +1288,28 @@ impl Session {
         user: &str,
         folder: &str,
     ) -> Result<Vec<RemoteDir>, SlskError> {
-        let link = self.inner.peer_link(user).await?;
-        let token = self.inner.new_token();
+        if !self.is_alive() {
+            return Err(SlskError::Disconnected);
+        }
+        let inner = self.inner();
+        let link = inner.peer_link(user).await?;
+        let token = inner.new_token();
         let (tx, rx) = oneshot::channel();
-        lock(&self.inner.state).folders.insert(token, tx);
+        let key = (user.to_string(), token);
+        lock(&inner.state).folders.insert(key.clone(), tx);
+        let _guard = FolderWaiterGuard {
+            inner: inner.clone(),
+            key,
+        };
         link.send(Writer::new().u32(token).str(folder).frame32(36));
-        let reply = timeout(Duration::from_secs(45), rx).await;
-        lock(&self.inner.state).folders.remove(&token);
+        let reply = tokio::select! {
+            biased;
+            () = inner.closed.cancelled() => return Err(SlskError::Disconnected),
+            () = link.closed.cancelled() => return Err(SlskError::Closed(user.to_string())),
+            reply = timeout(Duration::from_secs(45), rx) => reply,
+        };
         if reply.is_err() {
-            self.inner.close_link(user, link.id);
+            inner.close_link(user, link.id);
         }
         match reply {
             Ok(Ok(result)) => result.map_err(SlskError::Denied),
@@ -1048,28 +1319,41 @@ impl Session {
     }
 
     pub fn set_sharing(&self, enabled: bool) {
-        self.inner.sharing.store(enabled, Ordering::Relaxed);
+        let inner = self.inner();
+        let was_enabled = inner.sharing.swap(enabled, Ordering::AcqRel);
         if enabled {
-            self.inner.drop_stale_uploads();
+            inner.drop_stale_uploads();
+            if !was_enabled && !inner.has_parent.load(Ordering::Relaxed) {
+                let fresh = CancellationToken::new();
+                let previous = std::mem::replace(&mut *lock(&inner.parent_cancel), fresh);
+                previous.cancel();
+                inner.announce_root();
+            }
         } else {
-            self.inner.drop_all_uploads();
+            inner.drop_all_uploads();
+            let fresh = CancellationToken::new();
+            let previous = std::mem::replace(&mut *lock(&inner.parent_cancel), fresh);
+            previous.cancel();
+            inner.has_parent.store(false, Ordering::Release);
+            inner.send_server(Writer::new().bool(false).frame32(71));
         }
-        self.inner.advertise_shares();
+        inner.advertise_shares();
     }
 
     pub fn shares_changed(&self) {
-        self.inner.advertise_shares();
+        let inner = self.inner();
+        inner.drop_stale_uploads();
+        inner.advertise_shares();
     }
 
     pub fn set_max_queued_per_user(&self, limit: usize) {
-        self.inner.queue_limit.store(limit, Ordering::Relaxed);
+        self.inner().queue_limit.store(limit, Ordering::Relaxed);
     }
 
     pub fn set_upload_slots(&self, slots: usize) {
-        self.inner
-            .slots
-            .store(slots.clamp(1, 64), Ordering::Relaxed);
-        self.inner.wake_uploads.notify_one();
+        let inner = self.inner();
+        inner.slots.store(slots.clamp(1, 64), Ordering::Relaxed);
+        inner.wake_uploads.notify_one();
     }
 }
 
@@ -1103,6 +1387,21 @@ mod tests {
             unreachable_error("a", true, home, home),
             SlskError::UserOffline(_)
         ));
+    }
+
+    #[test]
+    fn server_address_parses_ipv4_hostnames_and_ipv6_literals() {
+        assert_eq!(
+            parse_server_addr("server.slsknet.org:2242").unwrap(),
+            ("server.slsknet.org".into(), 2242)
+        );
+        assert_eq!(
+            parse_server_addr("[::1]:2242").unwrap(),
+            ("::1".into(), 2242)
+        );
+        assert!(parse_server_addr(":2242").is_err());
+        assert!(parse_server_addr("host:0").is_err());
+        assert!(parse_server_addr("host").is_err());
     }
 
     #[test]

@@ -46,6 +46,7 @@ impl VaultSlskResolver {
     }
 
     fn password_or(&self, keychain: impl FnOnce() -> Option<String>) -> Option<String> {
+        let _stores = lock_stores();
         if let Some(password) = self.fallback.password() {
             return Some(password);
         }
@@ -53,7 +54,7 @@ impl VaultSlskResolver {
         if is_forgotten(&self.path) {
             return None;
         }
-        keychain()
+        keychain().filter(|password| !password.is_empty())
     }
 }
 
@@ -67,8 +68,20 @@ impl SlskCredentialResolver for VaultSlskResolver {
             value
                 .get("password")
                 .and_then(Value::as_str)
+                .filter(|password| !password.is_empty())
                 .map(str::to_string)
         })
+    }
+
+    fn has_password_hint(&self) -> Option<bool> {
+        let _stores = lock_stores();
+        if self.fallback.password().is_some() {
+            return Some(true);
+        }
+        if is_forgotten(&self.path) {
+            return Some(false);
+        }
+        Some(is_marked(&self.path, IN_KEYCHAIN) && self.vault.enabled())
     }
 }
 
@@ -83,7 +96,7 @@ const IN_KEYCHAIN: &str = "keychain";
 // Set when that copy could not be removed, until a new password is saved
 const FORGOTTEN: &str = "forgotten";
 
-// Save and Forget span the keychain and the file, so they must not interleave
+// Save, forget, and reads span the keychain and the file, so they must not interleave
 static STORES: Mutex<()> = Mutex::new(());
 
 fn lock_stores() -> MutexGuard<'static, ()> {
@@ -111,18 +124,20 @@ fn is_forgotten(path: &Path) -> bool {
     }
 }
 
+// Mirror is_forgotten so a corrupt or unreadable file cannot erase a keychain copy record
 fn keychain_holds_a_copy(path: &Path) -> bool {
-    is_marked(path, IN_KEYCHAIN)
+    match read_file(path) {
+        Ok(value) => !value.is_object() || has_mark(&value, IN_KEYCHAIN),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
-fn write_file(path: &Path, contents: &Value) -> Result<(), String> {
-    with_fallback_lock(path, || {
-        risuko_engine::traits::write_file_atomically_with(
-            path,
-            contents.to_string().as_bytes(),
-            set_owner_only_permissions,
-        )
-    })
+fn write_file_unlocked(path: &Path, contents: &Value) -> Result<(), String> {
+    risuko_engine::traits::write_file_atomically_with(
+        path,
+        contents.to_string().as_bytes(),
+        set_owner_only_permissions,
+    )
 }
 
 pub fn save_password(
@@ -135,27 +150,29 @@ pub fn save_password(
     }
     let _stores = lock_stores();
     let path = fallback_path(config_dir);
-    let had_copy = keychain_holds_a_copy(&path);
-    if vault.enabled() {
-        // Noted before the keychain write, so a copy never exists without a record of it
-        note_keychain_copy(&path)?;
-        if vault
-            .put(VAULT_KEY, &json!({ "password": password }))
-            .is_ok()
-        {
-            write_file(&path, &json!({ IN_KEYCHAIN: true }))?;
-            return Ok(PasswordStore::Keychain);
+    with_fallback_lock(&path, || {
+        let had_copy = keychain_holds_a_copy(&path);
+        if vault.enabled() {
+            // Noted before the keychain write, so a copy never exists without a record of it
+            note_keychain_copy_unlocked(&path)?;
+            if vault
+                .put(VAULT_KEY, &json!({ "password": password }))
+                .is_ok()
+            {
+                write_file_unlocked(&path, &json!({ IN_KEYCHAIN: true }))?;
+                return Ok(PasswordStore::Keychain);
+            }
         }
-    }
-    let mut contents = json!({ "password": password });
-    if had_copy {
-        contents[IN_KEYCHAIN] = true.into();
-    }
-    write_file(&path, &contents)?;
-    Ok(PasswordStore::File)
+        let mut contents = json!({ "password": password });
+        if had_copy {
+            contents[IN_KEYCHAIN] = true.into();
+        }
+        write_file_unlocked(&path, &contents)?;
+        Ok(PasswordStore::File)
+    })
 }
 
-fn note_keychain_copy(path: &Path) -> Result<(), String> {
+fn note_keychain_copy_unlocked(path: &Path) -> Result<(), String> {
     let forgotten = is_forgotten(path);
     let mut contents = read_file(path)
         .ok()
@@ -165,41 +182,44 @@ fn note_keychain_copy(path: &Path) -> Result<(), String> {
     if forgotten {
         contents[FORGOTTEN] = true.into();
     }
-    write_file(path, &contents)
+    write_file_unlocked(path, &contents)
 }
 
-fn remove_fallback(path: &Path) -> Result<(), String> {
-    with_fallback_lock(path, || match std::fs::remove_file(path) {
+fn remove_fallback_unlocked(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),
-    })
+    }
 }
 
 pub fn clear_password(config_dir: &Path, vault: &VaultManager) -> Result<(), String> {
     let _stores = lock_stores();
     let path = fallback_path(config_dir);
-    let keychain = if vault.enabled() {
-        vault.remove(VAULT_KEY)
-    } else if keychain_holds_a_copy(&path) {
-        Err(
-            "The system keychain is unavailable, so the password saved there was not removed"
-                .into(),
-        )
-    } else {
-        Ok(())
-    };
-    match keychain {
-        Ok(()) => remove_fallback(&path),
-        Err(error) => {
-            // Drops any password kept in the file, and remembers the copy still to be removed
-            write_file(&path, &json!({ IN_KEYCHAIN: true, FORGOTTEN: true }))?;
-            Err(error)
+    with_fallback_lock(&path, || {
+        let keychain = if vault.enabled() {
+            vault.remove(VAULT_KEY)
+        } else if keychain_holds_a_copy(&path) {
+            Err(
+                "The system keychain is unavailable, so the password saved there was not removed"
+                    .into(),
+            )
+        } else {
+            Ok(())
+        };
+        match keychain {
+            Ok(()) => remove_fallback_unlocked(&path),
+            Err(error) => {
+                // Drops any password kept in the file, and remembers the copy still to be removed
+                write_file_unlocked(&path, &json!({ IN_KEYCHAIN: true, FORGOTTEN: true }))?;
+                Err(error)
+            }
         }
-    }
+    })
 }
 
 fn has_password_or(config_dir: &Path, keychain: impl FnOnce() -> bool) -> bool {
+    let _stores = lock_stores();
     if FileCredentialResolver::new(config_dir).password().is_some() {
         return true;
     }
@@ -208,7 +228,18 @@ fn has_password_or(config_dir: &Path, keychain: impl FnOnce() -> bool) -> bool {
 
 pub fn has_password(config_dir: &Path, vault: &VaultManager) -> bool {
     has_password_or(config_dir, || {
-        vault.enabled() && matches!(vault.get(VAULT_KEY), Ok(Some(_)))
+        vault.enabled()
+            && vault
+                .get(VAULT_KEY)
+                .ok()
+                .flatten()
+                .and_then(|value| {
+                    value
+                        .get("password")
+                        .and_then(Value::as_str)
+                        .map(|password| !password.is_empty())
+                })
+                .unwrap_or(false)
     })
 }
 
@@ -234,7 +265,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = fallback_path(dir.path());
         std::fs::write(&path, r#"{"password":"old"}"#).unwrap();
-        note_keychain_copy(&path).unwrap();
+        note_keychain_copy_unlocked(&path).unwrap();
         assert!(keychain_holds_a_copy(&path));
         assert!(std::fs::read_to_string(&path).unwrap().contains("old"));
     }
@@ -278,8 +309,18 @@ mod tests {
         for broken in ["", "{\"forgotten\":tr", "[]"] {
             std::fs::write(&path, broken).unwrap();
             assert_eq!(resolver.password_or(kept), None, "{broken:?}");
+            assert!(keychain_holds_a_copy(&path), "{broken:?}");
+            assert!(
+                clear_password(dir.path(), &vault).is_err(),
+                "corrupt file must not let clear_password drop the keychain marker: {broken:?}"
+            );
+            assert_eq!(
+                resolver.password_or(kept),
+                None,
+                "keychain password must stay forgotten after clear on corrupt file: {broken:?}"
+            );
         }
-        note_keychain_copy(&path).unwrap();
+        note_keychain_copy_unlocked(&path).unwrap();
         assert_eq!(resolver.password_or(kept), None, "until one is saved");
 
         std::fs::remove_file(&path).unwrap();
@@ -289,7 +330,13 @@ mod tests {
 
         std::fs::write(&path, "[]").unwrap();
         save_password(dir.path(), &vault, "new").unwrap();
+        assert!(
+            keychain_holds_a_copy(&path),
+            "save over corrupt file preserves keychain copy marker"
+        );
         assert_eq!(resolver.password_or(kept).as_deref(), Some("new"));
+        assert!(clear_password(dir.path(), &vault).is_err());
+        assert_eq!(resolver.password_or(kept), None);
     }
 
     #[test]

@@ -13,9 +13,10 @@ use risuko_engine::engine::stats::{
 use risuko_engine::traits::EventSink;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::completion_script::{run_script, ApprovalStore, ScriptPair};
+use crate::facade::into_array;
 use crate::preferences::record_history_directory;
 use crate::torrent_ops::rename_part_file;
 
@@ -25,7 +26,13 @@ const UI_PAUSE_TTL: Duration = Duration::from_secs(5);
 const SHUTDOWN_COUNTDOWN_SECS: u32 = 60;
 const LOW_SPEED_RECOVER_COOLDOWN_MS: u64 = 30_000;
 const SESSION_SAVE_DEBOUNCE_MS: u64 = 250;
+const TASK_END_SAVE_GAP: Duration = Duration::from_millis(200);
 const PAUSE_NOTICE_COALESCE_MS: u64 = 400;
+const LIST_CHANGE_COALESCE: Duration = Duration::from_millis(50);
+const UPLOAD_LULL: Duration = Duration::from_secs(60);
+const PEER_WAIT: Duration = Duration::from_secs(15 * 60);
+const START_WAIT: Duration = Duration::from_secs(60);
+const IDLE_RECHECK: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +40,14 @@ pub struct MissedScheduleItem {
     pub gid: String,
     pub name: String,
     pub start_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedFiles {
+    pub gid: String,
+    pub name: String,
+    pub missing: u64,
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,9 +64,15 @@ pub enum CoreEvent {
         num_stopped: u64,
         num_scheduled: u64,
         #[serde(default)]
+        num_missed: u64,
+        #[serde(default)]
         num_completed: u64,
         #[serde(default)]
         num_stopped_error: u64,
+        #[serde(default)]
+        num_retrying: u64,
+        #[serde(default)]
+        num_checking: u64,
         progress: f64,
     },
     DownloadStarted {
@@ -67,6 +88,8 @@ pub enum CoreEvent {
         name: String,
         folder_path: Option<String>,
         seeded: bool,
+        #[serde(default)]
+        missing_parts: bool,
     },
     DownloadPaused {
         gid: String,
@@ -75,6 +98,7 @@ pub enum CoreEvent {
         #[serde(default = "default_pause_count")]
         count: u64,
     },
+    FilesChecked(CheckedFiles),
     DownloadError {
         gid: String,
         name: String,
@@ -134,6 +158,7 @@ struct MinuteTaskAccum {
     dl_speed_sum: u64,
     ul_speed_sum: u64,
     samples: u64,
+    starts_over: bool,
 }
 
 #[derive(Default)]
@@ -141,6 +166,7 @@ struct StatsAccumState {
     current_minute: i64,
     current_month: String,
     tasks: HashMap<String, MinuteTaskAccum>,
+    checked: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +182,7 @@ struct PendingScriptRun {
 
 pub struct RuntimePolicies {
     tx: broadcast::Sender<CoreEvent>,
+    lossless: Mutex<Vec<mpsc::UnboundedSender<CoreEvent>>>,
     config: Arc<Mutex<ConfigManager>>,
     stats: Arc<DownloadStatsManager>,
     approvals: Arc<ApprovalStore>,
@@ -176,13 +203,15 @@ pub struct RuntimePolicies {
     paused_elsewhere: Mutex<Vec<String>>,
     pause_notice_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     session_save_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    last_task_end_save: Mutex<Option<Instant>>,
     shutdown_cancel: Mutex<Option<Arc<AtomicBool>>>,
     upload_sinks: std::sync::OnceLock<Arc<risuko_engine::engine::upload::UploadSinkManager>>,
     on_stats_recorded: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     polling_active: AtomicBool,
     saw_active_task: AtomicBool,
-    last_active: AtomicBool,
-    last_downloading: AtomicBool,
+    busy: AtomicBool,
+    awake: Mutex<bool>,
+    list_change_pending: AtomicBool,
 }
 
 impl RuntimePolicies {
@@ -194,6 +223,7 @@ impl RuntimePolicies {
         let (tx, _) = broadcast::channel(256);
         Arc::new(Self {
             tx,
+            lossless: Mutex::new(Vec::new()),
             config,
             stats,
             approvals,
@@ -214,13 +244,15 @@ impl RuntimePolicies {
             paused_elsewhere: Mutex::new(Vec::new()),
             pause_notice_handle: Mutex::new(None),
             session_save_handle: Mutex::new(None),
+            last_task_end_save: Mutex::new(None),
             shutdown_cancel: Mutex::new(None),
             upload_sinks: std::sync::OnceLock::new(),
             on_stats_recorded: std::sync::OnceLock::new(),
             polling_active: AtomicBool::new(false),
             saw_active_task: AtomicBool::new(false),
-            last_active: AtomicBool::new(false),
-            last_downloading: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+            awake: Mutex::new(false),
+            list_change_pending: AtomicBool::new(false),
         })
     }
 
@@ -232,7 +264,7 @@ impl RuntimePolicies {
         let _ = self.on_stats_recorded.set(hook);
     }
 
-    async fn has_pending_upload_jobs(&self) -> bool {
+    pub(crate) async fn has_pending_upload_jobs(&self) -> bool {
         match self.upload_sinks.get() {
             Some(sinks) => sinks.has_pending_jobs().await,
             None => false,
@@ -243,8 +275,34 @@ impl RuntimePolicies {
         self.tx.subscribe()
     }
 
+    pub fn subscribe_lossless(&self) -> mpsc::UnboundedReceiver<CoreEvent> {
+        let (feed, events) = mpsc::unbounded_channel();
+        self.lossless
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(feed);
+        events
+    }
+
     pub fn emit(&self, event: CoreEvent) {
+        self.lossless
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|feed| feed.send(event.clone()).is_ok());
         let _ = self.tx.send(event);
+    }
+
+    fn notify_task_list_changed(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
+        if self.list_change_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(LIST_CHANGE_COALESCE).await;
+            // Cleared before the emit, so a change made during it gets its own event
+            this.list_change_pending.store(false, Ordering::SeqCst);
+            this.emit(CoreEvent::TaskListChanged);
+        });
     }
 
     pub fn mark_ui_pause(&self, gid: &str) {
@@ -335,6 +393,7 @@ impl RuntimePolicies {
         if let Ok(mut started) = self.retry_started_gids.lock() {
             started.clear();
         }
+        self.sync_sleep_inhibit();
     }
 
     pub fn prevent_sleep_enabled(&self) -> bool {
@@ -349,12 +408,15 @@ impl RuntimePolicies {
             .unwrap_or(true)
     }
 
-    pub fn sync_sleep_inhibit_preference(&self) {
-        let desired = self.last_active.load(Ordering::Relaxed) && self.prevent_sleep_enabled();
-        if self.last_downloading.swap(desired, Ordering::Relaxed) != desired {
-            self.emit(CoreEvent::DownloadActivityChanged {
-                downloading: desired,
-            });
+    pub fn sync_sleep_inhibit(&self) {
+        // Held until the event is out, or an older state could be the last one told
+        let mut awake = self.awake.lock().unwrap_or_else(|e| e.into_inner());
+        // The timer of a retry stands still while the device sleeps
+        let busy = self.busy.load(Ordering::Relaxed) || self.pending_retries() > 0;
+        let downloading = busy && self.prevent_sleep_enabled();
+        if *awake != downloading {
+            *awake = downloading;
+            self.emit(CoreEvent::DownloadActivityChanged { downloading });
         }
     }
 
@@ -405,6 +467,28 @@ impl RuntimePolicies {
         }
     }
 
+    fn book_task_end_save(&self, now: Instant) -> Instant {
+        let mut last = self
+            .last_task_end_save
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let slot = match *last {
+            Some(at) if at >= now => at,
+            Some(at) => now.max(at + TASK_END_SAVE_GAP),
+            None => now,
+        };
+        *last = Some(slot);
+        slot
+    }
+
+    // Tasks that finish close together wait for one save, since each writes the whole list
+    async fn save_after_task_end(&self) {
+        tokio::time::sleep_until(self.book_task_end_save(Instant::now()).into()).await;
+        if let Some(mgr) = engine::get_manager().await {
+            let _ = mgr.save_session().await;
+        }
+    }
+
     pub fn cancel_shutdown_countdown(&self) {
         if let Ok(mut guard) = self.shutdown_cancel.lock() {
             if let Some(flag) = guard.take() {
@@ -448,6 +532,7 @@ impl RuntimePolicies {
                     download_speed_sum: acc.dl_speed_sum,
                     upload_speed_sum: acc.ul_speed_sum,
                     samples: acc.samples.max(1),
+                    starts_over: acc.starts_over,
                 })
                 .collect();
             DownloadStatsMinuteInput {
@@ -475,12 +560,12 @@ impl RuntimePolicies {
         let this = self.clone();
         let rt_handle = rt.clone();
         rt.spawn(async move {
+            let mut traffic = Traffic::default();
+            let mut was_idle = false;
             loop {
                 let Some(mgr) = engine::get_manager().await else {
-                    this.last_active.store(false, Ordering::Relaxed);
-                    if this.last_downloading.swap(false, Ordering::Relaxed) {
-                        this.emit(CoreEvent::DownloadActivityChanged { downloading: false });
-                    }
+                    this.busy.store(false, Ordering::Relaxed);
+                    this.sync_sleep_inhibit();
                     this.polling_active.store(false, Ordering::SeqCst);
                     break;
                 };
@@ -496,22 +581,21 @@ impl RuntimePolicies {
                 let upload_speed = parse_u64(stat.get("uploadSpeed"));
 
                 let active_tasks = if num_active > 0 {
-                    mgr.tell_active(&[
-                        "gid".into(),
-                        "status".into(),
-                        "kind".into(),
-                        "totalLength".into(),
-                        "completedLength".into(),
-                        "downloadSpeed".into(),
-                        "uploadSpeed".into(),
-                        "seeder".into(),
-                        "bittorrent".into(),
-                        "usenetStage".into(),
-                    ])
-                    .await
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
+                    into_array(
+                        mgr.tell_active(&[
+                            "gid".into(),
+                            "status".into(),
+                            "kind".into(),
+                            "totalLength".into(),
+                            "completedLength".into(),
+                            "downloadSpeed".into(),
+                            "uploadSpeed".into(),
+                            "seeder".into(),
+                            "usenetStage".into(),
+                            "verifiedLength".into(),
+                        ])
+                        .await,
+                    )
                 } else {
                     Vec::new()
                 };
@@ -529,19 +613,34 @@ impl RuntimePolicies {
                     (completed_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
                 };
 
-                if num_active > 0 {
+                let num_checking =
+                    active_tasks.iter().filter(|t| is_checking_files(t)).count() as u64;
+                if active_tasks.len() as u64 > num_checking {
                     this.saw_active_task.store(true, Ordering::Relaxed);
                 }
-                this.last_active.store(num_active > 0, Ordering::Relaxed);
-                let downloading = num_active > 0 && this.prevent_sleep_enabled();
-                if this.last_downloading.swap(downloading, Ordering::Relaxed) != downloading {
-                    this.emit(CoreEvent::DownloadActivityChanged { downloading });
+                let pending = num_waiting
+                    .saturating_sub(num_paused)
+                    .saturating_sub(num_scheduled);
+                let uploading = this.has_pending_upload_jobs().await;
+                let idle = num_active == 0 && pending == 0 && !uploading;
+                // A failed download is there a moment before its retry is counted
+                if idle && !std::mem::replace(&mut was_idle, true) {
+                    tokio::time::sleep(IDLE_RECHECK).await;
+                    continue;
                 }
+                was_idle = idle;
+                let on_phone = cfg!(target_os = "android");
+                let transferring =
+                    traffic.is_moving(&active_tasks, pending, Instant::now(), on_phone);
+                this.busy
+                    .store(transferring || uploading, Ordering::Relaxed);
+                this.sync_sleep_inhibit();
 
                 this.record_active_samples(&active_tasks).await;
                 this.evaluate_low_speed(&active_tasks, &mgr, &rt_handle)
                     .await;
 
+                let num_retrying = this.pending_retries();
                 this.emit(CoreEvent::GlobalStatUpdated {
                     download_speed,
                     upload_speed,
@@ -550,14 +649,14 @@ impl RuntimePolicies {
                     num_paused,
                     num_stopped,
                     num_scheduled,
+                    num_missed: parse_u64(stat.get("numScheduleMissed")),
                     num_completed,
                     num_stopped_error,
+                    num_retrying,
+                    num_checking,
                     progress,
                 });
 
-                let pending = num_waiting
-                    .saturating_sub(num_paused)
-                    .saturating_sub(num_scheduled);
                 if num_active == 0 && pending == 0 {
                     this.flush_stats().await;
                     let finished_everything =
@@ -565,6 +664,8 @@ impl RuntimePolicies {
                     if finished_everything && this.is_shutdown_enabled() {
                         this.maybe_trigger_shutdown_countdown(&rt_handle).await;
                     }
+                }
+                if idle {
                     this.polling_active.store(false, Ordering::SeqCst);
                     if let Some(mgr) = engine::get_manager().await {
                         let stat = mgr.get_global_stat().await;
@@ -572,7 +673,11 @@ impl RuntimePolicies {
                         let next_pending = parse_u64(stat.get("numWaiting"))
                             .saturating_sub(parse_u64(stat.get("numPaused")))
                             .saturating_sub(parse_u64(stat.get("numScheduled")));
-                        if (next_active > 0 || next_pending > 0)
+                        let uploading = this.has_pending_upload_jobs().await;
+                        if (next_active > 0
+                            || next_pending > 0
+                            || uploading
+                            || this.pending_retries() != num_retrying)
                             && !this.polling_active.swap(true, Ordering::SeqCst)
                         {
                             continue;
@@ -585,9 +690,37 @@ impl RuntimePolicies {
         });
     }
 
-    async fn record_active_samples(&self, tasks: &[Value]) {
+    // What a check finds on the disk was not downloaded now
+    pub(crate) async fn count_anew_after_check(&self, gids: Vec<String>) {
+        let was_sampled = self
+            .stats_accum
+            .lock()
+            .is_ok_and(|st| gids.iter().any(|gid| st.tasks.contains_key(gid)));
+        if was_sampled {
+            self.flush_stats().await;
+        }
+        if let Ok(mut st) = self.stats_accum.lock() {
+            st.checked.extend(gids);
+        }
+    }
+
+    pub(crate) fn cancel_count_anew(&self, gid: &str) {
+        if let Ok(mut st) = self.stats_accum.lock() {
+            st.checked.remove(gid);
+        }
+    }
+
+    pub(crate) async fn record_active_samples(&self, tasks: &[Value]) {
         if tasks.is_empty() {
             return;
+        }
+        let checked: Vec<String> = tasks
+            .iter()
+            .filter(|task| is_checking_files(task))
+            .filter_map(|task| Some(task.get("gid")?.as_str()?.to_string()))
+            .collect();
+        if !checked.is_empty() {
+            self.count_anew_after_check(checked).await;
         }
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -615,6 +748,10 @@ impl RuntimePolicies {
         let mut accum = self.stats_accum.lock().unwrap_or_else(|e| e.into_inner());
         accum.current_minute = minute;
         accum.current_month = month;
+        let sampled: HashSet<&str> = tasks
+            .iter()
+            .filter_map(|task| task.get("gid").and_then(Value::as_str))
+            .collect();
 
         for task in tasks {
             let Some(gid) = task.get("gid").and_then(Value::as_str) else {
@@ -639,10 +776,12 @@ impl RuntimePolicies {
 
             if !hist_map.contains_key(gid) {
                 order.push_back(gid.to_string());
-                if order.len() > MAX_SPEED_HISTORY_GIDS {
-                    if let Some(evicted) = order.pop_front() {
-                        hist_map.remove(&evicted);
-                    }
+                while order.len() > MAX_SPEED_HISTORY_GIDS {
+                    let idle = order.iter().position(|g| !sampled.contains(g.as_str()));
+                    let Some(evicted) = idle.and_then(|at| order.remove(at)) else {
+                        break;
+                    };
+                    hist_map.remove(&evicted);
                 }
             }
             let hist = hist_map.entry(gid.to_string()).or_default();
@@ -653,6 +792,11 @@ impl RuntimePolicies {
             hist.download.push_back(dl);
             hist.upload.push_back(ul);
 
+            let is_unread = kind == "torrent" && parse_u64(task.get("totalLength")) == 0;
+            if is_unread || is_checking_files(task) {
+                continue;
+            }
+            let starts_over = accum.checked.remove(gid);
             let entry = accum
                 .tasks
                 .entry(gid.to_string())
@@ -663,6 +807,7 @@ impl RuntimePolicies {
                     dl_speed_sum: 0,
                     ul_speed_sum: 0,
                     samples: 0,
+                    starts_over,
                 });
             if !kind.is_empty() {
                 entry.kind = kind;
@@ -806,6 +951,8 @@ impl RuntimePolicies {
                 rt.spawn(async move {
                     this.maybe_trigger_shutdown_countdown(&rt_handle).await;
                 });
+            } else {
+                self.ensure_active_sampler(rt);
             }
             return;
         }
@@ -882,7 +1029,7 @@ impl RuntimePolicies {
                     }
                 }
                 self.ensure_active_sampler(rt);
-                self.emit(CoreEvent::TaskListChanged);
+                self.notify_task_list_changed(rt);
             }
             "engine:download-pause" => {
                 self.schedule_session_save(rt);
@@ -890,6 +1037,7 @@ impl RuntimePolicies {
                 if user_initiated || gid.is_empty() {
                     let this = self.clone();
                     let gid_clone = gid.clone();
+                    let rt_handle = rt.clone();
                     rt.spawn(async move {
                         let name = fetch_task_name(&gid_clone)
                             .await
@@ -900,10 +1048,10 @@ impl RuntimePolicies {
                             user_initiated: true,
                             count: 1,
                         });
-                        this.emit(CoreEvent::TaskListChanged);
+                        this.notify_task_list_changed(&rt_handle);
                     });
                 } else {
-                    self.emit(CoreEvent::TaskListChanged);
+                    self.notify_task_list_changed(rt);
                     if let Ok(mut list) = self.paused_elsewhere.lock() {
                         list.push(gid);
                     }
@@ -1000,7 +1148,7 @@ impl RuntimePolicies {
                         }
                     });
                 }
-                self.emit(CoreEvent::TaskListChanged);
+                self.notify_task_list_changed(rt);
             }
             "engine:download-complete" | "engine:bt-download-complete" => {
                 let seeded = payload
@@ -1016,16 +1164,14 @@ impl RuntimePolicies {
                     if !is_bt_event {
                         this.clear_seeding_notified(&gid);
                         if seeded {
-                            if let Some(mgr) = engine::get_manager().await {
-                                let _ = mgr.save_session().await;
-                            }
-                            this.emit(CoreEvent::TaskListChanged);
+                            this.save_after_task_end().await;
+                            this.notify_task_list_changed(&rt_handle);
                             this.maybe_trigger_shutdown_countdown(&rt_handle).await;
                             return;
                         }
                     } else {
                         if !seeded {
-                            this.emit(CoreEvent::TaskListChanged);
+                            this.notify_task_list_changed(&rt_handle);
                             return;
                         }
                         let newly_inserted = this
@@ -1034,42 +1180,79 @@ impl RuntimePolicies {
                             .map(|mut set| set.insert(gid.clone()))
                             .unwrap_or(true);
                         if !newly_inserted {
-                            this.emit(CoreEvent::TaskListChanged);
+                            this.notify_task_list_changed(&rt_handle);
                             return;
                         }
                     }
-                    let (name, folder, final_path, info_hash) = finalize_completed_task(&gid).await;
-                    if let Some(mgr) = engine::get_manager().await {
-                        let _ = mgr.save_session().await;
-                    }
+                    let finished = finalize_completed_task(&gid).await;
+                    this.save_after_task_end().await;
                     this.spawn_completion_script(
                         &rt_handle,
                         gid.clone(),
-                        final_path,
-                        info_hash,
+                        finished.path,
+                        finished.info_hash,
                         "complete",
                     );
                     this.emit(CoreEvent::DownloadComplete {
                         gid: gid.clone(),
-                        name,
-                        folder_path: folder,
+                        name: finished.name,
+                        folder_path: finished.folder,
                         seeded: is_bt_event && seeded,
+                        missing_parts: finished.missing_parts,
                     });
-                    this.emit(CoreEvent::TaskListChanged);
+                    this.notify_task_list_changed(&rt_handle);
                     if !is_bt_event {
                         this.maybe_trigger_shutdown_countdown(&rt_handle).await;
                     }
+                });
+            }
+            "engine:bt-files-checked" => {
+                let missing = parse_u64(payload.get("missing"));
+                let paused = payload["paused"] == true;
+                if missing > 0 {
+                    self.clear_seeding_notified(&gid);
+                    if !paused {
+                        self.cancel_shutdown_countdown();
+                        self.saw_active_task.store(true, Ordering::Relaxed);
+                    }
+                }
+                self.schedule_session_save(rt);
+                self.ensure_active_sampler(rt);
+                let this = self.clone();
+                let rt_handle = rt.clone();
+                rt.spawn(async move {
+                    let Some(task) = fetch_checked_task(&gid).await else {
+                        return;
+                    };
+                    let name = task_display_name(&task, &gid);
+                    this.count_anew_after_check(vec![gid.clone()]).await;
+                    if paused {
+                        this.record_active_samples(&[task]).await;
+                        this.flush_stats().await;
+                    }
+                    this.emit(CoreEvent::FilesChecked(CheckedFiles {
+                        gid,
+                        name,
+                        missing,
+                        paused,
+                    }));
+                    this.notify_task_list_changed(&rt_handle);
                 });
             }
             "engine:download-error" => {
                 let this = self.clone();
                 let rt_handle = rt.clone();
                 rt.spawn(async move {
-                    if let Some(mgr) = engine::get_manager().await {
-                        let _ = mgr.save_session().await;
-                    }
                     let (name, error_code, error_message, uri, path, hash, usenet_repair_failure) =
                         fetch_error_details(&gid).await;
+                    // Before the save, or Android could stop its service with the retry not yet counted
+                    let will_retry = this.maybe_schedule_auto_retry(
+                        &gid,
+                        &error_code,
+                        &error_message,
+                        &rt_handle,
+                    );
+                    this.save_after_task_end().await;
                     this.spawn_completion_script(&rt_handle, gid.clone(), path, hash, "error");
                     if error_code == "315" {
                         this.clear_retry_state(&gid);
@@ -1093,7 +1276,7 @@ impl RuntimePolicies {
                                 task_name: name,
                                 retried,
                             });
-                            this.emit(CoreEvent::TaskListChanged);
+                            this.notify_task_list_changed(&rt_handle);
                             return;
                         }
                         this.emit(CoreEvent::DownloadError {
@@ -1104,15 +1287,9 @@ impl RuntimePolicies {
                             will_retry: false,
                             usenet_repair_failure,
                         });
-                        this.emit(CoreEvent::TaskListChanged);
+                        this.notify_task_list_changed(&rt_handle);
                         return;
                     }
-                    let will_retry = this.maybe_schedule_auto_retry(
-                        &gid,
-                        &error_code,
-                        &error_message,
-                        &rt_handle,
-                    );
                     this.emit(CoreEvent::DownloadError {
                         gid,
                         name,
@@ -1121,14 +1298,16 @@ impl RuntimePolicies {
                         will_retry,
                         usenet_repair_failure,
                     });
-                    this.emit(CoreEvent::TaskListChanged);
+                    this.notify_task_list_changed(&rt_handle);
                     if !will_retry {
                         this.maybe_trigger_shutdown_countdown(&rt_handle).await;
                     }
                 });
             }
             _ => {
-                self.emit(CoreEvent::TaskListChanged);
+                // Android decides by the counts whether its service stays
+                self.ensure_active_sampler(rt);
+                self.notify_task_list_changed(rt);
             }
         }
     }
@@ -1160,6 +1339,12 @@ impl RuntimePolicies {
         }
     }
 
+    pub fn pending_retries(&self) -> u64 {
+        self.retry_handles.lock().map_or(0, |handles| {
+            handles.values().filter(|h| !h.is_finished()).count() as u64
+        })
+    }
+
     fn clear_retry_timer(&self, gid: &str) {
         if let Ok(mut map) = self.retry_handles.lock() {
             if let Some(handle) = map.remove(gid) {
@@ -1168,7 +1353,18 @@ impl RuntimePolicies {
         }
     }
 
-    fn clear_retry_state(&self, gid: &str) {
+    pub(crate) fn clear_all_retries(&self) {
+        let gids: Vec<String> = self
+            .retry_handles
+            .lock()
+            .map(|handles| handles.keys().cloned().collect())
+            .unwrap_or_default();
+        for gid in gids {
+            self.clear_retry_state(&gid);
+        }
+    }
+
+    pub(crate) fn clear_retry_state(&self, gid: &str) {
         self.clear_retry_timer(gid);
         if let Ok(mut map) = self.retry_attempts.lock() {
             map.remove(gid);
@@ -1176,6 +1372,7 @@ impl RuntimePolicies {
         if let Ok(mut set) = self.retry_started_gids.lock() {
             set.remove(gid);
         }
+        self.sync_sleep_inhibit();
     }
 
     fn auto_retry_enabled(&self) -> bool {
@@ -1186,7 +1383,7 @@ impl RuntimePolicies {
             .unwrap_or(false)
     }
 
-    fn maybe_schedule_auto_retry(
+    pub(crate) fn maybe_schedule_auto_retry(
         self: &Arc<Self>,
         gid: &str,
         error_code: &str,
@@ -1246,35 +1443,47 @@ impl RuntimePolicies {
         self.clear_retry_timer(gid);
         let this = self.clone();
         let gid_owned = gid.to_string();
+        let rt_handle = rt.clone();
         let handle = rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            if !this.auto_retry_enabled() {
-                return;
-            }
-            if let Some(mgr) = engine::get_manager().await {
-                let is_errored = mgr
-                    .tell_status(&gid_owned, &["status".into()])
-                    .await
-                    .ok()
-                    .and_then(|t| t.get("status").and_then(Value::as_str).map(str::to_string))
-                    .as_deref()
-                    == Some("error");
-                if is_errored {
-                    if let Ok(mut started) = this.retry_started_gids.lock() {
-                        started.insert(gid_owned.clone());
-                    }
-                    if mgr.unpause(&gid_owned).await.is_err() {
-                        if let Ok(mut started) = this.retry_started_gids.lock() {
-                            started.remove(&gid_owned);
-                        }
-                    }
+            if !this.retry_now(&gid_owned).await {
+                if let Ok(mut handles) = this.retry_handles.lock() {
+                    handles.remove(&gid_owned);
                 }
+                this.sync_sleep_inhibit();
+                this.ensure_active_sampler(&rt_handle);
+                this.emit(CoreEvent::TaskListChanged);
             }
         });
         if let Ok(mut handles) = self.retry_handles.lock() {
             handles.insert(gid.to_string(), handle);
         }
+        self.sync_sleep_inhibit();
+        self.ensure_active_sampler(rt);
         true
+    }
+
+    async fn retry_now(&self, gid: &str) -> bool {
+        if !self.auto_retry_enabled() {
+            return false;
+        }
+        let Some(mgr) = engine::get_manager().await else {
+            return false;
+        };
+        let status = mgr.tell_status(gid, &["status".into()]).await;
+        if !status.is_ok_and(|task| task["status"] == "error") {
+            return false;
+        }
+        if let Ok(mut started) = self.retry_started_gids.lock() {
+            started.insert(gid.to_string());
+        }
+        let restarted = mgr.unpause(gid).await.is_ok();
+        if !restarted {
+            if let Ok(mut started) = self.retry_started_gids.lock() {
+                started.remove(gid);
+            }
+        }
+        restarted
     }
 
     fn spawn_completion_script(
@@ -1366,6 +1575,10 @@ impl RuntimePolicies {
                 status: status.to_string(),
             });
             return;
+        }
+        // The finished state has to be on disk first, or a crash would run the script again
+        if let Some(mgr) = engine::get_manager().await {
+            let _ = mgr.save_session().await;
         }
         let res = run_script(&command, &args, path, hash, status, timeout_ms).await;
         if !res.success {
@@ -1587,6 +1800,19 @@ fn parse_positive_timeout_ms(v: &Value) -> Option<u64> {
     })
 }
 
+async fn fetch_checked_task(gid: &str) -> Option<Value> {
+    let keys = [
+        "gid",
+        "kind",
+        "totalLength",
+        "completedLength",
+        "bittorrent",
+        "files",
+    ];
+    let mgr = engine::get_manager().await?;
+    mgr.tell_status(gid, &keys.map(String::from)).await.ok()
+}
+
 async fn fetch_task_name(gid: &str) -> Option<String> {
     let task = engine::get_manager()
         .await?
@@ -1596,9 +1822,22 @@ async fn fetch_task_name(gid: &str) -> Option<String> {
     Some(task_display_name(&task, gid))
 }
 
-async fn finalize_completed_task(gid: &str) -> (String, Option<String>, String, String) {
+#[derive(Default)]
+struct FinishedTask {
+    name: String,
+    folder: Option<String>,
+    path: String,
+    info_hash: String,
+    missing_parts: bool,
+}
+
+async fn finalize_completed_task(gid: &str) -> FinishedTask {
+    let unknown = || FinishedTask {
+        name: gid.to_string(),
+        ..Default::default()
+    };
     let Some(mgr) = engine::get_manager().await else {
-        return (gid.to_string(), None, String::new(), String::new());
+        return unknown();
     };
     let Ok(task) = mgr
         .tell_status(
@@ -1608,11 +1847,12 @@ async fn finalize_completed_task(gid: &str) -> (String, Option<String>, String, 
                 "files".into(),
                 "bittorrent".into(),
                 "infoHash".into(),
+                "missingParts".into(),
             ],
         )
         .await
     else {
-        return (gid.to_string(), None, String::new(), String::new());
+        return unknown();
     };
     let dir = task.get("dir").and_then(Value::as_str).map(str::to_string);
     let info_hash = task
@@ -1628,14 +1868,19 @@ async fn finalize_completed_task(gid: &str) -> (String, Option<String>, String, 
             }
         }
     }
-    let final_path = engine::task_path_from_status(&task, true);
-    let name = task_display_name(&task, gid);
-    let folder = if !final_path.is_empty() {
-        Some(final_path.clone())
-    } else {
+    let path = engine::task_path_from_status(&task, true);
+    let folder = if path.is_empty() {
         dir
+    } else {
+        Some(path.clone())
     };
-    (name, folder, final_path, info_hash)
+    FinishedTask {
+        name: task_display_name(&task, gid),
+        folder,
+        path,
+        info_hash,
+        missing_parts: task.get("missingParts").and_then(Value::as_bool) == Some(true),
+    }
 }
 
 async fn fetch_error_details(
@@ -1777,13 +2022,79 @@ fn retry_delay_ms(strategy: &str, interval_secs: u64, next_attempt: u32) -> u64 
     }
 }
 
+fn is_seeding(task: &Value) -> bool {
+    task.get("seeder").and_then(json_bool) == Some(true)
+}
+
+pub(crate) fn is_checking_files(task: &Value) -> bool {
+    task.get("verifiedLength").is_some()
+}
+
+fn waits_for_peers(task: &Value) -> bool {
+    let kind = infer_task_kind(task);
+    matches!(
+        kind.as_str(),
+        "torrent" | "ed2k" | "adc" | "gnutella" | "g2" | "slsk"
+    ) && !is_checking_files(task)
+        && parse_u64(task.get("downloadSpeed")) == 0
+        && parse_u64(task.get("uploadSpeed")) == 0
+}
+
+#[derive(Default)]
+struct Traffic {
+    last_upload: Option<Instant>,
+    quiet_since: HashMap<String, Instant>,
+    held_up_since: Option<Instant>,
+}
+
+impl Traffic {
+    fn is_moving(&mut self, tasks: &[Value], waiting: u64, now: Instant, on_phone: bool) -> bool {
+        let (seeding, loading): (Vec<_>, Vec<_>) = tasks.iter().partition(|task| is_seeding(task));
+        if seeding.is_empty() {
+            self.last_upload = None;
+        } else if seeding
+            .iter()
+            .any(|task| parse_u64(task.get("uploadSpeed")) > 0)
+        {
+            self.last_upload = Some(now);
+        }
+        // A torrent nobody shares would keep a phone awake until its battery is empty
+        self.quiet_since = loading
+            .iter()
+            .filter(|task| on_phone && waits_for_peers(task))
+            .filter_map(|task| task["gid"].as_str())
+            .map(|gid| {
+                let since = self.quiet_since.get(gid).copied().unwrap_or(now);
+                (gid.to_string(), since)
+            })
+            .collect();
+        let given_up = self
+            .quiet_since
+            .values()
+            .filter(|since| now.duration_since(**since) >= PEER_WAIT)
+            .count();
+        let moving = loading.len() > given_up
+            || self
+                .last_upload
+                .is_some_and(|at| now.duration_since(at) < UPLOAD_LULL);
+        // A waiting download starts at once, unless downloads without peers take all the places
+        self.held_up_since = if moving || waiting == 0 {
+            None
+        } else {
+            self.held_up_since.or(Some(now))
+        };
+        moving
+            || self
+                .held_up_since
+                .is_some_and(|since| now.duration_since(since) < START_WAIT)
+    }
+}
+
 fn is_low_speed_eligible(task: &Value) -> bool {
     if task.get("status").and_then(Value::as_str) != Some("active") {
         return false;
     }
-    if task.get("seeder").and_then(Value::as_str) == Some("true")
-        || task.get("seeder").and_then(Value::as_bool) == Some(true)
-    {
+    if is_seeding(task) {
         return false;
     }
     if parse_u64(task.get("totalLength")) == 0 {
@@ -1852,6 +2163,7 @@ fn resolve_completion_script_options(
 mod tests {
     use super::*;
     use serde_json::{json, Map};
+    use std::collections::BTreeMap;
 
     fn make_policies(user_overrides: Value) -> (tempfile::TempDir, Arc<RuntimePolicies>) {
         let tmp = tempfile::tempdir().unwrap();
@@ -1865,6 +2177,76 @@ mod tests {
         let approvals = Arc::new(ApprovalStore::open_in(&tmp.path().join("cfg")));
         let policies = RuntimePolicies::new(Arc::new(Mutex::new(cfg)), stats, approvals);
         (tmp, policies)
+    }
+
+    #[test]
+    fn a_seeding_task_keeps_the_computer_awake_only_while_it_uploads() {
+        let start = Instant::now();
+        let mut traffic = Traffic::default();
+        let mut check = |task: Value, secs| {
+            traffic.is_moving(&[task], 0, start + Duration::from_secs(secs), false)
+        };
+        let idle = json!({ "seeder": "true", "uploadSpeed": "0" });
+
+        assert!(check(json!({ "downloadSpeed": "0" }), 0));
+        assert!(check(json!({ "seeder": "false" }), 0));
+        assert!(!check(idle.clone(), 1));
+        assert!(check(json!({ "seeder": "true", "uploadSpeed": "9" }), 2));
+        assert!(check(idle.clone(), 61));
+        assert!(!check(idle, 62));
+
+        assert!(check(json!({ "seeder": "true", "uploadSpeed": "9" }), 70));
+        assert!(!traffic.is_moving(&[], 0, start + Duration::from_secs(71), false));
+    }
+
+    #[test]
+    fn a_phone_may_sleep_when_a_download_finds_no_peers() {
+        let start = Instant::now();
+        let torrent = |speed| json!({ "gid": "t", "kind": "torrent", "downloadSpeed": speed });
+        let check = |traffic: &mut Traffic, task: Value, minute: u64, on_phone| {
+            let now = start + Duration::from_secs(minute * 60);
+            traffic.is_moving(&[task], 0, now, on_phone)
+        };
+
+        let mut phone = Traffic::default();
+        assert!(check(&mut phone, torrent("0"), 0, true));
+        assert!(check(&mut phone, torrent("0"), 14, true));
+        assert!(!check(&mut phone, torrent("0"), 15, true));
+        assert!(check(&mut phone, torrent("9"), 16, true));
+        assert!(check(&mut phone, torrent("0"), 17, true));
+        assert!(check(&mut phone, torrent("0"), 31, true));
+        assert!(!check(&mut phone, torrent("0"), 32, true));
+        let checking = json!({ "gid": "t", "kind": "torrent", "verifiedLength": "0" });
+        assert!(check(&mut phone, checking, 60, true));
+
+        for (task, on_phone) in [
+            (json!({ "gid": "h", "kind": "http" }), true),
+            (torrent("0"), false),
+        ] {
+            let mut traffic = Traffic::default();
+            assert!(check(&mut traffic, task.clone(), 0, on_phone));
+            assert!(check(&mut traffic, task, 60, on_phone));
+        }
+    }
+
+    #[test]
+    fn a_waiting_download_counts_only_while_it_can_get_a_place() {
+        let start = Instant::now();
+        let stuck = [json!({ "gid": "e", "kind": "ed2k", "downloadSpeed": "0" })];
+        let minute = |minute: u64| start + Duration::from_secs(minute * 60);
+
+        let mut phone = Traffic::default();
+        assert!(phone.is_moving(&stuck, 1, minute(0), true));
+        assert!(phone.is_moving(&stuck, 1, minute(15), true));
+        assert!(!phone.is_moving(&stuck, 1, minute(16), true));
+        let running = [json!({ "gid": "h", "kind": "http" })];
+        assert!(phone.is_moving(&running, 1, minute(17), true));
+        assert!(phone.is_moving(&[], 1, minute(18), true));
+        assert!(!phone.is_moving(&[], 1, minute(19), true));
+
+        let mut computer = Traffic::default();
+        assert!(computer.is_moving(&stuck, 1, minute(0), false));
+        assert!(computer.is_moving(&stuck, 1, minute(60), false));
     }
 
     #[test]
@@ -1910,6 +2292,15 @@ mod tests {
     }
 
     #[test]
+    fn tasks_that_finish_together_share_a_session_save() {
+        let (_tmp, policies) = make_policies(json!({}));
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let slots = [0, 1, 150, 200, 250, 5_000].map(|ms| policies.book_task_end_save(after(ms)));
+        assert_eq!(slots, [0, 200, 200, 200, 400, 5_000].map(after));
+    }
+
+    #[test]
     fn retry_delay_caps_exponential_at_fifteen_minutes() {
         assert_eq!(retry_delay_ms("exponential", 5, 1), 5_000);
         assert_eq!(retry_delay_ms("exponential", 5, 2), 10_000);
@@ -1938,6 +2329,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_burst_of_engine_events_changes_the_list_once_and_later_ones_still_arrive() {
+        let _turn = crate::ENGINE_TESTS.lock().await;
+        let (_tmp, policies) = make_policies(json!({}));
+        let rt = tokio::runtime::Handle::current();
+        let mut events = policies.subscribe();
+
+        for _ in 0..2 {
+            for _ in 0..100 {
+                policies.handle_engine_event(&rt, "engine:task-list-changed", json!({}));
+            }
+            tokio::time::sleep(LIST_CHANGE_COALESCE * 4).await;
+            assert!(matches!(events.try_recv(), Ok(CoreEvent::TaskListChanged)));
+            assert!(events.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lossless_feed_keeps_every_event_of_a_burst() {
+        let (_tmp, policies) = make_policies(json!({}));
+        let mut feed = policies.subscribe_lossless();
+        let mut events = policies.subscribe();
+        let paused = |count| CoreEvent::DownloadPaused {
+            gid: "g".to_string(),
+            name: "name".to_string(),
+            user_initiated: true,
+            count,
+        };
+
+        for count in 0..1000 {
+            policies.emit(paused(count));
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        for expected in 0..1000 {
+            let Ok(CoreEvent::DownloadPaused { count, .. }) = feed.try_recv() else {
+                panic!("event {expected} is missing");
+            };
+            assert_eq!(count, expected);
+        }
+
+        drop(feed);
+        policies.emit(paused(0));
+        assert!(policies.lossless.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_check_that_starts_a_download_holds_off_the_shutdown() {
+        let _turn = crate::ENGINE_TESTS.lock().await;
+        let (_tmp, policies) = make_policies(json!({}));
+        let rt = tokio::runtime::Handle::current();
+        for (missing, paused, downloads) in [(0, false, false), (7, true, false), (7, false, true)]
+        {
+            let announced = &policies.seeding_notified_gids;
+            announced.lock().unwrap().insert("g".into());
+            let cancelled = Arc::new(AtomicBool::new(false));
+            *policies.shutdown_cancel.lock().unwrap() = Some(cancelled.clone());
+
+            let result = json!({ "gid": "g", "missing": missing, "paused": paused });
+            policies.handle_engine_event(&rt, "engine:bt-files-checked", result);
+
+            assert_eq!(announced.lock().unwrap().contains("g"), missing == 0);
+            let saw_download = policies.saw_active_task.load(Ordering::Relaxed);
+            assert_eq!(saw_download, downloads);
+            assert_eq!(cancelled.load(Ordering::Relaxed), downloads);
+        }
+    }
+
+    #[tokio::test]
+    async fn files_found_by_a_check_do_not_count_as_downloaded() {
+        let (_tmp, policies) = make_policies(json!({}));
+        let task = |completed: u64| {
+            let completed = completed.to_string();
+            json!({ "gid": "g", "kind": "torrent", "totalLength": "1000", "completedLength": completed })
+        };
+        let received = async || {
+            policies.flush_stats().await;
+            let months = policies.stats.with_store(|store| store.monthly.clone());
+            let months = months.await.into_values();
+            months.flat_map(BTreeMap::into_values).sum::<u64>()
+        };
+
+        let mut magnet = task(0);
+        magnet["totalLength"] = json!("0");
+        policies.record_active_samples(&[magnet]).await;
+        for completed in [100, 150] {
+            policies.record_active_samples(&[task(completed)]).await;
+        }
+        assert_eq!(received().await, 50);
+
+        policies.record_active_samples(&[task(170)]).await;
+        for read in [0, 800] {
+            let mut checked = task(read);
+            checked["verifiedLength"] = json!(read.to_string());
+            policies.record_active_samples(&[checked]).await;
+        }
+        for completed in [800, 830] {
+            policies.record_active_samples(&[task(completed)]).await;
+        }
+        assert_eq!(received().await, 50 + 20 + 30);
+
+        // Over before the next sample
+        policies.count_anew_after_check(vec!["g".into()]).await;
+        for completed in [900, 910] {
+            policies.record_active_samples(&[task(completed)]).await;
+        }
+        assert_eq!(received().await, 100 + 10);
+
+        policies.count_anew_after_check(vec!["g".into()]).await;
+        policies.cancel_count_anew("g");
+        assert!(!policies.stats_accum.lock().unwrap().checked.contains("g"));
+        policies.record_active_samples(&[task(940)]).await;
+        assert_eq!(received().await, 100 + 10 + 30);
+    }
+
+    #[tokio::test]
+    async fn speed_history_builds_up_for_more_tasks_than_the_cap() {
+        let (_tmp, policies) = make_policies(json!({}));
+        let tasks: Vec<Value> = (0..MAX_SPEED_HISTORY_GIDS + 50)
+            .map(|i| json!({ "gid": format!("g{i}"), "kind": "http", "downloadSpeed": "1" }))
+            .collect();
+
+        policies.record_active_samples(&tasks).await;
+        policies.record_active_samples(&tasks).await;
+        for i in 0..tasks.len() {
+            assert_eq!(policies.get_speed_history(&format!("g{i}")).0.len(), 2);
+        }
+
+        let newcomer = [json!({ "gid": "new", "kind": "http" })];
+        policies.record_active_samples(&newcomer).await;
+        assert_eq!(
+            policies.speed_history.lock().unwrap().len(),
+            MAX_SPEED_HISTORY_GIDS
+        );
+        assert_eq!(policies.get_speed_history("new").0.len(), 1);
+    }
+
+    #[tokio::test]
     async fn auto_retry_skips_permanent_codes_and_resets_on_user_start() {
         let (_tmp, policies) = make_policies(json!({
             "auto-retry": true,
@@ -1952,10 +2482,12 @@ mod tests {
         assert!(!policies.maybe_schedule_auto_retry("g1", "315", "", &rt));
         assert!(!policies.maybe_schedule_auto_retry("g1", "540", "", &rt));
         assert!(!policies.maybe_schedule_auto_retry("g1", "503", "yt-dlp is not available", &rt));
+        assert_eq!(policies.pending_retries(), 0);
 
         assert!(policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
         assert!(policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
         assert!(!policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
+        assert_eq!(policies.pending_retries(), 1);
 
         policies
             .retry_started_gids
@@ -1968,7 +2500,40 @@ mod tests {
         policies.handle_engine_event(&rt, "engine:download-start", json!({ "gid": "g1" }));
         assert!(policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
         policies.clear_retry_state("g1");
+        assert_eq!(policies.pending_retries(), 0);
         let _ = Map::new();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_that_finds_no_task_stops_counting() {
+        let _turn = crate::ENGINE_TESTS.lock().await;
+        let (_tmp, policies) = make_policies(json!({ "auto-retry": true }));
+        let mut events = policies.subscribe();
+        let mut next = async || {
+            let event = tokio::time::timeout(Duration::from_secs(60), events.recv()).await;
+            event.unwrap().unwrap()
+        };
+        let awake = |event| match event {
+            CoreEvent::DownloadActivityChanged { downloading } => Some(downloading),
+            _ => None,
+        };
+        let rt = tokio::runtime::Handle::current();
+        assert!(policies.maybe_schedule_auto_retry("gone", "503", "", &rt));
+        assert_eq!(policies.pending_retries(), 1);
+        assert_eq!(awake(next().await), Some(true));
+        assert_eq!(awake(next().await), Some(false));
+        assert!(matches!(next().await, CoreEvent::TaskListChanged));
+        assert_eq!(policies.pending_retries(), 0);
+
+        let purge = RuntimePolicies::clear_all_retries;
+        let switch_off = RuntimePolicies::cancel_all_retries;
+        for end_all in [purge as fn(&RuntimePolicies), switch_off] {
+            assert!(policies.maybe_schedule_auto_retry("waiting", "503", "", &rt));
+            assert_eq!(awake(next().await), Some(true));
+            end_all(&policies);
+            assert_eq!(policies.pending_retries(), 0);
+            assert_eq!(awake(next().await), Some(false));
+        }
     }
 
     #[test]

@@ -2,7 +2,9 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::progress::{extract_filename, format_size, format_size_speed, parse_num};
+use crate::progress::{
+    extract_filename, format_size, format_size_speed, missing_parts, parse_num, MISSING_PARTS,
+};
 use crate::rpc_client::RpcClient;
 
 type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -117,5 +119,8 @@ pub fn print_task_detail(task: &Value) {
         if !err.is_empty() {
             println!("Error:     {}", err);
         }
+    }
+    if missing_parts(task) {
+        println!("Warning:   {MISSING_PARTS}");
     }
 }

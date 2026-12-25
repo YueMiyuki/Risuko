@@ -1,29 +1,36 @@
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::base::{LogicalStyledExt as _, ScrollBounce};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, StyledExt as _};
+use gpui_kit::component::{
+    h_flex, v_flex, Disableable as _, Icon, InteractiveElementExt as _, StyledExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, Context, Div, InteractiveElement as _, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _,
+    div, px, uniform_list, Context, Div, InteractiveElement as _, ParentElement as _, Pixels,
+    SharedString, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::torrent_ops::{ResolvedTorrentItem, ResolvedTorrentPayload};
 use risuko_core::utils::format::bytes_to_size;
 
 use crate::ui::motion::directional_icon;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
-use crate::ui::widgets::{BtnSize, IconBtn, UiBtn};
+use crate::ui::widgets::{BtnSize, IconBtn, UiBtn, FILE_TYPE_WIDTH};
+use crate::ui::VIRTUAL_ROWS_ABOVE;
 
 use super::AddTaskView;
 
 pub const PREVIEW_PAGE_SIZE: usize = 300;
+const FILE_LIST_HEIGHT: Pixels = px(160.);
+pub(super) const SHORT_LIST_ROWS: usize = 16;
 
 const VIDEO_AND_SUB_EXTS: &[&str] = &[
     ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".m3u8", ".ts", ".vob",
@@ -111,6 +118,8 @@ pub struct FilePreview {
     pub expanded_folders: BTreeSet<String>,
     pub loading_folders: BTreeSet<String>,
     pub excluded_ranges: Vec<(usize, usize)>,
+    pub scroll: UniformListScrollHandle,
+    pub full_rows: usize,
 }
 
 impl Default for FilePreview {
@@ -128,6 +137,8 @@ impl Default for FilePreview {
             expanded_folders: BTreeSet::new(),
             loading_folders: BTreeSet::new(),
             excluded_ranges: Vec::new(),
+            scroll: UniformListScrollHandle::new(),
+            full_rows: VIRTUAL_ROWS_ABOVE,
         }
     }
 }
@@ -583,6 +594,7 @@ fn render_flat_file_row(
     });
     h_flex()
         .flex_row_dir(cx)
+        .w_full()
         .px(inset::CONTROL)
         .py(inset::CHIP)
         .rounded(px(4.))
@@ -613,20 +625,21 @@ fn render_flat_file_row(
                     this.with_preview_mut(item_id, |p| p.toggle_flat(idx, !checked));
                     cx.notify();
                 }))
-                .child(f.name.clone()),
+                .child(f.name.replace(['\r', '\n'], " ")),
         )
         .child(
             div()
-                .w(px(40.))
+                .w(FILE_TYPE_WIDTH)
                 .flex_shrink_0()
                 .truncate()
                 .text_color(palette.text_3)
-                .child(f.extension.clone()),
+                .child(f.extension.replace(['\r', '\n'], " ")),
         )
         .child(
             div()
-                .w(px(60.))
+                .min_w(px(60.))
                 .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_end(cx)
                 .text_color(palette.text_3)
                 .child(bytes_to_size(f.length)),
@@ -693,6 +706,74 @@ fn render_flat_filter_bar(
         )
 }
 
+fn render_virtual_file_rows(
+    item_id: u64,
+    prefix: &'static str,
+    preview: &FilePreview,
+    palette: RisukoPalette,
+    cx: &mut Context<AddTaskView>,
+) -> Div {
+    let mut list = uniform_list(
+        SharedString::from(format!("{prefix}-list-{item_id}")),
+        preview.files.len(),
+        cx.processor(move |this: &mut AddTaskView, range: Range<usize>, _, cx| {
+            let mut rows = Vec::with_capacity(range.len());
+            this.with_preview_mut(item_id, |p| {
+                rows.extend(p.files.get(range).unwrap_or_default().iter().map(|f| {
+                    let checked = p.selected.contains(&f.index);
+                    render_flat_file_row(item_id, prefix, f, checked, palette, cx)
+                }));
+            });
+            rows
+        }),
+    )
+    .track_scroll(&preview.scroll)
+    .h(FILE_LIST_HEIGHT);
+    list.style().restrict_scroll_to_axis = Some(true);
+    div()
+        .relative()
+        .child(ScrollBounce::new(
+            SharedString::from(format!("{prefix}-bounce-{item_id}")),
+            &preview.scroll,
+            list,
+        ))
+        .vertical_scrollbar(&preview.scroll)
+}
+
+fn render_all_file_rows(
+    item_id: u64,
+    prefix: &'static str,
+    preview: &FilePreview,
+    palette: RisukoPalette,
+    cx: &mut Context<AddTaskView>,
+) -> Div {
+    let mut list = v_flex()
+        .id(SharedString::from(format!("{prefix}-list-{item_id}")))
+        .flex_none();
+    for f in &preview.files {
+        let checked = preview.selected.contains(&f.index);
+        list = list.child(render_flat_file_row(
+            item_id, prefix, f, checked, palette, cx,
+        ));
+    }
+    let scroll = preview.scroll.0.borrow().base_handle.clone();
+    let area = v_flex()
+        .id(SharedString::from(format!("{prefix}-scroll-{item_id}")))
+        .max_h(FILE_LIST_HEIGHT)
+        .track_scroll(&scroll)
+        .overflow_y_scroll()
+        .lock_scroll_axis()
+        .child(list);
+    div()
+        .relative()
+        .child(ScrollBounce::new(
+            SharedString::from(format!("{prefix}-bounce-{item_id}")),
+            &scroll,
+            area,
+        ))
+        .vertical_scrollbar(&scroll)
+}
+
 pub fn render_flat_file_selector(
     item_id: u64,
     prefix: &'static str,
@@ -733,27 +814,25 @@ pub fn render_flat_file_selector(
         .child(div().flex_1().min_w_0().child(t.t("task.file-name")))
         .child(
             div()
-                .w(px(40.))
+                .w(FILE_TYPE_WIDTH)
                 .flex_shrink_0()
+                .truncate()
                 .child(t.t("task.file-extension")),
         )
         .child(
             div()
                 .w(px(60.))
                 .flex_shrink_0()
+                .truncate()
                 .text_end(cx)
                 .child(t.t("task.file-size")),
         );
 
-    let mut list = v_flex()
-        .id(SharedString::from(format!("{prefix}-list-{item_id}")))
-        .max_h(px(160.));
-    for f in &preview.files {
-        let checked = preview.selected.contains(&f.index);
-        list = list.child(render_flat_file_row(
-            item_id, prefix, f, checked, palette, cx,
-        ));
-    }
+    let list = if preview.files.len() > preview.full_rows {
+        render_virtual_file_rows(item_id, prefix, preview, palette, cx)
+    } else {
+        render_all_file_rows(item_id, prefix, preview, palette, cx)
+    };
 
     v_flex()
         .gap(gap::BOUND)
@@ -762,7 +841,7 @@ pub fn render_flat_file_selector(
         .border_color(palette.border)
         .bg(palette.bg)
         .child(header)
-        .child(list.overflow_y_scrollbar())
+        .child(list)
         .child(render_flat_filter_bar(
             item_id,
             prefix,
@@ -809,10 +888,10 @@ pub fn render_torrent_preview(
                     div()
                         .text_size(sp(11.))
                         .text_color(palette.text_2)
-                        .child(notice),
+                        .child(paragraph(notice)),
                 )
                 .child(
-                    h_flex().child(
+                    h_flex().flex_row_dir(cx).child(
                         UiBtn::new(
                             SharedString::from(format!("add-preview-torrent-{item_id}")),
                             t.t(if preview.loading {
@@ -910,13 +989,13 @@ fn render_paged_explorer(
             div()
                 .text_size(sp(10.5))
                 .text_color(palette.text_3)
-                .child(t.t_args(
+                .child(paragraph(t.t_args(
                     "task.torrent-preview-root-tip",
                     &[
                         ("rootCount", &preview.root_items.len().to_string()),
                         ("fileCount", &preview.total_count.to_string()),
                     ],
-                )),
+                ))),
         )
         .child(
             div()
@@ -938,7 +1017,10 @@ fn render_paged_explorer(
                 .border_color(palette.border)
                 .bg(palette.bg)
                 .child(header)
-                .child(body.overflow_y_scrollbar()),
+                .child(
+                    body.overflow_y_scrollbar()
+                        .id(SharedString::from(format!("paged-scroll-{item_id}"))),
+                ),
         )
 }
 

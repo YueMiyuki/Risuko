@@ -1,10 +1,11 @@
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use risuko_http::BoxedIo;
-use risuko_util::limiter::Throttle;
+use risuko_util::limiter::{tightest, Throttle};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, sleep_until, timeout, Instant, Interval};
@@ -20,12 +21,15 @@ use crate::types::SlskTarget;
 use crate::wire::{Reader, Writer};
 
 const FILE_TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
+const OFFSET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const GRANT_TO_STREAM: Duration = Duration::from_secs(90);
 const READ_IDLE: Duration = Duration::from_secs(60);
 const POLL_QUEUE: Duration = Duration::from_secs(60);
 const MAX_FAILURES: u32 = 6;
 const MAX_DENIED_RETRIES: u32 = 30;
 const DENIED_RETRY_DELAY: Duration = Duration::from_secs(120);
+const CHUNK: usize = 64 * 1024;
+const MAX_NUMBERED_NAMES: u32 = 10_000;
 
 fn denial_is_temporary(reason: &str) -> bool {
     let reason = reason.to_ascii_lowercase();
@@ -39,8 +43,20 @@ fn denial_is_temporary(reason: &str) -> bool {
     .iter()
     .any(|needle| reason.contains(needle))
 }
-const CHUNK: usize = 64 * 1024;
-const MAX_NUMBERED_NAMES: u32 = 10_000;
+
+pub(crate) fn transfer_chunk(throttle: Option<&Arc<Throttle>>, default_chunk: usize) -> usize {
+    let Some(throttle) = throttle else {
+        return default_chunk;
+    };
+    let limit = tightest(throttle.global().limit_bps(), throttle.task().limit_bps());
+    if limit == 0 {
+        default_chunk
+    } else {
+        usize::try_from(limit / 4)
+            .unwrap_or(default_chunk)
+            .clamp(1024, default_chunk)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DownloadPhase {
@@ -80,7 +96,9 @@ impl Drop for SlotGuard {
     fn drop(&mut self) {
         let mut state = lock(&self.inner.state);
         state.downloads.remove(&self.key);
-        state.dl_tokens.retain(|_, key| *key != self.key);
+        state
+            .dl_tokens
+            .retain(|(owner, _), path| owner != &self.key.0 || path != &self.key.1);
     }
 }
 
@@ -96,26 +114,35 @@ impl Inner {
         let token = reader.u32()?;
         let path = reader.str()?;
         if direction == 0 {
+            let reason = match self.enqueue_upload(user, link, &path) {
+                Ok(()) => "Queued",
+                Err(reason) => reason,
+            };
             let reply = Writer::new()
                 .u32(token)
                 .bool(false)
-                .str("Queued")
+                .str(reason)
                 .frame32(CODE_TRANSFER_RESPONSE);
             link.send(reply);
-            self.enqueue_upload(user, link, &path);
+            return Ok(());
+        }
+        if direction != 1 {
             return Ok(());
         }
         let size = reader.u64()?;
         let accepted = {
             let mut state = lock(&self.state);
+            if !state.peer_matches_verified(user, link.remote_ip) {
+                return Ok(());
+            }
             let key = state
                 .downloads
                 .keys()
                 .find(|(owner, p)| owner == user && (p == &path || p.eq_ignore_ascii_case(&path)))
                 .cloned();
             match key {
-                Some(key) => {
-                    state.dl_tokens.insert(token, key);
+                Some((owner, dl_path)) => {
+                    state.dl_tokens.insert((owner, token), dl_path);
                     true
                 }
                 None => false,
@@ -147,7 +174,14 @@ impl Inner {
         payload: &[u8],
     ) -> Result<(), SlskError> {
         let path = Reader::new(payload).str()?;
-        self.enqueue_upload(user, link, &path);
+        if let Err(reason) = self.enqueue_upload(user, link, &path) {
+            link.send(
+                Writer::new()
+                    .str(&path)
+                    .str(reason)
+                    .frame32(crate::session::CODE_UPLOAD_DENIED),
+            );
+        }
         Ok(())
     }
 
@@ -173,26 +207,55 @@ impl Inner {
         Ok(())
     }
 
-    pub(crate) async fn on_file_stream(self: Arc<Self>, user: String, mut stream: BoxedIo) {
+    pub(crate) async fn on_file_stream(
+        self: Arc<Self>,
+        user: String,
+        remote_ip: Option<IpAddr>,
+        mut stream: BoxedIo,
+    ) {
         let mut token = [0u8; 4];
         let read = timeout(FILE_TOKEN_TIMEOUT, stream.read_exact(&mut token)).await;
         if !matches!(read, Ok(Ok(_))) {
             return;
         }
         let token = u32::from_le_bytes(token);
-        let key = lock(&self.state).dl_tokens.get(&token).cloned();
-        match key {
-            Some((owner, path)) if owner == user => {
-                self.dl_event(&user, &path, DlEvent::File(stream))
+        let path = {
+            let mut state = lock(&self.state);
+            if !state.peer_matches_verified(&user, remote_ip) {
+                return;
             }
-            _ => {}
+            state.dl_tokens.remove(&(user.clone(), token))
+        };
+        if let Some(path) = path {
+            self.dl_event(&user, &path, DlEvent::File { token, stream });
         }
+    }
+}
+
+async fn sleep_or_stop(
+    duration: Duration,
+    cancel: &CancellationToken,
+    closed: &CancellationToken,
+) -> Result<(), SlskError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(SlskError::Cancelled),
+        () = closed.cancelled() => Err(SlskError::Disconnected),
+        () = sleep(duration) => Ok(()),
     }
 }
 
 impl Session {
     pub async fn download(&self, job: DownloadJob) -> Result<PathBuf, SlskError> {
-        let inner = &self.inner;
+        self.download_with_received(job, None).await
+    }
+
+    pub async fn download_with_received(
+        &self,
+        job: DownloadJob,
+        received: Option<Arc<AtomicU64>>,
+    ) -> Result<PathBuf, SlskError> {
+        let inner = self.inner();
         let key = (job.target.username.clone(), job.target.path.clone());
         let (tx, mut rx) = mpsc::unbounded_channel();
         {
@@ -225,8 +288,10 @@ impl Session {
             if !linked {
                 job.set_phase(DownloadPhase::Connecting);
                 let link = tokio::select! {
-                    link = inner.peer_link(user) => link,
+                    biased;
                     () = job.cancel.cancelled() => return Err(SlskError::Cancelled),
+                    () = inner.closed.cancelled() => return Err(SlskError::Disconnected),
+                    link = inner.peer_link(user) => link,
                 };
                 match link {
                     Ok(link) => {
@@ -244,16 +309,19 @@ impl Session {
                         } else {
                             DownloadPhase::Unreachable
                         });
-                        tokio::select! {
-                            () = sleep(Duration::from_secs(10 * u64::from(failures))) => {}
-                            () = job.cancel.cancelled() => return Err(SlskError::Cancelled),
-                        }
+                        sleep_or_stop(
+                            Duration::from_secs(10 * u64::from(failures)),
+                            &job.cancel,
+                            &inner.closed,
+                        )
+                        .await?;
                         continue;
                     }
                 }
             }
             let deadline = granted.is_some().then_some(start_by);
             let event = tokio::select! {
+                biased;
                 () = job.cancel.cancelled() => return Err(SlskError::Cancelled),
                 () = inner.closed.cancelled() => return Err(SlskError::Disconnected),
                 step = next_step(&mut poll, &mut rx, deadline) => match step {
@@ -297,10 +365,7 @@ impl Session {
                     job.set_phase(DownloadPhase::Retrying);
                     granted = None;
                     linked = false;
-                    tokio::select! {
-                        () = sleep(DENIED_RETRY_DELAY) => {}
-                        () = job.cancel.cancelled() => return Err(SlskError::Cancelled),
-                    }
+                    sleep_or_stop(DENIED_RETRY_DELAY, &job.cancel, &inner.closed).await?;
                 }
                 // Uploaders close idle connections while a file waits, so that alone is no failure
                 DlEvent::LinkLost if granted.is_none() => requeue = true,
@@ -314,23 +379,37 @@ impl Session {
                     }
                     granted = None;
                     linked = false;
-                    sleep(Duration::from_secs(3)).await;
+                    sleep_or_stop(Duration::from_secs(3), &job.cancel, &inner.closed).await?;
                 }
-                DlEvent::File(stream) => {
-                    let Some((_, size)) = granted.take() else {
+                DlEvent::File { token, stream } => {
+                    let Some((expected_token, size)) = granted else {
                         continue;
                     };
+                    if token != expected_token {
+                        continue;
+                    }
+                    granted = None;
                     job.set_phase(DownloadPhase::Transferring);
-                    match receive_file(&job, stream, size).await {
+                    let before = job.completed.load(Ordering::Relaxed);
+                    match receive_file(&job, stream, size, &inner.closed, received.as_deref()).await
+                    {
                         Ok(()) => return finish(&job).await,
                         Err(SlskError::Cancelled) => return Err(SlskError::Cancelled),
-                        Err(error @ SlskError::Io(_)) if failures + 1 >= MAX_FAILURES => {
-                            return Err(error)
-                        }
-                        Err(_) => {
-                            failures += 1;
+                        Err(SlskError::Disconnected) => return Err(SlskError::Disconnected),
+                        Err(error) => {
+                            let after = job.completed.load(Ordering::Relaxed);
+                            if after.saturating_sub(before) >= CHUNK as u64 {
+                                failures = 0;
+                            } else {
+                                failures += 1;
+                            }
+                            if failures >= MAX_FAILURES {
+                                return Err(error);
+                            }
+                            job.set_phase(DownloadPhase::Retrying);
                             linked = false;
-                            sleep(Duration::from_secs(3)).await;
+                            sleep_or_stop(Duration::from_secs(3), &job.cancel, &inner.closed)
+                                .await?;
                         }
                     }
                 }
@@ -419,7 +498,13 @@ async fn finish(job: &DownloadJob) -> Result<PathBuf, SlskError> {
         .map_err(SlskError::Io)
 }
 
-async fn receive_file(job: &DownloadJob, mut stream: BoxedIo, size: u64) -> Result<(), SlskError> {
+async fn receive_file(
+    job: &DownloadJob,
+    mut stream: BoxedIo,
+    size: u64,
+    closed: &CancellationToken,
+    received_counter: Option<&AtomicU64>,
+) -> Result<(), SlskError> {
     if let Some(parent) = job.part_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -427,7 +512,15 @@ async fn receive_file(job: &DownloadJob, mut stream: BoxedIo, size: u64) -> Resu
         .await
         .map(|meta| meta.len())
         .unwrap_or(0);
-    let offset = if existing > size { 0 } else { existing };
+    let size_changed = job
+        .target
+        .size
+        .is_some_and(|expected| expected != 0 && expected != size);
+    let offset = if existing > size || size_changed {
+        0
+    } else {
+        existing
+    };
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -438,15 +531,29 @@ async fn receive_file(job: &DownloadJob, mut stream: BoxedIo, size: u64) -> Resu
     file.seek(std::io::SeekFrom::Start(offset)).await?;
     job.total.store(size, Ordering::Relaxed);
     job.completed.store(offset, Ordering::Relaxed);
-    stream.write_all(&offset.to_le_bytes()).await?;
+    let offset_bytes = offset.to_le_bytes();
+    tokio::select! {
+        biased;
+        () = job.cancel.cancelled() => return Err(SlskError::Cancelled),
+        () = closed.cancelled() => return Err(SlskError::Disconnected),
+        written = timeout(OFFSET_WRITE_TIMEOUT, stream.write_all(&offset_bytes)) => {
+            written.map_err(|_| SlskError::Timeout("sending file offset"))??;
+        }
+    }
     let mut received = offset;
     let mut buf = vec![0u8; CHUNK];
     while received < size {
-        let want = CHUNK.min((size - received) as usize);
+        let step = transfer_chunk(job.throttle.as_ref(), CHUNK);
+        let want = step.min((size - received) as usize);
         let read = tokio::select! {
+            biased;
             () = job.cancel.cancelled() => {
                 let _ = file.flush().await;
                 return Err(SlskError::Cancelled);
+            }
+            () = closed.cancelled() => {
+                let _ = file.flush().await;
+                return Err(SlskError::Disconnected);
             }
             read = timeout(READ_IDLE, stream.read(&mut buf[..want])) => read,
         };
@@ -457,9 +564,14 @@ async fn receive_file(job: &DownloadJob, mut stream: BoxedIo, size: u64) -> Resu
         }
         if let Some(throttle) = &job.throttle {
             tokio::select! {
+                biased;
                 () = job.cancel.cancelled() => {
                     let _ = file.flush().await;
                     return Err(SlskError::Cancelled);
+                }
+                () = closed.cancelled() => {
+                    let _ = file.flush().await;
+                    return Err(SlskError::Disconnected);
                 }
                 () = throttle.acquire(count) => {}
             }
@@ -467,6 +579,9 @@ async fn receive_file(job: &DownloadJob, mut stream: BoxedIo, size: u64) -> Resu
         file.write_all(&buf[..count]).await?;
         received += count as u64;
         job.completed.store(received, Ordering::Relaxed);
+        if let Some(counter) = received_counter {
+            counter.fetch_add(count as u64, Ordering::Relaxed);
+        }
     }
     file.flush().await?;
     Ok(())
@@ -522,9 +637,10 @@ mod tests {
             sleep(Duration::from_millis(100)).await;
             cancel.cancel();
         });
+        let closed = CancellationToken::new();
         let received = timeout(
             Duration::from_secs(5),
-            receive_file(&job, BoxedIo::new(near), 2 * CHUNK as u64),
+            receive_file(&job, BoxedIo::new(near), 2 * CHUNK as u64, &closed, None),
         )
         .await
         .expect("cancel was not observed");
@@ -534,6 +650,41 @@ mod tests {
         );
         assert!(matches!(finish(&job).await, Err(SlskError::Cancelled)));
         assert!(job.part_path.exists() && !job.final_path.exists());
+    }
+
+    #[tokio::test]
+    async fn changed_remote_size_restarts_instead_of_corrupting_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("song.part");
+        std::fs::write(&part, b"OLD!").unwrap();
+        let job = DownloadJob {
+            target: SlskTarget {
+                username: "bob".into(),
+                path: "song.mp3".into(),
+                size: Some(10),
+            },
+            part_path: part.clone(),
+            final_path: dir.path().join("song.mp3"),
+            keep_existing: false,
+            total: Arc::default(),
+            completed: Arc::default(),
+            phase: Arc::default(),
+            throttle: None,
+            cancel: CancellationToken::new(),
+        };
+        let (near, mut far) = tokio::io::duplex(1024);
+        let peer = tokio::spawn(async move {
+            let mut offset = [0u8; 8];
+            far.read_exact(&mut offset).await.unwrap();
+            assert_eq!(u64::from_le_bytes(offset), 0);
+            far.write_all(b"NEWDATA!").await.unwrap();
+        });
+        let closed = CancellationToken::new();
+        receive_file(&job, BoxedIo::new(near), 8, &closed, None)
+            .await
+            .unwrap();
+        peer.await.unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), b"NEWDATA!");
     }
 
     #[test]

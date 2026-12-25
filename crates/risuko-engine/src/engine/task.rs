@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -118,6 +119,8 @@ impl RpcKeyMask {
     const USENET_REPAIR_FAILURE: u64 = 1 << 35;
     const CHUNK_PROGRESS: u64 = 1 << 36;
     const MIRRORS: u64 = 1 << 37;
+    const MISSING_PARTS: u64 = 1 << 38;
+    const VERIFIED_LENGTH: u64 = 1 << 39;
 
     pub fn from_keys(keys: &[String]) -> Self {
         if keys.is_empty() {
@@ -164,10 +167,16 @@ impl RpcKeyMask {
                 "usenetRepairFailure" => Self::USENET_REPAIR_FAILURE,
                 "chunkProgress" => Self::CHUNK_PROGRESS,
                 "mirrors" => Self::MIRRORS,
+                "missingParts" => Self::MISSING_PARTS,
+                "verifiedLength" => Self::VERIFIED_LENGTH,
                 _ => 0,
             };
         }
         Self(bits)
+    }
+
+    pub(crate) fn without_usenet_articles() -> Self {
+        Self(!Self::USENET)
     }
 
     #[inline]
@@ -266,6 +275,31 @@ impl TaskFileStamp {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskResumeRecord {
+    pub pieces: String,
+    pub disk_state: String,
+}
+
+impl TaskResumeRecord {
+    pub fn from_record(record: &risuko_bt::ResumeRecord) -> Self {
+        Self {
+            pieces: BASE64.encode(&record.pieces),
+            disk_state: hex::encode(record.disk_state),
+        }
+    }
+
+    fn to_record(&self) -> Option<risuko_bt::ResumeRecord> {
+        let mut disk_state = [0; 32];
+        hex::decode_to_slice(&self.disk_state, &mut disk_state).ok()?;
+        Some(risuko_bt::ResumeRecord {
+            pieces: BASE64.decode(&self.pieces).ok()?,
+            disk_state,
+        })
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ed2kKadTaskStatus {
@@ -286,6 +320,14 @@ pub struct DownloadFile {
     pub selected: String,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub uris: Vec<FileUri>,
+}
+
+impl DownloadFile {
+    pub(crate) fn has_all_bytes(&self) -> bool {
+        let bytes = |count: &str| count.parse::<u64>().unwrap_or(0);
+        let length = bytes(&self.length);
+        length > 0 && bytes(&self.completed_length) >= length
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -381,6 +423,19 @@ pub struct M3u8StagingMigration {
     pub blocked_dirs: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeforeCheck {
+    pub status: TaskStatus,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub seeding: bool,
+}
+
+impl BeforeCheck {
+    pub(crate) fn was_finished(self) -> bool {
+        self.seeding || self.status == TaskStatus::Complete
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct DownloadTask {
     pub gid: String,
@@ -391,14 +446,19 @@ pub struct DownloadTask {
     pub out: String,
     pub total_length: u64,
     pub completed_length: u64,
+    #[serde(serialize_with = "zero_u64")]
     pub download_speed: u64,
+    #[serde(serialize_with = "zero_u64")]
     pub upload_speed: u64,
     #[serde(default)]
     pub upload_length: u64,
+    #[serde(serialize_with = "zero_u32")]
     pub connections: u32,
     pub files: Vec<DownloadFile>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub missing_parts: bool,
     pub options: Map<String, Value>,
     #[serde(default)]
     pub tag: Option<String>,
@@ -438,10 +498,22 @@ pub struct DownloadTask {
     pub bt_announce_list: Vec<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bt_file_stamps: Vec<TaskFileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bt_resume: Option<TaskResumeRecord>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub bt_files_initialized: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bt_initialized_files: Vec<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bt_paths_unchecked: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub completed_before_remove: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_flush_failed_boot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bt_recheck: Option<BeforeCheck>,
+    #[serde(skip)]
+    pub verified_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m3u8_staging_migration: Option<M3u8StagingMigration>,
     pub created_at: u64,
@@ -465,6 +537,15 @@ pub struct DownloadTask {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+// Loading discards these live values, so saving them would only rewrite an unchanged session
+fn zero_u64<S: serde::Serializer>(_: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(0)
+}
+
+fn zero_u32<S: serde::Serializer>(_: &u32, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u32(0)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -521,7 +602,7 @@ impl DownloadTask {
         }
     }
 
-    pub fn verified_files(&self) -> Vec<risuko_bt::create::FileStamp> {
+    pub(crate) fn verified_files(&self) -> Vec<risuko_bt::create::FileStamp> {
         self.bt_file_stamps
             .iter()
             .map(TaskFileStamp::to_stamp)
@@ -529,8 +610,68 @@ impl DownloadTask {
             .unwrap_or_default()
     }
 
+    pub fn known_files(&self) -> risuko_bt::KnownFiles {
+        let stamps = self.verified_files();
+        if !stamps.is_empty() {
+            return risuko_bt::KnownFiles::Complete(stamps);
+        }
+        self.bt_resume
+            .as_ref()
+            .and_then(TaskResumeRecord::to_record)
+            .map_or_else(Default::default, risuko_bt::KnownFiles::Resumed)
+    }
+
+    pub(crate) fn forget_known_files(&mut self) {
+        self.bt_file_stamps.clear();
+        self.bt_resume = None;
+    }
+
     pub(crate) fn has_initialized_bt_files(&self) -> bool {
-        self.bt_files_initialized || self.completed_length > 0 || !self.bt_file_stamps.is_empty()
+        self.bt_files_initialized
+            || !self.bt_initialized_files.is_empty()
+            || self.completed_length > 0
+            || !self.bt_file_stamps.is_empty()
+    }
+
+    pub(crate) fn has_new_initialized_bt_files(&self, owned: &[usize]) -> bool {
+        !owned.is_empty()
+            && (!self.bt_files_initialized
+                || owned
+                    .iter()
+                    .any(|idx| !self.bt_initialized_files.contains(idx)))
+    }
+
+    pub(crate) fn record_initialized_bt_files(&mut self, owned: &[usize]) -> bool {
+        if owned.is_empty() {
+            return false;
+        }
+        let mut changed = !self.bt_files_initialized;
+        if self.bt_initialized_files != owned {
+            let prev_len = self.bt_initialized_files.len();
+            self.bt_initialized_files.extend_from_slice(owned);
+            self.bt_initialized_files.sort_unstable();
+            self.bt_initialized_files.dedup();
+            changed |= self.bt_initialized_files.len() != prev_len;
+        }
+        self.bt_files_initialized = true;
+        changed
+    }
+
+    pub(crate) fn needs_path_check(&self) -> bool {
+        self.bt_paths_unchecked || !self.has_initialized_bt_files()
+    }
+
+    pub(crate) fn rechecks_finished_files(&self) -> bool {
+        self.bt_recheck.is_some_and(BeforeCheck::was_finished)
+    }
+
+    // A check that is resumed by hand no longer ends in a pause
+    pub(crate) fn resume_check(&mut self) {
+        if let Some(before) = self.bt_recheck.as_mut() {
+            if before.status != TaskStatus::Complete {
+                before.status = TaskStatus::Active;
+            }
+        }
     }
 
     pub fn new_http(
@@ -891,6 +1032,9 @@ impl DownloadTask {
                 m.insert("errorMessage".into(), Value::String(msg.clone()));
             }
         }
+        if mask.has(RpcKeyMask::MISSING_PARTS) && self.missing_parts {
+            m.insert("missingParts".into(), Value::Bool(true));
+        }
 
         if mask.has(RpcKeyMask::CREATED_AT) {
             m.insert(
@@ -983,6 +1127,11 @@ impl DownloadTask {
                 );
             }
             if self.status == TaskStatus::Active {
+                if mask.has(RpcKeyMask::VERIFIED_LENGTH) {
+                    if let Some(n) = self.verified_length.or(self.bt_recheck.map(|_| 0)) {
+                        m.insert("verifiedLength".into(), Value::String(n.to_string()));
+                    }
+                }
                 if mask.has(RpcKeyMask::SWARM_SEEDERS) {
                     if let Some(n) = self.swarm_seeders {
                         m.insert("swarmSeeders".into(), Value::String(n.to_string()));
@@ -1205,6 +1354,21 @@ mod tests {
                 "status": "active"
             }])
         );
+    }
+
+    #[test]
+    fn missing_parts_are_saved_and_listed_only_when_there_are_some() {
+        let mut task = DownloadTask::default();
+        assert!(task.to_rpc_status(&[]).get("missingParts").is_none());
+        assert!(!serde_json::to_string(&task)
+            .unwrap()
+            .contains("missing_parts"));
+
+        task.missing_parts = true;
+        let saved = serde_json::to_string(&task).unwrap();
+        let restored: DownloadTask = serde_json::from_str(&saved).unwrap();
+        let status = restored.to_rpc_status(&["missingParts".to_string()]);
+        assert_eq!(status, json!({ "missingParts": true }));
     }
 
     #[test]
@@ -1626,12 +1790,44 @@ mod tests {
     }
 
     #[test]
-    fn file_stamps_are_not_sent_to_clients() {
+    fn a_resume_record_survives_the_session_file_and_a_broken_one_counts_as_none() {
+        use risuko_bt::{KnownFiles, ResumeRecord};
+        let mut task = DownloadTask::new_torrent("tgid".into(), "/dl".into(), None, Map::new());
+        assert!(serde_json::to_value(&task)
+            .unwrap()
+            .get("bt_resume")
+            .is_none());
+
+        let record = ResumeRecord {
+            pieces: vec![0xff, 0x81, 0],
+            disk_state: std::array::from_fn(|i| i as u8),
+        };
+        task.bt_resume = Some(TaskResumeRecord::from_record(&record));
+        let encoded = serde_json::to_string(&task).unwrap();
+        let mut restored: DownloadTask = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored.known_files(), KnownFiles::Resumed(record));
+
+        for (pieces, disk_state) in [("/4EA", "00".repeat(31)), ("*", "00".repeat(32))] {
+            restored.bt_resume = Some(TaskResumeRecord {
+                pieces: pieces.into(),
+                disk_state,
+            });
+            assert_eq!(restored.known_files(), KnownFiles::Unchecked);
+        }
+    }
+
+    #[test]
+    fn what_is_known_about_the_files_is_not_sent_to_clients() {
         let mut task = DownloadTask::new_torrent("tgid".into(), "/dl".into(), None, Map::new());
         task.bt_file_stamps = vec![TaskFileStamp::default()];
+        task.bt_resume = Some(TaskResumeRecord {
+            pieces: "marked-pieces".into(),
+            disk_state: "marked-state".into(),
+        });
         let status = serde_json::to_string(&task.to_rpc_status(&[])).unwrap();
-        assert!(!status.contains("modifiedSecs"));
-        assert!(!status.contains("bt_file_stamps"));
+        for hidden in ["modifiedSecs", "bt_file_stamps", "bt_resume", "marked"] {
+            assert!(!status.contains(hidden), "{hidden}");
+        }
     }
 
     #[test]
@@ -1802,6 +1998,33 @@ mod tests {
         let status = task.to_rpc_status(&[]);
         assert!(status.get("swarmSeeders").is_none());
         assert!(status.get("swarmLeechers").is_none());
+    }
+
+    #[test]
+    fn rpc_status_reports_verified_length_only_while_a_torrent_is_checked() {
+        let mut task = DownloadTask::new_torrent("tgid".into(), "/dl".into(), None, Map::new());
+        task.status = TaskStatus::Active;
+        let verified = |task: &DownloadTask| {
+            let keys = ["verifiedLength".to_string()];
+            let asked = task.to_rpc_status(&keys).get("verifiedLength").cloned();
+            assert_eq!(
+                task.to_rpc_status(&[]).get("verifiedLength"),
+                asked.as_ref()
+            );
+            asked
+        };
+        assert_eq!(verified(&task), None);
+        task.verified_length = Some(42);
+        assert_eq!(verified(&task), Some(json!("42")));
+
+        let mut saved = serde_json::to_value(&task).unwrap();
+        assert!(saved.get("verified_length").is_none());
+        saved["bt_recheck"] = json!({ "status": "paused", "seeding": true });
+        let mut task: DownloadTask = serde_json::from_value(saved).unwrap();
+        assert!(task.rechecks_finished_files());
+        assert_eq!(verified(&task), Some(json!("0")));
+        task.status = TaskStatus::Paused;
+        assert_eq!(verified(&task), None);
     }
 
     #[test]

@@ -7,17 +7,19 @@ mod uploads_tab;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use gpui_kit::component::input::InputState;
+use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     anchored, deferred, div, px, AnyElement, AppContext as _, Context, Div, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point, Render, Styled as _,
-    Task, TestSupportExt as _, Window,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Point, Render,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::slsk_view::{Connection, Download, Phase as DownloadPhase, Status};
 use risuko_core::RisukoCore;
 
+use crate::ui::model::BackgroundRefreshMode;
 use crate::ui::spacing::{gap, inset, page_inset};
 
 use super::motion::{mo_enter, EnterPreset};
@@ -100,7 +102,19 @@ pub(super) enum Phase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Poll {
     Idle,
+    InFlight(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StatusPoll {
+    Idle,
     InFlight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ViewVisibility {
+    Hidden,
+    Visible,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +144,9 @@ pub struct SoulseekView {
     filter: Entity<InputState>,
     phase: Phase,
     poll: Poll,
+    status_poll: StatusPoll,
+    visibility: ViewVisibility,
+    refresh_mode: BackgroundRefreshMode,
     search_id: Option<u64>,
     cursor: usize,
     generation: u64,
@@ -142,6 +159,7 @@ pub struct SoulseekView {
     open_folders: HashSet<(usize, usize)>,
     selected: HashSet<(usize, usize, usize)>,
     flat: Vec<Flat>,
+    user_counts: Vec<usize>,
     totals: Totals,
     library: LibraryState,
     library_open: HashSet<String>,
@@ -154,10 +172,20 @@ pub struct SoulseekView {
     status_loop: Option<Task<()>>,
     tree_rows: Vec<usize>,
     tree_key: (u64, String),
+    library_files_cache: Vec<usize>,
+    library_files_key: (u64, Option<usize>, String),
     library_rev: u64,
     uploads: Vec<uploads_tab::UploadItem>,
     downloads: Vec<uploads_tab::DownloadItem>,
     transfer_rows: Vec<uploads_tab::TransferRow>,
+    _subs: Vec<Subscription>,
+}
+
+impl Drop for SoulseekView {
+    fn drop(&mut self) {
+        self.release_search();
+        let _ = self.abandon_browse();
+    }
 }
 
 fn downloads_text(t: &I18n, downloads: &[Download]) -> String {
@@ -200,6 +228,11 @@ impl SoulseekView {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(search_ph));
         let user = cx.new(|cx| InputState::new(window, cx).placeholder(browse_ph));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(filter_ph));
+        let filter_sub = cx.subscribe_in(&filter, window, |_this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         Self {
             core,
             tab: Tab::Search,
@@ -208,6 +241,9 @@ impl SoulseekView {
             filter,
             phase: Phase::Idle,
             poll: Poll::Idle,
+            status_poll: StatusPoll::Idle,
+            visibility: ViewVisibility::Hidden,
+            refresh_mode: BackgroundRefreshMode::ForegroundOnly,
             search_id: None,
             cursor: 0,
             generation: 0,
@@ -220,6 +256,7 @@ impl SoulseekView {
             open_folders: HashSet::new(),
             selected: HashSet::new(),
             flat: Vec::new(),
+            user_counts: Vec::new(),
             totals: Totals::default(),
             library: LibraryState::Empty,
             library_open: HashSet::new(),
@@ -232,11 +269,21 @@ impl SoulseekView {
             status_loop: None,
             tree_rows: Vec::new(),
             tree_key: (u64::MAX, String::new()),
+            library_files_cache: Vec::new(),
+            library_files_key: (u64::MAX, None, String::new()),
             library_rev: 0,
             uploads: Vec::new(),
             downloads: Vec::new(),
             transfer_rows: Vec::new(),
+            _subs: vec![filter_sub],
         }
+    }
+
+    pub fn has_live_activity(&self) -> bool {
+        matches!(self.phase, Phase::Starting | Phase::Running)
+            || self.library.loading_user().is_some()
+            || !self.uploads.is_empty()
+            || !self.downloads.is_empty()
     }
 
     fn connection_text(&self, t: &I18n) -> (String, bool) {
@@ -247,7 +294,14 @@ impl SoulseekView {
             return (t.t("app.soulseek-disabled"), true);
         }
         match status.state {
-            Connection::Error => (status.error.clone(), true),
+            Connection::Error => {
+                let msg = if status.error.trim().is_empty() {
+                    t.t("app.soulseek-connection-error")
+                } else {
+                    status.error.clone()
+                };
+                (msg, true)
+            }
             Connection::Online => (
                 t.t_args("app.soulseek-online", &[("user", &status.username)]),
                 false,
@@ -259,7 +313,9 @@ impl SoulseekView {
 
     fn banner_text(&self, t: &I18n) -> String {
         let (connection, _) = self.connection_text(t);
-        let status = self.status.clone().unwrap_or_default();
+        let Some(status) = self.status.as_ref() else {
+            return [connection, t.t("app.soulseek-not-sharing")].join("  ·  ");
+        };
         let share = if status.sharing && status.shared_files > 0 {
             t.t_args(
                 "app.soulseek-sharing",
@@ -383,7 +439,7 @@ impl Render for SoulseekView {
             .pb(inset::CARD)
             .gap(gap::GROUP)
             .child(status_banner(self.banner_text(&t), is_error, palette))
-            .child(h_flex().w_full().child(tabs))
+            .child(h_flex().flex_row_dir(cx).w_full().child(tabs))
             .child(body);
         let mut root = v_flex()
             .id("soulseek-view")
@@ -391,6 +447,12 @@ impl Render for SoulseekView {
             .h_full()
             .min_w_0()
             .bg(palette.bg)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.ctx.is_some() && ev.keystroke.key == "escape" {
+                    this.ctx = None;
+                    cx.notify();
+                }
+            }))
             .child(mo_enter(
                 header,
                 "soulseek-header",

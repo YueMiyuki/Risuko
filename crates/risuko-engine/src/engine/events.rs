@@ -1,26 +1,58 @@
 use serde_json::Value;
 use tokio::sync::broadcast;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
-    DownloadStart { gid: String },
-    DownloadPause { gid: String },
-    DownloadStop { gid: String },
-    DownloadComplete { gid: String, seeded: bool },
-    DownloadError { gid: String },
-    BtDownloadComplete { gid: String, seeding: bool },
+    DownloadStart {
+        gid: String,
+    },
+    DownloadPause {
+        gid: String,
+    },
+    DownloadStop {
+        gid: String,
+    },
+    DownloadComplete {
+        gid: String,
+        seeded: bool,
+    },
+    DownloadError {
+        gid: String,
+    },
+    BtDownloadComplete {
+        gid: String,
+        seeding: bool,
+    },
+    BtFilesChecked {
+        gid: String,
+        missing: u64,
+        paused: bool,
+    },
 }
 
 impl EngineEvent {
-    pub fn method_name(&self) -> &'static str {
-        match self {
+    pub fn method_name(&self) -> Option<&'static str> {
+        Some(match self {
             Self::DownloadStart { .. } => "risuko.onDownloadStart",
             Self::DownloadPause { .. } => "risuko.onDownloadPause",
             Self::DownloadStop { .. } => "risuko.onDownloadStop",
             Self::DownloadComplete { .. } => "risuko.onDownloadComplete",
             Self::DownloadError { .. } => "risuko.onDownloadError",
             Self::BtDownloadComplete { .. } => "risuko.onBtDownloadComplete",
-        }
+            Self::BtFilesChecked { .. } if self.downloads_again() => "risuko.onDownloadStart",
+            Self::BtFilesChecked { .. } => return None,
+        })
+    }
+
+    fn downloads_again(&self) -> bool {
+        matches!(
+            self,
+            Self::BtFilesChecked {
+                missing: 1..,
+                paused: false,
+                ..
+            }
+        )
     }
 
     pub fn gid(&self) -> &str {
@@ -30,7 +62,8 @@ impl EngineEvent {
             | Self::DownloadStop { gid }
             | Self::DownloadComplete { gid, .. }
             | Self::DownloadError { gid }
-            | Self::BtDownloadComplete { gid, .. } => gid,
+            | Self::BtDownloadComplete { gid, .. }
+            | Self::BtFilesChecked { gid, .. } => gid,
         }
     }
 
@@ -42,22 +75,29 @@ impl EngineEvent {
             Self::BtDownloadComplete { gid, seeding } => {
                 serde_json::json!({ "gid": gid, "seeding": seeding })
             }
+            Self::BtFilesChecked {
+                gid,
+                missing,
+                paused,
+            } => {
+                serde_json::json!({ "gid": gid, "missing": missing, "paused": paused })
+            }
             _ => serde_json::json!({ "gid": self.gid() }),
         }
     }
 
-    pub fn to_notification(&self, aria2_namespace: bool) -> Value {
-        let method = self.method_name();
+    pub fn to_notification(&self, aria2_namespace: bool) -> Option<Value> {
+        let method = self.method_name()?;
         let method = if aria2_namespace {
             method.replacen("risuko.", "aria2.", 1)
         } else {
             method.to_string()
         };
-        serde_json::json!({
+        Some(serde_json::json!({
             "jsonrpc": "2.0",
             "method": method,
             "params": [self.params()]
-        })
+        }))
     }
 }
 
@@ -93,7 +133,8 @@ mod tests {
 
     #[test]
     fn notifications_carry_the_completion_flags() {
-        let params = |event: EngineEvent| event.to_notification(false)["params"][0].clone();
+        let params =
+            |event: EngineEvent| event.to_notification(false).unwrap()["params"][0].clone();
         assert_eq!(
             params(EngineEvent::DownloadComplete {
                 gid: "a".into(),
@@ -118,12 +159,28 @@ mod tests {
     fn notifications_follow_the_client_namespace() {
         let event = EngineEvent::DownloadStart { gid: "c".into() };
         assert_eq!(
-            event.to_notification(false)["method"],
+            event.to_notification(false).unwrap()["method"],
             "risuko.onDownloadStart"
         );
         assert_eq!(
-            event.to_notification(true)["method"],
+            event.to_notification(true).unwrap()["method"],
             "aria2.onDownloadStart"
         );
+    }
+
+    #[test]
+    fn clients_hear_of_a_check_only_when_it_starts_a_download() {
+        let checked = |missing, paused| EngineEvent::BtFilesChecked {
+            gid: "a".into(),
+            missing,
+            paused,
+        };
+        assert_eq!(
+            checked(9, false).method_name(),
+            Some("risuko.onDownloadStart")
+        );
+        assert_eq!(checked(9, true).method_name(), None);
+        assert_eq!(checked(0, false).method_name(), None);
+        assert!(checked(0, false).to_notification(true).is_none());
     }
 }

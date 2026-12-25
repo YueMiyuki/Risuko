@@ -58,10 +58,15 @@ export function buildAndroidTargetEnv({
 	isNightly = false,
 	isDebugInvocation = false,
 	baseEnv = process.env,
+	canTrimPaths = false,
 } = {}) {
 	const clangExt = platform === "win32" ? ".cmd" : "";
 	const exeExt = platform === "win32" ? ".exe" : "";
 	const targetEnv = {};
+	if (canTrimPaths) {
+		targetEnv.CARGO_PROFILE_RELEASE_TRIM_PATHS =
+			baseEnv.CARGO_PROFILE_RELEASE_TRIM_PATHS || "all";
+	}
 
 	for (const { triple, clangPrefix, pageSize16k } of ANDROID_TARGETS) {
 		const ccKey = triple.replace(/-/g, "_");
@@ -216,7 +221,7 @@ function main() {
 		args,
 	});
 
-	const { host, isNightly, sysroot } = detectRustcInfo();
+	const { host, isNightly, sysroot, canTrimPaths } = detectRustcInfo();
 	const hasRustSrc = Boolean(
 		sysroot &&
 			existsSync(
@@ -231,6 +236,11 @@ function main() {
 		isNightly,
 		isDebugInvocation,
 		baseEnv: process.env,
+		// Trimmed paths tie sccache entries to one target dir, so release-fast keeps them
+		canTrimPaths:
+			canTrimPaths &&
+			prebuildProfile !== "release-fast" &&
+			!args.some((a) => a.includes("release-fast")),
 	});
 
 	const env = canonicalizeCargoTargetDir({

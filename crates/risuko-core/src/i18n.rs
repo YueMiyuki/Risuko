@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use flate2::read::ZlibDecoder;
@@ -202,6 +203,12 @@ fn match_tag(raw: &str) -> &'static str {
     REFERENCE_LOCALE
 }
 
+fn inflate(blob: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    ZlibDecoder::new(blob).read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
 fn load_locale_map(tag: &'static str) -> Option<LocaleMap> {
     let cache = LOCALE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
@@ -210,8 +217,14 @@ fn load_locale_map(tag: &'static str) -> Option<LocaleMap> {
         }
     }
     let idx = LOCALE_BLOBS.binary_search_by_key(&tag, |(t, _)| *t).ok()?;
-    let decoder = ZlibDecoder::new(LOCALE_BLOBS[idx].1);
-    let parsed: HashMap<String, String> = serde_json::from_reader(decoder).ok()?;
+    let keys = inflate(LOCALE_KEYS)?;
+    let values = inflate(LOCALE_BLOBS[idx].1)?;
+    let parsed: HashMap<String, String> = keys
+        .split('\0')
+        .zip(values.split('\0'))
+        .filter(|(_, value)| *value != MISSING_VALUE)
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
     let arc = Arc::new(parsed);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(tag, Arc::clone(&arc));
@@ -290,6 +303,10 @@ impl I18n {
     pub fn t_args(&self, key: &str, args: &[(&str, &str)]) -> String {
         let mut out = self.t(key);
         for (name, value) in args {
+            // Right-to-left text turns "6.68 MB" around without the marks, and "3/5" with them
+            let is_number = value.bytes().all(|b| b.is_ascii_digit());
+            let marked = (self.is_rtl() && !is_number).then(|| format!("\u{2068}{value}\u{2069}"));
+            let value = marked.as_deref().unwrap_or(value);
             let pattern_tight = format!("{{{{{name}}}}}");
             let pattern_spaced = format!("{{{{ {name} }}}}");
             if out.contains(&pattern_tight) {
@@ -328,6 +345,41 @@ mod tests {
         }
     }
 
+    fn source_strings(prefix: &str, value: &serde_json::Value, out: &mut HashMap<String, String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    source_strings(&format!("{prefix}.{key}"), child, out);
+                }
+            }
+            serde_json::Value::String(text) => {
+                out.insert(prefix.to_owned(), text.clone());
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_locale_matches_its_source_files() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/shared/locales");
+        for opt in AVAILABLE_LOCALES {
+            let mut expected = HashMap::new();
+            for entry in std::fs::read_dir(root.join(opt.tag)).expect("read locale dir") {
+                let path = entry.expect("locale entry").path();
+                if path.extension().is_none_or(|ext| ext != "json") {
+                    continue;
+                }
+                let area = path.file_stem().and_then(|s| s.to_str()).expect("area");
+                let raw = std::fs::read_to_string(&path).expect("read locale json");
+                let parsed = serde_json::from_str(&raw).expect("parse locale json");
+                source_strings(area, &parsed, &mut expected);
+            }
+            let loaded = load_locale_map(opt.tag).expect("decompress locale");
+            assert_eq!(*loaded, expected, "{}", opt.tag);
+        }
+    }
+
     #[test]
     fn resolves_chinese_and_rtl_variants() {
         assert_eq!(match_tag("zh-Hant-HK"), "zh-TW");
@@ -354,5 +406,12 @@ mod tests {
         let sample = en.t_args("task.download-complete-message", &[("taskName", "a.zip")]);
         assert!(sample.contains("a.zip"));
         assert_ne!(sample, "task.download-complete-message");
+        let args = [("taskName", "a.zip")];
+        let arabic = I18n::new("ar").t_args("task.download-complete-message", &args);
+        assert!(arabic.contains("\u{2068}a.zip\u{2069}"));
+        assert!(!sample.contains('\u{2068}'));
+        let counts = [("ok", "3"), ("total", "5")];
+        let arabic = I18n::new("ar").t_args("task.batch-partial-success", &counts);
+        assert!(arabic.contains("3/5"), "{arabic}");
     }
 }

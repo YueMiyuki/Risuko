@@ -1,18 +1,21 @@
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::base::ScrollBounce;
 use gpui_kit::component::input::{Enter as InputEnter, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex, Icon, InteractiveElementExt as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowControlArea,
+    div, px, uniform_list, AnyElement, AppContext as _, Context, Div, Entity, FocusHandle,
+    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    UniformListScrollHandle, Window, WindowControlArea,
 };
 use risuko_core::i18n::{ltr_value, I18n};
 use risuko_core::utils::format::{bytes_to_size, format_progress_percent};
@@ -20,9 +23,12 @@ use risuko_core::{RisukoCore, TaskCounts, TaskSortBy, TaskViewFilter};
 use serde_json::Value;
 
 use crate::shell::{os_services, windows, ShellBus, ShellCommand};
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 
-use super::model::{filter_title_key, TaskItem, TaskProtocol, TaskStatus, TaskToggleOp};
+use super::model::{
+    filter_title_key, parse_snapshot, TaskItem, TaskProtocol, TaskStatus, TaskToggleOp,
+};
 use super::motion::{
     inline_presence, mo_enter, presence_timing, rtl_icon, segmented_pill_overlay, swap_content,
     EnterPreset,
@@ -30,13 +36,7 @@ use super::motion::{
 use super::theme::{apply_risuko_theme, sp, sync_window_rem_size, tabular_nums, RisukoPalette};
 use super::toast;
 use super::widgets::{progress_bar, BtnSize, IconBtn, UiBtn};
-use super::{control_input, icon_button, input_is_composing, search_input};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FlyoutPoll {
-    Idle,
-    Running,
-}
+use super::{control_input, icon_button, input_is_composing, search_input, VIRTUAL_ROWS_ABOVE};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QuickAddState {
@@ -59,8 +59,9 @@ pub struct FlyoutView {
     counts: TaskCounts,
     dl_speed: u64,
     ul_speed: u64,
-    poll: FlyoutPoll,
     refresh_seq: u64,
+    refresh_running: Option<u64>,
+    rows_scroll: UniformListScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -130,8 +131,9 @@ impl FlyoutView {
             counts: TaskCounts::default(),
             dl_speed: 0,
             ul_speed: 0,
-            poll: FlyoutPoll::Idle,
             refresh_seq: 0,
+            refresh_running: None,
+            rows_scroll: UniformListScrollHandle::new(),
             _subs: vec![sub_search, sub_quick, sub_active, sub_appearance],
         };
         view.refresh(window, cx);
@@ -144,58 +146,114 @@ impl FlyoutView {
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
-        let seq = self.refresh_seq;
+        if self.refresh_running.is_none() {
+            self.query_tasks(window, cx);
+        }
+    }
+
+    fn query_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_running = Some(self.refresh_seq);
         let filter = self.displayed_filter;
         let query = self.search_input.read(cx).value().to_string();
+        let asked = query.clone();
         toast::spawn_core_result(
             &self.core,
             move |c| async move {
-                c.list_tasks(filter, &query, "", TaskSortBy::Default, false)
+                c.list_tasks(filter, &asked, "", TaskSortBy::Default, false)
                     .await
+                    .map(parse_snapshot)
             },
             window,
             cx,
             move |v, res, window, cx| {
-                if v.refresh_seq != seq {
+                let Some(seq) = v.refresh_running.take() else {
                     return;
+                };
+                let current = v.displayed_filter == filter
+                    && v.search_input.read(cx).value().as_ref() == query;
+                if !current || v.refresh_seq != seq {
+                    v.query_tasks(window, cx);
                 }
-                if let Ok(snap) = res {
-                    v.tasks = snap.tasks.iter().map(TaskItem::from_value).collect();
+                if let Some((snap, tasks)) = res.ok().filter(|_| current) {
+                    v.tasks = tasks;
                     v.counts = snap.counts;
                     v.dl_speed = snap.download_speed;
                     v.ul_speed = snap.upload_speed;
-                    v.ensure_active_poll(window, cx);
                     cx.notify();
                 }
             },
         );
     }
 
-    fn ensure_active_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.poll == FlyoutPoll::Running
-            || (self.counts.active == 0 && self.counts.pending_waiting() == 0)
-        {
-            return;
+    fn render_task_list(
+        &self,
+        search_q: &str,
+        t: &I18n,
+        rtl: bool,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.tasks.len() > VIRTUAL_ROWS_ABOVE {
+            let rows = cx.processor(|this, range: Range<usize>, _, cx| {
+                let palette = RisukoPalette::current(cx);
+                let t = this.core.i18n();
+                let rtl = t.is_rtl();
+                this.tasks
+                    .get(range)
+                    .into_iter()
+                    .flatten()
+                    .map(|task| {
+                        // Every row must be as tall as the first, so no line may wrap
+                        div()
+                            .w_full()
+                            .pb(gap::BOUND)
+                            .whitespace_nowrap()
+                            .child(this.render_task_row(task, &t, rtl, palette, cx))
+                    })
+                    .collect()
+            });
+            let list = uniform_list("flyout-tasks", self.tasks.len(), rows)
+                .track_scroll(&self.rows_scroll)
+                .size_full()
+                .px(inset::WELL)
+                .pt(inset::CONTROL)
+                .pb(inset::CONTROL - gap::BOUND);
+            return div()
+                .size_full()
+                .relative()
+                .child(ScrollBounce::new("flyout-bounce", &self.rows_scroll, list))
+                .vertical_scrollbar(&self.rows_scroll)
+                .into_any_element();
         }
-        self.poll = FlyoutPoll::Running;
-        cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            let keep_going = this
-                .update_in(cx, |v, window, cx| {
-                    if v.counts.active > 0 || v.counts.pending_waiting() > 0 {
-                        v.refresh(window, cx);
-                        true
-                    } else {
-                        v.poll = FlyoutPoll::Idle;
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if !keep_going {
-                break;
+        let mut list = v_flex()
+            .id("flyout-tasks")
+            .flex_none()
+            .min_h_full()
+            .px(inset::WELL)
+            .py(inset::CONTROL)
+            .gap(gap::BOUND);
+        if self.tasks.is_empty() {
+            list = list.child(render_empty_state(search_q, t, palette));
+        } else {
+            for task in &self.tasks {
+                list = list.child(self.render_task_row(task, t, rtl, palette, cx));
             }
-        })
-        .detach();
+        }
+        // Both kinds of list share one position, or passing the limit would jump to the top
+        let scroll = self.rows_scroll.0.borrow().base_handle.clone();
+        let area = v_flex()
+            .id("flyout-area")
+            .size_full()
+            .track_scroll(&scroll)
+            .overflow_y_scroll()
+            .lock_scroll_axis()
+            .child(list);
+        div()
+            .size_full()
+            .relative()
+            .child(ScrollBounce::new("flyout-bounce", &scroll, area))
+            .vertical_scrollbar(&scroll)
+            .into_any_element()
     }
 
     fn close_quick_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -240,13 +298,16 @@ impl FlyoutView {
         toast::spawn_core(
             &self.core,
             move |core| async move {
-                let mut failed = Vec::new();
-                for uri in uris {
-                    if let Err(e) = core.add_uri(vec![uri.clone()], None, None).await {
-                        failed.push((uri, e));
+                core.add_batch(async {
+                    let mut failed = Vec::new();
+                    for uri in uris {
+                        if let Err(e) = core.add_uri(vec![uri.clone()], None, None).await {
+                            failed.push((uri, e));
+                        }
                     }
-                }
-                failed
+                    failed
+                })
+                .await
             },
             window,
             cx,
@@ -494,7 +555,7 @@ impl FlyoutView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_filter(flt, cx);
                     }))
-                    .child(Icon::new(icon).size(px(15.)).text_color(fg))
+                    .child(rtl_icon(icon, rtl).size(px(15.)).text_color(fg))
                     .when(count > 0, |r| {
                         r.child(
                             div()
@@ -557,6 +618,7 @@ impl FlyoutView {
 
         match task.status {
             TaskStatus::Active { .. }
+            | TaskStatus::Checking { .. }
             | TaskStatus::Waiting
             | TaskStatus::Paused
             | TaskStatus::Scheduled { .. } => {
@@ -582,10 +644,18 @@ impl FlyoutView {
                         )
                         .tooltip(t.t("task.show-in-folder"))
                         .on_click(move |_, window, cx| {
-                            let p = std::path::Path::new(&path);
-                            if !p.exists() || os_services::open_path(p).is_err() {
-                                toast::error(core.i18n().t("task.file-not-exist"), window, cx);
-                            }
+                            let p = std::path::PathBuf::from(&path);
+                            let missing = core.i18n().t("task.file-not-exist");
+                            toast::open_off_thread(
+                                move || {
+                                    (p.exists() && os_services::open_path(&p).is_ok())
+                                        .then_some(())
+                                        .ok_or(missing)
+                                },
+                                |_, _| {},
+                                window,
+                                cx,
+                            );
                         })
                         .render(palette),
                     );
@@ -624,7 +694,7 @@ impl FlyoutView {
         let show_dl = matches!(task.status, TaskStatus::Active { .. }) && task.download_speed > 0;
         let show_ul = (task.is_bt || task.protocol == TaskProtocol::Ed2k) && task.upload_speed > 0;
         let name_tip = SharedString::from(task.name.clone());
-        let pct = format_progress_percent(task.total_length, task.completed_length);
+        let pct = format_progress_percent(task.total_length, task.shown_length());
 
         h_flex()
             .flex_row_dir(cx)
@@ -675,7 +745,7 @@ impl FlyoutView {
                                         Tooltip::new(name_tip.clone()).build(w, cx)
                                     })
                                     .tooltip_show_delay(Duration::from_millis(300))
-                                    .child(task.name.clone()),
+                                    .child(task.name.replace(['\r', '\n'], " ")),
                             )
                             .child(
                                 div()
@@ -686,10 +756,11 @@ impl FlyoutView {
                                     .child(pct),
                             ),
                     )
-                    .child(progress_bar(prog, bar_col, 4.0, palette))
+                    .child(progress_bar(prog, bar_col, 4.0, palette, cx))
                     .child(render_row_meta(task, show_dl, show_ul, t, palette, cx)),
             )
             .child(self.render_row_actions(task, group_id, t, rtl, palette, cx))
+            .test_support()
     }
 
     fn render_footer(
@@ -844,7 +915,7 @@ impl FlyoutView {
                                 }))
                                 .child(
                                     gpui_kit::Styled::h(
-                                        control_input(&self.quick_url, palette),
+                                        control_input(&self.quick_url, palette, cx),
                                         px(30.),
                                     )
                                     .disabled(busy || !is_open)
@@ -876,7 +947,7 @@ impl FlyoutView {
                         div()
                             .text_size(sp(11.))
                             .text_color(palette.danger)
-                            .child(msg),
+                            .child(paragraph(msg)),
                     )
                 }),
         )
@@ -901,23 +972,11 @@ impl Render for FlyoutView {
         if shown != self.displayed_filter {
             self.displayed_filter = shown;
             self.tasks.clear();
+            self.rows_scroll = UniformListScrollHandle::new();
             self.refresh(window, cx);
         }
 
-        let mut list = v_flex()
-            .id("flyout-tasks")
-            .size_full()
-            .px(inset::WELL)
-            .py(inset::CONTROL)
-            .gap(gap::BOUND);
-
-        if self.tasks.is_empty() {
-            list = list.child(render_empty_state(&search_q, &t, palette));
-        } else {
-            for task in &self.tasks {
-                list = list.child(self.render_task_row(task, &t, rtl, palette, cx));
-            }
-        }
+        let list = self.render_task_list(&search_q, &t, rtl, palette, cx);
 
         let quick_add = self.render_quick_add(&t, palette, window, cx);
         let tab_total = filter_count(&self.counts, self.filter);
@@ -954,7 +1013,7 @@ impl Render for FlyoutView {
                     .overflow_hidden()
                     .opacity(opacity)
                     .when(shown == self.filter, |el| el.top(px(4. * (1. - opacity))))
-                    .child(list.overflow_y_scrollbar())
+                    .child(list)
                     .when(shown != self.filter, |el| {
                         el.child(div().absolute().inset_0().occlude())
                     }),
@@ -1077,14 +1136,15 @@ fn render_row_meta(
         t.locale(),
         &format!("{}/s", bytes_to_size(task.upload_speed)),
     );
-    let size_txt = if task.total_length > 0 {
-        format!(
-            "{} / {}",
-            bytes_to_size(task.completed_length),
-            bytes_to_size(task.total_length)
-        )
+    let checking = matches!(task.status, TaskStatus::Checking { .. });
+    let size_txt = if checking {
+        t.t("task.checking-files")
+    } else if task.total_length > 0 {
+        let (done, total) = (task.completed_length, task.total_length);
+        let sizes = format!("{} / {}", bytes_to_size(done), bytes_to_size(total));
+        ltr_value(t.locale(), &sizes)
     } else {
-        bytes_to_size(task.completed_length)
+        ltr_value(t.locale(), &bytes_to_size(task.completed_length))
     };
     h_flex()
         .flex_row_dir(cx)
@@ -1119,12 +1179,17 @@ fn render_row_meta(
                     )
                 }),
         )
-        .child(ltr_value(t.locale(), &size_txt))
+        .child(
+            div()
+                .when(checking, |el| el.text_color(palette.text_2))
+                .child(size_txt),
+        )
 }
 
 fn starts_with_uri_scheme(s: &str) -> bool {
     const SCHEMES: &[&str] = &[
         "ed2k://",
+        "slsk://",
         "http://",
         "https://",
         "ftp://",
@@ -1348,7 +1413,7 @@ fn render_search_box(
         .pt(inset::CONTROL)
         .pb(inset::CHIP)
         .child(
-            search_input(input, palette, 30.)
+            search_input(input, palette, 30., cx)
                 .text_size(sp(12.5))
                 .bg(gpui_kit::transparent_black())
                 .focus_bordered(false)
@@ -1383,7 +1448,162 @@ fn render_empty_state(search_q: &str, t: &I18n, palette: RisukoPalette) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::split_quick_add_uris;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        point, px, size, AnyWindowHandle, App, AppContext as _, Bounds, Entity, Pixels,
+        ScrollDelta, SharedString, TestAppContext, Window, WindowBounds, WindowOptions,
+    };
+    use risuko_core::RisukoCore;
+    use serde_json::json;
+
+    use super::{split_quick_add_uris, FlyoutView, TaskItem, VIRTUAL_ROWS_ABOVE};
+    use crate::ui::workspace_view::tests::{lock_engine, open_test_workspace};
+
+    fn settle(cx: &mut TestAppContext, view: &Entity<FlyoutView>) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if cx.update(|cx| view.read(cx).refresh_running.is_none()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the flyout refresh never finished");
+    }
+
+    fn open_flyout(
+        cx: &mut TestAppContext,
+        core: &std::sync::Arc<RisukoCore>,
+    ) -> (AnyWindowHandle, Entity<FlyoutView>) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(396.), px(540.)),
+            ))),
+            ..Default::default()
+        };
+        let opened = cx.update(|cx| {
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| FlyoutView::new(core.clone(), window, cx))
+            })
+            .expect("open flyout")
+        });
+        settle(cx, &opened.1);
+        opened
+    }
+
+    fn show_rows(window: &mut Window, view: &Entity<FlyoutView>, count: usize, cx: &mut App) {
+        view.update(cx, |v, cx| {
+            v.tasks = (1..=count)
+                .map(|i| TaskItem::from_value(&json!({ "gid": i.to_string() })))
+                .collect();
+            cx.notify();
+        });
+        window.render_frame(cx);
+    }
+
+    fn row_top(window: &Window, i: usize) -> Option<Pixels> {
+        let row = window.try_find(SharedString::from(format!("fly-item-{i}")));
+        row.map(|row| row.bounds().top())
+    }
+
+    fn row_tops(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<FlyoutView>,
+        count: usize,
+    ) -> (Pixels, Pixels, Pixels) {
+        cx.update_window(handle, |_, window, cx| {
+            show_rows(window, view, count, cx);
+            let first = row_top(window, 1).expect("first row");
+            let second = row_top(window, 2).expect("second row");
+            assert_eq!(
+                row_top(window, count).is_some(),
+                count <= VIRTUAL_ROWS_ABOVE,
+                "only a long list leaves rows out"
+            );
+            window.scroll(
+                "fly-item-1",
+                ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
+                cx,
+            );
+            window.render_frame(cx);
+            (first, second, row_top(window, count).expect("last row"))
+        })
+        .expect("measure rows")
+    }
+
+    #[gpui_kit::test]
+    fn a_long_list_looks_like_a_short_one_and_builds_only_what_shows(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, core, _, _) = open_test_workspace(cx);
+        let (handle, view) = open_flyout(cx, &core);
+        let short = row_tops(cx, handle, &view, VIRTUAL_ROWS_ABOVE);
+        let (handle, view) = open_flyout(cx, &core);
+        let long = row_tops(cx, handle, &view, VIRTUAL_ROWS_ABOVE + 1);
+        assert_eq!(short, long);
+    }
+
+    #[gpui_kit::test]
+    fn a_list_that_passes_the_limit_keeps_its_place(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, core, _, _) = open_test_workspace(cx);
+        let (handle, view) = open_flyout(cx, &core);
+        cx.update_window(handle, |_, window, cx| {
+            show_rows(window, &view, VIRTUAL_ROWS_ABOVE + 1, cx);
+            window.scroll(
+                "fly-item-1",
+                ScrollDelta::Pixels(point(px(0.), px(-800.))),
+                cx,
+            );
+            window.render_frame(cx);
+            let shown: Vec<_> = (1..=VIRTUAL_ROWS_ABOVE)
+                .filter_map(|i| Some((i, row_top(window, i)?)))
+                .collect();
+            assert!(!shown.is_empty() && shown.iter().all(|&(i, _)| i > 1));
+            for count in [VIRTUAL_ROWS_ABOVE, VIRTUAL_ROWS_ABOVE + 1] {
+                show_rows(window, &view, count, cx);
+                for &(i, top) in &shown {
+                    assert_eq!(row_top(window, i), Some(top), "{count} rows, row {i}");
+                }
+            }
+        })
+        .expect("measure rows");
+    }
+
+    #[gpui_kit::test]
+    fn refreshes_share_one_query_and_always_run_a_trailing_one(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, core, _, _) = open_test_workspace(cx);
+        let (handle, view) = open_flyout(cx, &core);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = seen.clone();
+        let _watch = cx.update(|cx| {
+            cx.observe(&view, move |view, cx| {
+                log.borrow_mut().push(view.read(cx).refresh_running);
+            })
+        });
+        let refresh = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.refresh_from_core_event(window, cx);
+                    (v.refresh_running, v.refresh_seq)
+                })
+            })
+            .expect("refresh flyout")
+        };
+
+        let (running, first) = refresh(cx);
+        assert_eq!(running, Some(first));
+        let (running, second) = refresh(cx);
+        assert_eq!(running, Some(first), "a second query started");
+
+        settle(cx, &view);
+        assert!(seen.borrow().contains(&Some(second)), "no trailing query");
+    }
 
     #[test]
     fn quick_add_splits_whitespace_while_preserving_ed2k_spaces() {

@@ -1,10 +1,11 @@
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -49,6 +50,10 @@ impl PeerEventSink {
     pub fn new(pid: u32, tx: mpsc::Sender<(u32, PeerEvent)>) -> Self {
         Self { pid, tx }
     }
+
+    pub(crate) async fn send(&self, ev: PeerEvent) -> bool {
+        self.tx.send((self.pid, ev)).await.is_ok()
+    }
 }
 
 enum EventOut {
@@ -60,7 +65,7 @@ impl EventOut {
     async fn send(&self, ev: PeerEvent) -> bool {
         match self {
             EventOut::Own(tx) => tx.send(ev).await.is_ok(),
-            EventOut::Sink(sink) => sink.tx.send((sink.pid, ev)).await.is_ok(),
+            EventOut::Sink(sink) => sink.send(ev).await,
         }
     }
 }
@@ -150,26 +155,67 @@ impl From<Id20> for KnownInfoHash {
     }
 }
 
+// Past the 1 s SYN retransmit, so one lost SYN does not move a peer to µTP
+const UTP_HEDGE_DELAY: Duration = Duration::from_millis(1500);
+// Peers reset a µTP connection left silent for 10 s
+const UTP_HEDGE_MAX_IDLE: Duration = Duration::from_secs(5);
+
 pub async fn connect(spawn: SpawnPeer) -> std::io::Result<(PeerHandle, mpsc::Receiver<PeerEvent>)> {
-    let stream = match &spawn.proxy {
-        Some(proxy) => timeout(
-            spawn.connect_timeout,
-            proxy.connect_tcp(&spawn.addr.ip().to_string(), spawn.addr.port()),
-        )
+    let stream = connect_transport(&spawn).await?;
+    drive_handshake(stream, spawn).await
+}
+
+async fn connect_transport(spawn: &SpawnPeer) -> std::io::Result<risuko_http::BoxedIo> {
+    timeout(spawn.connect_timeout, dial_tcp(spawn))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout"))?
-        .map_err(|e| std::io::Error::other(e.to_string()))?,
-        None => {
-            let stream = timeout(spawn.connect_timeout, TcpStream::connect(spawn.addr))
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")
-                })??;
-            let _ = stream.set_nodelay(true);
-            risuko_http::BoxedIo::new(stream)
+}
+
+async fn hedge<T, U>(
+    primary: impl Future<Output = std::io::Result<T>>,
+    backup: impl Future<Output = std::io::Result<U>>,
+    delay: Duration,
+) -> (std::io::Result<T>, Option<std::io::Result<U>>) {
+    tokio::pin!(primary);
+    if let Ok(result) = timeout(delay, &mut primary).await {
+        return (result, None);
+    }
+    tokio::pin!(backup);
+    let mut ready = None;
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut primary => break result,
+            done = &mut backup, if ready.is_none() => ready = Some(done),
         }
     };
-    drive_handshake(stream, spawn).await
+    if result.is_ok() {
+        return (result, None);
+    }
+    let backup = match ready {
+        Some(done) => done,
+        None => backup.await,
+    };
+    (result, Some(backup))
+}
+
+fn unless_stale<T>(
+    dialled: std::io::Result<(T, tokio::time::Instant)>,
+) -> Option<std::io::Result<T>> {
+    match dialled {
+        Ok((_, since)) if since.elapsed() > UTP_HEDGE_MAX_IDLE => None,
+        other => Some(other.map(|(stream, _)| stream)),
+    }
+}
+
+async fn dial_utp(
+    utp: &crate::utp::UtpSocket,
+    addr: SocketAddr,
+    connect_timeout: Duration,
+) -> std::io::Result<crate::utp::UtpStream> {
+    utp.connect_timeout(addr, connect_timeout)
+        .await
+        .inspect_err(|e| tracing::debug!("µTP dial to {addr} failed: {e}"))
 }
 
 pub async fn connect_utp_plaintext(
@@ -184,12 +230,18 @@ pub async fn connect_utp_plaintext(
 async fn connect_utp(
     utp: &crate::utp::UtpSocket,
     spawn: SpawnPeer,
+    mut dialled: Option<std::io::Result<crate::utp::UtpStream>>,
 ) -> std::io::Result<(PeerHandle, mpsc::Receiver<PeerEvent>)> {
     let addr = spawn.addr;
-    let dial = || async {
-        utp.connect_timeout(addr, spawn.connect_timeout)
-            .await
-            .inspect_err(|e| tracing::debug!("µTP dial to {addr} failed: {e}"))
+    let connect_timeout = spawn.connect_timeout;
+    let mut dial = || {
+        let dialled = dialled.take();
+        async move {
+            match dialled {
+                Some(result) => result,
+                None => dial_utp(utp, addr, connect_timeout).await,
+            }
+        }
     };
     let mse = |stream: crate::utp::UtpStream| async {
         timeout(
@@ -282,7 +334,7 @@ async fn dial_with_transport_order(
     let addr = spawn.addr;
 
     let try_utp = |spawn: SpawnPeer, utp: std::sync::Arc<crate::utp::UtpSocket>| async move {
-        connect_utp(&utp, spawn).await
+        connect_utp(&utp, spawn, None).await
     };
 
     if prefer_utp {
@@ -301,13 +353,31 @@ async fn dial_with_transport_order(
         }
     }
 
-    match connect(spawn.clone()).await {
+    // A proxy dial is often slower than the delay, so only direct dials are hedged
+    let delay = match spawn.proxy {
+        Some(_) => Duration::MAX,
+        None => UTP_HEDGE_DELAY,
+    };
+    let (transport, dialled) = hedge(
+        connect_transport(&spawn),
+        async {
+            let stream = dial_utp(&utp, addr, spawn.connect_timeout).await?;
+            Ok((stream, tokio::time::Instant::now()))
+        },
+        delay,
+    )
+    .await;
+    let tcp = match transport {
+        Ok(stream) => drive_handshake(stream, spawn.clone()).await,
+        Err(e) => Err(e),
+    };
+    match tcp {
         Ok(v) => Ok(v),
         Err(tcp_err) => {
             if alternate_dial_cannot_help(&tcp_err) {
                 return Err(tcp_err);
             }
-            match try_utp(spawn, utp).await {
+            match connect_utp(&utp, spawn, dialled.and_then(unless_stale)).await {
                 Ok(v) => {
                     tracing::debug!("tcp dial to {addr} failed ({tcp_err}); connected via µTP");
                     Ok(v)
@@ -1404,6 +1474,8 @@ impl AsyncRead for Rc4ReadHalf {
     }
 }
 
+const RC4_CHUNK_BYTES: usize = 64 * 1024;
+
 struct Rc4WriteHalf {
     inner: Box<dyn AsyncWrite + Unpin + Send>,
     cipher: MseRc4,
@@ -1456,14 +1528,15 @@ impl AsyncWrite for Rc4WriteHalf {
             if buf.is_empty() {
                 return Poll::Ready(Ok(0));
             }
+            let n = buf.len().min(RC4_CHUNK_BYTES);
             let me = &mut *self;
             me.pending.clear();
-            me.pending.extend_from_slice(buf);
+            me.pending.extend_from_slice(&buf[..n]);
             me.cipher.apply_keystream(&mut me.pending);
             me.pending_off = 0;
-            me.in_flight = Some(buf.len());
+            me.in_flight = Some(n);
         }
-        debug_assert_eq!(self.in_flight, Some(buf.len()));
+        debug_assert!(self.in_flight.is_some_and(|n| n <= buf.len()));
         match self.poll_drain(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(self.in_flight.take().unwrap_or(0))),
             Poll::Ready(Err(e)) => {
@@ -1494,7 +1567,7 @@ async fn reader_task(
     out: &EventOut,
     gate: Arc<RecvGate>,
 ) -> String {
-    let mut buf = BytesMut::with_capacity(256 * 1024);
+    let mut buf = BytesMut::with_capacity(96 * 1024);
     loop {
         let mut block_bytes = 0usize;
         loop {
@@ -1519,7 +1592,9 @@ async fn reader_task(
             }
         }
         buf.reserve(64 * 1024);
-        match reader.read_buf(&mut buf).await {
+        // Blocks are paid for after they arrive, so under a limit one read must stay small
+        let most = gate.get().map_or(usize::MAX, Throttle::quantum);
+        match reader.read_buf(&mut (&mut buf).limit(most)).await {
             Ok(0) => {
                 return "eof".into();
             }
@@ -1533,6 +1608,7 @@ async fn reader_task(
 
 pub const PIECE_LANE_SLOTS: usize = 8;
 
+const MAX_BATCH_BYTES: usize = 96 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const DISCONNECT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -1558,14 +1634,14 @@ async fn writer_task(
                 None => piece_open = false,
             },
         }
-        while !disconnect && batch.len() < 256 * 1024 {
+        while !disconnect && batch.len() < MAX_BATCH_BYTES {
             match rx.try_recv() {
                 Ok(PeerCommand::Send(msg)) => MessageEncoder::encode_into(&mut batch, &msg),
                 Ok(PeerCommand::Disconnect) => disconnect = true,
                 Err(_) => break,
             }
         }
-        while !disconnect && piece_open && batch.len() < 256 * 1024 {
+        while !disconnect && piece_open && batch.len() < MAX_BATCH_BYTES {
             match piece_rx.try_recv() {
                 Ok(msg) => MessageEncoder::encode_into(&mut batch, &msg),
                 Err(mpsc::error::TryRecvError::Empty) => break,
@@ -1773,6 +1849,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rc4_write_encrypts_a_bounded_chunk_at_a_time() {
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        let key = [7u8; 20];
+        let mut writer = Rc4WriteHalf::new(client, mse::init_rc4(&key));
+        let sent: Vec<u8> = (0..200 * 1024).map(|i| (i % 251) as u8).collect();
+
+        let first = writer.write(&sent).await.unwrap();
+        assert_eq!(first, RC4_CHUNK_BYTES);
+        writer.write_all(&sent[first..]).await.unwrap();
+        assert!(writer.pending.capacity() <= RC4_CHUNK_BYTES);
+
+        let mut received = vec![0u8; sent.len()];
+        server.read_exact(&mut received).await.unwrap();
+        let mut expected = sent;
+        mse::init_rc4(&key).apply_keystream(&mut expected);
+        assert_eq!(received, expected);
+    }
+
+    struct WriteSizes(Arc<std::sync::Mutex<Vec<usize>>>);
+
+    impl AsyncWrite for WriteSizes {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.lock().unwrap().push(buf.len());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_piece_lane_is_written_in_bounded_batches() {
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (piece_tx, piece_rx) = mpsc::channel(PIECE_LANE_SLOTS);
+        for index in 0..PIECE_LANE_SLOTS as u32 {
+            piece_tx
+                .try_send(Message::Piece {
+                    index,
+                    begin: 0,
+                    data: bytes::Bytes::from(vec![7u8; 16 * 1024]),
+                })
+                .unwrap();
+        }
+        let task = tokio::spawn(writer_task(
+            Box::new(WriteSizes(sizes.clone())),
+            cmd_rx,
+            piece_rx,
+        ));
+        while piece_tx.capacity() < PIECE_LANE_SLOTS {
+            tokio::task::yield_now().await;
+        }
+        cmd_tx.send(PeerCommand::Disconnect).await.unwrap();
+        task.await.unwrap();
+
+        let frame = 16 * 1024 + 13;
+        let sizes = sizes.lock().unwrap();
+        assert_eq!(sizes.iter().sum::<usize>(), PIECE_LANE_SLOTS * frame);
+        assert!(sizes.iter().all(|&size| size <= 128 * 1024), "{sizes:?}");
+    }
+
+    #[tokio::test]
     async fn aborted_io_task_still_reports_the_disconnect() {
         let (local, mut local_rx, _remote, mut remote_rx) = run_pair().await;
         assert!(matches!(
@@ -1803,6 +1950,40 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn under_a_limit_every_block_waits_until_the_ones_before_are_paid() {
+        use crate::limiter::RateLimiter;
+
+        let block = 16 * 1024;
+        let mut sent = BytesMut::new();
+        for begin in 0..16u32 {
+            let data = Bytes::from(vec![7u8; block]);
+            let piece = Message::Piece {
+                index: 0,
+                begin: begin * 16 * 1024,
+                data,
+            };
+            MessageEncoder::encode_into(&mut sent, &piece);
+        }
+        let (mut far, near) = tokio::io::duplex(sent.len());
+        far.write_all(&sent).await.unwrap();
+        let gate = Arc::new(RecvGate::default());
+        gate.set(Throttle::new(
+            Arc::new(RateLimiter::unlimited()),
+            Arc::new(RateLimiter::new(4 * block as u64)),
+        ));
+        let (tx, mut rx) = mpsc::channel(16);
+        let start = tokio::time::Instant::now();
+        tokio::spawn(async move { reader_task(Box::new(near), &EventOut::Own(tx), gate).await });
+        let credit = Duration::from_secs(1);
+        for before in 0..16 {
+            rx.recv().await.unwrap();
+            let waited = start.elapsed();
+            let cost = Duration::from_millis(250) * before;
+            assert!(waited + credit >= cost, "block {before} after {waited:?}");
+        }
+    }
+
     #[tokio::test]
     async fn recv_gate_delays_reads_after_received_blocks() {
         use crate::limiter::RateLimiter;
@@ -1816,11 +1997,11 @@ mod tests {
             rx_b.recv().await.unwrap(),
             PeerEvent::Handshook { .. }
         ));
+        let start = std::time::Instant::now();
         b.gate.set(Throttle::new(
             Arc::new(RateLimiter::unlimited()),
             Arc::new(RateLimiter::new(64 * 1024)),
         ));
-        let start = std::time::Instant::now();
         for i in 0..8u32 {
             a.tx.send(PeerCommand::Send(Message::Piece {
                 index: 0,
@@ -2258,6 +2439,7 @@ mod tests {
                     proxy: None,
                     deferred: false,
                 },
+                None,
             )
             .await
             .unwrap();
@@ -2446,6 +2628,95 @@ mod tests {
             e => panic!("expected Handshook via µTP fallback, got {e:?}"),
         }
         server.await.unwrap();
+    }
+
+    async fn timed_hedge(
+        tcp_secs: u64,
+        tcp_ok: bool,
+    ) -> (bool, Option<std::io::Result<u8>>, bool, Duration) {
+        let started = tokio::time::Instant::now();
+        let mut backup_started = false;
+        let (primary, backup) = hedge(
+            async move {
+                tokio::time::sleep(Duration::from_secs(tcp_secs)).await;
+                if tcp_ok {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                }
+            },
+            async {
+                backup_started = true;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(7u8)
+            },
+            UTP_HEDGE_DELAY,
+        )
+        .await;
+        (primary.is_ok(), backup, backup_started, started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_address_costs_one_timeout_plus_the_hedge_delay() {
+        let (ok, backup, started, took) = timed_hedge(5, false).await;
+        assert!(!ok && started);
+        assert_eq!(backup.map(Result::unwrap), Some(7));
+        assert_eq!(took, UTP_HEDGE_DELAY + Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hedge_never_replaces_a_tcp_connect_that_succeeds() {
+        let (ok, backup, started, took) = timed_hedge(1, true).await;
+        assert!(ok && backup.is_none() && !started);
+        assert_eq!(took, Duration::from_secs(1));
+
+        let (ok, backup, started, took) = timed_hedge(8, true).await;
+        assert!(ok && backup.is_none() && started);
+        assert_eq!(took, Duration::from_secs(8));
+
+        let (ok, backup, started, took) = timed_hedge(1, false).await;
+        assert!(!ok && backup.is_none() && !started);
+        assert_eq!(took, Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hedged_utp_stream_left_idle_too_long_is_dialled_again() {
+        let since = tokio::time::Instant::now();
+        let failed = || Err::<((), _), _>(std::io::Error::other("no answer"));
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(matches!(unless_stale(Ok(((), since))), Some(Ok(()))));
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert!(unless_stale(Ok(((), since))).is_none());
+        assert!(matches!(unless_stale(failed()), Some(Err(_))));
+    }
+
+    #[tokio::test]
+    async fn a_hedged_utp_result_is_used_instead_of_a_second_dial() {
+        let utp = crate::utp::UtpSocket::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let spawn = SpawnPeer {
+            addr: silent.local_addr().unwrap(),
+            info_hash: Id20([7u8; 20]),
+            our_peer_id: Id20([1u8; 20]),
+            connect_timeout: Duration::from_secs(30),
+            read_timeout: Duration::from_secs(5),
+            encryption: EncryptionPolicy::Prefer,
+            advertise_v2: false,
+            advertise_dht: true,
+            ext_handshake_builder: None,
+            proxy: None,
+            deferred: false,
+        };
+        let dialled = Err(std::io::Error::other("already failed"));
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_utp(&utp, spawn, Some(dialled)),
+        )
+        .await
+        .expect("dialled again");
+        assert_eq!(result.err().unwrap().to_string(), "already failed");
     }
 
     #[tokio::test]

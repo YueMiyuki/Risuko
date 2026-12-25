@@ -1,5 +1,7 @@
 package app.risuko.mobile.ui.screens
 
+import android.content.Context
+import android.text.format.DateFormat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -31,7 +33,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -46,12 +47,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.MainActivity
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.TaskItemModel
+import app.risuko.mobile.ui.ProgressBar
 import app.risuko.mobile.ui.TaskFlight
 import app.risuko.mobile.ui.TaskFlightEnd
 import app.risuko.mobile.ui.taskSurface
@@ -59,6 +62,9 @@ import app.risuko.mobile.ui.taskTitle
 import app.risuko.mobile.ui.theme.FabClearance
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -129,7 +135,7 @@ fun TasksScreen(
                     Column {
                         Text("Risuko", style = MaterialTheme.typography.titleLarge)
                         Text(
-                            "↓ ${RisukoViewModel.formatBytes(state.downloadSpeed)}/s  ↑ ${RisukoViewModel.formatBytes(state.uploadSpeed)}/s",
+                            "↓ ${state.speed(state.downloadSpeed)}  ↑ ${state.speed(state.uploadSpeed)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -263,7 +269,7 @@ fun TasksScreen(
                                 }
                                 Spacer(Modifier.width(Gap.Peer))
                                 Text(
-                                    task.name,
+                                    state.isolate(task.name),
                                     style = MaterialTheme.typography.titleSmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -271,11 +277,31 @@ fun TasksScreen(
                                 )
                             }
                             Spacer(Modifier.height(Gap.Peer))
-                            LinearProgressIndicator(
+                            ProgressBar(
                                 progress = { task.progress },
                                 modifier = Modifier.fillMaxWidth().height(6.dp),
                             )
                             Spacer(Modifier.height(Gap.Peer))
+                            val percent = "%.1f%%".format(Locale.US, task.progress * 100f)
+                            val total = if (task.totalLength > 0) RisukoViewModel.formatBytes(task.totalLength) else "—"
+                            val checking = task.verifiedLength != null
+                            val special = when {
+                                checking -> "${state.t("task.checking-files", "Checking files")}  •  $percent"
+                                task.startAt != null -> {
+                                    val time = startTime(LocalContext.current, state.locale, task.startAt)
+                                    "${state.t("task.scheduled", "Scheduled")}  •  $time"
+                                }
+                                else -> null
+                            }
+                            if (special != null) {
+                                Text(
+                                    special,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -283,7 +309,12 @@ fun TasksScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        "${RisukoViewModel.formatBytes(task.completedLength)} / ${if (task.totalLength > 0) RisukoViewModel.formatBytes(task.totalLength) else "—"}  •  ${"%.1f".format(java.util.Locale.US, task.progress * 100f)}%",
+                                        if (checking) {
+                                            state.isolate(total)
+                                        } else {
+                                            val sizes = "${RisukoViewModel.formatBytes(task.completedLength)} / $total"
+                                            "${state.isolate(sizes)}  •  $percent"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -291,7 +322,7 @@ fun TasksScreen(
                                     )
                                     if (task.downloadSpeed > 0 || task.uploadSpeed > 0) {
                                         Text(
-                                            "↓ ${RisukoViewModel.formatBytes(task.downloadSpeed)}/s  ↑ ${RisukoViewModel.formatBytes(task.uploadSpeed)}/s",
+                                            "↓ ${state.speed(task.downloadSpeed)}  ↑ ${state.speed(task.uploadSpeed)}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary,
                                             maxLines = 1,
@@ -300,7 +331,7 @@ fun TasksScreen(
                                     }
                                     if (!task.errorMessage.isNullOrBlank()) {
                                         Text(
-                                            task.errorMessage,
+                                            state.isolate(task.errorMessage),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.error,
                                             maxLines = 1,
@@ -449,4 +480,20 @@ fun TasksScreen(
             },
         )
     }
+}
+
+internal fun startSkeleton(at: Calendar, now: Calendar, hours24: Boolean): String {
+    val day = when {
+        at[Calendar.YEAR] != now[Calendar.YEAR] -> "yMMMd"
+        at[Calendar.DAY_OF_YEAR] != now[Calendar.DAY_OF_YEAR] -> "MMMd"
+        else -> ""
+    }
+    return day + if (hours24) "Hm" else "hm"
+}
+
+private fun startTime(context: Context, language: String, secs: Long): String {
+    val locale = Locale.forLanguageTag(language)
+    val at = Calendar.getInstance().apply { timeInMillis = secs * 1000L }
+    val skeleton = startSkeleton(at, Calendar.getInstance(), DateFormat.is24HourFormat(context))
+    return SimpleDateFormat(DateFormat.getBestDateTimePattern(locale, skeleton), locale).format(at.time)
 }

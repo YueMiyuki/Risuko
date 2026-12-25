@@ -23,6 +23,7 @@ use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset, page_inset};
 
 use super::motion::{mo_enter, rtl_icon, spinning_icon, EnterPreset};
@@ -221,8 +222,10 @@ impl ShareView {
             |view, res, window, cx| {
                 view.busy = ShareBusy::Idle;
                 match res {
-                    Ok(_) => {
-                        view.staged.clear();
+                    Ok(sent) => {
+                        if sent.status != ShareStatus::Cancelled {
+                            view.staged.clear();
+                        }
                         view.transfers = view.core.share_list();
                     }
                     Err(e) => toast::error(e, window, cx),
@@ -411,7 +414,7 @@ impl ShareView {
                     .text_size(sp(12.5))
                     .text_color(palette.text_2)
                     .text_center()
-                    .child(t.t("share.login-required-description")),
+                    .child(paragraph(t.t("share.login-required-description"))),
             )
             .child(
                 UiBtn::new("share-login-btn", t.t("sync.login"))
@@ -446,7 +449,7 @@ impl ShareView {
                         div()
                             .text_size(sp(11.5))
                             .text_color(palette.text_3)
-                            .child(t.t("share.qr-hint")),
+                            .child(paragraph(t.t("share.qr-hint"))),
                     ),
                 )
             })
@@ -596,7 +599,7 @@ impl ShareView {
                                         div()
                                             .text_size(sp(12.))
                                             .text_color(palette.text_3)
-                                            .child(hint),
+                                            .child(paragraph(hint)),
                                     )
                                 }),
                         ),
@@ -610,7 +613,7 @@ impl ShareView {
         }
 
         card.when(show_prog, |col| {
-            col.child(progress_bar(pct, palette.primary, 5.0, palette))
+            col.child(progress_bar(pct, palette.primary, 5.0, palette, cx))
                 .child(
                     div()
                         .text_size(sp(12.))
@@ -620,7 +623,7 @@ impl ShareView {
                 )
         })
         .child(
-            h_flex().flex_row_dir(cx).justify_end().child(
+            h_flex().flex_row_dir(cx).justify_flex_end().child(
                 UiBtn::new("share-cancel-active", t.t("share.cancel"))
                     .loading(cancelling)
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -732,7 +735,7 @@ impl ShareView {
                                     .text_size(sp(12.5))
                                     .text_color(palette.text_3)
                                     .text_center()
-                                    .child(t.t("share.empty-hint")),
+                                    .child(paragraph(t.t("share.empty-hint"))),
                             )
                     })
                     .when(has_staged, |box_el| {
@@ -765,7 +768,7 @@ impl ShareView {
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .justify_end()
+                    .justify_flex_end()
                     .gap(gap::GROUP)
                     .when(has_staged, |row| {
                         row.child(div().text_size(sp(12.)).text_color(palette.text_3).child(
@@ -832,7 +835,7 @@ impl ShareView {
                                     this.lookup_receive(window, cx);
                                 }
                             }))
-                            .child(control_input(&self.receive_input, palette)),
+                            .child(control_input(&self.receive_input, palette, cx)),
                     )
                     .child(
                         UiBtn::new("share-lookup-btn", t.t("share.look-up"))
@@ -921,7 +924,7 @@ impl ShareView {
                 .child(
                     h_flex()
                         .flex_row_dir(cx)
-                        .justify_end()
+                        .justify_flex_end()
                         .gap(gap::PEER)
                         .child(
                             UiBtn::new("share-incoming-cancel", t.t("share.cancel"))
@@ -975,9 +978,13 @@ impl ShareView {
                     .size_px(24., 13.)
                     .tooltip(t.t("task.show-in-folder"))
                     .on_click(move |_, window, cx| {
-                        if let Err(e) = os_services::open_path(Path::new(&dir)) {
-                            toast::error(e, window, cx);
-                        }
+                        let dir = dir.clone();
+                        toast::open_off_thread(
+                            move || os_services::open_path(Path::new(&dir)),
+                            |_, _| {},
+                            window,
+                            cx,
+                        );
                     })
                     .render(palette),
                 )
@@ -1086,14 +1093,14 @@ impl ShareView {
                             }),
                     )
                     .when(show_bar, |col| {
-                        col.child(progress_bar(pct, bar_col, 4.0, palette))
+                        col.child(progress_bar(pct, bar_col, 4.0, palette, cx))
                     })
                     .when_some(err_msg, |col, msg| {
                         col.child(
                             div()
                                 .text_size(sp(11.5))
                                 .text_color(palette.danger)
-                                .child(msg),
+                                .child(paragraph(msg)),
                         )
                     }),
             )
@@ -1284,7 +1291,12 @@ fn section_heading(
                         .child(title),
                 )
                 .when_some(desc, |col, d| {
-                    col.child(div().text_size(sp(12.)).text_color(palette.text_3).child(d))
+                    col.child(
+                        div()
+                            .text_size(sp(12.))
+                            .text_color(palette.text_3)
+                            .child(paragraph(d)),
+                    )
                 }),
         )
 }
@@ -1455,10 +1467,10 @@ fn transfer_progress_text(tr: &ShareTransfer) -> String {
 }
 
 fn transfer_title(tr: &ShareTransfer, t: &I18n) -> String {
-    match tr.files.as_slice() {
-        [] => t.t("share.untitled"),
-        [only] => only.name.clone(),
-        many => t.t_args("share.n-files", &[("count", &many.len().to_string())]),
+    match (&tr.first_file, tr.file_count) {
+        (None, _) => t.t("share.untitled"),
+        (Some(only), 1) => only.clone(),
+        (Some(_), count) => t.t_args("share.n-files", &[("count", &count.to_string())]),
     }
 }
 

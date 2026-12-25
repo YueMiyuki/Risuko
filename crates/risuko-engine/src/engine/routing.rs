@@ -1,9 +1,12 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRoutingRule {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub label: String,
     pub pattern: String,
     pub dir: String,
@@ -22,6 +25,45 @@ pub struct RoutingDecision {
     pub dir: String,
 }
 
+// Each rule on its own, so that a broken one does not switch off all others
+pub(crate) fn parse_rules(rules: &Value) -> Vec<TaskRoutingRule> {
+    let mut parsed: Vec<TaskRoutingRule> = rules
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, rule)| {
+            let mut rule = TaskRoutingRule::deserialize(rule)
+                .inspect_err(|e| tracing::debug!("Skipping task routing rule {}: {e}", index + 1))
+                .ok()?;
+            let trimmed = rule.id.trim();
+            if trimmed.len() != rule.id.len() {
+                rule.id = trimmed.to_string();
+            }
+            Some(rule)
+        })
+        .collect();
+    let mut used: std::collections::HashSet<String> = parsed
+        .iter()
+        .filter(|rule| !rule.id.is_empty())
+        .map(|rule| rule.id.clone())
+        .collect();
+    let mut next = 1usize;
+    for rule in &mut parsed {
+        if rule.id.is_empty() {
+            let id = loop {
+                let candidate = format!("rule-{next}");
+                next += 1;
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+            };
+            rule.id = id;
+        }
+    }
+    parsed
+}
+
 pub fn resolve_routing(
     rules: &[TaskRoutingRule],
     filename: &str,
@@ -34,7 +76,7 @@ pub fn resolve_routing(
         }
         if glob_matches(&rule.pattern, filename) && !rule.dir.trim().is_empty() {
             return RoutingDecision {
-                tag: Some(rule.label.clone()),
+                tag: Some(rule.label.trim().to_string()).filter(|label| !label.is_empty()),
                 dir: rule.dir.trim().to_string(),
             };
         }
@@ -212,6 +254,39 @@ mod tests {
             dir: dir.into(),
             enabled,
         }
+    }
+
+    #[test]
+    fn rules_saved_without_an_id_apply_and_a_broken_rule_is_skipped() {
+        let saved = serde_json::json!([
+            { "pattern": "*.mkv", "label": "Movies", "dir": "/Movies", "enabled": true },
+            { "pattern": "*.iso" },
+            { "id": "own", "pattern": "*.mp3", "dir": "/Music" },
+        ]);
+        let rules = parse_rules(&saved);
+        let ids: Vec<&str> = rules.iter().map(|rule| rule.id.as_str()).collect();
+        assert_eq!(ids, ["rule-1", "own"]);
+        let movie = resolve_routing(&rules, "film.mkv", "/Downloads", &HashMap::new());
+        assert_eq!(movie.dir, "/Movies");
+        assert_eq!(movie.tag.as_deref(), Some("Movies"));
+        let song = resolve_routing(&rules, "song.mp3", "/Downloads", &HashMap::new());
+        assert_eq!(song.dir, "/Music");
+        assert_eq!(song.tag, None);
+        assert!(parse_rules(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn parse_rules_trims_ids_and_avoids_fallback_collisions() {
+        let saved = serde_json::json!([
+            { "pattern": "*.mkv", "dir": "/Movies" },
+            { "id": "  rule-1  ", "pattern": "*.mp3", "dir": "/Music" },
+            { "id": "   ", "pattern": "*.zip", "dir": "/Archives" },
+            { "id": "rule-2", "pattern": "*.iso", "dir": "/Images" },
+            { "pattern": "*.pdf", "dir": "/Docs" },
+        ]);
+        let rules = parse_rules(&saved);
+        let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["rule-3", "rule-1", "rule-4", "rule-2", "rule-5"]);
     }
 
     #[test]

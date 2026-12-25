@@ -19,11 +19,12 @@ use risuko_core::RisukoCore;
 use serde_json::{Map, Value};
 
 use crate::ui::motion::directional_icon;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core, spawn_core_result};
 use crate::ui::widgets::{pill_badge, BtnSize, ModalFrame, UiBtn};
-use crate::ui::{control_textarea, BoxUiAction};
+use crate::ui::{mono_textarea, BoxUiAction};
 
 pub fn cookie_import_error_key(error: &str) -> &'static str {
     if error.contains(APP_BOUND_COOKIES_ERROR) {
@@ -368,7 +369,7 @@ impl CloudflareDialogView {
                 div()
                     .text_size(sp(11.))
                     .text_color(palette.text_3)
-                    .child(t.t("task.task-cookie-import-no-browsers")),
+                    .child(paragraph(t.t("task.task-cookie-import-no-browsers"))),
             );
         }
         let locked = self.is_busy();
@@ -566,14 +567,12 @@ impl CloudflareDialogView {
                                 .render(palette, cx),
                             ),
                     )
-                    .child(
-                        control_textarea(&self.ua_input, palette).font_family(mono_font_family()),
-                    )
+                    .child(mono_textarea(&self.ua_input, palette, cx))
                     .child(
                         div()
                             .text_size(sp(10.5))
                             .text_color(palette.text_3)
-                            .child(t.t("task.task-cloudflare-ua-hint")),
+                            .child(paragraph(t.t("task.task-cloudflare-ua-hint"))),
                     ),
             )
             .when_some(self.imported.as_ref(), |col, imp| {
@@ -661,11 +660,11 @@ impl Render for CloudflareDialogView {
                     } else {
                         palette.text_2
                     })
-                    .child(t.t(if self.retried {
+                    .child(paragraph(t.t(if self.retried {
                         "task.task-cloudflare-tls-fingerprint"
                     } else {
                         "task.task-cloudflare-explain"
-                    })),
+                    }))),
             )
             .when(!self.host.is_empty(), |col| {
                 col.child(
@@ -723,6 +722,6 @@ impl Render for CloudflareDialogView {
         .icon_badge(IconName::ShieldAlert, palette.warning, palette.warning_soft)
         .footer(self.render_footer(&t, palette, cx))
         .test_support()
-        .render(palette)
+        .render(palette, cx)
     }
 }

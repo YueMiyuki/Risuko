@@ -35,6 +35,7 @@ struct Index {
     unreadable: u32,
     ticket: u64,
     listing: OnceLock<Arc<Vec<u8>>>,
+    listing_frame: OnceLock<Arc<Vec<u8>>>,
 }
 
 #[derive(Default)]
@@ -67,8 +68,8 @@ pub fn validate_root(root: &Path) -> Result<PathBuf, String> {
     if canonical.parent().is_none() {
         return Err("a filesystem root cannot be shared".into());
     }
-    if dirs_home().is_some_and(|home| canonical == home) {
-        return Err("the home folder cannot be shared as a whole".into());
+    if dirs_home().is_some_and(|home| home.starts_with(&canonical)) {
+        return Err("the home folder or a parent of it cannot be shared".into());
     }
     Ok(canonical)
 }
@@ -119,7 +120,7 @@ fn scan(root: &Path, prefix: &str, out: &mut Scan<'_>, depth: usize) {
             continue;
         };
         let name = item.file_name().to_string_lossy().into_owned();
-        if is_hidden(&name) {
+        if is_hidden(&name) || name.contains('\\') {
             continue;
         }
         let Ok(kind) = item.file_type() else {
@@ -130,7 +131,11 @@ fn scan(root: &Path, prefix: &str, out: &mut Scan<'_>, depth: usize) {
             continue;
         }
         if kind.is_dir() {
-            if item.metadata().map_or(true, |meta| is_os_hidden(&meta)) {
+            let Ok(meta) = item.metadata() else {
+                out.index.unreadable += 1;
+                continue;
+            };
+            if is_os_hidden(&meta) {
                 continue;
             }
             subdirs.push((name, item.path()));
@@ -245,6 +250,14 @@ impl SharedIndex {
         self.counts().files == 0
     }
 
+    pub(crate) fn indexed_entry(&self, virtual_path: &str) -> Option<(PathBuf, u64)> {
+        let index = self.inner.read().ok()?;
+        index
+            .files
+            .get(virtual_path)
+            .map(|entry| (entry.real.clone(), entry.size))
+    }
+
     pub(crate) fn indexed_path(&self, virtual_path: &str) -> Option<PathBuf> {
         let index = self.inner.read().ok()?;
         index
@@ -335,6 +348,23 @@ impl SharedIndex {
             .get_or_init(|| {
                 let writer = Self::write_folders(Writer::new(), index.folders.iter());
                 Arc::new(compress(&writer.u32(0).u32(0).finish()))
+            })
+            .clone()
+    }
+
+    pub(crate) fn listing_frame(&self, code: u32) -> Arc<Vec<u8>> {
+        let Ok(index) = self.inner.read() else {
+            let empty = compress(&Writer::new().u32(0).u32(0).u32(0).finish());
+            return Arc::new(Writer::new().raw(&empty).frame32(code));
+        };
+        index
+            .listing_frame
+            .get_or_init(|| {
+                let payload = index.listing.get_or_init(|| {
+                    let writer = Self::write_folders(Writer::new(), index.folders.iter());
+                    Arc::new(compress(&writer.u32(0).u32(0).finish()))
+                });
+                Arc::new(Writer::new().raw(payload).frame32(code))
             })
             .clone()
     }
@@ -526,5 +556,33 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         assert!(validate_root(&file).is_err());
         assert!(validate_root(&dir.path().join("missing")).is_err());
+        if let Some(home) = dirs_home() {
+            assert!(validate_root(&home).is_err());
+            if let Some(parent) = home.parent() {
+                assert!(validate_root(parent).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn hard_linked_shared_files_open_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("origin.flac");
+        std::fs::write(&outside, b"audio").unwrap();
+        let root = dir.path().join("Music");
+        std::fs::create_dir_all(&root).unwrap();
+        let linked = root.join("linked.flac");
+        if std::fs::hard_link(&outside, &linked).is_err() {
+            return;
+        }
+        let index = SharedIndex::new();
+        index.rescan(&[root]);
+        let (mut file, shared) = index
+            .open("Music\\linked.flac")
+            .expect("hard link rejected");
+        assert_eq!(shared.size, 5);
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut buf).unwrap();
+        assert_eq!(buf, b"audio");
     }
 }

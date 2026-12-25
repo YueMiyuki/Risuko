@@ -1,14 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use gpui_kit::{Context, Task, Window};
+use gpui_kit::{Context, Focusable as _, Task, Window};
 use risuko_core::slsk_view::{SearchPoll, SearchState};
 
-use crate::ui::soulseek_model::{Flat, Library, View};
+use crate::ui::model::BackgroundRefreshMode;
+use crate::ui::soulseek_model::{base_name, Library, View};
 use crate::ui::{run_on_core, toast};
 
-use super::{LibraryState, Phase, Poll, SoulseekView, Tab};
+use super::{LibraryState, Phase, Poll, SoulseekView, StatusPoll, Tab, ViewVisibility};
 
 const POLL_EVERY: Duration = Duration::from_millis(500);
 const STATUS_EVERY: Duration = Duration::from_secs(2);
@@ -20,24 +21,70 @@ static BROWSE_REQUESTS: AtomicU64 = AtomicU64::new(1);
 impl SoulseekView {
     pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         if visible {
+            self.visibility = ViewVisibility::Visible;
             self.fetch_status(window, cx);
             self.ensure_status_loop(window, cx);
         } else {
+            self.visibility = ViewVisibility::Hidden;
+            self.ctx = None;
             self.status_loop = None;
         }
     }
 
-    pub fn refresh_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.fetch_status(window, cx);
+    pub fn set_background_refresh(&mut self, mode: BackgroundRefreshMode) {
+        self.refresh_mode = mode;
     }
 
-    fn fetch_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn refresh_if_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.visibility == ViewVisibility::Visible
+            && self.refresh_mode.should_refresh_window(window)
+        {
+            self.fetch_status(window, cx);
+        }
+    }
+
+    pub fn sync_locale_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let t = self.core.i18n();
+        let search_ph = t.t("app.soulseek-search-placeholder");
+        let browse_ph = t.t("app.soulseek-browse-placeholder");
+        let filter_ph = t.t("app.soulseek-library-filter");
+        self.query
+            .update(cx, |s, cx| s.set_placeholder(search_ph, window, cx));
+        self.user
+            .update(cx, |s, cx| s.set_placeholder(browse_ph, window, cx));
+        self.filter
+            .update(cx, |s, cx| s.set_placeholder(filter_ph, window, cx));
+    }
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tab {
+            Tab::Search | Tab::Uploads => {
+                self.tab = Tab::Search;
+                self.query.focus_handle(cx).focus(window, cx);
+            }
+            Tab::Library => {
+                self.filter.focus_handle(cx).focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn select_all_active(&mut self, cx: &mut Context<Self>) {
+        self.select_all_visible(cx);
+    }
+
+    pub(super) fn fetch_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.status_poll == StatusPoll::InFlight {
+            return;
+        }
+        self.status_poll = StatusPoll::InFlight;
         toast::spawn_core_result(
             &self.core,
             |c| async move { c.slsk_status().await },
             window,
             cx,
             |view, result, _, cx| {
+                view.status_poll = StatusPoll::Idle;
                 if let Ok(status) = result {
                     view.status = Some(status);
                     view.rebuild_transfers();
@@ -54,7 +101,11 @@ impl SoulseekView {
         self.status_loop = Some(cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(STATUS_EVERY).await;
             let alive = this
-                .update_in(cx, |view, window, cx| view.fetch_status(window, cx))
+                .update_in(cx, |view, window, cx| {
+                    if view.refresh_mode.should_refresh_window(window) {
+                        view.fetch_status(window, cx);
+                    }
+                })
                 .is_ok();
             if !alive {
                 break;
@@ -76,9 +127,23 @@ impl SoulseekView {
             open_users: &self.open_users,
             open_folders: &self.open_folders,
         };
-        let (flat, totals) = crate::ui::soulseek_model::flatten(&self.results, &view);
-        self.flat = flat;
-        self.totals = totals;
+        let out = crate::ui::soulseek_model::flatten(&self.results, &view);
+        self.flat = out.rows;
+        self.user_counts = out.user_counts;
+        self.totals = out.totals;
+        self.prune_hidden_selection();
+    }
+
+    fn prune_hidden_selection(&mut self) {
+        self.selected.retain(|(u, f, i)| {
+            self.results
+                .users
+                .get(*u)
+                .filter(|user| self.filters.accepts_user(user))
+                .and_then(|user| user.folders.get(*f))
+                .and_then(|folder| folder.files.get(*i))
+                .is_some_and(|file| self.filters.accepts_file(file))
+        });
     }
 
     pub(super) fn start_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -91,6 +156,7 @@ impl SoulseekView {
         self.generation += 1;
         let generation = self.generation;
         self.phase = Phase::Starting;
+        self.poll = Poll::Idle;
         self.results = Default::default();
         self.auto_opened = 0;
         let started = self
@@ -138,7 +204,7 @@ impl SoulseekView {
         );
     }
 
-    fn release_search(&mut self) {
+    pub(super) fn release_search(&mut self) {
         if let Some(id) = self.search_id.take() {
             self.end_search(id, true);
         }
@@ -183,24 +249,30 @@ impl SoulseekView {
         let Some(id) = self.search_id else {
             return;
         };
-        if self.poll == Poll::InFlight {
+        let generation = self.generation;
+        if self.poll == Poll::InFlight(generation) {
             return;
         }
-        self.poll = Poll::InFlight;
-        let (cursor, generation) = (self.cursor, self.generation);
+        self.poll = Poll::InFlight(generation);
+        let cursor = self.cursor;
         toast::spawn_core_result(
             &self.core,
             move |c| async move { c.slsk_search_poll(id, cursor).await },
             window,
             cx,
             move |view, result, window, cx| {
-                view.poll = Poll::Idle;
+                if view.poll == Poll::InFlight(generation) {
+                    view.poll = Poll::Idle;
+                }
                 if view.generation != generation {
                     return;
                 }
                 match result {
                     Ok(poll) => view.apply_poll(&poll, window, cx),
-                    Err(_) => view.phase = Phase::Finished,
+                    Err(error) => {
+                        view.phase = Phase::Finished;
+                        toast::error(error, window, cx);
+                    }
                 }
                 cx.notify();
             },
@@ -273,7 +345,14 @@ impl SoulseekView {
     }
 
     pub(super) fn folder_keys(&self, user: usize, folder: usize) -> Vec<(usize, usize, usize)> {
-        let group = &self.results.users[user].folders[folder];
+        let Some(group) = self
+            .results
+            .users
+            .get(user)
+            .and_then(|u| u.folders.get(folder))
+        else {
+            return Vec::new();
+        };
         group
             .files
             .iter()
@@ -284,7 +363,10 @@ impl SoulseekView {
     }
 
     pub(super) fn user_keys(&self, user: usize) -> Vec<(usize, usize, usize)> {
-        (0..self.results.users[user].folders.len())
+        let Some(group) = self.results.users.get(user) else {
+            return Vec::new();
+        };
+        (0..group.folders.len())
             .flat_map(|f| self.folder_keys(user, f))
             .collect()
     }
@@ -306,15 +388,36 @@ impl SoulseekView {
     }
 
     pub(super) fn select_all_visible(&mut self, cx: &mut Context<Self>) {
-        let keys: Vec<_> = self
-            .flat
-            .iter()
-            .filter_map(|row| match row {
-                Flat::File(u, f, i) => Some((*u, *f, *i)),
-                Flat::User(_) | Flat::Folder(..) => None,
-            })
-            .collect();
-        self.set_keys(keys, true, cx);
+        match self.tab {
+            Tab::Search => {
+                let mut keys = Vec::new();
+                for (u, user) in self.results.users.iter().enumerate() {
+                    if !self.filters.accepts_user(user) {
+                        continue;
+                    }
+                    for (f, folder) in user.folders.iter().enumerate() {
+                        for (i, file) in folder.files.iter().enumerate() {
+                            if self.filters.accepts_file(file) {
+                                keys.push((u, f, i));
+                            }
+                        }
+                    }
+                }
+                self.set_keys(keys, true, cx);
+            }
+            Tab::Library => {
+                if let Some(folder) = self.library_folder {
+                    self.refresh_library_files();
+                    self.library_selected = self
+                        .library_files_cache
+                        .iter()
+                        .map(|file| (folder, *file))
+                        .collect();
+                    cx.notify();
+                }
+            }
+            Tab::Uploads => {}
+        }
     }
 
     // Each tab acts on its own selection, the other one is not on screen
@@ -327,41 +430,133 @@ impl SoulseekView {
     }
 
     pub(super) fn clear_selection(&mut self, cx: &mut Context<Self>) {
-        self.selected.clear();
+        match self.tab {
+            Tab::Search => self.selected.clear(),
+            Tab::Library => self.library_selected.clear(),
+            Tab::Uploads => {}
+        }
         cx.notify();
     }
 
-    pub(super) fn download_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut by_user: HashMap<String, Vec<(String, u64)>> = HashMap::new();
+    fn collect_selected_batches(&mut self) -> Vec<SelectedBatch> {
+        let mut by_user: HashMap<String, SelectedBatch> = HashMap::new();
         match self.tab {
             Tab::Search => {
-                for (u, f, i) in std::mem::take(&mut self.selected) {
-                    let user = &self.results.users[u];
-                    let file = &user.folders[f].files[i];
-                    by_user
+                self.prune_hidden_selection();
+                for &(u, f, i) in &self.selected {
+                    let Some(user) = self.results.users.get(u) else {
+                        continue;
+                    };
+                    let Some(file) = user.folders.get(f).and_then(|dir| dir.files.get(i)) else {
+                        continue;
+                    };
+                    let batch = by_user
                         .entry(user.user.clone())
-                        .or_default()
-                        .push((file.path.clone(), file.size));
+                        .or_insert_with(|| SelectedBatch::new(user.user.clone()));
+                    batch.files.push((file.path.clone(), file.size));
+                    batch.search_keys.push((u, f, i));
                 }
             }
             Tab::Library => {
-                let picked = std::mem::take(&mut self.library_selected);
                 if let Some(library) = self.library.ready() {
-                    for (f, i) in picked {
-                        let file = &library.folders[f].files[i];
-                        by_user
+                    let filter = self.tree_key.1.clone();
+                    let allowed: HashSet<(usize, usize)> = self
+                        .library_folder
+                        .map(|folder| {
+                            library
+                                .matching_files(folder, &filter)
+                                .into_iter()
+                                .map(|i| (folder, i))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for &(f, i) in &self.library_selected {
+                        if !allowed.contains(&(f, i)) {
+                            continue;
+                        }
+                        let Some(file) = library.folders.get(f).and_then(|dir| dir.files.get(i))
+                        else {
+                            continue;
+                        };
+                        let batch = by_user
                             .entry(library.user.clone())
-                            .or_default()
-                            .push((file.path.clone(), file.size));
+                            .or_insert_with(|| SelectedBatch::new(library.user.clone()));
+                        batch.files.push((file.path.clone(), file.size));
+                        batch.lib_keys.push((f, i));
                     }
                 }
             }
             Tab::Uploads => {}
         }
-        for (user, files) in by_user {
-            self.download_files(user, files, None, window, cx);
+        by_user.into_values().collect()
+    }
+
+    pub(super) fn download_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let batches = self.collect_selected_batches();
+        if batches.is_empty() {
+            return;
         }
-        cx.notify();
+        let tab = self.tab;
+        let single_name = (batches.len() == 1)
+            .then(|| {
+                batches
+                    .first()
+                    .filter(|batch| batch.files.len() == 1)
+                    .and_then(|batch| batch.files.first())
+                    .map(|(path, _)| base_name(path).to_string())
+            })
+            .flatten();
+        toast::spawn_core_result(
+            &self.core,
+            move |c| async move {
+                let mut total = 0usize;
+                let mut done = Vec::new();
+                let mut last_err = None;
+                for batch in batches {
+                    match c.slsk_download_files(&batch.user, batch.files, None).await {
+                        Ok(count) => {
+                            total += count;
+                            done.push((batch.search_keys, batch.lib_keys));
+                        }
+                        Err(error) => last_err = Some(error),
+                    }
+                }
+                if total == 0 {
+                    Err(last_err.unwrap_or_else(|| "No files added".into()))
+                } else {
+                    Ok((total, done, last_err))
+                }
+            },
+            window,
+            cx,
+            move |view, result, window, cx| match result {
+                Ok((count, done, partial_err)) => {
+                    for (search_keys, lib_keys) in done {
+                        match tab {
+                            Tab::Search => {
+                                for key in search_keys {
+                                    view.selected.remove(&key);
+                                }
+                            }
+                            Tab::Library => {
+                                for key in lib_keys {
+                                    view.library_selected.remove(&key);
+                                }
+                            }
+                            Tab::Uploads => {}
+                        }
+                    }
+                    let msg = added_message(&view.core.i18n(), count, single_name.as_deref());
+                    toast::success(msg, window, cx);
+                    if let Some(error) = partial_err {
+                        toast::error(error, window, cx);
+                    }
+                    view.fetch_status(window, cx);
+                    cx.notify();
+                }
+                Err(error) => toast::error(error, window, cx),
+            },
+        );
     }
 
     pub(super) fn download_files(
@@ -372,28 +567,29 @@ impl SoulseekView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let single_name = (files.len() == 1)
+            .then(|| files.first().map(|(path, _)| base_name(path).to_string()))
+            .flatten();
         toast::spawn_core_result(
             &self.core,
             move |c| async move { c.slsk_download_files(&user, files, folder.as_deref()).await },
             window,
             cx,
-            |view, result, window, cx| match result {
-                Ok(count) => toast::success(
-                    view.core.i18n().t_args(
-                        "app.soulseek-folder-added",
-                        &[("count", &count.to_string())],
-                    ),
-                    window,
-                    cx,
-                ),
+            move |view, result, window, cx| match result {
+                Ok(count) => {
+                    let msg = added_message(&view.core.i18n(), count, single_name.as_deref());
+                    toast::success(msg, window, cx);
+                    view.fetch_status(window, cx);
+                }
                 Err(error) => toast::error(error, window, cx),
             },
         );
     }
 
     pub(super) fn toggle_library_folder(&mut self, path: &str, cx: &mut Context<Self>) {
-        if !self.library_open.remove(path) {
-            self.library_open.insert(path.to_string());
+        let key = path.to_lowercase();
+        if !self.library_open.remove(&key) {
+            self.library_open.insert(key);
         }
         self.library_rev += 1;
         cx.notify();
@@ -406,14 +602,16 @@ impl SoulseekView {
         cx.notify();
     }
 
-    fn local_folder_files(&self, user: &str, folder: &str) -> Vec<(String, u64)> {
+    fn local_folder_files(&self, user: &str, folder: &str) -> Option<Vec<(String, u64)>> {
         match self.library.ready() {
-            Some(library) if library.user == user => library
-                .subtree(folder)
-                .into_iter()
-                .map(|file| (file.path.clone(), file.size))
-                .collect(),
-            Some(_) | None => Vec::new(),
+            Some(library) if library.user == user => Some(
+                library
+                    .subtree(folder)
+                    .into_iter()
+                    .map(|file| (file.path.clone(), file.size))
+                    .collect(),
+            ),
+            Some(_) | None => None,
         }
     }
 
@@ -424,9 +622,12 @@ impl SoulseekView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let local = self.local_folder_files(&user, &folder);
-        if !local.is_empty() {
-            self.download_files(user, local, Some(folder), window, cx);
+        if let Some(local) = self.local_folder_files(&user, &folder) {
+            if local.is_empty() {
+                toast::info(self.core.i18n().t("app.soulseek-folder-empty"), window, cx);
+            } else {
+                self.download_files(user, local, Some(folder), window, cx);
+            }
             return;
         }
         toast::info(
@@ -440,14 +641,17 @@ impl SoulseekView {
             window,
             cx,
             |view, result, window, cx| match result {
-                Ok(count) => toast::success(
-                    view.core.i18n().t_args(
-                        "app.soulseek-folder-added",
-                        &[("count", &count.to_string())],
-                    ),
-                    window,
-                    cx,
-                ),
+                Ok(count) => {
+                    toast::success(
+                        view.core.i18n().t_args(
+                            "app.soulseek-folder-added",
+                            &[("count", &count.to_string())],
+                        ),
+                        window,
+                        cx,
+                    );
+                    view.fetch_status(window, cx);
+                }
                 Err(error) => toast::error(error, window, cx),
             },
         );
@@ -464,6 +668,7 @@ impl SoulseekView {
             toast::warning(self.core.i18n().t("app.soulseek-need-user"), window, cx);
             return;
         }
+        self.ctx = None;
         self.tab = Tab::Library;
         if self.library.loading_user() == Some(user.as_str()) {
             cx.notify();
@@ -564,7 +769,7 @@ impl SoulseekView {
         })
     }
 
-    fn abandon_browse(&mut self) -> Option<String> {
+    pub(super) fn abandon_browse(&mut self) -> Option<String> {
         let LibraryState::Loading { user, request, .. } = &self.library else {
             return None;
         };
@@ -636,4 +841,34 @@ impl SoulseekView {
             },
         );
     }
+}
+
+struct SelectedBatch {
+    user: String,
+    files: Vec<(String, u64)>,
+    search_keys: Vec<(usize, usize, usize)>,
+    lib_keys: Vec<(usize, usize)>,
+}
+
+impl SelectedBatch {
+    fn new(user: String) -> Self {
+        Self {
+            user,
+            files: Vec::new(),
+            search_keys: Vec::new(),
+            lib_keys: Vec::new(),
+        }
+    }
+}
+
+fn added_message(t: &risuko_core::i18n::I18n, count: usize, single_name: Option<&str>) -> String {
+    if count == 1 {
+        if let Some(name) = single_name {
+            return t.t_args("app.soulseek-added", &[("name", name)]);
+        }
+    }
+    t.t_args(
+        "app.soulseek-folder-added",
+        &[("count", &count.to_string())],
+    )
 }

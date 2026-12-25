@@ -5,6 +5,7 @@ import test from "node:test";
 import {
 	buildCargoEnv,
 	detectFastLinker,
+	detectRustcInfo,
 	detectSccache,
 	isReleaseCargoArgs,
 	isStrictReleaseCargoArgs,
@@ -314,6 +315,60 @@ test("applies release size flags only on release and release-fast builds", () =>
 		androidX86Rel.CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS,
 		"-Z threads=0 -C force-unwind-tables=no -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all",
 	);
+});
+
+test("release builds trim build paths and unused SQLite modules", () => {
+	const env = (argv, baseEnv = {}, canTrimPaths = true) =>
+		buildCargoEnv({
+			baseEnv,
+			argv,
+			canTrimPaths,
+			linkerResolver: () => null,
+		});
+
+	for (const argv of [
+		["cargo", "build", "--release"],
+		["cargo", "build", "--profile", "release"],
+		["cargo", "build", "--profile", "release-fast"],
+	]) {
+		const rel = env(argv);
+		assert.match(rel.LIBSQLITE3_FLAGS, /-USQLITE_ENABLE_FTS5/);
+		assert.match(rel.LIBSQLITE3_FLAGS, /-DSQLITE_OMIT_LOAD_EXTENSION/);
+		assert.equal(
+			rel.CARGO_PROFILE_RELEASE_TRIM_PATHS,
+			argv.includes("release-fast") ? undefined : "all",
+		);
+	}
+
+	const dbg = env(["cargo", "build"]);
+	assert.equal(dbg.CARGO_PROFILE_RELEASE_TRIM_PATHS, undefined);
+	assert.equal(dbg.LIBSQLITE3_FLAGS, undefined);
+
+	const own = env(["cargo", "build", "--release"], {
+		CARGO_PROFILE_RELEASE_TRIM_PATHS: "none",
+		LIBSQLITE3_FLAGS: "-DSQLITE_DEFAULT_MEMSTATUS=0",
+	});
+	assert.equal(own.CARGO_PROFILE_RELEASE_TRIM_PATHS, "none");
+	assert.equal(own.LIBSQLITE3_FLAGS, "-DSQLITE_DEFAULT_MEMSTATUS=0");
+
+	const full = env(["cargo", "build", "--release"], {
+		RISUKO_NO_SIZE_FLAGS: "1",
+	});
+	assert.equal(full.LIBSQLITE3_FLAGS, undefined);
+
+	const old = env(["cargo", "build", "--release"], {}, false);
+	assert.equal(old.CARGO_PROFILE_RELEASE_TRIM_PATHS, undefined);
+});
+
+test("only cargo 1.101 and later is asked to trim paths", () => {
+	const canTrim = (release) =>
+		detectRustcInfo({
+			env: {},
+			readCommand: () => `host: x\nrelease: ${release}`,
+		}).canTrimPaths;
+	assert.equal(canTrim("1.99.1"), false);
+	assert.equal(canTrim("1.101.0-nightly"), true);
+	assert.equal(canTrim("1.102.0"), true);
 });
 
 test("prepareCargoArgs injects build-std and host target only for strict release builds with rust-src", () => {

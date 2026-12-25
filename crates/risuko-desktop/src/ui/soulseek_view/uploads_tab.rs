@@ -4,10 +4,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::{
-    div, px, uniform_list, AnyElement, Context, Div, IntoElement, ParentElement as _, SharedString,
-    Styled as _,
+    div, px, uniform_list, AnyElement, App, Context, Div, IntoElement, ParentElement as _,
+    SharedString, Styled as _,
 };
-use risuko_core::i18n::I18n;
+use risuko_core::i18n::{ltr_value, I18n};
 use risuko_core::slsk_view::{Phase, Status};
 use risuko_core::utils::format::bytes_to_size;
 
@@ -16,7 +16,7 @@ use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, RisukoPalette};
 use crate::ui::widgets::{card_box, chip_btn, IconBtn};
 
-use super::parts::{cell, hint, row_shell, slice_rows};
+use super::parts::{cell, hint, slice_rows, static_row_shell};
 use super::{SoulseekView, UploadSort};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +45,17 @@ pub(super) enum TransferRow {
     Download(usize),
 }
 
+fn phase_rank(phase: Phase) -> u8 {
+    match phase {
+        Phase::Transferring => 0,
+        Phase::Queued => 1,
+        Phase::Connecting => 2,
+        Phase::Retrying => 3,
+        Phase::Unreachable => 4,
+        Phase::Offline => 5,
+    }
+}
+
 pub(super) fn upload_rows(status: &Status) -> Vec<UploadItem> {
     status
         .uploads
@@ -61,7 +72,7 @@ pub(super) fn upload_rows(status: &Status) -> Vec<UploadItem> {
 }
 
 pub(super) fn download_rows(status: &Status) -> Vec<DownloadItem> {
-    status
+    let mut rows: Vec<DownloadItem> = status
         .downloads
         .iter()
         .filter_map(|download| {
@@ -73,7 +84,19 @@ pub(super) fn download_rows(status: &Status) -> Vec<DownloadItem> {
                 queue: download.queue_position,
             })
         })
-        .collect()
+        .collect();
+    rows.sort_by(|a, b| {
+        phase_rank(a.phase)
+            .cmp(&phase_rank(b.phase))
+            .then_with(|| {
+                a.queue
+                    .unwrap_or(u64::MAX)
+                    .cmp(&b.queue.unwrap_or(u64::MAX))
+            })
+            .then_with(|| a.user.to_lowercase().cmp(&b.user.to_lowercase()))
+            .then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+    });
+    rows
 }
 
 fn upload_order(items: &[UploadItem], sort: UploadSort, ascending: bool) -> Vec<usize> {
@@ -92,11 +115,14 @@ fn upload_order(items: &[UploadItem], sort: UploadSort, ascending: bool) -> Vec<
                 .to_lowercase()
                 .cmp(&base_name(&y.path).to_lowercase()),
         };
-        if ascending {
+        let ordering = if ascending {
             ordering
         } else {
             ordering.reverse()
-        }
+        };
+        ordering
+            .then_with(|| x.user.to_lowercase().cmp(&y.user.to_lowercase()))
+            .then_with(|| x.path.to_lowercase().cmp(&y.path.to_lowercase()))
     });
     order
 }
@@ -151,16 +177,16 @@ impl SoulseekView {
             UploadSort::User => "app.soulseek-sort-user",
             UploadSort::Name => "app.soulseek-sort-name",
         };
-        let direction = if self.upload_ascending {
-            IconName::ArrowUpNarrowWide
+        let (direction, dir_tip) = if self.upload_ascending {
+            (IconName::ArrowUpNarrowWide, t.t("task.sort-ascending"))
         } else {
-            IconName::ArrowDownNarrowWide
+            (IconName::ArrowDownNarrowWide, t.t("task.sort-descending"))
         };
         let bar = h_flex()
             .flex_row_dir(cx)
             .w_full()
             .items_center()
-            .justify_end()
+            .justify_flex_end()
             .gap(gap::BOUND)
             .child(chip_btn(
                 "slsk-up-sort",
@@ -179,6 +205,7 @@ impl SoulseekView {
             ))
             .child(
                 IconBtn::new("slsk-up-dir", direction)
+                    .tooltip(dir_tip)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.upload_ascending = !this.upload_ascending;
                         this.rebuild_transfers();
@@ -187,7 +214,7 @@ impl SoulseekView {
                     .render(palette),
             );
         let frame = card_box(palette)
-            .p(px(0.))
+            .p_0()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -230,8 +257,8 @@ impl SoulseekView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match row {
-            TransferRow::UploadsHeading => heading(t.t("app.soulseek-uploads"), palette),
-            TransferRow::DownloadsHeading => heading(t.t("app.soulseek-downloads"), palette),
+            TransferRow::UploadsHeading => heading(t.t("app.soulseek-uploads"), palette, cx),
+            TransferRow::DownloadsHeading => heading(t.t("app.soulseek-downloads"), palette, cx),
             TransferRow::Upload(at) => self.upload_row(at, t, palette, cx),
             TransferRow::Download(at) => self.download_row(at, t, palette, cx),
         }
@@ -256,20 +283,23 @@ impl SoulseekView {
                 let percent = (item.sent.saturating_mul(100))
                     .checked_div(item.size)
                     .unwrap_or(0);
-                t.t_args(
-                    "app.soulseek-upload-active",
-                    &[("percent", &percent.to_string())],
+                ltr_value(
+                    t.locale(),
+                    &t.t_args(
+                        "app.soulseek-upload-active",
+                        &[("percent", &percent.to_string())],
+                    ),
                 )
             }
         };
         let speed = if item.queue.is_some() || item.speed == 0 {
             String::new()
         } else {
-            format!("{}/s", bytes_to_size(item.speed))
+            ltr_value(t.locale(), &format!("{}/s", bytes_to_size(item.speed)))
         };
         let (user, path) = (item.user.clone(), item.path.clone());
-        row_shell(format!("slsk-up-{at}"), false, palette, cx)
-            .child(cell(150., item.user.clone(), false, palette))
+        static_row_shell(format!("slsk-up-{at}"), palette, cx)
+            .child(cell(150., item.user.clone(), false, palette, cx))
             .child(
                 div()
                     .flex_1()
@@ -277,9 +307,15 @@ impl SoulseekView {
                     .truncate()
                     .child(base_name(&item.path).to_string()),
             )
-            .child(cell(110., state, true, palette))
-            .child(cell(100., speed, true, palette))
-            .child(cell(84., bytes_to_size(item.size), true, palette))
+            .child(cell(110., state, true, palette, cx))
+            .child(cell(100., speed, true, palette, cx))
+            .child(cell(
+                84.,
+                ltr_value(t.locale(), &bytes_to_size(item.size)),
+                true,
+                palette,
+                cx,
+            ))
             .child(
                 IconBtn::new(SharedString::from(format!("slsk-upx-{at}")), IconName::X)
                     .tooltip(t.t("app.soulseek-upload-cancel"))
@@ -313,8 +349,8 @@ impl SoulseekView {
             (Phase::Retrying, _) => t.t("app.soulseek-phase-retrying"),
             (Phase::Connecting, _) => t.t("app.soulseek-phase-connecting"),
         };
-        row_shell(format!("slsk-dl-{at}"), false, palette, cx)
-            .child(cell(150., item.user.clone(), false, palette))
+        static_row_shell(format!("slsk-dl-{at}"), palette, cx)
+            .child(cell(150., item.user.clone(), false, palette, cx))
             .child(
                 div()
                     .flex_1()
@@ -322,17 +358,17 @@ impl SoulseekView {
                     .truncate()
                     .child(base_name(&item.path).to_string()),
             )
-            .child(cell(190., label, true, palette))
+            .child(cell(190., label, true, palette, cx))
             .into_any_element()
     }
 }
 
-fn heading(text: String, palette: RisukoPalette) -> AnyElement {
-    div()
+fn heading(text: String, palette: RisukoPalette, cx: &App) -> AnyElement {
+    h_flex()
+        .flex_row_dir(cx)
         .w_full()
         .h(px(30.))
         .px(inset::CONTROL)
-        .flex()
         .items_center()
         .text_size(sp(11.5))
         .font_semibold()

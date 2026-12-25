@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -14,6 +14,7 @@ use crate::session::{
     lock, ActiveUpload, Inner, QueuedUpload, Session, UploadInfo, UploadState,
     CODE_TRANSFER_REQUEST, CODE_UPLOAD_DENIED, CODE_UPLOAD_FAILED,
 };
+use crate::transfer::transfer_chunk;
 use crate::wire::{Reader, Writer};
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -21,6 +22,31 @@ const OFFSET_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_IDLE: Duration = Duration::from_secs(60);
 const LINGER: Duration = Duration::from_secs(5);
 const CHUNK: usize = 64 * 1024;
+const MAX_TOTAL_QUEUED: usize = 512;
+
+enum UploadError {
+    Cancelled,
+    Disconnected,
+    Unshared(&'static str),
+    PeerRejected(String),
+    Transient(SlskError),
+}
+
+impl From<SlskError> for UploadError {
+    fn from(error: SlskError) -> Self {
+        match error {
+            SlskError::Cancelled => Self::Cancelled,
+            SlskError::Disconnected => Self::Disconnected,
+            other => Self::Transient(other),
+        }
+    }
+}
+
+impl From<std::io::Error> for UploadError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Transient(SlskError::Io(error))
+    }
+}
 
 pub(crate) fn spawn_scheduler(inner: Arc<Inner>) {
     tokio::spawn(async move {
@@ -51,32 +77,29 @@ impl Drop for Waiter<'_> {
 
 struct Started {
     real: PathBuf,
-    progress: Arc<Mutex<Option<(Instant, u64)>>>,
     id: u64,
     user: String,
     vpath: String,
     sent: Arc<AtomicU64>,
+    speed: Arc<AtomicU64>,
     cancel: CancellationToken,
 }
 
 impl Inner {
-    pub(crate) fn enqueue_upload(self: &Arc<Self>, user: &str, link: &PeerLink, vpath: &str) {
-        let deny = |reason: &str| {
-            link.send(
-                Writer::new()
-                    .str(vpath)
-                    .str(reason)
-                    .frame32(CODE_UPLOAD_DENIED),
-            );
-        };
-        if !self.sharing.load(Ordering::Relaxed) {
-            return deny("File not shared.");
-        }
-        let Some(file) = self.cfg.shares.resolve(vpath) else {
-            return deny("File not shared.");
+    pub(crate) fn enqueue_upload(
+        self: &Arc<Self>,
+        user: &str,
+        link: &PeerLink,
+        vpath: &str,
+    ) -> Result<(), &'static str> {
+        let Some((real, size)) = self.cfg.shares.indexed_entry(vpath) else {
+            return Err("File not shared.");
         };
         {
             let mut state = lock(&self.state);
+            if !self.sharing.load(Ordering::Acquire) {
+                return Err("File not shared.");
+            }
             let duplicate = state
                 .queue
                 .iter()
@@ -86,22 +109,24 @@ impl Inner {
                     .values()
                     .any(|item| item.user == user && item.vpath == vpath);
             if duplicate {
-                return;
+                return Ok(());
             }
             let queued = state.queue.iter().filter(|item| item.user == user).count();
-            if queued >= self.queue_limit.load(Ordering::Relaxed) {
-                drop(state);
-                return deny("Too many files queued.");
+            if queued >= self.queue_limit.load(Ordering::Relaxed)
+                || state.queue.len() >= MAX_TOTAL_QUEUED
+            {
+                return Err("Too many files queued.");
             }
             state.queue.push_back(QueuedUpload {
                 user: user.to_string(),
                 vpath: vpath.to_string(),
-                size: file.size,
-                real: file.real_path,
+                size,
+                real,
                 link: link.clone(),
             });
         }
         self.wake_uploads.notify_one();
+        Ok(())
     }
 
     fn next_upload(&self) -> Option<Started> {
@@ -126,7 +151,7 @@ impl Inner {
         let item = state.queue.remove(index)?;
         let id = self.new_id();
         let sent = Arc::new(AtomicU64::new(0));
-        let progress = Arc::new(Mutex::new(None));
+        let speed = Arc::new(AtomicU64::new(0));
         let cancel = CancellationToken::new();
         state.active.insert(
             id,
@@ -137,17 +162,17 @@ impl Inner {
                 real: item.real.clone(),
                 link: item.link,
                 sent: sent.clone(),
-                progress: progress.clone(),
+                speed: speed.clone(),
                 cancel: cancel.clone(),
             },
         );
         Some(Started {
             real: item.real,
-            progress,
             id,
             user: item.user,
             vpath: item.vpath,
             sent,
+            speed,
             cancel,
         })
     }
@@ -187,7 +212,12 @@ impl Inner {
                 }
             }
         }
-        for (user, vpath, link) in &denied {
+        self.send_denials(reason, &denied);
+        !denied.is_empty()
+    }
+
+    fn send_denials(&self, reason: &str, denied: &[(String, String, PeerLink)]) {
+        for (user, vpath, link) in denied {
             let frame = Writer::new()
                 .str(vpath)
                 .str(reason)
@@ -198,7 +228,6 @@ impl Inner {
                 self.send_to(user, frame);
             }
         }
-        !denied.is_empty()
     }
 
     pub(crate) fn drop_all_uploads(&self) {
@@ -229,26 +258,45 @@ impl Inner {
     async fn run_upload(self: Arc<Self>, job: Started) {
         let result = tokio::select! {
             biased;
-            () = job.cancel.cancelled() => Err(SlskError::Cancelled),
-            () = self.closed.cancelled() => Err(SlskError::Disconnected),
+            () = job.cancel.cancelled() => Err(UploadError::Cancelled),
+            () = self.closed.cancelled() => Err(UploadError::Disconnected),
             result = self.transfer_upload(&job) => result,
         };
+        job.speed.store(0, Ordering::Relaxed);
         lock(&self.state).active.remove(&job.id);
-        if let Ok((bytes, elapsed)) = &result {
-            self.record_upload_speed(*bytes, *elapsed);
-        }
-        if let Err(error) = result {
-            tracing::debug!(
-                "[slsk] upload of {} to {} ended: {error}",
-                job.vpath,
-                job.user
-            );
-            // A cancelled upload was already refused, reporting a failure would have it asked again
-            if !job.cancel.is_cancelled() {
-                self.send_to(
-                    &job.user,
-                    Writer::new().str(&job.vpath).frame32(CODE_UPLOAD_FAILED),
+        match result {
+            Ok((bytes, elapsed)) => self.record_upload_speed(bytes, elapsed),
+            Err(UploadError::Cancelled | UploadError::Disconnected) => {}
+            Err(UploadError::PeerRejected(reason)) => {
+                tracing::debug!(
+                    "[slsk] upload of {} rejected by {}: {reason}",
+                    job.vpath,
+                    job.user
                 );
+            }
+            Err(UploadError::Unshared(reason)) => {
+                if !job.cancel.is_cancelled() {
+                    self.send_to(
+                        &job.user,
+                        Writer::new()
+                            .str(&job.vpath)
+                            .str(reason)
+                            .frame32(CODE_UPLOAD_DENIED),
+                    );
+                }
+            }
+            Err(UploadError::Transient(error)) => {
+                tracing::debug!(
+                    "[slsk] upload of {} to {} ended: {error}",
+                    job.vpath,
+                    job.user
+                );
+                if !job.cancel.is_cancelled() {
+                    self.send_to(
+                        &job.user,
+                        Writer::new().str(&job.vpath).frame32(CODE_UPLOAD_FAILED),
+                    );
+                }
             }
         }
         self.wake_uploads.notify_one();
@@ -257,18 +305,23 @@ impl Inner {
     async fn transfer_upload(
         self: &Arc<Self>,
         job: &Started,
-    ) -> Result<(u64, Duration), SlskError> {
-        if !self.sharing.load(Ordering::Relaxed) {
-            return Err(SlskError::Denied("sharing is turned off".into()));
+    ) -> Result<(u64, Duration), UploadError> {
+        if !self.sharing.load(Ordering::Acquire) {
+            return Err(UploadError::Unshared("File not shared."));
         }
-        let gone = || SlskError::Denied("file is no longer shared".into());
-        let file = self
-            .cfg
-            .shares
-            .resolve(&job.vpath)
-            .filter(|file| file.real_path == job.real)
-            .ok_or_else(gone)?;
+        let shares = self.cfg.shares.clone();
+        let vpath = job.vpath.clone();
+        let real = job.real.clone();
+        let file = tokio::task::spawn_blocking(move || shares.resolve(&vpath))
+            .await
+            .ok()
+            .flatten()
+            .filter(|file| file.real_path == real)
+            .ok_or(UploadError::Unshared("File not shared."))?;
         let size = file.size;
+        if let Some(active) = lock(&self.state).active.get_mut(&job.id) {
+            active.size = size;
+        }
         let link = self.peer_link(&job.user).await?;
         let token = self.new_token();
         let (tx, rx) = oneshot::channel();
@@ -289,39 +342,47 @@ impl Inner {
         }
         match answer {
             Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(reason))) => return Err(SlskError::Denied(reason)),
-            _ => return Err(SlskError::Timeout("waiting for the transfer response")),
+            Ok(Ok(Err(reason))) => return Err(UploadError::PeerRejected(reason)),
+            _ => return Err(SlskError::Timeout("waiting for the transfer response").into()),
         }
-        let mut stream = self.open_connection(&job.user, "F").await?;
-        stream.write_all(&token.to_le_bytes()).await?;
+        let (mut stream, _) = self.open_connection(&job.user, "F").await?;
+        timeout(WRITE_IDLE, stream.write_all(&token.to_le_bytes()))
+            .await
+            .map_err(|_| SlskError::Timeout("sending file token"))??;
         let mut offset = [0u8; 8];
         timeout(OFFSET_TIMEOUT, stream.read_exact(&mut offset))
             .await
             .map_err(|_| SlskError::Timeout("waiting for the file offset"))??;
         let offset = u64::from_le_bytes(offset);
         if offset > size {
-            return Err(SlskError::Denied("invalid resume offset".into()));
+            return Err(UploadError::PeerRejected("invalid resume offset".into()));
         }
         let shares = self.cfg.shares.clone();
         let vpath = job.vpath.clone();
-        let (handle, _) = tokio::task::spawn_blocking(move || shares.open(&vpath))
+        let real = job.real.clone();
+        let (handle, shared) = tokio::task::spawn_blocking(move || shares.open(&vpath))
             .await
             .ok()
             .flatten()
-            .filter(|(_, file)| file.real_path == job.real)
-            .ok_or_else(gone)?;
+            .filter(|(_, file)| file.real_path == real)
+            .ok_or(UploadError::Unshared("File not shared."))?;
+        if shared.size < size {
+            return Err(SlskError::Io(std::io::ErrorKind::UnexpectedEof.into()).into());
+        }
         let mut handle = tokio::fs::File::from_std(handle);
         handle.seek(std::io::SeekFrom::Start(offset)).await?;
         job.sent.store(offset, Ordering::Relaxed);
         let started = Instant::now();
-        *lock(&job.progress) = Some((started, offset));
+        let mut window_start = started;
+        let mut window_bytes = 0u64;
         let mut buf = vec![0u8; CHUNK];
         let mut position = offset;
         while position < size {
-            let want = CHUNK.min((size - position) as usize);
+            let step = transfer_chunk(self.cfg.upload_throttle.as_ref(), CHUNK);
+            let want = step.min((size - position) as usize);
             let count = handle.read(&mut buf[..want]).await?;
             if count == 0 {
-                return Err(SlskError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+                return Err(SlskError::Io(std::io::ErrorKind::UnexpectedEof.into()).into());
             }
             if let Some(throttle) = &self.cfg.upload_throttle {
                 throttle.acquire(count).await;
@@ -331,23 +392,39 @@ impl Inner {
                 .map_err(|_| SlskError::Timeout("sending file data"))??;
             position += count as u64;
             job.sent.store(position, Ordering::Relaxed);
+            window_bytes += count as u64;
+            let elapsed_ms = window_start.elapsed().as_millis() as u64;
+            if elapsed_ms >= 500 {
+                job.speed.store(
+                    window_bytes.saturating_mul(1000) / elapsed_ms,
+                    Ordering::Relaxed,
+                );
+                window_start = Instant::now();
+                window_bytes = 0;
+            } else if job.speed.load(Ordering::Relaxed) == 0 {
+                let total_ms = started.elapsed().as_millis().max(1) as u64;
+                job.speed.store(
+                    position.saturating_sub(offset).saturating_mul(1000) / total_ms,
+                    Ordering::Relaxed,
+                );
+            }
         }
-        stream.flush().await?;
+        timeout(WRITE_IDLE, stream.flush())
+            .await
+            .map_err(|_| SlskError::Timeout("flushing file data"))??;
+        let elapsed = started.elapsed();
         let mut tail = [0u8; 1];
         let _ = timeout(LINGER, stream.read(&mut tail)).await;
-        Ok((size - offset, started.elapsed()))
+        Ok((size - offset, elapsed))
     }
 }
 
 impl Session {
     pub fn uploads(&self) -> Vec<UploadInfo> {
-        let state = lock(&self.inner.state);
+        let state = lock(&self.inner().state);
         let active = state.active.values().map(|item| {
             let sent = item.sent.load(Ordering::Relaxed);
-            let speed = lock(&item.progress).map_or(0, |(started, base)| {
-                let millis = started.elapsed().as_millis().max(1) as u64;
-                sent.saturating_sub(base).saturating_mul(1000) / millis
-            });
+            let speed = item.speed.load(Ordering::Relaxed);
             UploadInfo {
                 username: item.user.clone(),
                 path: item.vpath.clone(),
@@ -372,20 +449,30 @@ impl Session {
         active.chain(queued).collect()
     }
 
+    pub fn upload_speed(&self) -> u64 {
+        lock(&self.inner().state)
+            .active
+            .values()
+            .map(|item| item.speed.load(Ordering::Relaxed))
+            .sum()
+    }
+
     pub fn cancel_upload(&self, user: &str, path: &str) -> bool {
-        self.inner.retire_uploads("Cancelled", |owner, vpath, _| {
+        self.inner().retire_uploads("Cancelled", |owner, vpath, _| {
             owner == user && vpath == path
         })
     }
 
     pub fn clear_upload_queue(&self) {
-        let waiting: Vec<_> = lock(&self.inner.state)
-            .queue
-            .iter()
-            .map(|item| (item.user.clone(), item.vpath.clone()))
-            .collect();
-        for (user, path) in waiting {
-            self.cancel_upload(&user, &path);
-        }
+        let inner = self.inner();
+        let denied: Vec<_> = {
+            let mut state = lock(&inner.state);
+            state
+                .queue
+                .drain(..)
+                .map(|item| (item.user, item.vpath, item.link))
+                .collect()
+        };
+        inner.send_denials("Cancelled", &denied);
     }
 }

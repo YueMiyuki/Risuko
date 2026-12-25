@@ -4,18 +4,19 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    div, px, App, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::preferences::{reduce_tracker_string, TRACKER_SOURCE_OPTIONS};
 use risuko_core::utils::format::format_local_datetime_with_secs;
 
 use crate::ui::motion::rtl_icon;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core, spawn_core_result};
-use crate::ui::widgets::{pill_badge, BtnSize, IconBtn, UiBtn};
+use crate::ui::widgets::{narrow_control, pill_badge, BtnSize, IconBtn, UiBtn};
 use crate::ui::{control_input, control_select, control_textarea, prompt_files};
 
 use super::helpers::{
@@ -91,7 +92,7 @@ impl PreferencesView {
                 .w_full()
                 .items_center()
                 .gap(gap::PEER)
-                .child(control_input(&self.adv_inputs.script_cmd, palette).flex_1())
+                .child(control_input(&self.adv_inputs.script_cmd, palette, cx).flex_1())
                 .child(
                     IconBtn::new("pick-script-cmd", IconName::FolderOpen)
                         .input_addon()
@@ -114,15 +115,17 @@ impl PreferencesView {
                 .child(field_column(
                     t.t("preferences.completion-script-args"),
                     Some(t.t("preferences.completion-script-args-tips")),
-                    control_input(&self.adv_inputs.script_args, palette).into_any_element(),
+                    control_input(&self.adv_inputs.script_args, palette, cx).into_any_element(),
                     palette,
                 ))
                 .child(field_column(
                     t.t("preferences.completion-script-timeout"),
                     None,
-                    control_input(&self.adv_inputs.script_timeout, palette)
-                        .w(px(180.))
-                        .into_any_element(),
+                    narrow_control(
+                        px(180.),
+                        control_input(&self.adv_inputs.script_timeout, palette, cx),
+                        cx,
+                    ),
                     palette,
                 ))
                 .child(h_flex().flex_row_dir(cx).child(test_btn))
@@ -202,7 +205,7 @@ impl PreferencesView {
             ));
 
         if p2p_on {
-            body = body.child(self.render_adv_p2p_proxy_fields(t, palette));
+            body = body.child(self.render_adv_p2p_proxy_fields(t, palette, cx));
         }
 
         section_card(
@@ -257,7 +260,11 @@ impl PreferencesView {
         v_flex()
             .w_full()
             .gap(gap::PEER)
-            .child(control_input(&self.adv_inputs.http_proxy_server, palette))
+            .child(control_input(
+                &self.adv_inputs.http_proxy_server,
+                palette,
+                cx,
+            ))
             .child(control_textarea(
                 &self.adv_inputs.http_proxy_bypass,
                 palette,
@@ -285,14 +292,14 @@ impl PreferencesView {
             )
     }
 
-    fn render_adv_p2p_proxy_fields(&self, t: &I18n, palette: RisukoPalette) -> Div {
+    fn render_adv_p2p_proxy_fields(&self, t: &I18n, palette: RisukoPalette, cx: &App) -> Div {
         v_flex()
             .w_full()
             .gap(gap::PEER)
             .child(field_column(
                 t.t("preferences.proxy-p2p-tcp-server"),
                 None,
-                control_input(&self.adv_inputs.p2p_tcp_server, palette).into_any_element(),
+                control_input(&self.adv_inputs.p2p_tcp_server, palette, cx).into_any_element(),
                 palette,
             ))
             .child(field_column(
@@ -304,7 +311,7 @@ impl PreferencesView {
             .child(field_column(
                 t.t("preferences.proxy-p2p-udp-server"),
                 None,
-                control_input(&self.adv_inputs.p2p_udp_server, palette).into_any_element(),
+                control_input(&self.adv_inputs.p2p_udp_server, palette, cx).into_any_element(),
                 palette,
             ))
             .child(field_column(
@@ -317,7 +324,7 @@ impl PreferencesView {
                 div()
                     .text_size(sp(11.))
                     .text_color(palette.text_3)
-                    .child(t.t("preferences.proxy-p2p-tips")),
+                    .child(paragraph(t.t("preferences.proxy-p2p-tips"))),
             )
     }
 
@@ -340,17 +347,14 @@ impl PreferencesView {
             body = body.child(field_column(
                 t.t("preferences.doh-provider"),
                 None,
-                div()
-                    .w(px(260.))
-                    .child(control_select(&self.adv_selects.doh_provider))
-                    .into_any_element(),
+                narrow_control(px(260.), control_select(&self.adv_selects.doh_provider), cx),
                 palette,
             ));
             if is_custom {
                 body = body.child(field_column(
                     t.t("preferences.doh-url"),
                     None,
-                    control_input(&self.adv_inputs.doh_url, palette).into_any_element(),
+                    control_input(&self.adv_inputs.doh_url, palette, cx).into_any_element(),
                     palette,
                 ));
             }
@@ -358,7 +362,7 @@ impl PreferencesView {
                 .child(field_column(
                     t.t("preferences.doh-bootstrap"),
                     None,
-                    control_input(&self.adv_inputs.doh_bootstrap, palette).into_any_element(),
+                    control_input(&self.adv_inputs.doh_bootstrap, palette, cx).into_any_element(),
                     palette,
                 ))
                 .child(self.draft_checkbox_row(
@@ -594,6 +598,7 @@ impl PreferencesView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .text_size(sp(12.))
                             .text_color(palette.text_1)
                             .child(opt.label),
@@ -622,6 +627,7 @@ impl PreferencesView {
             .child(t.t("preferences.bt-tracker-tips"))
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .id("link-ngosang")
                     .gap(gap::BOUND)
                     .items_center()
@@ -640,6 +646,7 @@ impl PreferencesView {
             )
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .id("link-xiu2")
                     .gap(gap::BOUND)
                     .items_center()
@@ -674,7 +681,7 @@ impl PreferencesView {
                         field_column(
                             t.t("preferences.bt-max-peers-per-torrent"),
                             Some(t.t("preferences.bt-max-peers-per-torrent-tips")),
-                            control_input(&self.adv_inputs.bt_max_peers, palette)
+                            control_input(&self.adv_inputs.bt_max_peers, palette, cx)
                                 .into_any_element(),
                             palette,
                         )
@@ -685,7 +692,7 @@ impl PreferencesView {
                         field_column(
                             t.t("preferences.bt-max-outstanding-per-peer"),
                             Some(t.t("preferences.bt-max-outstanding-per-peer-tips")),
-                            control_input(&self.adv_inputs.bt_max_outstanding, palette)
+                            control_input(&self.adv_inputs.bt_max_outstanding, palette, cx)
                                 .into_any_element(),
                             palette,
                         )
@@ -698,14 +705,15 @@ impl PreferencesView {
                     .child(field_column(
                         t.t("preferences.bt-max-connections"),
                         Some(t.t("preferences.bt-max-connections-tips")),
-                        control_input(&self.adv_inputs.bt_max_connections, palette)
+                        control_input(&self.adv_inputs.bt_max_connections, palette, cx)
                             .into_any_element(),
                         palette,
                     ))
                     .child(field_column(
                         t.t("preferences.bt-upnp-lease"),
                         Some(t.t("preferences.bt-upnp-lease-tips")),
-                        control_input(&self.adv_inputs.bt_upnp_lease, palette).into_any_element(),
+                        control_input(&self.adv_inputs.bt_upnp_lease, palette, cx)
+                            .into_any_element(),
                         palette,
                     )),
             )
@@ -721,9 +729,11 @@ impl PreferencesView {
             col = col.child(field_column(
                 t.t("preferences.bt-ban-corrupt-strikes"),
                 Some(t.t("preferences.bt-ban-corrupt-strikes-tips")),
-                control_input(&self.adv_inputs.bt_ban_strikes, palette)
-                    .w(px(180.))
-                    .into_any_element(),
+                narrow_control(
+                    px(180.),
+                    control_input(&self.adv_inputs.bt_ban_strikes, palette, cx),
+                    cx,
+                ),
                 palette,
             ));
         }
@@ -754,10 +764,11 @@ impl PreferencesView {
         .child(field_column(
             t.t("preferences.bt-encryption-policy"),
             Some(t.t("preferences.bt-encryption-policy-tips")),
-            div()
-                .w(px(220.))
-                .child(control_select(&self.adv_selects.bt_encryption))
-                .into_any_element(),
+            narrow_control(
+                px(220.),
+                control_select(&self.adv_selects.bt_encryption),
+                cx,
+            ),
             palette,
         ))
         .child(self.draft_checkbox_row(
@@ -788,7 +799,8 @@ impl PreferencesView {
                             t.t("preferences.unit-seconds")
                         ),
                         None,
-                        control_input(&self.adv_inputs.connect_timeout, palette).into_any_element(),
+                        control_input(&self.adv_inputs.connect_timeout, palette, cx)
+                            .into_any_element(),
                         palette,
                     ))
                     .child(field_column(
@@ -798,7 +810,7 @@ impl PreferencesView {
                             t.t("preferences.unit-seconds")
                         ),
                         None,
-                        control_input(&self.adv_inputs.nzb_body_timeout, palette)
+                        control_input(&self.adv_inputs.nzb_body_timeout, palette, cx)
                             .into_any_element(),
                         palette,
                     )),
@@ -812,7 +824,7 @@ impl PreferencesView {
                             t.t("preferences.unit-kib-per-sec")
                         ),
                         None,
-                        control_input(&self.adv_inputs.lowest_speed_limit, palette)
+                        control_input(&self.adv_inputs.lowest_speed_limit, palette, cx)
                             .into_any_element(),
                         palette,
                     ))
@@ -823,7 +835,7 @@ impl PreferencesView {
                             t.t("preferences.unit-seconds")
                         ),
                         None,
-                        control_input(&self.adv_inputs.lowest_speed_timeout, palette)
+                        control_input(&self.adv_inputs.lowest_speed_timeout, palette, cx)
                             .into_any_element(),
                         palette,
                     )),
@@ -831,10 +843,7 @@ impl PreferencesView {
             .child(field_column(
                 t.t("preferences.uri-selector"),
                 Some(t.t("preferences.lowest-speed-limit-help")),
-                div()
-                    .w(px(240.))
-                    .child(control_select(&self.adv_selects.uri_selector))
-                    .into_any_element(),
+                narrow_control(px(240.), control_select(&self.adv_selects.uri_selector), cx),
                 palette,
             ))
             .child(self.draft_checkbox_row(
@@ -870,10 +879,11 @@ impl PreferencesView {
         let body = field_column(
             t.t("preferences.file-allocation"),
             Some(t.t("preferences.file-allocation-tips")),
-            div()
-                .w(px(240.))
-                .child(control_select(&self.adv_selects.file_allocation))
-                .into_any_element(),
+            narrow_control(
+                px(240.),
+                control_select(&self.adv_selects.file_allocation),
+                cx,
+            ),
             palette,
         );
         section_card(

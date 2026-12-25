@@ -28,6 +28,7 @@ struct PieceChunks {
     missing: u32,
     requested: u32,
     first_missing: usize,
+    overdue: Vec<u32>,
 }
 
 impl PieceChunks {
@@ -51,6 +52,7 @@ impl PieceChunks {
             missing,
             requested: 0,
             first_missing,
+            overdue: Vec::new(),
         }
     }
 
@@ -313,8 +315,7 @@ impl ChunkTracker {
             .sum()
     }
 
-    pub fn reclaim_stale(&mut self, timeout: Duration) -> Vec<ReclaimedChunk> {
-        let now = Instant::now();
+    pub fn reclaim_stale(&mut self, now: Instant, timeout: Duration) -> Vec<ReclaimedChunk> {
         let chunk_size = super::super::core::CHUNK_SIZE;
         let mut out = Vec::new();
         for (&piece_idx, chunks) in self.pieces.iter_mut() {
@@ -322,6 +323,9 @@ impl ChunkTracker {
                 if let ChunkState::Requested { peer, since } = chunks.states[ci] {
                     if now.duration_since(since) >= timeout {
                         chunks.set(ci, ChunkState::Missing);
+                        if !chunks.overdue.contains(&(ci as u32)) {
+                            chunks.overdue.push(ci as u32);
+                        }
                         out.push(ReclaimedChunk {
                             piece: piece_idx,
                             begin: (ci as u32) * chunk_size,
@@ -335,6 +339,14 @@ impl ChunkTracker {
             self.reindex(r.piece);
         }
         out
+    }
+
+    pub fn take_overdue(&mut self, piece: ValidPieceIndex, chunk_index: u32) -> bool {
+        let Some(chunks) = self.pieces.get_mut(&piece.get()) else {
+            return false;
+        };
+        let at = chunks.overdue.iter().position(|&c| c == chunk_index);
+        at.map(|i| chunks.overdue.swap_remove(i)).is_some()
     }
 
     pub fn forget_piece(&mut self, piece: ValidPieceIndex) {
@@ -469,15 +481,18 @@ mod tests {
 
         let _r0 = t.next_chunk(p, 42).unwrap();
         let _r1 = t.next_chunk(p, 42).unwrap();
-        assert!(t.reclaim_stale(Duration::from_secs(3600)).is_empty());
+        let timeout = Duration::from_secs(8);
+        assert!(t.reclaim_stale(Instant::now(), timeout).is_empty());
+        assert!(!t.take_overdue(p, 0));
 
-        std::thread::sleep(Duration::from_millis(2));
-        let reclaimed = t.reclaim_stale(Duration::from_millis(1));
+        let reclaimed = t.reclaim_stale(Instant::now() + timeout, timeout);
         assert_eq!(reclaimed.len(), 2);
         assert!(reclaimed.iter().all(|r| r.peer == 42 && r.piece == 0));
 
         let fresh = t.next_chunk(p, 99).unwrap();
         assert_eq!(fresh.info.chunk_index, 0);
+        assert!(t.take_overdue(p, 0));
+        assert!(!t.take_overdue(p, 0));
     }
 
     #[test]

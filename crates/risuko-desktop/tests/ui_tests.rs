@@ -18,13 +18,14 @@ use risuko_core::theme::{
     LightColorScheme,
 };
 use risuko_core::RisukoCore;
-use risuko_desktop::shell::windows::WindowRegistry;
+use risuko_desktop::shell::windows::{WindowRegistry, WorkspaceSavedState};
 use risuko_desktop::shell::ShellBus;
 use risuko_desktop::ui::clip_prompt_view::ClipPromptView;
 use risuko_desktop::ui::flyout_view::FlyoutView;
 use risuko_desktop::ui::theme::{apply_risuko_theme, RisukoPalette};
 use risuko_desktop::ui::toast::{LastToast, ToastKind};
 use risuko_desktop::ui::workspace_view::WorkspaceView;
+use risuko_desktop::ui::NavSection;
 use serde_json::json;
 
 static GLOBAL_ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -392,6 +393,32 @@ fn preferences_rtl_language_switches_layout_direction(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_dialog_is_mirrored_in_a_right_to_left_language(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), WindowOptions::default()).expect("open window");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        press_mod(window, "q", cx);
+        window.render_frame(cx);
+    })
+    .expect("ask to quit");
+    cx.executor().advance_clock(Duration::from_millis(60));
+
+    cx.update_window(handle, |_, window, cx| {
+        for (locale, at_the_left) in [("en-US", false), ("ar", true)] {
+            apply_risuko_theme(&json!({ "locale": locale }), WindowAppearance::Dark, cx);
+            window.render_frame(cx);
+            let dialog = window.find("confirm-quit-dialog").bounds().center().x;
+            let button = window.find("quit-cancel").bounds().center().x;
+            assert_eq!(button < dialog, at_the_left, "{locale}");
+        }
+    })
+    .expect("mirror the dialog");
+}
+
+#[gpui_kit::test]
 fn flyout_and_clip_prompt_render_cleanly(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (_tmp, core) = temp_core(true).expect("temp core");
@@ -578,7 +605,7 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
         window.render_frame(cx);
         assert!(window.try_find("add-task-dialog").is_some());
         assert!(window.try_find("add-queue-empty").is_some());
-        assert!(window.try_find("add-queued-item-0").is_none());
+        assert!(window.try_find("add-queued-item-1").is_none());
 
         window.input("https://example.com/discard.zip", cx);
         window.render_frame(cx);
@@ -587,7 +614,7 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
-        assert!(window.try_find("add-queued-item-0").is_none());
+        assert!(window.try_find("add-queued-item-1").is_none());
         assert!(window.try_find("add-queue-empty").is_some());
 
         cx.write_to_clipboard(ClipboardItem::new_string(
@@ -599,7 +626,7 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
     cx.executor().run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("add-queued-item-0").is_some());
+        assert!(window.try_find("add-queued-item-1").is_some());
         assert!(window.try_find("add-queue-empty").is_none());
         assert!(window.try_find("add-task-dialog").is_some());
 
@@ -607,18 +634,19 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
-        assert!(window.try_find("add-queued-item-1").is_some());
+        assert!(window.try_find("add-queued-item-2").is_some());
         assert!(window.try_find("add-task-dialog").is_some());
 
         window.click("add-rm-item-0", cx);
         window.render_frame(cx);
         assert!(window.try_find("add-queued-item-1").is_none());
+        assert!(window.try_find("add-queued-item-2").is_some());
 
         window.input("https://example.com/third.iso", cx);
         window.render_frame(cx);
         press_mod(window, "enter", cx);
         window.render_frame(cx);
-        assert!(window.try_find("add-queued-item-1").is_some());
+        assert!(window.try_find("add-queued-item-3").is_some());
 
         window.press("escape", cx);
         window.render_frame(cx);
@@ -709,7 +737,7 @@ fn add_task_body_scrolls_instead_of_spilling_under_footer(cx: &mut TestAppContex
     cx.executor().run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("add-queued-item-0").is_some());
+        assert!(window.try_find("add-queued-item-1").is_some());
         let footer_top = window.find("add-submit-btn").bounds().top();
         let dir = window.find("add-task-dir-hist-btn");
         assert!(
@@ -938,6 +966,45 @@ fn seeding_preferences_preserve_inactive_limits(cx: &mut TestAppContext) {
     assert_eq!(cfg["keep-seeding"], true);
     assert_eq!(cfg["seed-ratio"], 2.5);
     assert_eq!(cfg["seed-time"], 45);
+}
+
+#[gpui_kit::test]
+fn a_saved_routing_rule_carries_the_id_the_engine_asks_for(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let rules = json!([
+        { "pattern": "*.iso", "label": "Images", "dir": "/images", "enabled": true },
+        { "id": "own", "pattern": "*.mkv", "label": "Films", "dir": "/films", "enabled": true },
+    ]);
+    core.runtime_handle()
+        .block_on(core.save_preference(
+            json!({ "task-routing-rules": rules, "clipboard-watch-notice-seen": true }),
+            true,
+        ))
+        .expect("save initial rules");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
+    let before_save = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-preferences", cx);
+            window.render_frame(cx);
+            window.click("rr-en-0", cx);
+            window.render_frame(cx);
+            let prev = cx.try_global::<LastToast>().map_or(0, |t| t.seq);
+            window.click("pref-save-all", cx);
+            prev
+        })
+        .expect("switch a rule off and save");
+    assert_eq!(
+        wait_for_toast(cx, handle, before_save).kind,
+        ToastKind::Success
+    );
+    let cfg = core.get_config().expect("saved config");
+    let saved = &cfg["task-routing-rules"];
+    assert_eq!(saved[0]["enabled"], false);
+    assert!(saved[0]["id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(saved[1]["id"], "own");
 }
 
 #[gpui_kit::test]
@@ -1655,6 +1722,58 @@ fn stats_page_fits_the_default_window_with_equal_bottom_cards(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn a_restored_stats_page_loads_its_data(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        / 60
+        * 60;
+    let mut speed = serde_json::Map::new();
+    speed.insert(
+        (now - 120).to_string(),
+        json!({ "month": "2026-12", "protocols": { "http": {
+            "downloadSum": 8_000_000, "uploadSum": 0, "samples": 1, "receivedBytes": 1,
+        } } }),
+    );
+    let stats = json!({
+        "data": { "version": 2, "baselines": {}, "monthly": {}, "speed": speed }
+    });
+    let (_tmp, core) = temp_core_with_stats(true, Some(stats)).expect("temp core");
+    cx.update(|cx| {
+        cx.set_global(WindowRegistry {
+            workspace_saved: Some(WorkspaceSavedState {
+                section: NavSection::Stats,
+                ..WorkspaceSavedState::default()
+            }),
+            ..WindowRegistry::default()
+        });
+    });
+    let handle = open_workspace(cx, &core, ShellBus::new(), default_size_window_opts())
+        .expect("open window");
+
+    let mut loaded = false;
+    for _ in 0..200 {
+        cx.run_until_parked();
+        loaded = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("stats-speed-stage").is_some()
+            })
+            .expect("render stats");
+        if loaded {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        loaded,
+        "a restored stats page must load without a navigation click"
+    );
+}
+
+#[gpui_kit::test]
 fn sync_category_buttons_stay_inside_the_card(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (_tmp, core) = temp_core(true).expect("temp core");
@@ -1690,13 +1809,13 @@ fn sync_category_buttons_stay_inside_the_card(cx: &mut TestAppContext) {
 fn appearance_refresh_in_background_toggles_and_persists(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (_tmp, core) = temp_core(true).expect("temp core");
-    assert_eq!(
+    let stored = |core: &RisukoCore| {
         core.get_config()
-            .expect("initial cfg")
+            .expect("cfg")
             .get("refresh-in-background")
-            .and_then(serde_json::Value::as_bool),
-        Some(false)
-    );
+            .and_then(serde_json::Value::as_bool)
+    };
+    assert_eq!(stored(&core), Some(false));
     let handle =
         open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
 
@@ -1705,35 +1824,27 @@ fn appearance_refresh_in_background_toggles_and_persists(cx: &mut TestAppContext
         window.render_frame(cx);
         window.click("pref-tab-appearance", cx);
         window.render_frame(cx);
-        assert!(window.try_find("sw-refresh-in-background").is_some());
-        window.click("sw-refresh-in-background", cx);
-        window.render_frame(cx);
     })
-    .expect("enable refresh-in-background");
-    cx.run_until_parked();
-    std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(
-        core.get_config()
-            .expect("enabled cfg")
-            .get("refresh-in-background")
-            .and_then(serde_json::Value::as_bool),
-        Some(true)
-    );
+    .expect("open appearance tab");
+    assert!(wait_until_window(cx, handle, &|w| refresh_box_is(w, false)));
 
-    cx.update_window(handle, |_, window, cx| {
-        window.click("sw-refresh-in-background", cx);
-        window.render_frame(cx);
-    })
-    .expect("disable refresh-in-background");
-    cx.run_until_parked();
-    std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(
-        core.get_config()
-            .expect("disabled cfg")
-            .get("refresh-in-background")
-            .and_then(serde_json::Value::as_bool),
-        Some(false)
-    );
+    for on in [true, false] {
+        cx.update_window(handle, |_, window, cx| {
+            window.click("sw-refresh-in-background", cx);
+        })
+        .expect("toggle refresh-in-background");
+        assert!(
+            wait_until_window(cx, handle, &|w| refresh_box_is(w, on)),
+            "the checkbox never showed {on}"
+        );
+        assert_eq!(stored(&core), Some(on));
+    }
+}
+
+fn refresh_box_is(window: &gpui_kit::Window, on: bool) -> bool {
+    window
+        .try_find("sw-refresh-in-background")
+        .is_some_and(|e| e.checked() == Some(on))
 }
 
 const LIGHT_SCHEME_TILES: [&str; 7] = [
@@ -2279,6 +2390,92 @@ fn replaced_pane_case(cx: &mut TestAppContext) -> Step<()> {
 #[gpui_kit::test]
 fn a_replaced_detail_pane_ignores_clicks(cx: &mut TestAppContext) {
     replaced_pane_case(cx).expect("replace the inline pane");
+}
+
+const FINISHED_TORRENT: &[u8] = b"d4:infod6:lengthi16384e4:name8:mine.bin12:piece lengthi16384e\
+    6:pieces20:\x12\xff\x34\x7b\x4f\x27\xd6\x9e\x1f\x32\x8e\x6f\x4b\x55\x73\xe3\x66\x6e\x12\x2fee";
+
+const FINISHED_TORRENT_HASH: &str = "d339b5f91199f0af1f6faf56b9da0a4e19391604";
+
+fn add_finished_torrent(core: &Arc<RisukoCore>, dir: &Path) -> Step<String> {
+    let torrent = dir.join("mine.torrent");
+    fs::write(dir.join("mine.bin"), [b'a'; 16384]).map_err(|e| e.to_string())?;
+    fs::write(&torrent, FINISHED_TORRENT).map_err(|e| e.to_string())?;
+    let c = core.clone();
+    let options = Some(json!({ "dir": dir.to_string_lossy() }));
+    core.runtime_handle().block_on(async move {
+        c.start_engine().await?;
+        let paths = vec![torrent.to_string_lossy().into_owned()];
+        let added = c.add_torrent_files(paths, options).await?;
+        let gid = added.into_iter().find_map(|r| r.gid);
+        let gid = gid.ok_or("the torrent was not added")?;
+        for _ in 0..200 {
+            let task = c.task_detail(&gid).await?.task;
+            if task.get("status") == Some(&json!("complete")) {
+                c.stop_engine().await?;
+                c.start_engine().await?;
+                return Ok(gid);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err("the torrent never finished".to_string())
+    })
+}
+
+fn check_files_case(cx: &mut TestAppContext) -> Step<()> {
+    cx.executor().allow_parking();
+    let (tmp, core) = temp_core(true)?;
+    let gid = add_finished_torrent(&core, tmp._dir.path())?;
+    let details = core.paths.config_dir.join("torrents");
+    let details = details.join(format!("{FINISHED_TORRENT_HASH}.torrent"));
+    fs::remove_file(&details).map_err(|e| e.to_string())?;
+    let c = core.clone();
+    core.runtime_handle().block_on(async move {
+        let seen = json!({ "clipboard-watch-notice-seen": true });
+        c.save_preference(seen, true).await
+    })?;
+    let handle = open_workspace(cx, &core, ShellBus::new(), sized_window_opts(800.))?;
+    let shows = |cx: &mut TestAppContext, id: &str| {
+        wait_until_window(cx, handle, &|w| find_bounds(w, id).is_some())
+    };
+    let (open, check) = (format!("detail-{gid}"), "detail-act-check");
+    assert!(shows(cx, &open), "the row");
+    DetailRig { cx, handle }.click(&open)?;
+    assert!(shows(cx, check), "the button");
+
+    let t = core.i18n();
+    let name = [("taskName", "mine.bin")];
+    // The first new message says that the check has started
+    let told = cx.read(|cx| cx.try_global::<LastToast>().map_or(0, |t| t.seq));
+    DetailRig { cx, handle }.click(check)?;
+    let refused = wait_for_toast(cx, handle, told + 1);
+    let reason = format!("{}: ", t.t_args("task.check-files-fail", &name));
+    assert_eq!(refused.kind, ToastKind::Error);
+    assert!(refused.message.starts_with(&reason), "{}", refused.message);
+
+    fs::write(&details, FINISHED_TORRENT).map_err(|e| e.to_string())?;
+    DetailRig { cx, handle }.click(check)?;
+    let result = wait_for_toast(cx, handle, refused.seq + 1);
+    assert_eq!(result.kind, ToastKind::Success);
+    assert_eq!(result.message, t.t_args("task.check-files-complete", &name));
+
+    let mut detail = DetailRig { cx, handle };
+    detail.click("detail-tab-Files")?;
+    assert!(detail.find(check)?.is_some());
+    detail.click("file-name-1")?;
+    assert!(
+        detail.find(check)?.is_none(),
+        "Reset and Save need its room"
+    );
+
+    let c = core.clone();
+    core.runtime_handle()
+        .block_on(async move { c.stop_engine().await })
+}
+
+#[gpui_kit::test]
+fn the_files_of_a_torrent_are_checked_from_its_detail_pane(cx: &mut TestAppContext) {
+    check_files_case(cx).expect("check the files");
 }
 
 #[gpui_kit::test]

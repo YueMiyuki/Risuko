@@ -10,7 +10,7 @@ use super::{Identity, Shared};
 use crate::kad::routing::is_public_ipv4;
 use crate::kad::KadService;
 use crate::protocol::{build_offer_files, OfferEntry};
-use crate::server::{ServerConnection, ServerEvent};
+use crate::server::{ServerConnection, ServerEvent, SERVER_LOGIN_TIMEOUT};
 use crate::share::SharedFile;
 use crate::types::*;
 
@@ -45,6 +45,8 @@ pub(super) async fn run_server_announcer(shared: Arc<Shared>, kad_udp_port: Opti
                         return;
                     }
                 }
+                // a part being verified does not count as a change
+                _ = sleep(OFFER_INTERVAL), if !shared.registry.is_empty() => {}
             }
             continue;
         }
@@ -96,9 +98,14 @@ async fn announce_to(
     let mut callbacks = CallbackBudget::new(Instant::now());
     let mut offer_tick = interval_at(Instant::now() + OFFER_INTERVAL, OFFER_INTERVAL);
     let mut keepalive = interval_at(Instant::now() + KEEPALIVE_INTERVAL, KEEPALIVE_INTERVAL);
+    let login_deadline = sleep(SERVER_LOGIN_TIMEOUT);
+    tokio::pin!(login_deadline);
     loop {
         tokio::select! {
             _ = shared.shutdown.cancelled() => return Ok(()),
+            _ = &mut login_deadline, if login.is_none() => {
+                return Err("Server login timed out".into());
+            }
             event = events.recv() => match event {
                 Some(ServerEvent::Connected { client_id, flags }) => {
                     tracing::info!(
@@ -260,6 +267,7 @@ pub(super) async fn run_kad_publisher(shared: Arc<Shared>, kad: Arc<KadService>)
                         return;
                     }
                 }
+                _ = sleep(KAD_PUBLISH_TICK), if !shared.registry.is_empty() => {}
             }
             continue;
         }
@@ -273,10 +281,7 @@ pub(super) async fn run_kad_publisher(shared: Arc<Shared>, kad: Arc<KadService>)
         let now = Instant::now();
         let files = shared.registry.files();
         due.retain(|hash, _| files.iter().any(|file| file.hash() == *hash));
-        let Some(file) = files
-            .into_iter()
-            .find(|file| file.is_offerable() && due.get(&file.hash()).is_none_or(|at| *at <= now))
-        else {
+        let Some(file) = next_to_publish(files, &due, now) else {
             continue;
         };
         let cancel = shared.shutdown.child_token();
@@ -302,6 +307,17 @@ pub(super) async fn run_kad_publisher(shared: Arc<Shared>, kad: Arc<KadService>)
         };
         due.insert(file.hash(), Instant::now() + wait);
     }
+}
+
+fn next_to_publish(
+    files: Vec<Arc<SharedFile>>,
+    due: &HashMap<[u8; 16], Instant>,
+    now: Instant,
+) -> Option<Arc<SharedFile>> {
+    files
+        .into_iter()
+        .filter(|file| file.is_offerable() && due.get(&file.hash()).is_none_or(|at| *at <= now))
+        .min_by_key(|file| due.get(&file.hash()).copied())
 }
 
 #[cfg(test)]
@@ -370,6 +386,23 @@ mod tests {
         }
         assert!(!budget.take(start + CALLBACK_WINDOW / 2));
         assert!(budget.take(start + CALLBACK_WINDOW));
+    }
+
+    #[test]
+    fn kad_publishing_takes_new_files_first_and_then_the_longest_overdue() {
+        let [old, older, new, waiting] = [1, 2, 3, 4].map(|hash| complete(hash, 10));
+        let now = Instant::now() + Duration::from_secs(100);
+        let due = HashMap::from([
+            (old.hash(), now - Duration::from_secs(1)),
+            (older.hash(), now - Duration::from_secs(50)),
+            (waiting.hash(), now + Duration::from_secs(1)),
+        ]);
+        let pick = |files: Vec<&Arc<SharedFile>>| {
+            next_to_publish(files.into_iter().cloned().collect(), &due, now).map(|f| f.hash())
+        };
+        assert_eq!(pick(vec![&old, &older, &new, &waiting]), Some(new.hash()));
+        assert_eq!(pick(vec![&old, &older, &waiting]), Some(older.hash()));
+        assert_eq!(pick(vec![&waiting]), None);
     }
 
     #[test]

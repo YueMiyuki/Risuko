@@ -2,7 +2,7 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_AL
 
 use crate::error::SlskError;
 use crate::wire::{
-    decompress, decompress_max, Reader, Writer, MAX_INFLATED_SEARCH, MAX_INFLATED_SHARES,
+    decompress_max, Reader, Writer, MAX_INFLATED_FOLDER, MAX_INFLATED_SEARCH, MAX_INFLATED_SHARES,
 };
 
 pub const SCHEME: &str = "slsk://";
@@ -85,8 +85,8 @@ pub fn parse_slsk_uri(uri: &str) -> Result<SlskTarget, SlskError> {
         return Err(SlskError::Invalid("not a slsk:// link".into()));
     }
     let rest = &uri[SCHEME.len()..];
-    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let rest = rest.split('#').next().unwrap_or(rest);
+    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let size = query
         .split('&')
         .find_map(|pair| pair.strip_prefix("size="))
@@ -162,8 +162,8 @@ pub fn parse_search_response(payload: &[u8]) -> Result<SearchResponse, SlskError
     let mut reader = Reader::new(&data);
     let username = reader.str()?;
     let token = reader.u32()?;
-    let count = reader.count(14)?;
-    let mut files = Vec::with_capacity(count);
+    let count = reader.count(21)?;
+    let mut files = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
         files.push(read_file_entry(&mut reader)?);
     }
@@ -234,7 +234,7 @@ fn read_dirs(reader: &mut Reader<'_>, budget: &mut usize) -> Result<Vec<RemoteDi
 }
 
 pub fn parse_folder_contents(payload: &[u8]) -> Result<(u32, String, Vec<RemoteDir>), SlskError> {
-    let data = decompress(payload)?;
+    let data = decompress_max(payload, MAX_INFLATED_FOLDER)?;
     let mut reader = Reader::new(&data);
     let token = reader.u32()?;
     let folder = reader.str()?;
@@ -270,7 +270,12 @@ pub const MAX_COMPONENT: usize = 120;
 pub const MAX_COMPONENT_BYTES: usize = 200;
 
 pub fn cap_length(name: &str, max_bytes: usize) -> String {
-    cap_by(name, max_bytes, char::len_utf8)
+    let capped = cap_by(name, max_bytes, char::len_utf8);
+    if is_reserved_device_name(&capped) {
+        cap_by(&format!("_{capped}"), max_bytes, char::len_utf8)
+    } else {
+        capped
+    }
 }
 
 fn cap_by(name: &str, max: usize, measure: fn(char) -> usize) -> String {
@@ -365,6 +370,9 @@ mod tests {
         assert!(capped.len() <= MAX_COMPONENT_BYTES, "{}", capped.len());
         assert!(capped.ends_with("\u{97f3}.flac"));
         assert!(cap_length(&wide, 8).len() <= 8);
+        let truncated_reserved = cap_length("CON_longname.flac", 8);
+        assert!(truncated_reserved.len() <= 8, "{truncated_reserved}");
+        assert!(!is_reserved_device_name(&truncated_reserved));
     }
 
     #[test]
@@ -410,6 +418,12 @@ mod tests {
         let uri = target.to_uri();
         assert!(!uri.contains(' ') && !uri.contains('#'));
         assert_eq!(parse_slsk_uri(&uri).unwrap(), target);
+        let with_frag = parse_slsk_uri("slsk://alice/a/b.mp3?size=123#frag").unwrap();
+        assert_eq!(with_frag.size, Some(123));
+        assert_eq!(with_frag.path, "a\\b.mp3");
+        let query_in_frag = parse_slsk_uri("slsk://alice/a/b.mp3#frag?size=123").unwrap();
+        assert_eq!(query_in_frag.size, None);
+        assert_eq!(query_in_frag.path, "a\\b.mp3");
     }
 
     #[test]

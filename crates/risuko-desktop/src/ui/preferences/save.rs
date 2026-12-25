@@ -72,6 +72,9 @@ impl PreferencesView {
     }
 
     pub fn has_unsaved_changes(&self, cx: &App) -> bool {
+        if !self.adv_inputs.slsk_password.read(cx).value().is_empty() {
+            return true;
+        }
         match self.build_draft_patch(cx) {
             Ok(built) => built.patch.as_object().is_some_and(|m| !m.is_empty()),
             Err(_) => true,
@@ -142,6 +145,7 @@ impl PreferencesView {
                 }
                 let lbl = r.label.read(cx).value().trim().to_string();
                 Some(json!({
+                    "id": r.id,
                     "pattern": pat,
                     "label": lbl,
                     "dir": dir,
@@ -781,7 +785,8 @@ impl PreferencesView {
                 cx,
             );
         }
-        if built.patch.as_object().is_none_or(Map::is_empty) {
+        let has_slsk_pw = !self.adv_inputs.slsk_password.read(cx).value().is_empty();
+        if built.patch.as_object().is_none_or(Map::is_empty) && !has_slsk_pw {
             toast::success(
                 self.core.i18n().t("preferences.save-success-message"),
                 window,
@@ -871,18 +876,39 @@ impl PreferencesView {
         let prev = self.config.clone();
         let autostart_target = patch.get("open-at-login").and_then(Value::as_bool);
         let patch_clone = patch.clone();
+        let slsk_password = if resync_draft {
+            let pw = self.adv_inputs.slsk_password.read(cx).value().to_string();
+            (!pw.is_empty()).then_some(pw)
+        } else {
+            None
+        };
+        let typed_slsk = slsk_password.clone();
         spawn_core_result(
             &self.core,
             move |c| async move {
                 if let Some(enable) = autostart_target {
                     os_services::set_autostart(enable)?;
                 }
-                c.save_preference(patch_clone, false).await
+                let pw_store = if let Some(pw) = slsk_password {
+                    Some(c.slsk_save_password(&pw).await?)
+                } else {
+                    None
+                };
+                let restarted = if patch_clone.as_object().is_some_and(|m| !m.is_empty()) {
+                    c.save_preference(patch_clone, false).await?
+                } else {
+                    false
+                };
+                Ok::<_, String>((restarted, pw_store))
             },
             window,
             cx,
             move |v, res, w, cx| match res {
-                Ok(restarted) => {
+                Ok((restarted, pw_store)) => {
+                    if let Some(typed) = typed_slsk.as_deref() {
+                        v.slsk_password_state = super::SlskPasswordState::Saved;
+                        v.clear_slsk_password_if(typed, w, cx);
+                    }
                     if let Ok(cfg) = v.core.get_config() {
                         v.config = cfg;
                     }
@@ -904,6 +930,9 @@ impl PreferencesView {
                         | PreferenceApplyEffect::Live => {
                             toast::success(t.t("preferences.save-success-message"), w, cx);
                         }
+                    }
+                    if matches!(pw_store, Some(risuko_core::slsk_ops::PasswordStore::File)) {
+                        toast::warning(t.t("preferences.slsk-password-saved-file"), w, cx);
                     }
                     cx.notify();
                 }

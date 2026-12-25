@@ -152,6 +152,18 @@ fn fingerprint(path: &Path) -> Fingerprint {
     Some((meta.len(), meta.modified().ok()?))
 }
 
+fn private_temp_dir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+    }
+    #[cfg(not(unix))]
+    tempfile::tempdir()
+}
+
 pub fn copy_db_snapshot(src: &Path) -> Result<DbSnapshot, String> {
     let name = src
         .file_name()
@@ -160,7 +172,7 @@ pub fn copy_db_snapshot(src: &Path) -> Result<DbSnapshot, String> {
     let mut wal = name.clone();
     wal.push("-wal");
     let wal_src = src.with_file_name(&wal);
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let dir = private_temp_dir().map_err(|e| e.to_string())?;
     let db_dst = dir.path().join(&name);
     let wal_dst = dir.path().join(&wal);
 
@@ -200,6 +212,20 @@ mod tests {
             std::fs::read(copy.with_file_name("cookies.sqlite-wal")).unwrap(),
             b"wal"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src = tempfile::tempdir().unwrap();
+        let db = src.path().join("cookies.sqlite");
+        std::fs::write(&db, b"db").unwrap();
+        let snap = copy_db_snapshot(&db).unwrap();
+        let dir = snap.db_path().parent().unwrap().to_owned();
+        let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

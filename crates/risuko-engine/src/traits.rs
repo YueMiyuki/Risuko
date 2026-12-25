@@ -200,7 +200,7 @@ pub fn write_file_atomically_with(
     })?;
     file.write_all(data)
         .map_err(|e| format!("Failed to write temporary file for {}: {e}", path.display()))?;
-    file.sync_all()
+    risuko_util::sync_all(&file)
         .map_err(|e| format!("Failed to sync temporary file for {}: {e}", path.display()))?;
     drop(file);
     prepare(&guard.path)?;
@@ -222,7 +222,7 @@ pub fn write_file_atomically_with(
     }
 
     if let Ok(directory) = std::fs::File::open(parent) {
-        let _ = directory.sync_all();
+        let _ = risuko_util::sync_all(&directory);
     }
     Ok(())
 }
@@ -246,6 +246,11 @@ impl EventSink for NoopEventSink {
 pub trait StorageBackend: Send + Sync {
     fn load(&self, key: &str) -> Result<Option<Value>, String>;
     fn save(&self, key: &str, value: &Value) -> Result<(), String>;
+
+    fn save_json(&self, key: &str, json: &[u8]) -> Result<(), String> {
+        let value = serde_json::from_slice(json).map_err(|e| format!("Failed to parse: {e}"))?;
+        self.save(key, &value)
+    }
 }
 
 pub fn keep_unreadable_copy(storage: &dyn StorageBackend, key: &str, value: &Value) {

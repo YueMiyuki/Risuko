@@ -16,6 +16,7 @@ use risuko_core::utils::format::bytes_to_size;
 use serde_json::Value;
 
 use crate::ui::motion::{directional_icon, mo_enter, EnterPreset};
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::widgets::{loading_overlay, pill_badge, BtnSize, IconBtn, UiBtn};
@@ -248,7 +249,7 @@ fn render_force_ytdlp_row(
                     div()
                         .text_size(sp(10.5))
                         .text_color(palette.text_3)
-                        .child(t.t("task.media-force-ytdlp-tips")),
+                        .child(paragraph(t.t("task.media-force-ytdlp-tips"))),
                 ),
         )
         .child(
@@ -334,7 +335,7 @@ fn render_media_picker(
                 div()
                     .text_size(sp(11.))
                     .text_color(palette.danger)
-                    .child(msg),
+                    .child(paragraph(msg)),
             )
         })
         .when(!media.title.is_empty(), |col| {
@@ -438,7 +439,7 @@ fn render_mirrors_panel(
             div()
                 .text_size(sp(10.5))
                 .text_color(palette.text_3)
-                .child(t.t("task.mirror-hint")),
+                .child(paragraph(t.t("task.mirror-hint"))),
         )
         .when(!spec.mirrors.is_empty(), |col| col.child(mirror_rows))
         .child(
@@ -456,7 +457,7 @@ fn render_mirrors_panel(
                             }
                         }))
                         .child(
-                            control_input(spec.mirror_input, palette)
+                            control_input(spec.mirror_input, palette, cx)
                                 .font_family(mono_font_family())
                                 .disabled(spec.busy),
                         ),
@@ -499,7 +500,7 @@ fn render_plain_uri_body(
                 div()
                     .text_size(sp(11.))
                     .text_color(palette.text_3)
-                    .child(t.t("task.batch-uri-body")),
+                    .child(paragraph(t.t("task.batch-uri-body"))),
             )
             .child(render_mirrors_panel(spec, t, palette, cx))
             .when(can_offer_ytdlp(spec.uri, spec.media.is_media), |col| {
@@ -553,9 +554,10 @@ fn render_magnet_body(
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .text_size(sp(11.5))
                             .text_color(palette.text_2)
-                            .child(localize_magnet_error(err, t)),
+                            .child(paragraph(localize_magnet_error(err, t))),
                     )
                     .child(
                         UiBtn::new(
@@ -787,7 +789,7 @@ pub fn render_queued_item(
 
     mo_enter(
         v_flex()
-            .id(SharedString::from(format!("add-queued-item-{idx}")))
+            .id(SharedString::from(format!("add-queued-item-{}", item.id)))
             .p(inset::WELL)
             .rounded(px(6.))
             .bg(palette.surface_1)
@@ -805,7 +807,7 @@ pub fn render_queued_item(
                         .pt(gap::BOUND)
                         .text_size(sp(11.))
                         .text_color(palette.danger)
-                        .child(err),
+                        .child(paragraph(err)),
                 )
             })
             .test_support(),

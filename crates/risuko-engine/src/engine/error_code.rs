@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use risuko_bt::storage::KEPT_FILES_CHANGED;
+
+use super::torrent_paths::PATH_CONFLICT;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorCode(pub u16);
 
@@ -33,6 +37,8 @@ impl ErrorCode {
     pub const TORRENT_NO_SEEDS: Self = Self(501);
     pub const TORRENT_INVALID_FILE: Self = Self(502);
     pub const TORRENT_PIECE_LAYERS_UNAVAILABLE: Self = Self(503);
+    pub const TORRENT_PATH_CONFLICT: Self = Self(504);
+    pub const TORRENT_FILES_CHANGED: Self = Self(505);
     pub const ED2K_SERVER_UNREACHABLE: Self = Self(510);
     pub const ED2K_FILE_NOT_FOUND: Self = Self(511);
     pub const M3U8_PARSE_FAILED: Self = Self(520);
@@ -51,6 +57,10 @@ impl ErrorCode {
     pub const USENET_ARCHIVE_UNSAFE: Self = Self(552);
     pub const USENET_ARCHIVE_LIMIT: Self = Self(553);
     pub const USENET_REPAIR_FAILED: Self = Self(554);
+    pub const P2P_HUB_STAY_AWAY: Self = Self(560);
+    pub const SLSK_DISABLED: Self = Self(570);
+    pub const SLSK_AUTH_FAILED: Self = Self(571);
+    pub const SLSK_DENIED: Self = Self(572);
 
     pub const ENGINE_NOT_RUNNING: Self = Self(900);
 }
@@ -60,6 +70,8 @@ impl fmt::Display for ErrorCode {
         write!(f, "{}", self.0)
     }
 }
+
+pub(crate) const HUB_STAY_AWAY: &str = "the hub asks to stay away";
 
 const COUNTER_WORDS: [&str; 11] = [
     "piece", "pieces", "segment", "segments", "block", "blocks", "chunk", "chunks", "part",
@@ -115,7 +127,59 @@ fn has_word(haystack: &str, word: &str) -> bool {
 }
 
 pub fn classify_error(msg: &str, protocol: &str) -> ErrorCode {
+    // The message names a file, and its name may hold any of the words below
+    if msg.contains(PATH_CONFLICT) {
+        return ErrorCode::TORRENT_PATH_CONFLICT;
+    }
+    if msg.contains(KEPT_FILES_CHANGED) {
+        return ErrorCode::TORRENT_FILES_CHANGED;
+    }
+
     let lower = keyword_text(msg);
+
+    // The hub's own words come first in the message and may hold any of those below
+    if protocol == "adc" && lower.contains(HUB_STAY_AWAY) {
+        return ErrorCode::P2P_HUB_STAY_AWAY;
+    }
+
+    if protocol == "slsk" {
+        if lower.contains("turned off")
+            || lower.contains("one shared connection")
+            || lower.contains("not a slsk://")
+            || lower.contains("invalid soulseek")
+            || lower.contains("needs a user and a file path")
+        {
+            return ErrorCode::SLSK_DISABLED;
+        }
+        if lower.contains("login rejected")
+            || lower.contains("username and password")
+            || lower.contains("soulseek password")
+        {
+            return ErrorCode::SLSK_AUTH_FAILED;
+        }
+        if lower.contains("file not shared") || lower.contains("keeps failing the upload") {
+            return ErrorCode::SLSK_DENIED;
+        }
+        if lower.contains("timed out") || lower.contains("timeout") {
+            return ErrorCode::CONNECTION_TIMEOUT;
+        }
+        if lower.contains("connection refused") {
+            return ErrorCode::CONNECTION_REFUSED;
+        }
+        if lower.contains("connection reset") || lower.contains("broken pipe") {
+            return ErrorCode::CONNECTION_RESET;
+        }
+        if lower.contains("no space left")
+            || lower.contains("disk full")
+            || lower.contains("not enough space")
+        {
+            return ErrorCode::DISK_FULL;
+        }
+        if lower.contains("permission denied") || lower.contains("access is denied") {
+            return ErrorCode::PERMISSION_DENIED;
+        }
+        return ErrorCode::UNKNOWN;
+    }
 
     if has_word(&lower, "dns")
         || lower.contains("name resolution")
@@ -299,6 +363,15 @@ pub fn classify_error(msg: &str, protocol: &str) -> ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_conflict_keeps_its_code_whatever_the_file_is_called() {
+        let message = format!("{PATH_CONFLICT}: /downloads/dns proxy 404 timeout.bin");
+        assert_eq!(
+            classify_error(&message, "torrent"),
+            ErrorCode::TORRENT_PATH_CONFLICT
+        );
+    }
 
     #[test]
     fn classify_ignores_keywords_inside_urls_and_words() {
@@ -557,6 +630,47 @@ mod tests {
         ];
         for (msg, expected) in cases {
             assert_eq!(classify_error(msg, "http"), expected, "{msg}");
+        }
+    }
+
+    #[test]
+    fn soulseek_errors_classify_permanently_and_ignore_peer_names() {
+        assert_eq!(
+            classify_error(
+                "Soulseek is turned off; enable it in Preferences > Soulseek",
+                "slsk"
+            ),
+            ErrorCode::SLSK_DISABLED
+        );
+        assert_eq!(
+            classify_error("Soulseek login rejected: INVALIDPASS", "slsk"),
+            ErrorCode::SLSK_AUTH_FAILED
+        );
+        assert_eq!(
+            classify_error("Enter your Soulseek password in Preferences", "slsk"),
+            ErrorCode::SLSK_AUTH_FAILED
+        );
+        assert_eq!(
+            classify_error("user403: File not shared", "slsk"),
+            ErrorCode::SLSK_DENIED
+        );
+        assert_eq!(
+            classify_error("proxy_dj: peer went offline", "slsk"),
+            ErrorCode::UNKNOWN
+        );
+        assert_eq!(
+            classify_error("user403: connection timed out", "slsk"),
+            ErrorCode::CONNECTION_TIMEOUT
+        );
+        for permanent in [
+            ErrorCode::SLSK_DISABLED,
+            ErrorCode::SLSK_AUTH_FAILED,
+            ErrorCode::SLSK_DENIED,
+        ] {
+            assert!(
+                crate::engine::headless_policy::is_permanent_error(Some(&permanent.to_string())),
+                "{permanent:?} should be permanent"
+            );
         }
     }
 }

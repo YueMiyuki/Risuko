@@ -20,7 +20,7 @@ enum Prefix {
 #[derive(Clone, Debug, Default)]
 pub struct BlockList {
     exact: HashSet<IpAddr>,
-    prefixes: Vec<Prefix>,
+    range_rules: u32,
     v4_ranges: Vec<(u32, u32)>,
     v6_ranges: Vec<(u128, u128)>,
     banned: HashSet<IpAddr>,
@@ -33,7 +33,10 @@ const MAX_BANNED: usize = 4096;
 
 impl BlockList {
     pub fn is_empty(&self) -> bool {
-        self.exact.is_empty() && self.prefixes.is_empty() && self.banned.is_empty()
+        self.exact.is_empty()
+            && self.v4_ranges.is_empty()
+            && self.v6_ranges.is_empty()
+            && self.banned.is_empty()
     }
 
     pub fn revision(&self) -> u32 {
@@ -45,7 +48,7 @@ impl BlockList {
     }
 
     pub fn rule_count(&self) -> u32 {
-        (self.exact.len() + self.prefixes.len()) as u32
+        self.exact.len() as u32 + self.range_rules
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -90,7 +93,7 @@ impl BlockList {
 
     pub fn replace_prepared(&mut self, rules: PreparedRules) -> BlocklistApplyResult {
         self.exact = rules.exact;
-        self.prefixes = rules.prefixes;
+        self.range_rules = rules.range_rules;
         self.v4_ranges = rules.v4_ranges;
         self.v6_ranges = rules.v6_ranges;
         self.revision = self.revision.wrapping_add(1);
@@ -106,7 +109,7 @@ impl BlockList {
 #[derive(Debug, Default)]
 pub struct PreparedRules {
     exact: HashSet<IpAddr>,
-    prefixes: Vec<Prefix>,
+    range_rules: u32,
     v4_ranges: Vec<(u32, u32)>,
     v6_ranges: Vec<(u128, u128)>,
 }
@@ -114,23 +117,30 @@ pub struct PreparedRules {
 impl PreparedRules {
     pub fn parse(entries: &[String]) -> Self {
         let mut rules = PreparedRules::default();
+        let mut hosts = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
         for entry in entries {
             match parse_entry(entry) {
-                Some(ParsedEntry::Exact(ip)) => {
-                    rules.exact.insert(ip.to_canonical());
+                Some(ParsedEntry::Exact(ip)) => match ip.to_canonical() {
+                    IpAddr::V4(host) => hosts.push(u32::from(host)),
+                    host => {
+                        rules.exact.insert(host);
+                    }
+                },
+                Some(ParsedEntry::Prefix(Prefix::V4 { network, mask })) => {
+                    v4.push((network, network | !mask));
                 }
-                Some(ParsedEntry::Prefix(prefix)) => rules.prefixes.push(prefix),
+                Some(ParsedEntry::Prefix(Prefix::V6 { network, mask })) => {
+                    v6.push((network, network | !mask));
+                }
                 None => {}
             }
         }
-        let mut v4 = Vec::new();
-        let mut v6 = Vec::new();
-        for prefix in &rules.prefixes {
-            match *prefix {
-                Prefix::V4 { network, mask } => v4.push((network, network | !mask)),
-                Prefix::V6 { network, mask } => v6.push((network, network | !mask)),
-            }
-        }
+        hosts.sort_unstable();
+        hosts.dedup();
+        rules.range_rules = (hosts.len() + v4.len() + v6.len()) as u32;
+        v4.extend(hosts.into_iter().map(|host| (host, host)));
         rules.v4_ranges = merge_ranges(v4);
         rules.v6_ranges = merge_ranges(v6);
         rules
@@ -146,6 +156,7 @@ fn merge_ranges<T: Copy + Ord>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
             _ => out.push((start, end)),
         }
     }
+    out.shrink_to_fit();
     out
 }
 
@@ -288,6 +299,26 @@ mod tests {
         assert!(list.contains("2001:db8:1::5".parse().unwrap()));
         assert!(!list.contains("2001:db7::1".parse().unwrap()));
         assert_eq!(list.rule_count(), 6);
+    }
+
+    #[test]
+    fn ipv4_rules_keep_only_their_merged_ranges() {
+        let mut list = BlockList::default();
+        let result = list.replace(&[
+            "10.0.0.0/8".into(),
+            "10.1.0.0/16".into(),
+            "10.1.0.0/16".into(),
+            "10.2.3.4".into(),
+            "192.0.2.1".into(),
+            "::ffff:192.0.2.1".into(),
+        ]);
+        assert_eq!(result.rule_count, 5);
+        assert!(list.exact.is_empty());
+        assert_eq!(list.v4_ranges.len(), 2);
+        assert_eq!(list.v4_ranges.capacity(), 2);
+        assert!(list.contains("192.0.2.1".parse().unwrap()));
+        assert!(list.contains("::ffff:192.0.2.1".parse().unwrap()));
+        assert!(!list.contains("192.0.2.2".parse().unwrap()));
     }
 
     #[test]

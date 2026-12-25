@@ -14,8 +14,10 @@ use super::speed_limiter::parse_speed_limit;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 static FFMPEG_PATH: OnceCell<PathBuf> = OnceCell::const_new();
-static YT_DLP_READY: OnceCell<()> = OnceCell::const_new();
+static YT_DLP_VERSION: OnceCell<String> = OnceCell::const_new();
 
 async fn output_within(mut cmd: Command, limit: Duration) -> std::io::Result<Output> {
     cmd.kill_on_drop(true);
@@ -29,8 +31,20 @@ async fn output_within(mut cmd: Command, limit: Duration) -> std::io::Result<Out
         })?
 }
 
-pub async fn probe_output(program: impl AsRef<OsStr>, arg: &str) -> std::io::Result<Output> {
+pub(crate) fn hidden_command(program: impl AsRef<OsStr>) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
+    // only without a console would a child open a window, and one that keeps ours still gets Ctrl+C
+    #[cfg(windows)]
+    // SAFETY: GetConsoleWindow takes no arguments and only reads process state
+    if unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null() {
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+pub async fn probe_output(program: impl AsRef<OsStr>, arg: &str) -> std::io::Result<Output> {
+    let mut cmd = hidden_command(program);
     cmd.arg(arg);
     output_within(cmd, PROBE_TIMEOUT).await
 }
@@ -122,23 +136,64 @@ pub fn is_force_ytdlp(options: &Map<String, Value>) -> bool {
         .unwrap_or(false)
 }
 
-pub async fn check_yt_dlp_available() -> Result<(), String> {
+pub async fn check_yt_dlp_available() -> Result<String, String> {
     let output = probe_output("yt-dlp", "--version")
         .await
         .map_err(|e| format!("yt-dlp is not available in PATH: {e}"))?;
 
     if output.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     } else {
         Err("yt-dlp is not available in PATH".to_string())
     }
 }
 
-async fn ensure_yt_dlp() -> Result<(), String> {
-    YT_DLP_READY
+async fn ensure_yt_dlp() -> Result<&'static str, String> {
+    YT_DLP_VERSION
         .get_or_try_init(check_yt_dlp_available)
         .await
-        .map(|_| ())
+        .map(String::as_str)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaState {
+    pub destination: String,
+    pub missing_parts: bool,
+}
+
+fn no_quiet_args(version: &str) -> &'static [&'static str] {
+    // versions before this one exit on the unknown option
+    if version < "2023.06.21" {
+        return &[];
+    }
+    // --print would otherwise hide the lines that report a skipped part
+    &["--no-quiet"]
+}
+
+fn reports_skipped_part(line: &str) -> bool {
+    line.strip_prefix("[download] ")
+        .and_then(|rest| rest.strip_suffix(" ..."))
+        .and_then(|rest| rest.rsplit_once("Skipping fragment "))
+        .is_some_and(|(reason, index)| {
+            (reason.is_empty() || reason.ends_with("; "))
+                && !index.is_empty()
+                && index.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+fn retry_sleep_args(version: &str) -> &'static [&'static str] {
+    // versions before this one exit on the unknown option
+    if version < "2022.06.22" {
+        return &[];
+    }
+    // without a pause the retries run out within a second of losing the network
+    &[
+        "--retry-sleep",
+        "http:linear=1:10",
+        "--retry-sleep",
+        // Also paid for every fragment the server no longer has
+        "fragment:linear=0.5:2",
+    ]
 }
 
 async fn kill_tree(child: &mut tokio::process::Child) {
@@ -146,8 +201,25 @@ async fn kill_tree(child: &mut tokio::process::Child) {
     if let Some(pgid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
         let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
     }
+    // the tree can only be walked while its parent is still alive
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let mut taskkill = hidden_command("taskkill");
+        taskkill.args(["/T", "/F", "/PID"]).arg(pid.to_string());
+        let _ = output_within(taskkill, PROBE_TIMEOUT).await;
+    }
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+async fn finish_stderr(mut reader: tokio::task::JoinHandle<Vec<String>>) {
+    // a process that outlived the kill can hold the pipe open for good
+    if tokio::time::timeout(STDERR_DRAIN_TIMEOUT, &mut reader)
+        .await
+        .is_err()
+    {
+        reader.abort();
+    }
 }
 
 pub async fn find_ffmpeg() -> Option<PathBuf> {
@@ -292,6 +364,12 @@ impl YtDlpWorkDir {
     fn path(&self) -> &Path {
         &self.0
     }
+
+    // A page title can put any line into yt-dlp's output, so our own lines carry this random name
+    fn mark(&self) -> String {
+        let name = self.0.file_name().unwrap_or_default();
+        format!("__{}__", name.to_string_lossy())
+    }
 }
 
 impl Drop for YtDlpWorkDir {
@@ -303,7 +381,9 @@ impl Drop for YtDlpWorkDir {
 fn yt_dlp_command() -> Result<(Command, YtDlpWorkDir), String> {
     let home = YtDlpWorkDir::create()
         .map_err(|e| format!("failed to create a working folder for yt-dlp: {e}"))?;
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = hidden_command("yt-dlp");
+    // piped output is otherwise written in the legacy code page on Windows
+    cmd.arg("--encoding").arg("utf-8");
     // yt-dlp reads yt-dlp.conf from its home folder, which is the working directory when -P is not given
     cmd.current_dir(home.path());
     Ok((cmd, home))
@@ -322,15 +402,16 @@ fn media_download_command(
     ffmpeg: Option<&Path>,
 ) -> Result<(Command, YtDlpWorkDir), String> {
     let (mut cmd, home) = yt_dlp_command()?;
+    let mark = home.mark();
     cmd.arg("--newline")
         .arg("--no-color")
         .arg("--print")
-        .arg("before_dl:__YTDEST__%(filename)s")
+        .arg(format!("before_dl:{mark}DEST%(filename)s"))
         .arg("--print")
-        .arg("after_move:__YTPATH__%(filepath)s")
+        .arg(format!("after_move:{mark}PATH%(filepath)s"))
         .arg("--progress")
         .arg("--progress-template")
-        .arg("download:__YTPROG__%(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s %(progress.speed)s");
+        .arg(format!("download:{mark}PROG%(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s %(progress.speed)s"));
 
     if is_youtube_uri(url) {
         cmd.arg("--extractor-args")
@@ -423,16 +504,19 @@ pub async fn run_media_download(
     speed: Arc<AtomicU64>,
     connections: Arc<AtomicU32>,
     cancel_token: CancellationToken,
-    dest_tx: watch::Sender<String>,
+    state: watch::Sender<MediaState>,
 ) -> Result<PathBuf, String> {
     if !is_http_media_url(url) {
         return Err("Media URL must use http or https".to_string());
     }
-    ensure_yt_dlp().await?;
+    let version = ensure_yt_dlp().await?;
 
     let ffmpeg = find_ffmpeg().await;
-    let (mut cmd, _home) =
+    let (mut cmd, home) =
         media_download_command(url, dir, out, options, global_rate_limit, ffmpeg.as_deref())?;
+    let mark = home.mark();
+    cmd.args(no_quiet_args(version));
+    cmd.args(retry_sleep_args(version));
     cmd.arg("--").arg(url);
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
@@ -454,10 +538,11 @@ pub async fn run_media_download(
         .ok_or_else(|| "failed to capture yt-dlp stderr".to_string())?;
 
     let stderr_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
+        let mut lines = BufReader::new(stderr).split(b'\n');
         let mut out = Vec::new();
-        while let Ok(Some(line)) = lines.next_line().await {
-            out.push(line);
+        while let Ok(Some(line)) = lines.next_segment().await {
+            let line = String::from_utf8_lossy(&line);
+            out.push(line.trim_end_matches('\r').to_string());
             if out.len() > 40 {
                 out.remove(0);
             }
@@ -465,7 +550,7 @@ pub async fn run_media_download(
         out
     });
 
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = BufReader::new(stdout).split(b'\n');
     let mut last_path: Option<PathBuf> = None;
 
     let mut base_bytes: u64 = 0;
@@ -476,26 +561,33 @@ pub async fn run_media_download(
         tokio::select! {
             _ = cancel_token.cancelled() => {
                 kill_tree(&mut child).await;
-                let _ = stderr_task.await;
+                drop(lines);
+                finish_stderr(stderr_task).await;
                 return Err("cancelled".to_string());
             }
-            next = lines.next_line() => {
+            next = lines.next_segment() => {
                 match next {
                     Ok(Some(line)) => {
+                        let line = String::from_utf8_lossy(&line);
                         let trimmed = line.trim();
+                        let ours = |kind: &str| {
+                            trimmed
+                                .strip_prefix(mark.as_str())
+                                .and_then(|rest| rest.strip_prefix(kind))
+                        };
 
-                        if let Some(rest) = trimmed.strip_prefix("__YTDEST__") {
+                        if let Some(rest) = ours("DEST") {
                             let path_str = rest.trim().to_string();
                             if !path_str.is_empty() {
                                 last_path = Some(PathBuf::from(&path_str));
-                                let _ = dest_tx.send(path_str);
+                                state.send_modify(|state| state.destination = path_str);
                             }
-                        } else if let Some(rest) = trimmed.strip_prefix("__YTPATH__") {
+                        } else if let Some(rest) = ours("PATH") {
                             let path_str = rest.trim();
                             if !path_str.is_empty() {
                                 last_path = Some(PathBuf::from(path_str));
                             }
-                        } else if let Some(rest) = trimmed.strip_prefix("__YTPROG__") {
+                        } else if let Some(rest) = ours("PROG") {
                             let parts: Vec<&str> = rest.split_ascii_whitespace().collect();
                             if parts.len() >= 2 {
                                 let dl_bytes = parse_na_u64(parts[0]);
@@ -523,18 +615,16 @@ pub async fn run_media_download(
                                 }
                             }
                         }
-                        else if let Some(rest) = trimmed.strip_prefix("[download] Destination: ") {
-                            let path_str = rest.trim().to_string();
-                            if !path_str.is_empty() {
-                                last_path = Some(PathBuf::from(&path_str));
-                                let _ = dest_tx.send(path_str);
-                            }
+                        else if reports_skipped_part(trimmed) {
+                            tracing::warn!("yt-dlp left out a part: {trimmed}");
+                            state.send_modify(|state| state.missing_parts = true);
                         }
                     }
                     Ok(None) => break,
                     Err(e) => {
                         kill_tree(&mut child).await;
-                        let _ = stderr_task.await;
+                        drop(lines);
+                        finish_stderr(stderr_task).await;
                         return Err(format!("failed reading yt-dlp output: {e}"));
                     }
                 }
@@ -1109,6 +1199,62 @@ mod tests {
     fn value_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         let at = args.iter().position(|arg| arg == flag)?;
         args.get(at + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn retries_are_spaced_out_where_yt_dlp_knows_how() {
+        for version in ["2022.06.22", "2026.08.19", "2026.08.19.232811"] {
+            assert_eq!(
+                retry_sleep_args(version),
+                [
+                    "--retry-sleep",
+                    "http:linear=1:10",
+                    "--retry-sleep",
+                    "fragment:linear=0.5:2"
+                ]
+            );
+        }
+        assert!(retry_sleep_args("2022.04.08").is_empty());
+    }
+
+    #[test]
+    fn yt_dlp_reports_skipped_parts_where_it_can() {
+        assert_eq!(no_quiet_args("2023.06.21"), ["--no-quiet"]);
+        assert_eq!(no_quiet_args("2026.08.19.232811"), ["--no-quiet"]);
+        assert!(no_quiet_args("2023.03.04").is_empty());
+    }
+
+    #[test]
+    fn only_a_skipped_part_counts_as_missing() {
+        for line in [
+            "[download] Skipping fragment 5 ...",
+            "[download] fragment not found; Skipping fragment 12 ...",
+            "[download] [Errno 2] No such file or directory: 'a.mp4.part-Frag3'; Skipping fragment 3 ...",
+        ] {
+            assert!(reports_skipped_part(line), "{line}");
+        }
+        for line in [
+            "[download] Destination: /videos/Skipping fragment 5.mp4",
+            "[download] Destination: /videos/Skipping fragment 5 ...",
+            "[download] Got error: HTTP Error 404: Not Found. Retrying fragment 5 (1/10)...",
+            "Skipping fragment 5 ...",
+            "[download] Skipping fragment  ...",
+        ] {
+            assert!(!reports_skipped_part(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn yt_dlp_is_told_to_write_utf8() {
+        let (info, _home) = media_info_command("https://youtu.be/x", &Map::new()).unwrap();
+        let info: Vec<String> = info
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        for args in [download_args(None), info] {
+            assert_eq!(value_after(&args, "--encoding"), Some("utf-8"));
+        }
     }
 
     #[test]

@@ -4,12 +4,12 @@ use serde_json::{json, Map, Value};
 
 use risuko_engine::config::defaults;
 use risuko_engine::config::keys::{self, KeyScope};
-use risuko_engine::standalone::{load_config, standalone_config_dir, StandaloneEngine};
+use risuko_engine::standalone::{load_config, standalone_config_dir};
 
 use crate::{ConfigAction, ConfigCommand, CreateTorrentArgs, GidArgs, RpcArgs, TorrentFormat};
 use risuko_cli::progress::{format_size, format_size_speed, parse_num};
 use risuko_cli::rpc_client::RpcClient;
-use risuko_cli::shared::{self, add_torrent, connect_or_start_engine, EngineHost};
+use risuko_cli::shared::{self, EngineHost};
 use risuko_cli::signal::exit_on_next_signal;
 
 pub const HOST: EngineHost = EngineHost {
@@ -289,13 +289,8 @@ pub async fn create_torrent(args: CreateTorrentArgs) -> Result<(), Box<dyn std::
     std::fs::write(&output, &created.bytes).map_err(|e| format!("{}: {e}", output.display()))?;
 
     let (gid, headless_engine) = if args.seed {
-        let (gid, engine) = seed_created_torrent(
-            args.rpc_port,
-            args.rpc_secret,
-            &created.bytes,
-            &created.seed_dir,
-        )
-        .await?;
+        let (gid, engine) =
+            shared::seed_created_torrent(&HOST, args.rpc_port, args.rpc_secret, &created).await?;
         (Some(gid), engine)
     } else {
         (None, None)
@@ -347,46 +342,6 @@ pub async fn create_torrent(args: CreateTorrentArgs) -> Result<(), Box<dyn std::
         engine.stop().await;
     }
     Ok(())
-}
-
-async fn seed_created_torrent(
-    rpc_port: u16,
-    rpc_secret: Option<String>,
-    torrent: &[u8],
-    dir: &std::path::Path,
-) -> Result<(String, Option<StandaloneEngine>), Box<dyn std::error::Error>> {
-    let dir = dir.to_string_lossy();
-    let (client, headless_engine) =
-        connect_or_start_engine(&HOST, rpc_port, rpc_secret, Some(&dir)).await?;
-    let options = risuko_engine::engine::manager::TaskManager::seed_in_place_options(&dir);
-    let added = match add_torrent(&client, torrent, &options).await {
-        Ok(gid) if gid.is_empty() => Err("Failed to get task GID from engine".into()),
-        Ok(gid) => ensure_task_ok(&client, &gid).await.map(|()| gid),
-        Err(e) => Err(e),
-    };
-    match added {
-        Ok(gid) => Ok((gid, headless_engine)),
-        Err(e) => {
-            if let Some(engine) = headless_engine {
-                exit_on_next_signal();
-                engine.stop().await;
-            }
-            Err(e)
-        }
-    }
-}
-
-async fn ensure_task_ok(client: &RpcClient, gid: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let status = client
-        .call(
-            "risuko.tellStatus",
-            vec![json!(gid), json!(["status", "errorMessage"])],
-        )
-        .await?;
-    match status["status"].as_str() {
-        Some("error") => Err(status["errorMessage"].as_str().unwrap_or("error").into()),
-        _ => Ok(()),
-    }
 }
 
 fn parse_piece_size(text: &str) -> Result<u32, Box<dyn std::error::Error>> {

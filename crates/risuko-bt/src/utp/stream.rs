@@ -933,12 +933,15 @@ impl ConnState {
             return;
         }
         self.mtu_probe = None;
-        self.ss_thresh = (self.max_window / 2).max(2 * self.packet_size);
+        // A lost SYN or a repeated timeout says nothing about the path's capacity
+        if self.unacked[0].packet_type != PacketType::Syn && self.max_window > self.packet_size {
+            self.ss_thresh = (self.max_window / 2).max(2 * self.packet_size);
+        }
         self.max_window = self.packet_size.max(MIN_WINDOW);
         self.slow_start = true;
         self.rto = (self.rto * 2).min(MAX_RTO);
         self.dup_acks = 0;
-        self.recovery_seq = None;
+        self.recovery_seq = Some(self.seq_nr.wrapping_sub(1));
         for p in self.unacked.iter_mut() {
             p.need_resend = true;
             p.fast_resent = false;
@@ -1781,6 +1784,59 @@ mod tests {
         st.fill_send_window();
         assert_eq!(st.outbox.len(), 2);
         assert_eq!(UtpHeader::decode(&st.outbox[0]).unwrap().0.seq_nr, 3);
+    }
+
+    fn time_out(st: &mut ConnState) {
+        st.rto_base = Some(Instant::now() - st.rto);
+        st.check_timers();
+        st.outbox.clear();
+    }
+
+    #[test]
+    fn a_second_hole_after_a_timeout_does_not_cut_the_window_again() {
+        let shared = connected_initiator();
+        let mut st = shared.state.lock();
+        send_packets(&mut st, 6);
+        time_out(&mut st);
+        let ss_thresh = st.ss_thresh;
+        assert_eq!(ss_thresh, 32 * MSS);
+        st.handle_packet(&ack(2, Some(vec![0b0000_0111, 0, 0, 0])), &[]);
+        assert!(!st.outbox.is_empty(), "the second hole is still resent");
+        assert!(st.slow_start);
+        assert_eq!(st.ss_thresh, ss_thresh);
+        assert!(st.max_window >= st.packet_size);
+
+        st.handle_packet(&ack(7, None), &[]);
+        assert!(st.recovery_seq.is_none(), "later losses cut the window");
+    }
+
+    #[test]
+    fn a_repeated_timeout_keeps_the_slow_start_threshold() {
+        let shared = connected_initiator();
+        let mut st = shared.state.lock();
+        send_packets(&mut st, 6);
+        time_out(&mut st);
+        time_out(&mut st);
+        assert_eq!(st.ss_thresh, 32 * MSS);
+        assert!(st.slow_start);
+    }
+
+    #[test]
+    fn a_lost_syn_does_not_end_slow_start_early() {
+        let shared = new_shared("127.0.0.1:1".parse().unwrap(), 2, RoleKind::Initiator);
+        let mut st = shared.state.lock();
+        st.unacked.push_back(OutPacket {
+            packet_type: PacketType::Syn,
+            seq_nr: 1,
+            payload: Vec::new(),
+            sent_at: Instant::now(),
+            transmissions: 1,
+            need_resend: false,
+            fast_resent: false,
+        });
+        time_out(&mut st);
+        assert_eq!(st.ss_thresh, usize::MAX);
+        assert!(st.slow_start);
     }
 
     #[test]

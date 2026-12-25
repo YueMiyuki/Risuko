@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -11,13 +11,13 @@ use gpui_kit::{
     WindowControlArea,
 };
 use risuko_core::i18n::I18n;
-use risuko_core::utils::format::bytes_to_size_precision;
+use risuko_core::utils::format::bytes_to_size;
 use risuko_core::utils::speed_limit::EngineMode;
 use risuko_core::{TaskCounts, TaskViewFilter};
 
 use super::action::{Dispatch, WorkspaceAction};
 use super::model::filter_title_key;
-use super::motion::{glide_pill, smooth_f32, smooth_px};
+use super::motion::{glide_pill, rtl_icon, smooth_f32, smooth_px};
 use super::spacing::{gap, inset};
 use super::theme::{sp, tabular_nums, RisukoPalette};
 use super::NavSection;
@@ -126,7 +126,7 @@ fn nav_row(
                 .items_center()
                 .min_w_0()
                 .child(
-                    Icon::new(spec.icon)
+                    rtl_icon(spec.icon, LayoutDirection::global(cx).is_rtl())
                         .size(px(15.))
                         .text_color(icon_color)
                         .flex_shrink_0(),
@@ -166,14 +166,15 @@ fn pill_bg(y: gpui_kit::Pixels, opacity: f32, palette: RisukoPalette) -> Div {
         .opacity(opacity)
 }
 
-fn speed_stat(icon: IconName, bps: u64, palette: RisukoPalette) -> Div {
+fn speed_stat(icon: IconName, bps: u64, palette: RisukoPalette, cx: &App) -> Div {
     h_flex()
-        .flex_1()
+        .flex_row_dir(cx)
+        .flex_auto()
         .min_w_0()
         .overflow_hidden()
         .items_center()
         .gap(gap::BOUND)
-        .text_size(sp(11.))
+        .text_size(sp(10.5))
         .font_features(tabular_nums())
         .text_color(palette.text_2)
         .child(
@@ -184,10 +185,9 @@ fn speed_stat(icon: IconName, bps: u64, palette: RisukoPalette) -> Div {
         )
         .child(
             div()
-                .flex_1()
                 .min_w_0()
                 .truncate()
-                .child(format!("{}/s", bytes_to_size_precision(bps, 1))),
+                .child(format!("{}/s", bytes_to_size(bps))),
         )
 }
 
@@ -244,8 +244,14 @@ fn render_speed_card(
                 IconName::ArrowDown,
                 props.download_speed,
                 palette,
+                cx,
             ))
-            .child(speed_stat(IconName::ArrowUp, props.upload_speed, palette))
+            .child(speed_stat(
+                IconName::ArrowUp,
+                props.upload_speed,
+                palette,
+                cx,
+            ))
             .child(mode_pill),
     )
 }

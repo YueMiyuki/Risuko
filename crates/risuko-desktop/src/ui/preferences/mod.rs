@@ -80,6 +80,20 @@ pub enum PreferenceApplyEffect {
     AppRestartRequired,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SectionVisibility {
+    Hidden,
+    Visible,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlskPasswordState {
+    Unknown,
+    Saved,
+    Unset,
+    Busy,
+}
+
 pub fn classify_preference_effect(
     prev: &Value,
     patch: &Value,
@@ -130,11 +144,13 @@ pub struct PreferencesView {
     pub(super) modal: PrefModal,
     pub(super) cookie_entries: Vec<CookieEntryView>,
     pub(super) default_clients: DefaultProtocolClients,
+    pub(super) default_clients_seq: u64,
     pub(super) sinks: Vec<UploadSinkRecord>,
     pub(super) default_sink_id: Option<String>,
     pub(super) upload_rules: Vec<UploadRule>,
     pub(super) upload_jobs: Vec<UploadJobRow>,
     pub(super) usenet_cred_status: BTreeMap<String, Option<bool>>,
+    pub(super) slsk_password_state: SlskPasswordState,
     pub(super) testing_usenet_id: Option<String>,
     pub(super) testing_sink_id: Option<String>,
     pub(super) server_check: ServerCheckState,
@@ -150,6 +166,8 @@ pub struct PreferencesView {
     custom_schemes: appearance::CustomSchemePickers,
     pending_scheme_patch: serde_json::Map<String, Value>,
     pending_scheme_save: Option<gpui_kit::Task<()>>,
+    visibility: SectionVisibility,
+    upload_poll: Option<gpui_kit::Task<()>>,
     pub(super) on_config_changed: BoxUiAction,
     pub(super) on_open_login: BoxUiAction,
     pub(super) on_leave_section: BoxUiActionArg<NavSection>,
@@ -224,12 +242,14 @@ impl PreferencesView {
             rule_dlg: RuleDialogState::default(),
             modal: PrefModal::None,
             cookie_entries: Vec::new(),
-            default_clients: protocol_handlers::query_default_clients(),
+            default_clients: DefaultProtocolClients::unqueried(),
+            default_clients_seq: 0,
             sinks: Vec::new(),
             default_sink_id: None,
             upload_rules: Vec::new(),
             upload_jobs: Vec::new(),
             usenet_cred_status: BTreeMap::new(),
+            slsk_password_state: SlskPasswordState::Unknown,
             testing_usenet_id: None,
             testing_sink_id: None,
             server_check: ServerCheckState::Idle,
@@ -245,6 +265,8 @@ impl PreferencesView {
             custom_schemes,
             pending_scheme_patch: serde_json::Map::new(),
             pending_scheme_save: None,
+            visibility: SectionVisibility::Hidden,
+            upload_poll: None,
             on_config_changed: callbacks.on_config_changed,
             on_open_login: callbacks.on_open_login,
             on_leave_section: callbacks.on_leave_section,
@@ -252,10 +274,7 @@ impl PreferencesView {
         };
         view.capture_original_snapshot(cx);
         view.sync_os_autostart_flag(window, cx);
-        view.load_cookie_entries(window, cx);
         view.refresh_cloud_sinks_data(window, cx);
-        view.refresh_usenet_cred_statuses(window, cx);
-        view.start_upload_jobs_poller(window, cx);
         view
     }
 
@@ -275,6 +294,28 @@ impl PreferencesView {
                     v.draft.set_flag("open-at-login", enabled);
                     v.original_snapshot
                         .insert("open-at-login".to_string(), json!(enabled));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_default_clients(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.default_clients.supported {
+            return;
+        }
+        self.default_clients_seq += 1;
+        let seq = self.default_clients_seq;
+        cx.spawn_in(window, async move |this, cx| {
+            let next = cx
+                .background_executor()
+                .spawn(async move { protocol_handlers::query_default_clients() })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                // a toggle made since has newer state
+                if v.default_clients_seq == seq {
+                    v.default_clients = next;
                     cx.notify();
                 }
             });
@@ -654,8 +695,39 @@ impl PreferencesView {
         cx.notify();
     }
 
+    pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let next = if visible {
+            SectionVisibility::Visible
+        } else {
+            SectionVisibility::Hidden
+        };
+        if self.visibility == next {
+            return;
+        }
+        self.visibility = next;
+        if !visible {
+            self.upload_poll = None;
+            return;
+        }
+        if matches!(
+            self.tab,
+            PreferenceTab::CloudSinks | PreferenceTab::Advanced
+        ) {
+            self.refresh_cloud_sinks_data(window, cx);
+        }
+        self.refresh_slsk_password_state(window, cx);
+        self.ensure_upload_jobs_poll(window, cx);
+    }
+
     pub fn on_upload_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh_cloud_sinks_data(window, cx);
+        if self.visibility == SectionVisibility::Visible
+            && matches!(
+                self.tab,
+                PreferenceTab::CloudSinks | PreferenceTab::Advanced
+            )
+        {
+            self.refresh_cloud_sinks_data(window, cx);
+        }
     }
 
     pub(super) fn resync_draft_and_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -677,6 +749,14 @@ impl PreferencesView {
         self.search_input.update(cx, |s, cx| {
             s.set_placeholder(t.t("preferences.search-placeholder"), window, cx);
         });
+        let slsk_dir_ph = t.t("preferences.slsk-download-dir-input-tips");
+        self.adv_inputs
+            .slsk_dir
+            .update(cx, |s, cx| s.set_placeholder(slsk_dir_ph, window, cx));
+        let slsk_shares_ph = t.t("preferences.slsk-share-dirs-input-tips");
+        self.adv_inputs
+            .slsk_share_dirs
+            .update(cx, |s, cx| s.set_placeholder(slsk_shares_ph, window, cx));
         self.sync_all_selects(&t, window, cx);
     }
 
@@ -831,7 +911,8 @@ impl PreferencesView {
     }
 
     fn has_active_upload_jobs(&self) -> bool {
-        self.tab == PreferenceTab::CloudSinks
+        self.visibility == SectionVisibility::Visible
+            && self.tab == PreferenceTab::CloudSinks
             && self
                 .upload_jobs
                 .iter()
@@ -844,22 +925,31 @@ impl PreferencesView {
         }
     }
 
-    fn start_upload_jobs_poller(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            let alive = this
-                .update_in(cx, |v, w, cx| {
+    fn ensure_upload_jobs_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_active_upload_jobs() {
+            self.upload_poll = None;
+            return;
+        }
+        if self.upload_poll.is_some() {
+            return;
+        }
+        self.upload_poll = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let active = this.update_in(cx, |v, w, cx| {
+                    let active = v.has_active_upload_jobs();
                     let mode = BackgroundRefreshMode::from_value(&v.config);
-                    if v.has_active_upload_jobs() && mode.should_refresh_window(w) {
+                    if active && mode.should_refresh_window(w) {
                         v.refresh_cloud_sinks_data(w, cx);
                     }
-                })
-                .is_ok();
-            if !alive {
-                break;
+                    active
+                });
+                if !matches!(active, Ok(true)) {
+                    break;
+                }
             }
-        })
-        .detach();
+            let _ = this.update(cx, |v, _| v.upload_poll = None);
+        }));
     }
 
     pub(super) fn request_tab_switch(
@@ -906,7 +996,7 @@ impl PreferencesView {
         match next {
             PreferenceTab::Advanced => {
                 self.load_cookie_entries(window, cx);
-                self.default_clients = protocol_handlers::query_default_clients();
+                self.refresh_default_clients(window, cx);
             }
             PreferenceTab::Usenet => self.refresh_usenet_cred_statuses(window, cx),
             PreferenceTab::CloudSinks => self.refresh_cloud_sinks_data(window, cx),
@@ -1011,7 +1101,7 @@ impl PreferencesView {
         h_flex()
             .flex_row_dir(cx)
             .w_full()
-            .justify_end()
+            .justify_flex_end()
             .gap(gap::PEER)
             .px(side)
             .py(inset::WELL)
@@ -1352,7 +1442,7 @@ impl PreferencesView {
             body,
         )
         .footer(footer)
-        .render(palette)
+        .render(palette, cx)
     }
 
     fn approve_and_continue_script(
@@ -1587,7 +1677,7 @@ impl Render for PreferencesView {
                     .id("pref-search-box")
                     .w(px(240.))
                     .test_support()
-                    .child(search_input(&self.search_input, palette, 30.))
+                    .child(search_input(&self.search_input, palette, 30., cx))
                     .into_any_element(),
             ),
             window.viewport_size().width,
@@ -1649,7 +1739,174 @@ impl Render for PreferencesView {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+    use risuko_core::paths::AppPaths;
+
+    use super::state::UploadJobRow;
     use super::*;
+
+    fn open_preferences(
+        cx: &mut TestAppContext,
+        seed: impl FnOnce(&mut PreferencesView),
+    ) -> (
+        tempfile::TempDir,
+        Entity<PreferencesView>,
+        &mut VisualTestContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core =
+            RisukoCore::boot_with_paths(AppPaths::with_root(dir.path().to_path_buf()), false)
+                .expect("boot core");
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let callbacks = PreferencesCallbacks {
+                on_config_changed: Box::new(|_, _| {}),
+                on_open_login: Box::new(|_, _| {}),
+                on_leave_section: Box::new(|_, _, _| {}),
+            };
+            let mut view = PreferencesView::new(core, window, cx, callbacks);
+            seed(&mut view);
+            view.upload_jobs = vec![job("sentinel")];
+            view
+        });
+        vcx.update(|window, _| window.activate_window());
+        assert!(wait_for_no_jobs(&view, vcx), "startup sinks load");
+        (dir, view, vcx)
+    }
+
+    fn wait_for_no_jobs(view: &Entity<PreferencesView>, cx: &mut VisualTestContext) -> bool {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if view.read_with(cx, |v, _| v.upload_jobs.is_empty()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn settle(cx: &mut VisualTestContext) {
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.run_until_parked();
+    }
+
+    fn job(status: &str) -> UploadJobRow {
+        UploadJobRow {
+            id: "job".to_string(),
+            status: status.to_string(),
+            name: "file".to_string(),
+            uploaded: 0,
+            size: 1,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn hidden_tabs_are_not_loaded_with_the_view(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = open_preferences(cx, |v| {
+            v.cookie_entries = vec![CookieEntryView {
+                host: "kept".to_string(),
+                browser_id: String::new(),
+                user_agent: String::new(),
+                cookie_count: 0,
+                imported_at: 0,
+                last_validated_at: 0,
+            }];
+            v.usenet_cred_status.insert("kept".to_string(), None);
+        });
+        settle(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.cookie_entries.len(), 1);
+            assert!(v.usenet_cred_status.contains_key("kept"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn upload_events_are_ignored_while_the_sinks_tab_is_closed(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = open_preferences(cx, |_| {});
+        let event = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| {
+                    v.upload_jobs = vec![job("complete")];
+                    v.on_upload_changed(window, cx);
+                });
+            });
+        };
+        event(cx);
+        settle(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.upload_jobs.len()), 1);
+
+        view.update(cx, |v, _| v.tab = PreferenceTab::CloudSinks);
+        event(cx);
+        settle(cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.upload_jobs.len()),
+            1,
+            "preferences section is hidden"
+        );
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_visible(true, window, cx));
+        });
+        assert!(wait_for_no_jobs(&view, cx));
+        event(cx);
+        assert!(wait_for_no_jobs(&view, cx));
+    }
+
+    #[gpui_kit::test]
+    fn upload_jobs_poll_runs_only_while_the_tab_shows_active_jobs(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = open_preferences(cx, |_| {});
+        let apply = |status: &str, cx: &mut VisualTestContext| {
+            let jobs = json!([{ "id": "job", "status": status }]);
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| {
+                    let data = (Vec::new(), None, Vec::new(), jobs);
+                    v.apply_cloud_sinks_data(data, window, cx);
+                    v.upload_poll.is_some()
+                })
+            })
+        };
+        let tick = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| v.upload_poll.is_some())
+        };
+
+        assert!(view.read_with(cx, |v, _| v.upload_poll.is_none()));
+        assert!(!apply("active", cx), "another tab is open");
+        view.update(cx, |v, _| v.tab = PreferenceTab::CloudSinks);
+        assert!(!apply("active", cx), "preferences section is hidden");
+
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_visible(true, window, cx));
+        });
+        assert!(wait_for_no_jobs(&view, cx));
+        assert!(!apply("complete", cx));
+        assert!(apply("queued", cx));
+
+        assert!(tick(cx), "the first tick refreshes the list");
+        assert!(wait_for_no_jobs(&view, cx));
+        assert!(!tick(cx), "nothing is active any more");
+
+        assert!(apply("active", cx));
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_visible(false, window, cx));
+        });
+        assert!(view.read_with(cx, |v, _| v.upload_poll.is_none()));
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_visible(true, window, cx));
+        });
+        assert!(view.read_with(cx, |v, _| v.upload_poll.is_some()));
+        assert!(wait_for_no_jobs(&view, cx));
+        assert!(!tick(cx));
+
+        assert!(apply("active", cx));
+        view.update(cx, |v, _| v.tab = PreferenceTab::Basic);
+        assert!(!tick(cx));
+    }
 
     #[test]
     fn classify_live_vs_engine_vs_app_restart() {
@@ -1675,5 +1932,60 @@ mod tests {
             classify_preference_effect(&prev, &json!({ "hide-app-menu": false }), false),
             PreferenceApplyEffect::Live
         );
+    }
+
+    #[gpui_kit::test]
+    fn default_link_handlers_are_queried_only_when_their_tab_opens(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = risuko_core::paths::AppPaths::with_root(dir.path().to_path_buf());
+        let core = RisukoCore::boot_with_paths(paths, false).expect("boot core");
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                let callbacks = PreferencesCallbacks {
+                    on_config_changed: Box::new(|_, _| {}),
+                    on_open_login: Box::new(|_, _| {}),
+                    on_leave_section: Box::new(|_, _, _| {}),
+                };
+                cx.new(|cx| PreferencesView::new(core, window, cx, callbacks))
+            })
+            .expect("open window")
+        });
+        let groups = |cx: &mut gpui_kit::TestAppContext| {
+            cx.run_until_parked();
+            cx.read(|cx| view.read(cx).default_clients.groups.len())
+        };
+        assert_eq!(groups(cx), 0);
+        let expected = cx.read(|cx| {
+            let supported = view.read(cx).default_clients.supported;
+            if supported {
+                protocol_handlers::PROTOCOL_GROUPS.len()
+            } else {
+                0
+            }
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.refresh_default_clients(window, cx);
+                // as a toggle does: the query already running must be dropped
+                v.default_clients_seq += 1;
+            });
+        })
+        .expect("superseded query");
+        assert_eq!(groups(cx), 0);
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.request_tab_switch(PreferenceTab::Advanced, window, cx);
+            });
+        })
+        .expect("open Advanced");
+        assert_eq!(groups(cx), expected);
     }
 }

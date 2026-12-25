@@ -8,10 +8,11 @@ use gpui_kit::{
     div, px, uniform_list, AnyElement, Context, Div, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
 };
-use risuko_core::i18n::I18n;
+use risuko_core::i18n::{ltr_value, I18n};
 use risuko_core::utils::format::bytes_to_size;
 
 use crate::ui::control_input;
+use crate::ui::motion::directional_icon;
 use crate::ui::soulseek_model::{
     format_duration, quality_label, short_folder, Flat, Format, SortKey,
 };
@@ -31,8 +32,8 @@ pub(super) fn sort_label_key(sort: SortKey) -> &'static str {
     }
 }
 
-fn speed_text(speed: u32) -> String {
-    format!("{}/s", bytes_to_size(u64::from(speed)))
+fn speed_text(locale: &str, speed: u32) -> String {
+    ltr_value(locale, &format!("{}/s", bytes_to_size(u64::from(speed))))
 }
 
 impl SoulseekView {
@@ -75,13 +76,14 @@ impl SoulseekView {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .on_action(cx.listener(|this, ev: &InputEnter, window, cx| {
                         if !ev.secondary && !ev.shift && !this.query.read(cx).is_composing() {
                             cx.stop_propagation();
                             this.start_search(window, cx);
                         }
                     }))
-                    .child(control_input(&self.query, palette)),
+                    .child(control_input(&self.query, palette, cx)),
             )
             .child(button)
     }
@@ -95,8 +97,8 @@ impl SoulseekView {
             .gap(gap::BOUND);
         for format in Format::ALL {
             bar = bar.child(chip_btn(
-                SharedString::from(format!("slsk-fmt-{}", format.label())),
-                format.label(),
+                SharedString::from(format!("slsk-fmt-{}", format.id())),
+                format.label(t),
                 self.filters.has_format(format),
                 false,
                 palette,
@@ -162,12 +164,13 @@ impl SoulseekView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let direction = if self.ascending {
-            IconName::ArrowUpNarrowWide
+        let (direction, dir_tip) = if self.ascending {
+            (IconName::ArrowUpNarrowWide, t.t("task.sort-ascending"))
         } else {
-            IconName::ArrowDownNarrowWide
+            (IconName::ArrowDownNarrowWide, t.t("task.sort-descending"))
         };
         h_flex()
+            .flex_row_dir(cx)
             .items_center()
             .gap(gap::BOUND)
             .child(chip_btn(
@@ -188,6 +191,7 @@ impl SoulseekView {
             ))
             .child(
                 IconBtn::new("slsk-sort-dir", direction)
+                    .tooltip(dir_tip)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.ascending = !this.ascending;
                         this.rebuild();
@@ -225,7 +229,7 @@ impl SoulseekView {
 
     fn render_summary_bar(&self, t: &I18n, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
         let selected = self.selected.len();
-        let mut right = h_flex().items_center().gap(gap::PEER);
+        let mut right = h_flex().flex_row_dir(cx).items_center().gap(gap::PEER);
         if selected > 0 {
             right = right
                 .child(
@@ -275,7 +279,7 @@ impl SoulseekView {
 
     fn render_results(&mut self, t: &I18n, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
         let frame = card_box(palette)
-            .p(px(0.))
+            .p_0()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -318,7 +322,7 @@ impl SoulseekView {
         match flat {
             Flat::User(user) => self.user_row(user, t, palette, cx),
             Flat::Folder(user, folder) => self.folder_row(user, folder, t, palette, cx),
-            Flat::File(user, folder, file) => self.file_row(user, folder, file, palette, cx),
+            Flat::File(user, folder, file) => self.file_row(user, folder, file, t, palette, cx),
         }
     }
 
@@ -331,13 +335,14 @@ impl SoulseekView {
     ) -> AnyElement {
         let group = &self.results.users[at];
         let open = self.open_users.contains(&at);
-        let keys = self.user_keys(at);
-        let all = !keys.is_empty() && keys.iter().all(|key| self.selected.contains(key));
+        let filtered_count = self.user_counts.get(at).copied().unwrap_or(group.files);
+        let selected_count = self.selected.iter().filter(|(u, _, _)| *u == at).count();
+        let all = filtered_count > 0 && selected_count >= filtered_count;
         let name = group.user.clone();
         let chevron = if open {
             IconName::ChevronDown
         } else {
-            IconName::ChevronRight
+            directional_icon(IconName::ChevronRight, t.is_rtl())
         };
         let availability = if group.slot_free {
             t.t("app.soulseek-free-slot")
@@ -356,7 +361,8 @@ impl SoulseekView {
                     .id(SharedString::from(format!("slsk-uc-{at}")))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.set_keys(keys.clone(), !all, cx);
+                        let keys = this.user_keys(at);
+                        this.set_keys(keys, !all, cx);
                     }))
                     .child(checkbox(all, palette)),
             )
@@ -373,9 +379,15 @@ impl SoulseekView {
                     .font_semibold()
                     .child(name.clone()),
             )
-            .child(cell(120., speed_text(group.speed), true, palette))
+            .child(cell(
+                120.,
+                speed_text(t.locale(), group.speed),
+                true,
+                palette,
+                cx,
+            ))
             .child(
-                cell(90., availability, true, palette).text_color(if group.slot_free {
+                cell(90., availability, true, palette, cx).text_color(if group.slot_free {
                     palette.success
                 } else {
                     palette.text_2
@@ -385,10 +397,11 @@ impl SoulseekView {
                 84.,
                 t.t_args(
                     "app.soulseek-user-files",
-                    &[("count", &group.files.to_string())],
+                    &[("count", &filtered_count.to_string())],
                 ),
                 true,
                 palette,
+                cx,
             ))
             .child(
                 IconBtn::new(
@@ -427,12 +440,12 @@ impl SoulseekView {
         let chevron = if open {
             IconName::ChevronDown
         } else {
-            IconName::ChevronRight
+            directional_icon(IconName::ChevronRight, t.is_rtl())
         };
         let download_user = name.clone();
         let download_path = path.clone();
         let row = row_shell(format!("slsk-f-{user}-{folder}"), false, palette, cx)
-            .pl(px(28.))
+            .ps(inset::CONTROL + gap::SECTION, cx)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(user, folder, cx)))
             .child(Icon::new(chevron).size(px(13.)).text_color(palette.text_3))
             .child(
@@ -462,8 +475,15 @@ impl SoulseekView {
                 t.t_args("app.soulseek-user-files", &[("count", &count.to_string())]),
                 true,
                 palette,
+                cx,
             ))
-            .child(cell(84., bytes_to_size(total), true, palette))
+            .child(cell(
+                84.,
+                ltr_value(t.locale(), &bytes_to_size(total)),
+                true,
+                palette,
+                cx,
+            ))
             .child(
                 IconBtn::new(
                     SharedString::from(format!("slsk-fd-{user}-{folder}")),
@@ -492,6 +512,7 @@ impl SoulseekView {
         user: usize,
         folder: usize,
         file: usize,
+        t: &I18n,
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -505,14 +526,23 @@ impl SoulseekView {
             size: item.size,
         };
         let (name, path, size) = (owner.user.clone(), item.path.clone(), item.size);
-        let duration = item.duration.map(format_duration).unwrap_or_default();
+        let duration = item
+            .duration
+            .map(|d| ltr_value(t.locale(), &format_duration(d)))
+            .unwrap_or_default();
+        let quality = quality_label(item);
+        let quality_text = if quality.is_empty() {
+            quality
+        } else {
+            ltr_value(t.locale(), &quality)
+        };
         let row = row_shell(
             format!("slsk-r-{user}-{folder}-{file}"),
             picked,
             palette,
             cx,
         )
-        .pl(px(56.))
+        .ps(inset::CONTROL + gap::SECTION + gap::SECTION, cx)
         .on_click(
             cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
                 if event.click_count() >= 2 {
@@ -524,9 +554,15 @@ impl SoulseekView {
         )
         .child(checkbox(picked, palette))
         .child(div().flex_1().min_w_0().truncate().child(item.name.clone()))
-        .child(cell(130., quality_label(item), true, palette))
-        .child(cell(56., duration, true, palette))
-        .child(cell(84., bytes_to_size(item.size), true, palette));
+        .child(cell(130., quality_text, true, palette, cx))
+        .child(cell(56., duration, true, palette, cx))
+        .child(cell(
+            84.,
+            ltr_value(t.locale(), &bytes_to_size(item.size)),
+            true,
+            palette,
+            cx,
+        ));
         with_context_menu(row, target, cx).into_any_element()
     }
 }

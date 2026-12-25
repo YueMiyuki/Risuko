@@ -16,6 +16,7 @@ use risuko_core::utils::seeding_rule::{
 use serde_json::{Map, Value};
 
 use crate::ui::control_input;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
 use crate::ui::widgets::field_box;
@@ -370,7 +371,7 @@ pub(super) fn render_seeding_tab(
             div()
                 .text_size(sp(11.5))
                 .text_color(palette.text_2)
-                .child(t.t("task.seeding-in-place-note")),
+                .child(paragraph(t.t("task.seeding-in-place-note"))),
         );
     }
     let cfg = view.core.get_config().unwrap_or(Value::Null);
@@ -415,7 +416,7 @@ pub(super) fn render_seeding_tab(
                 div()
                     .text_size(sp(11.))
                     .text_color(palette.text_3)
-                    .child(t.t("task.seeding-ed2k-sharing-off")),
+                    .child(paragraph(t.t("task.seeding-ed2k-sharing-off"))),
             )
         })
         .when(s.leftover, |col| {
@@ -423,7 +424,7 @@ pub(super) fn render_seeding_tab(
                 div()
                     .text_size(sp(11.))
                     .text_color(palette.text_3)
-                    .child(t.t("task.seeding-leftover-values")),
+                    .child(paragraph(t.t("task.seeding-leftover-values"))),
             )
         })
         .when_some(warning, |col, msg| {
@@ -437,7 +438,7 @@ pub(super) fn render_seeding_tab(
                     .bg(palette.warning_soft)
                     .text_size(sp(11.))
                     .text_color(palette.warning)
-                    .child(msg),
+                    .child(paragraph(msg)),
             )
         })
 }
@@ -482,18 +483,18 @@ fn render_seeding_radios(
                         h_flex()
                             .flex_row_dir(cx)
                             .gap(gap::GROUP)
-                            .child(div().flex_1().child(field_box(
+                            .child(div().flex_1().min_w_0().child(field_box(
                                 t.t("preferences.seed-ratio"),
-                                control_input(&s.ratio_input, palette),
+                                control_input(&s.ratio_input, palette, cx),
                                 palette,
                             )))
-                            .child(div().flex_1().child(field_box(
+                            .child(div().flex_1().min_w_0().child(field_box(
                                 format!(
                                     "{} ({})",
                                     t.t("preferences.seed-time"),
                                     t.t("preferences.seed-time-unit")
                                 ),
-                                control_input(&s.time_input, palette),
+                                control_input(&s.time_input, palette, cx),
                                 palette,
                             ))),
                     )
@@ -501,7 +502,7 @@ fn render_seeding_radios(
                         div()
                             .text_size(sp(11.))
                             .text_color(palette.text_3)
-                            .child(t.t("task.seeding-limits-hint")),
+                            .child(paragraph(t.t("task.seeding-limits-hint"))),
                     )
                     .when(limits_invalid, |col| {
                         col.child(

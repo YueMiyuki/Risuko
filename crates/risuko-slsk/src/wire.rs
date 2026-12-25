@@ -8,8 +8,10 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use crate::error::SlskError;
 
 pub const MAX_FRAME: usize = 32 << 20;
+#[cfg(test)]
 pub const MAX_INFLATED: usize = 256 << 20;
 pub const MAX_INFLATED_SEARCH: usize = 16 << 20;
+pub const MAX_INFLATED_FOLDER: usize = 32 << 20;
 pub const MAX_SHARE_LIST: usize = 128 << 20;
 pub const MAX_INFLATED_SHARES: usize = 512 << 20;
 pub const MAX_INIT_FRAME: usize = 1024;
@@ -179,6 +181,7 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap_or_default()
 }
 
+#[cfg(test)]
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>, SlskError> {
     decompress_max(data, MAX_INFLATED)
 }

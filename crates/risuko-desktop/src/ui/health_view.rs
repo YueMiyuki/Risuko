@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +19,7 @@ use risuko_core::utils::format::format_local_datetime_with_secs;
 use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset, page_inset};
 
 use super::model::{BackgroundRefreshMode, DesktopConfig};
@@ -271,14 +271,17 @@ impl HealthView {
                     .as_ref()
                     .map(|r| r.log_path.trim())
                     .filter(|p| !p.is_empty())
-                    .map(Path::new);
-                let res = match target_path {
-                    Some(p) => os_services::reveal_in_folder(p),
-                    None => os_services::open_path(&self.core.log_dir),
-                };
-                if let Err(e) = res {
-                    toast::error(e, window, cx);
-                }
+                    .map(std::path::PathBuf::from);
+                let log_dir = self.core.log_dir.clone();
+                toast::open_off_thread(
+                    move || match target_path {
+                        Some(p) => os_services::reveal_in_folder(&p),
+                        None => os_services::open_path(&log_dir),
+                    },
+                    |_, _| {},
+                    window,
+                    cx,
+                );
             }
             HealthFixKind::RestartEngine => {
                 if self.restarting_engine {
@@ -660,8 +663,17 @@ impl Render for HealthView {
                     .border_color(palette.danger.opacity(0.35))
                     .text_size(sp(13.))
                     .text_color(palette.danger)
-                    .child(Icon::new(IconName::CircleAlert).size(px(16.)))
-                    .child(t.t_args("health.error", &[("error", err)])),
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .size(px(16.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(paragraph(t.t_args("health.error", &[("error", err)]))),
+                    ),
             );
         }
 
@@ -688,6 +700,7 @@ impl Render for HealthView {
         } else if self.loading_all {
             inner = inner.child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .py(inset::EMPTY)
                     .items_center()
                     .justify_center()

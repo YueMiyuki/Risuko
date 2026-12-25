@@ -130,9 +130,9 @@ pub fn trash_targets_for_task(task: &Value) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut targets = Vec::new();
     // Until it finishes, a Soulseek task owns its partial file and not whatever has its final name
-    if task.get("kind").and_then(Value::as_str) == Some("slsk")
-        && task.get("status").and_then(Value::as_str) != Some("complete")
-    {
+    let slsk_finished = task.get("status").and_then(Value::as_str) == Some("complete")
+        || task.get("completedBeforeRemove").and_then(Value::as_bool) == Some(true);
+    if task.get("kind").and_then(Value::as_str) == Some("slsk") && !slsk_finished {
         return unfinished_slsk_part(task, dir)
             .filter(|part| is_inside_base(part, &base))
             .into_iter()
@@ -271,6 +271,10 @@ mod tests {
         assert!(targets[0].contains("song.mp3.") && targets[0].ends_with(".part"));
 
         task["status"] = json!("complete");
+        assert_eq!(trash_targets_for_task(&task), ["/downloads/song.mp3"]);
+
+        task["status"] = json!("active");
+        task["completedBeforeRemove"] = json!(true);
         assert_eq!(trash_targets_for_task(&task), ["/downloads/song.mp3"]);
     }
 

@@ -24,6 +24,7 @@ const ARIA2NEXT_PRODUCT: &str = "aria2-next";
 const ARIA2NEXT_VERSION: &str = "1.37.0";
 
 const RPC_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+const ACCEPT_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
 const RPC_BLOCKED_OPTION_STEM: &str = "risukocompletionscript";
 const RPC_BLOCKED_OPTION_NAMES: [&str; 6] = [
     "usenetprofiles",
@@ -52,13 +53,17 @@ const WEBSITE_BLOCKED_METHODS: [&str; 16] = [
     "risuko.updateRoutingRule",
     "risuko.removeRoutingRule",
 ];
-const APP_ONLY_OPTIONS: [&str; 6] = [
+const APP_ONLY_OPTIONS: [&str; 10] = [
     "slsk-enable",
     "slsk-server",
+    "slsk-listen-port",
     "slsk-download-dir",
+    "slsk-file-in-parent-folder",
     "slsk-username",
     "slsk-share-enable",
     "slsk-share-dirs",
+    "slsk-upload-slots",
+    "slsk-max-queued-per-user",
 ];
 const RPC_SECRET_MASK: &str = "********";
 const RPC_SECRET_OPTIONS: [&str; 7] = [
@@ -280,9 +285,18 @@ impl RpcServer {
                     biased;
                     _ = rx.changed() => break,
                     accepted = listener.accept() => {
-                        let Ok((stream, peer)) = accepted else {
-                            continue;
+                        let (stream, peer) = match accepted {
+                            Ok(accepted) => accepted,
+                            Err(e) => {
+                                // Out of file descriptors, accept fails again at once
+                                tracing::debug!("RPC accept failed: {e}");
+                                tokio::select! {
+                                    _ = rx.changed() => break,
+                                    _ = tokio::time::sleep(ACCEPT_RETRY_PAUSE) => continue,
+                                }
+                            }
                         };
+                        let _ = stream.set_nodelay(true);
                         let loopback = peer.ip().to_canonical().is_loopback()
                             && stream.local_addr().is_ok_and(|a| a.ip().to_canonical().is_loopback());
                         let state = state.clone();
@@ -850,9 +864,10 @@ async fn handle_ws_connection(state: RpcState, mut socket: WsStream) {
             event = event_rx.recv() => {
                 match event {
                     Ok(event) if ws_authenticated => {
-                        let notification = event.to_notification(aria2_namespace);
-                        if !ws_send_json(&mut socket, &notification).await {
-                            break;
+                        if let Some(notification) = event.to_notification(aria2_namespace) {
+                            if !ws_send_json(&mut socket, &notification).await {
+                                break;
+                            }
                         }
                     }
                     Ok(_) => {}
@@ -915,11 +930,7 @@ async fn process_single_request(state: &RpcState, mut request: Value) -> Option<
     };
 
     Some(match result {
-        Ok(value) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": value,
-        }),
+        Ok(value) => rpc_result(id, value),
         Err(RpcError { code, message }) => rpc_error(id, code, &message),
     })
 }
@@ -1364,9 +1375,9 @@ async fn current_options(state: &RpcState) -> EngineOptions {
 
 // a saved login is the user's to hand out, never an RPC client's
 fn refuse_saved_login(options: &Map<String, Value>) -> Result<(), RpcError> {
-    if let Some(key) = APP_ONLY_OPTIONS
-        .iter()
-        .find(|key| options.contains_key(**key))
+    if let Some(key) = options
+        .keys()
+        .find(|key| key.starts_with("slsk-") || APP_ONLY_OPTIONS.contains(&key.as_str()))
     {
         return Err(invalid_params(format!(
             "{key} can only be changed from the app"
@@ -1431,20 +1442,27 @@ async fn check_routing_rule(
         .map_err(invalid_params)
 }
 
-async fn keeps_stored_dir(state: &RpcState, rule: &super::routing::TaskRoutingRule) -> bool {
-    state
-        .manager
-        .list_routing_rules()
-        .await
-        .into_iter()
-        .find(|stored| stored.id == rule.id)
-        .is_some_and(|stored| stored.dir == rule.dir)
+async fn stored_routing_rule(
+    state: &RpcState,
+    id: &str,
+) -> Option<super::routing::TaskRoutingRule> {
+    let rules = state.manager.list_routing_rules().await;
+    rules.into_iter().find(|stored| stored.id == id)
 }
 
 fn decode_base64(data: &str) -> Result<Vec<u8>, RpcError> {
     base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|e| RpcError::from(format!("Invalid base64: {e}")))
+}
+
+// json! would deep copy the result, which can be very large
+fn rpc_result(id: Value, result: Value) -> Value {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
+    envelope.insert("id".to_string(), id);
+    envelope.insert("result".to_string(), result);
+    Value::Object(envelope)
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
@@ -1515,6 +1533,8 @@ fn dispatch_method<'a>(
                             manager.add_media_task(&uris[0], options).await?
                         }
                         UriKind::LegacyP2p(TaskKind::Slsk) if !state.from_website => {
+                            risuko_slsk::parse_slsk_uri(&uris[0])
+                                .map_err(|e| invalid_params(e.to_string()))?;
                             manager
                                 .add_legacy_p2p_task(TaskKind::Slsk, &uris[0], options)
                                 .await?
@@ -1754,6 +1774,7 @@ fn dispatch_method<'a>(
                     size,
                 }
                 .to_uri();
+                risuko_slsk::parse_slsk_uri(&uri).map_err(|e| invalid_params(e.to_string()))?;
                 let gid = state
                     .manager
                     .add_legacy_p2p_task(TaskKind::Slsk, &uri, options)
@@ -1945,7 +1966,18 @@ fn dispatch_method<'a>(
             "risuko.getGlobalOption" => {
                 let options = state.manager.get_global_option().await;
                 Ok(match (state.compat, options) {
-                    (RpcCompatMode::Standard, options) => mask_secret_options(options),
+                    (RpcCompatMode::Standard, options) => {
+                        let mut masked = mask_secret_options(options);
+                        if state.from_website {
+                            if let Value::Object(map) = &mut masked {
+                                map.retain(|key, _| {
+                                    !key.starts_with("slsk-")
+                                        && !APP_ONLY_OPTIONS.contains(&key.as_str())
+                                });
+                            }
+                        }
+                        masked
+                    }
                     (RpcCompatMode::Aria2Next, Value::Object(mut map)) => {
                         map.retain(|key, _| PBH_READABLE_OPTIONS.contains(&key.as_str()));
                         Value::Object(map)
@@ -2104,10 +2136,16 @@ fn dispatch_method<'a>(
                     .into_iter()
                     .next()
                     .ok_or_else(|| RpcError::from("Invalid routing rule".to_string()))?;
-                let rule = serde_json::from_value::<super::routing::TaskRoutingRule>(rule_value)
-                    .map_err(|e| RpcError::from(format!("Invalid routing rule: {e}")))?;
-                if !keeps_stored_dir(state, &rule).await {
+                let has_label = rule_value.get("label").is_some();
+                let mut rule =
+                    serde_json::from_value::<super::routing::TaskRoutingRule>(rule_value)
+                        .map_err(|e| RpcError::from(format!("Invalid routing rule: {e}")))?;
+                let stored = stored_routing_rule(state, &rule.id).await;
+                if stored.as_ref().is_none_or(|stored| stored.dir != rule.dir) {
                     check_routing_rule(state, &rule).await?;
+                }
+                if let Some(stored) = stored.filter(|_| !has_label) {
+                    rule.label = stored.label;
                 }
                 state.manager.update_routing_rule(rule).await?;
                 Ok(Value::String("OK".into()))
@@ -4135,6 +4173,11 @@ mod tests {
         assert_eq!(stored[0].pattern, "*.img");
         assert_eq!(stored[0].dir, mine);
 
+        let unlabelled = json!({"id": "m", "pattern": "*.img", "dir": mine});
+        let response = call(&state, "aria2.updateRoutingRule", vec![unlabelled]).await;
+        assert_eq!(response["result"], "OK", "{response}");
+        assert_eq!(state.manager.list_routing_rules().await, stored);
+
         for (id, dir) in [("m", &other), ("x", &mine), ("x", &other), ("d", &mine)] {
             let response = call(
                 &state,
@@ -5025,5 +5068,101 @@ mod tests {
         assert!(rpc_paths::check_global_options(toggle.as_object().unwrap(), true).is_err());
         let login = json!({ crate::engine::saved_login::OPTION: "dest-1" });
         assert!(refuse_saved_login(login.as_object().unwrap()).is_err());
+    }
+
+    #[tokio::test]
+    async fn rpc_change_option_rejects_torrent_layout_mutations_and_tell_status_hides_internal_flags(
+    ) {
+        let (state, dir) = make_rpc_state("secret").await;
+        let mut pause = Map::new();
+        pause.insert("pause".into(), json!(true));
+        let gid = state
+            .manager
+            .add_magnet_task(&format!("magnet:?xt=urn:btih:{}", "ab".repeat(20)), pause)
+            .await
+            .unwrap();
+
+        for opts in [
+            json!({"dir": dir.path().join("sub").to_string_lossy()}),
+            json!({"out": "other.bin"}),
+            json!({"bt-create-subfolder": false}),
+        ] {
+            let resp = call(
+                &state,
+                "aria2.changeOption",
+                vec![json!(&gid), opts.clone()],
+            )
+            .await;
+            assert!(
+                resp.get("error").is_some(),
+                "expected rejection for {opts}: {resp}"
+            );
+        }
+
+        let detail = state.manager.tell_status_detail(&gid).await.unwrap();
+        assert_eq!(detail["btFilesInitialized"], json!(false));
+        assert_eq!(detail["seedInPlace"], json!(false));
+
+        let status = call(&state, "aria2.tellStatus", vec![json!(&gid)]).await;
+        let result = status.get("result").unwrap();
+        assert!(result.get("btFilesInitialized").is_none(), "{result}");
+        assert!(result.get("seedInPlace").is_none(), "{result}");
+        assert!(result.get("completedBeforeRemove").is_none(), "{result}");
+    }
+
+    #[tokio::test]
+    async fn rpc_rejects_all_slsk_options_and_hides_them_from_websites() {
+        let (mut state, _dir) = make_rpc_state("secret").await;
+        let slsk_keys = [
+            ("slsk-enable", json!(true)),
+            ("slsk-username", json!("alice")),
+            ("slsk-server", json!("evil.example:2242")),
+            ("slsk-listen-port", json!(2234)),
+            ("slsk-download-dir", json!("/tmp/slsk")),
+            ("slsk-file-in-parent-folder", json!(true)),
+            ("slsk-share-enable", json!(true)),
+            ("slsk-share-dirs", json!(["/tmp"])),
+            ("slsk-upload-slots", json!(4)),
+            ("slsk-max-queued-per-user", json!(10)),
+        ];
+
+        for (key, value) in &slsk_keys {
+            let mut opts = Map::new();
+            opts.insert((*key).into(), value.clone());
+            let resp = call(
+                &state,
+                "aria2.changeGlobalOption",
+                vec![Value::Object(opts)],
+            )
+            .await;
+            assert!(
+                resp.get("error").is_some(),
+                "expected RPC rejection for {key}: {resp}"
+            );
+        }
+
+        let bad_uri = call(
+            &state,
+            "aria2.addUri",
+            vec![json!(["slsk://onlyuser"]), json!({})],
+        )
+        .await;
+        assert!(bad_uri.get("error").is_some(), "{bad_uri}");
+
+        let mut internal = Map::new();
+        for (key, value) in &slsk_keys {
+            internal.insert((*key).into(), value.clone());
+        }
+        state.manager.change_global_option(internal).await;
+
+        state.from_website = true;
+        let global = call(&state, "aria2.getGlobalOption", vec![]).await;
+        let result = global["result"].as_object().unwrap();
+        for (key, _) in &slsk_keys {
+            assert!(
+                !result.contains_key(*key),
+                "website getGlobalOption leaked {key}"
+            );
+        }
     }
 }

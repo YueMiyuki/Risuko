@@ -22,7 +22,17 @@
 		"completion-script-enabled",
 		"completion-script-command",
 		"completion-script-args",
-		"log-dir-override"
+		"log-dir-override",
+		"slsk-enable",
+		"slsk-server",
+		"slsk-listen-port",
+		"slsk-download-dir",
+		"slsk-file-in-parent-folder",
+		"slsk-username",
+		"slsk-share-enable",
+		"slsk-share-dirs",
+		"slsk-upload-slots",
+		"slsk-max-queued-per-user"
 	],
 	"secretSyncKeys": [
 		"rpc-secret",

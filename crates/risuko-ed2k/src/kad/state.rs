@@ -140,7 +140,7 @@ pub fn save(config_dir: &Path, node_id: NodeId, contacts: &[Contact]) -> io::Res
             .write(true)
             .open(&temp_path)?;
         file.write_all(&payload)?;
-        file.sync_all()?;
+        risuko_util::sync_all(&file)?;
 
         let quarantined = match fs::symlink_metadata(&path) {
             Ok(metadata) if !metadata.file_type().is_file() => {

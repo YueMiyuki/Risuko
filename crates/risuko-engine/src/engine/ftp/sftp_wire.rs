@@ -325,8 +325,8 @@ impl RawSftpSession {
     async fn await_reply(
         &self,
         rx: oneshot::Receiver<PacketResult>,
+        secs: u64,
     ) -> Result<(u8, Vec<u8>), SftpError> {
-        let secs = self.timeout_secs.load(Ordering::Relaxed);
         let received = if secs > 0 {
             tokio::time::timeout(Duration::from_secs(secs), rx)
                 .await
@@ -360,8 +360,13 @@ impl RawSftpSession {
             id,
             armed: true,
         };
+        // queued reads and writes wait for those ahead, so their callers limit the gap between replies
+        let secs = match packet.get(4) {
+            Some(&(SSH_FXP_READ | SSH_FXP_WRITE)) => 0,
+            _ => self.timeout_secs.load(Ordering::Relaxed),
+        };
         self.write_frame(packet).await?;
-        let reply = self.await_reply(rx).await?;
+        let reply = self.await_reply(rx, secs).await?;
         guard.armed = false;
         Ok(reply)
     }
@@ -380,7 +385,8 @@ impl RawSftpSession {
         frame.push(SSH_FXP_INIT);
         frame.extend_from_slice(&3u32.to_be_bytes());
         self.write_frame(frame).await?;
-        let (kind, body) = self.await_reply(rx).await?;
+        let secs = self.timeout_secs.load(Ordering::Relaxed);
+        let (kind, body) = self.await_reply(rx, secs).await?;
         if kind != SSH_FXP_VERSION {
             return Err(SftpError::UnexpectedPacket);
         }
@@ -777,6 +783,48 @@ mod tests {
         first.await.unwrap().unwrap();
         third.await.unwrap().unwrap();
         assert!(seen.iter().all(|(_, b)| b.len() >= 9));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_reads_and_writes_outlive_the_request_timeout() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let session = RawSftpSession::new(client);
+        session.set_timeout(60);
+
+        let responder = tokio::spawn(async move {
+            let mut queued = Vec::new();
+            for _ in 0..4 {
+                let (kind, id, _) = read_frame(&mut server).await;
+                queued.push((kind, id));
+            }
+            for (kind, id) in queued {
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                let reply = if kind == SSH_FXP_READ {
+                    let mut buf = PacketBuilder::new(SSH_FXP_DATA, id);
+                    buf.put_bytes(b"data");
+                    buf.finish()
+                } else {
+                    status_ok_frame(id)
+                };
+                server.write_all(&reply).await.unwrap();
+            }
+            server
+        });
+
+        let (first, second, third, fourth) = tokio::join!(
+            session.read(b"h", 0, 4),
+            session.read(b"h", 4, 4),
+            session.write(b"h", 0, b"data"),
+            session.write(b"h", 4, b"data"),
+        );
+        assert_eq!(first.map(|r| r.data).unwrap(), b"data");
+        assert_eq!(second.map(|r| r.data).unwrap(), b"data");
+        third.unwrap();
+        fourth.unwrap();
+
+        let _silent = responder.await.unwrap();
+        let err = session.close(b"h").await.unwrap_err();
+        assert!(matches!(err, SftpError::Timeout), "{err:?}");
     }
 
     #[tokio::test(start_paused = true)]

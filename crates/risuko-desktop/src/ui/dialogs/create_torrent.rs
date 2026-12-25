@@ -24,12 +24,13 @@ use risuko_core::torrent_ops::{
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, tabular_nums, RisukoPalette};
 use crate::ui::toast;
-use crate::ui::widgets::IconBtn;
+use crate::ui::widgets::{progress_bar, IconBtn};
 use crate::ui::{
-    control_input, control_select, control_textarea, icon_button, prompt_directory, prompt_files,
+    control_input, control_select, icon_button, mono_textarea, prompt_directory, prompt_files,
     run_on_core, BoxUiAction, Choice,
 };
 
@@ -427,7 +428,7 @@ impl CreateTorrentView {
                     })
                     .child(
                         div().flex_1().min_w_0().child(
-                            control_input(&self.form.path, p)
+                            control_input(&self.form.path, p, cx)
                                 .readonly(true)
                                 .aria_label(t.t("task.create-torrent-source")),
                         ),
@@ -467,7 +468,7 @@ impl CreateTorrentView {
                     .items_center()
                     .child(
                         div().flex_1().min_w_0().child(
-                            control_input(&self.form.output, p)
+                            control_input(&self.form.output, p, cx)
                                 .readonly(true)
                                 .aria_label(t.t("task.create-torrent-save-to")),
                         ),
@@ -505,17 +506,19 @@ impl CreateTorrentView {
         ] {
             col = col.child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .gap(gap::GROUP)
                     .items_center()
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_w_0()
                             .child(div().text_size(sp(12.)).child(t.t(key)))
                             .child(
                                 div()
                                     .text_size(sp(11.))
                                     .text_color(p.text_2)
-                                    .child(t.t(hint)),
+                                    .child(paragraph(t.t(hint))),
                             ),
                     )
                     .child(
@@ -537,7 +540,7 @@ impl CreateTorrentView {
         col
     }
 
-    fn render_more_options(&self, t: &I18n, p: RisukoPalette) -> Div {
+    fn render_more_options(&self, t: &I18n, p: RisukoPalette, cx: &App) -> Div {
         let busy = self.is_busy();
         let form = &self.form;
         v_flex()
@@ -545,19 +548,19 @@ impl CreateTorrentView {
             .child(labeled_field(
                 t.t("task.create-torrent-web-seeds"),
                 p,
-                control_textarea(&form.web_seeds, p)
+                mono_textarea(&form.web_seeds, p, cx)
                     .disabled(busy)
                     .aria_label(t.t("task.create-torrent-web-seeds"))
-                    .font_family(mono_font_family())
                     .into_any_element(),
             ))
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .gap(gap::GROUP)
                     .child(labeled_field(
                         t.t("task.task-bittorrent-comment"),
                         p,
-                        control_input(&form.comment, p)
+                        control_input(&form.comment, p, cx)
                             .disabled(busy)
                             .aria_label(t.t("task.task-bittorrent-comment"))
                             .into_any_element(),
@@ -565,7 +568,7 @@ impl CreateTorrentView {
                     .child(labeled_field(
                         t.t("task.create-torrent-source-tag"),
                         p,
-                        control_input(&form.source_tag, p)
+                        control_input(&form.source_tag, p, cx)
                             .disabled(busy)
                             .aria_label(t.t("task.create-torrent-source-tag"))
                             .into_any_element(),
@@ -583,6 +586,7 @@ impl CreateTorrentView {
             .child(self.render_source_fields(&t, p, cx))
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .items_start()
                     .gap(gap::GROUP)
                     .child(labeled_field(
@@ -621,9 +625,10 @@ impl CreateTorrentView {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .text_size(sp(11.))
                                 .text_color(p.warning)
-                                .child(warning),
+                                .child(paragraph(warning)),
                         )
                         .child(
                             Button::new("ctor-use-v2")
@@ -642,15 +647,14 @@ impl CreateTorrentView {
             .child(labeled_field(
                 t.t("task.create-torrent-trackers"),
                 p,
-                control_textarea(&form.trackers, p)
+                mono_textarea(&form.trackers, p, cx)
                     .disabled(busy)
                     .aria_label(t.t("task.create-torrent-trackers"))
-                    .font_family(mono_font_family())
                     .into_any_element(),
             ))
             .child(self.render_toggles(&t, p, cx))
             .child(
-                h_flex().child(
+                h_flex().flex_row_dir(cx).child(
                     Button::new("ctor-more")
                         .small()
                         .ghost()
@@ -667,7 +671,9 @@ impl CreateTorrentView {
                         })),
                 ),
             )
-            .when(form.more, |col| col.child(self.render_more_options(&t, p)))
+            .when(form.more, |col| {
+                col.child(self.render_more_options(&t, p, cx))
+            })
     }
 
     fn render_result(
@@ -681,13 +687,14 @@ impl CreateTorrentView {
             .gap(gap::PEER)
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .gap(gap::PEER)
                     .child(
                         Icon::new(IconName::CircleCheck)
                             .size(px(18.))
                             .text_color(p.success),
                     )
-                    .child(result.name.clone()),
+                    .child(div().min_w_0().child(paragraph(result.name.clone()))),
             )
             .child(t.t_args(
                 "task.create-torrent-summary",
@@ -700,11 +707,9 @@ impl CreateTorrentView {
                 col.child(t.t("task.create-torrent-seeding"))
             })
             .when_some(result.seed_error.as_ref(), |col, error| {
-                col.child(
-                    div()
-                        .text_color(p.danger)
-                        .child(t.t_args("task.create-torrent-seed-failed", &[("error", error)])),
-                )
+                col.child(div().text_color(p.danger).child(paragraph(
+                    t.t_args("task.create-torrent-seed-failed", &[("error", error)]),
+                )))
             });
         for (key, value) in [
             ("task.create-torrent-saved-to", Some(&result.output)),
@@ -734,6 +739,7 @@ impl CreateTorrentView {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut row = h_flex()
+            .flex_row_dir(cx)
             .gap(gap::PEER)
             .items_center()
             .p(inset::CONTROL)
@@ -784,9 +790,10 @@ impl CreateTorrentView {
             CreateState::Idle | CreateState::Done(_) => None,
         };
         h_flex()
+            .flex_row_dir(cx)
             .flex_shrink_0()
             .items_center()
-            .justify_end()
+            .justify_flex_end()
             .gap(gap::PEER)
             .border_t_1()
             .border_color(p.border)
@@ -803,20 +810,7 @@ impl CreateTorrentView {
                         .min_w_0()
                         .flex_1()
                         .gap(gap::BOUND)
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(5.))
-                                .rounded_full()
-                                .bg(p.surface_2)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(gpui_kit::relative(pc as f32))
-                                        .bg(p.primary),
-                                ),
-                        )
+                        .child(progress_bar(pc as f32, p.primary, 5.0, p, cx))
                         .child(
                             div()
                                 .truncate()
@@ -966,7 +960,7 @@ impl Render for CreateTorrentView {
                         .py(inset::CONTROL)
                         .text_size(sp(11.))
                         .text_color(p.text_2)
-                        .child(t.t("task.create-torrent-add-task-waiting")),
+                        .child(paragraph(t.t("task.create-torrent-add-task-waiting"))),
                 )
             })
             .child(self.render_footer(&t, p, cx))

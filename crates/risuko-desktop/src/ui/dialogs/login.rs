@@ -4,6 +4,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::animation::cubic_bezier;
 use gpui_kit::base::motion::Transition;
+use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::input::{Enter as InputEnter, InputContentType, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -14,7 +15,9 @@ use gpui_kit::{
 use risuko_core::cloud_auth::ServerAuthConfig;
 use risuko_core::RisukoCore;
 
+use crate::shell::os_services;
 use crate::ui::motion::swap_content;
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::gap;
 use crate::ui::theme::{sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
@@ -273,7 +276,7 @@ impl LoginDialogView {
                 div()
                     .text_size(sp(13.))
                     .text_color(palette.text_2)
-                    .child(instruction),
+                    .child(paragraph(instruction)),
             )
             .when(!link_only, |col| {
                 col.child(field_box(
@@ -289,7 +292,7 @@ impl LoginDialogView {
                             }
                         }))
                         .child(
-                            control_input(&self.code_input, palette)
+                            control_input(&self.code_input, palette, cx)
                                 .text_center()
                                 .text_size(sp(18.))
                                 .content_type(InputContentType::OneTimeCode),
@@ -299,6 +302,7 @@ impl LoginDialogView {
             })
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .justify_between()
                     .gap(gap::PEER)
                     .child(
@@ -329,6 +333,34 @@ impl LoginDialogView {
             .into_any_element()
     }
 
+    fn open_github_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.core.github_oauth_url();
+        let failed = self.core.i18n().t("app.open-url-failed");
+        self.step = LoginStep::Email {
+            waiting_github: true,
+        };
+        self.error = None;
+        cx.notify();
+        let opened = cx
+            .background_executor()
+            .spawn(async move { os_services::open_url(&url) });
+        cx.spawn_in(window, async move |this, cx| {
+            if opened.await.is_ok() {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if matches!(this.step, LoginStep::Email { .. }) {
+                    this.step = LoginStep::Email {
+                        waiting_github: false,
+                    };
+                }
+                toast::error(failed, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn render_email_step(
         &self,
         waiting_github: bool,
@@ -354,7 +386,7 @@ impl LoginDialogView {
                             }
                         }))
                         .child(
-                            control_input(&self.email_input, palette)
+                            control_input(&self.email_input, palette, cx)
                                 .content_type(InputContentType::EmailAddress),
                         ),
                     palette,
@@ -387,6 +419,7 @@ impl LoginDialogView {
             .when(github_enabled, |col| {
                 col.child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .gap(gap::PEER)
                         .child(
                             div().flex_1().child(
@@ -400,14 +433,7 @@ impl LoginDialogView {
                                     .loading(waiting_github)
                                     .disabled(self.busy)
                                     .on_click(cx.listener(|this, _, w, cx| {
-                                        let url = this.core.github_oauth_url();
-                                        if toast::open_url(&url, &this.core.i18n(), w, cx) {
-                                            this.step = LoginStep::Email {
-                                                waiting_github: true,
-                                            };
-                                            this.error = None;
-                                            cx.notify();
-                                        }
+                                        this.open_github_login(w, cx);
                                     }))
                                     .render(palette, cx),
                             ),
@@ -433,7 +459,7 @@ impl LoginDialogView {
                     div()
                         .text_size(sp(13.))
                         .text_color(palette.text_3)
-                        .child(t.t("sync.login-no-methods")),
+                        .child(paragraph(t.t("sync.login-no-methods"))),
                 )
             })
             .into_any_element()
@@ -556,13 +582,14 @@ impl Render for LoginDialogView {
         ModalFrame::new("login-dialog", px(400.), t.t("sync.login-title"), body)
             .closable(
                 "login-close",
+                t.t("window.close"),
                 cx.listener(|this, _, w, cx| {
                     if !this.busy {
                         (this.on_close)(w, cx);
                     }
                 }),
             )
-            .render(palette)
+            .render(palette, cx)
     }
 }
 

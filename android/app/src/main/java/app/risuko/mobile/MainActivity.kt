@@ -34,6 +34,7 @@ import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
+import app.risuko.mobile.bridge.RisukoNotifications
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.ui.RisukoApp
 import app.risuko.mobile.ui.theme.RisukoTheme
@@ -103,8 +104,9 @@ class MainActivity : ComponentActivity() {
         val initialDark =
             (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         setSystemBarsForTheme(initialDark)
+        val shared = RisukoViewModel.filesBeingShared()
         lifecycleScope.launch(Dispatchers.IO) {
-            pruneOldStagingFiles(cacheDir)
+            pruneOldStagingFiles(cacheDir, shared)
         }
         if (savedInstanceState == null) {
             handleIntent(intent)
@@ -150,9 +152,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.setVisible(true)
+    }
+
+    override fun onStop() {
+        viewModel.setVisible(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         RisukoForegroundService.resetTimeout()
+        ScheduleAlarm.apply(this)
+        RisukoNotifications.resync(applicationContext)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -334,12 +348,12 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        private fun pruneOldStagingFiles(cacheDir: File) {
+        internal fun pruneOldStagingFiles(cacheDir: File, keep: Set<File>) {
             val stagingDir = File(cacheDir, "share-staging")
             if (!stagingDir.isDirectory) return
             val cutoff = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(24)
             stagingDir.listFiles()?.forEach { child ->
-                if (child.isFile && child.lastModified() < cutoff) {
+                if (child.isFile && child !in keep && child.lastModified() < cutoff) {
                     runCatching { child.delete() }
                 }
             }

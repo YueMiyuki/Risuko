@@ -2,9 +2,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use gpui_kit::layer_shell::{
+    Anchor, KeyboardInteractivity, Layer, LayerShellNotSupportedError, LayerShellOptions,
+};
 use gpui_kit::{
-    point, px, size, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, DisplayId, Global,
-    Pixels, Size, WeakEntity, Window, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
+    point, px, size, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, DisplayId, Entity,
+    Global, Pixels, Render, Size, WeakEntity, Window, WindowBounds, WindowDecorations, WindowKind,
+    WindowOptions,
 };
 use risuko_core::runtime_policies::CoreEvent;
 use risuko_core::RisukoCore;
@@ -15,7 +20,7 @@ use crate::shell::{
 };
 use crate::ui::clip_prompt_view::ClipPromptView;
 use crate::ui::flyout_view::FlyoutView;
-use crate::ui::model::{DesktopConfig, NotifyMode, ProgressBarMode, SpeedometerMode};
+use crate::ui::model::{Completion, DesktopConfig, NotifyMode, ProgressBarMode, SpeedometerMode};
 use crate::ui::toast;
 use crate::ui::workspace_view::WorkspaceView;
 use crate::ui::{run_on_core, spawn_on_core};
@@ -376,7 +381,7 @@ fn handle_download_complete_shell(
     core: &Arc<RisukoCore>,
     name: &str,
     folder_path: Option<&String>,
-    seeded: bool,
+    completion: Completion,
     cx: &mut App,
 ) {
     if let Some(path) = folder_path {
@@ -386,13 +391,16 @@ fn handle_download_complete_shell(
         return;
     }
     let t = core.i18n();
-    let (title, body) = if seeded {
-        (
+    let (title, body) = match completion {
+        Completion::Whole => (t.t("task.download-complete-notify"), name.to_string()),
+        Completion::MissingParts => (
+            t.t("task.download-complete-notify"),
+            format!("{name}\n{}", t.t("task.missing-parts")),
+        ),
+        Completion::Seeding => (
             t.t("task.bt-download-complete-notify"),
             format!("{name}\n{}", t.t("task.bt-download-complete-tips")),
-        )
-    } else {
-        (t.t("task.download-complete-notify"), name.to_string())
+        ),
     };
     os_services::show_os_notification(core, title, body, folder_path.cloned(), cx);
 }
@@ -452,9 +460,11 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
             ref name,
             ref folder_path,
             seeded,
+            missing_parts,
             ..
         } => {
-            handle_download_complete_shell(core, name, folder_path.as_ref(), seeded, cx);
+            let completion = Completion::new(seeded, missing_parts);
+            handle_download_complete_shell(core, name, folder_path.as_ref(), completion, cx);
             with_main_workspace(core, false, cx, |ws, window, cx| {
                 ws.handle_ui_core_event(ev, window, cx);
             });
@@ -482,6 +492,7 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
         }
         CoreEvent::DownloadStarted { .. }
         | CoreEvent::DownloadStopped { .. }
+        | CoreEvent::FilesChecked(_)
         | CoreEvent::DownloadPaused { .. }
         | CoreEvent::MissedSchedules { .. }
         | CoreEvent::ShutdownCountdown { .. }
@@ -634,30 +645,32 @@ fn popup_origin(
     }
 }
 
-fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId>, Bounds<Pixels>) {
-    let win_w = f64::from(f32::from(win_size.width));
-    let win_h = f64::from(f32::from(win_size.height));
+#[cfg(not(target_os = "macos"))]
+type PopupWorkAndIcon = (
+    Option<DisplayId>,
+    (f64, f64, f64, f64),
+    Option<(f64, f64, f64, f64)>,
+);
 
-    #[cfg(target_os = "macos")]
-    if let Some(anchor) = tray::macos_popup_screen_and_anchor(cx) {
-        let target_id =
-            (anchor.display_id != 0).then(|| DisplayId::new(u64::from(anchor.display_id)));
-        let display_id = target_id
-            .and_then(|id| {
-                cx.displays()
-                    .into_iter()
-                    .find(|d| d.id() == id)
-                    .map(|d| d.id())
-            })
-            .or_else(|| cx.primary_display().map(|d| d.id()));
-        let (x, y) = popup_origin(anchor.icon, anchor.work, (win_w, win_h), false);
-        return (
-            display_id,
-            Bounds::new(point(px(x as f32), px(y as f32)), win_size),
-        );
-    }
-
-    let primary = cx.primary_display();
+#[cfg(not(target_os = "macos"))]
+fn non_macos_popup_work_and_icon(cx: &App) -> PopupWorkAndIcon {
+    let raw_anchor = tray::last_tray_anchor(cx).filter(|a| a.width > 0.0 || a.height > 0.0);
+    let primary = cx.primary_display().or_else(|| {
+        let displays = cx.displays();
+        if let Some(a) = raw_anchor {
+            if let Some(found) = displays.iter().find(|d| {
+                let b = d.bounds();
+                let bx = f64::from(f32::from(b.origin.x));
+                let by = f64::from(f32::from(b.origin.y));
+                let bw = f64::from(f32::from(b.size.width));
+                let bh = f64::from(f32::from(b.size.height));
+                a.x >= bx && a.x <= bx + bw && a.y >= by && a.y <= by + bh
+            }) {
+                return Some(found.clone());
+            }
+        }
+        displays.into_iter().next()
+    });
     let display_id = primary.as_ref().map(|d| d.id());
     let work = primary
         .as_ref()
@@ -672,10 +685,11 @@ fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId
         })
         .unwrap_or((0.0, 28.0, 1440.0, 872.0));
 
-    #[cfg(not(target_os = "macos"))]
-    let icon = tray::last_tray_anchor(cx).and_then(|a| {
-        if a.width <= 0.0 && a.height <= 0.0 {
-            return None;
+    let icon = raw_anchor.map(|a| {
+        #[cfg(target_os = "linux")]
+        if is_wayland_session() {
+            // Wayland StatusNotifierItem coordinates are already logical pixels
+            return (a.x, a.y, a.width, a.height);
         }
         let disp_w = primary
             .as_ref()
@@ -691,16 +705,65 @@ fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId
             .and_then(|r| r.last_scale_factor)
             .filter(|&s| s > 0.0)
             .unwrap_or(fallback_scale);
-        Some((a.x / scale, a.y / scale, a.width / scale, a.height / scale))
+        (a.x / scale, a.y / scale, a.width / scale, a.height / scale)
     });
-    #[cfg(target_os = "macos")]
-    let icon: Option<(f64, f64, f64, f64)> = None;
 
-    let (x, y) = popup_origin(icon, work, (win_w, win_h), cfg!(target_os = "windows"));
-    (
-        display_id,
-        Bounds::new(point(px(x as f32), px(y as f32)), win_size),
-    )
+    (display_id, work, icon)
+}
+
+fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId>, Bounds<Pixels>) {
+    let win_w = f64::from(f32::from(win_size.width));
+    let win_h = f64::from(f32::from(win_size.height));
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(anchor) = tray::macos_popup_screen_and_anchor(cx) {
+            let target_id =
+                (anchor.display_id != 0).then(|| DisplayId::new(u64::from(anchor.display_id)));
+            let display_id = target_id
+                .and_then(|id| {
+                    cx.displays()
+                        .into_iter()
+                        .find(|d| d.id() == id)
+                        .map(|d| d.id())
+                })
+                .or_else(|| cx.primary_display().map(|d| d.id()));
+            let (x, y) = popup_origin(anchor.icon, anchor.work, (win_w, win_h), false);
+            return (
+                display_id,
+                Bounds::new(point(px(x as f32), px(y as f32)), win_size),
+            );
+        }
+        let primary = cx.primary_display();
+        let display_id = primary.as_ref().map(|d| d.id());
+        let work = primary
+            .as_ref()
+            .map(|d| {
+                let vb = d.visible_bounds();
+                (
+                    f64::from(f32::from(vb.origin.x)),
+                    f64::from(f32::from(vb.origin.y)),
+                    f64::from(f32::from(vb.size.width)),
+                    f64::from(f32::from(vb.size.height)),
+                )
+            })
+            .unwrap_or((0.0, 28.0, 1440.0, 872.0));
+        let (x, y) = popup_origin(None, work, (win_w, win_h), false);
+        (
+            display_id,
+            Bounds::new(point(px(x as f32), px(y as f32)), win_size),
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (display_id, work, icon) = non_macos_popup_work_and_icon(cx);
+        let (x, y) = popup_origin(icon, work, (win_w, win_h), cfg!(target_os = "windows"));
+        (
+            display_id,
+            Bounds::new(point(px(x as f32), px(y as f32)), win_size),
+        )
+    }
 }
 
 pub fn open_or_focus_main(core: Arc<RisukoCore>, cx: &mut App) {
@@ -781,6 +844,73 @@ pub fn open_or_focus_main(core: Arc<RisukoCore>, cx: &mut App) {
     });
 }
 
+#[cfg(target_os = "linux")]
+fn is_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn layer_shell_placement(
+    icon: Option<(f64, f64, f64, f64)>,
+    work: (f64, f64, f64, f64),
+    win: (f64, f64),
+) -> (Anchor, (Pixels, Pixels, Pixels, Pixels)) {
+    let (wa_x, wa_y, _, wa_h) = work;
+    let Some((ix, iy, iw, ih)) = icon.filter(|(_, _, w, h)| *w > 0.0 || *h > 0.0) else {
+        return (
+            Anchor::TOP | Anchor::RIGHT,
+            (px(0.), px(POPUP_MARGIN_X as f32), px(0.), px(0.)),
+        );
+    };
+    let (ox, _) = popup_origin(Some((ix, iy, iw, ih)), work, win, false);
+    let left_margin = (ox - wa_x).max(POPUP_MARGIN_X);
+    let in_top_half = iy + ih / 2.0 < wa_y + wa_h / 2.0;
+    if in_top_half {
+        (
+            Anchor::TOP | Anchor::LEFT,
+            (px(0.), px(0.), px(0.), px(left_margin as f32)),
+        )
+    } else {
+        (
+            Anchor::BOTTOM | Anchor::LEFT,
+            (px(0.), px(0.), px(0.), px(left_margin as f32)),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_layer_shell_opts(namespace: &str, win_size: Size<Pixels>, cx: &App) -> WindowOptions {
+    let (display_id, work, icon) = non_macos_popup_work_and_icon(cx);
+    let win = (
+        f64::from(f32::from(win_size.width)),
+        f64::from(f32::from(win_size.height)),
+    );
+    let (anchor, margin) = layer_shell_placement(icon, work, win);
+    // Match the output whose work area computed left_margin; let the compositor pick when anchored to top-right
+    let target_display = if icon.is_some() { display_id } else { None };
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            win_size,
+        ))),
+        display_id: target_display,
+        window_decorations: Some(WindowDecorations::Client),
+        app_id: Some("app.risuko.Risuko".to_string()),
+        kind: WindowKind::LayerShell(LayerShellOptions {
+            namespace: namespace.to_string(),
+            layer: Layer::Overlay,
+            anchor,
+            exclusive_zone: None,
+            exclusive_edge: None,
+            margin: Some(margin),
+            keyboard_interactivity: KeyboardInteractivity::OnDemand,
+        }),
+        titlebar: None,
+        is_resizable: false,
+        ..Default::default()
+    }
+}
+
 fn popup_window_opts(win_size: Size<Pixels>, cx: &App) -> WindowOptions {
     let (display_id, bounds) = popup_window_placement(win_size, cx);
     WindowOptions {
@@ -792,6 +922,28 @@ fn popup_window_opts(win_size: Size<Pixels>, cx: &App) -> WindowOptions {
         is_resizable: false,
         ..Default::default()
     }
+}
+
+fn open_popup_window<V: Render>(
+    namespace: &str,
+    win_size: Size<Pixels>,
+    cx: &mut App,
+    mut build: impl FnMut(&mut Window, &mut App) -> Entity<V>,
+) -> gpui_kit::Result<(AnyWindowHandle, Entity<V>)> {
+    #[cfg(target_os = "linux")]
+    if is_wayland_session() {
+        let opts = wayland_layer_shell_opts(namespace, win_size, cx);
+        match gpui_kit::open_window(opts, cx, &mut build) {
+            Ok(pair) => return Ok(pair),
+            Err(err) if err.downcast_ref::<LayerShellNotSupportedError>().is_some() => {
+                tracing::debug!("LayerShell not supported by compositor, falling back to PopUp");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = namespace;
+    gpui_kit::open_window(popup_window_opts(win_size, cx), cx, &mut build)
 }
 
 pub fn toggle_flyout(core: Arc<RisukoCore>, cx: &mut App) {
@@ -821,16 +973,21 @@ pub fn toggle_flyout(core: Arc<RisukoCore>, cx: &mut App) {
         }
     }
 
-    let opts = popup_window_opts(size(px(396.), px(540.)), cx);
-    match gpui_kit::open_window(opts, cx, |window, cx| {
-        cx.new(|cx| FlyoutView::new(core.clone(), window, cx))
-    }) {
+    match open_popup_window(
+        "risuko-flyout",
+        size(px(396.), px(540.)),
+        cx,
+        |window, cx| cx.new(|cx| FlyoutView::new(core.clone(), window, cx)),
+    ) {
         Ok((handle, view)) => {
             let reg = registry_mut(cx);
             reg.flyout = Some(handle);
             reg.flyout_view = Some(view.downgrade());
             reg.last_flyout_blur = None;
-            let _ = cx.update_window(handle, |_, window, cx| record_scale_factor(window, cx));
+            let _ = cx.update_window(handle, |_, window, cx| {
+                record_scale_factor(window, cx);
+                window.activate_window();
+            });
         }
         Err(err) => tracing::warn!("Failed to open flyout window: {err}"),
     }
@@ -850,11 +1007,19 @@ pub fn close_flyout(core: &Arc<RisukoCore>, cx: &mut App) {
 
 pub fn show_clip_prompt(core: Arc<RisukoCore>, uri: String, cx: &mut App) {
     close_clip_prompt(&core, cx);
-    let opts = popup_window_opts(size(px(384.), px(156.)), cx);
-    match gpui_kit::open_window(opts, cx, |window, cx| {
-        cx.new(|cx| ClipPromptView::new(core.clone(), uri.clone(), window, cx))
-    }) {
-        Ok((handle, _)) => registry_mut(cx).clip_prompt = Some(handle),
+    match open_popup_window(
+        "risuko-clip-prompt",
+        size(px(384.), px(156.)),
+        cx,
+        |window, cx| cx.new(|cx| ClipPromptView::new(core.clone(), uri.clone(), window, cx)),
+    ) {
+        Ok((handle, _)) => {
+            registry_mut(cx).clip_prompt = Some(handle);
+            let _ = cx.update_window(handle, |_, window, cx| {
+                record_scale_factor(window, cx);
+                window.activate_window();
+            });
+        }
         Err(err) => tracing::warn!("Failed to open clipboard prompt: {err}"),
     }
 }
@@ -919,5 +1084,65 @@ mod tests {
             false,
         );
         assert_eq!((x, y), (10.0, 25.0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_layer_shell_defaults_to_top_right_without_anchor() {
+        use super::{layer_shell_placement, Anchor};
+        use gpui_kit::px;
+
+        let (anchor, margin) =
+            layer_shell_placement(None, (0.0, 0.0, 1920.0, 1080.0), (396.0, 540.0));
+        assert_eq!(anchor, Anchor::TOP | Anchor::RIGHT);
+        assert_eq!(margin, (px(0.), px(POPUP_MARGIN_X as f32), px(0.), px(0.)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_layer_shell_aligns_horizontally_with_top_tray_click() {
+        use super::{layer_shell_placement, Anchor};
+        use gpui_kit::px;
+
+        let (anchor, margin) = layer_shell_placement(
+            Some((1400.0, 14.0, 1.0, 1.0)),
+            (0.0, 0.0, 1920.0, 1080.0),
+            (396.0, 540.0),
+        );
+        assert_eq!(anchor, Anchor::TOP | Anchor::LEFT);
+        assert_eq!(margin.0, px(0.));
+        assert_eq!(margin.3, px(1202.5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_layer_shell_anchors_bottom_for_bottom_bar_click() {
+        use super::{layer_shell_placement, Anchor};
+        use gpui_kit::px;
+
+        let (anchor, margin) = layer_shell_placement(
+            Some((1880.0, 1060.0, 1.0, 1.0)),
+            (0.0, 0.0, 1920.0, 1080.0),
+            (396.0, 540.0),
+        );
+        assert_eq!(anchor, Anchor::BOTTOM | Anchor::LEFT);
+        assert_eq!(margin.2, px(0.));
+        assert_eq!(margin.3, px(1920.0 - 396.0 - POPUP_MARGIN_X as f32));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_layer_shell_converts_secondary_output_global_x_to_output_local_margin() {
+        use super::{layer_shell_placement, Anchor};
+        use gpui_kit::px;
+
+        let (anchor, margin) = layer_shell_placement(
+            Some((3000.0, 14.0, 1.0, 1.0)),
+            (2560.0, 0.0, 1280.0, 800.0),
+            (396.0, 540.0),
+        );
+        assert_eq!(anchor, Anchor::TOP | Anchor::LEFT);
+        assert_eq!(margin.0, px(0.));
+        assert_eq!(margin.3, px(242.5));
     }
 }

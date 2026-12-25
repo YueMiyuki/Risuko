@@ -49,6 +49,25 @@ fn to_val<T: serde::Serialize>(v: T) -> Result<Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
 }
 
+// Android reads only the first file of a listed task, and task_detail has the rest
+fn trim_list_task(task: &mut Value) {
+    let Some(task) = task.as_object_mut() else {
+        return;
+    };
+    task.remove("chunkProgress");
+    task.remove("mirrors");
+    if let Some(bt) = task.get_mut("bittorrent").and_then(Value::as_object_mut) {
+        bt.remove("announceList");
+    }
+    if let Some(files) = task.get_mut("files").and_then(Value::as_array_mut) {
+        files.truncate(1);
+        let uris = files.first_mut().and_then(|file| file.get_mut("uris"));
+        if let Some(uris) = uris.and_then(Value::as_array_mut) {
+            uris.truncate(1);
+        }
+    }
+}
+
 pub async fn dispatch_call(
     core: &Arc<RisukoCore>,
     method: &str,
@@ -98,10 +117,13 @@ pub async fn dispatch_call(
             let filter_text = opt_str(&params, "filterText");
             let filter_tag = opt_str(&params, "filterTag");
             let sort_desc = opt_bool(&params, "sortDesc", true);
-            to_val(
-                core.list_tasks(view, filter_text, filter_tag, sort_by, sort_desc)
-                    .await?,
-            )
+            let mut snapshot = core
+                .list_tasks(view, filter_text, filter_tag, sort_by, sort_desc)
+                .await?;
+            snapshot.tasks.iter_mut().for_each(trim_list_task);
+            let mut list = to_val(snapshot)?;
+            list["counts"]["retrying"] = core.policies.pending_retries().into();
+            Ok(list)
         }
         "task_detail" => {
             let gid = req_str(&params, "gid")?;
@@ -163,6 +185,10 @@ pub async fn dispatch_call(
         "stop_seeding" => Ok(json!({ "gid": core.stop_seeding(req_str(&params, "gid")?).await? })),
         "unpause_task" => Ok(json!({ "gid": core.unpause_task(req_str(&params, "gid")?).await? })),
         "restart_task" => Ok(json!({ "gid": core.restart_task(req_str(&params, "gid")?).await? })),
+        "check_task_files" => {
+            core.check_task_files(req_str(&params, "gid")?).await?;
+            Ok(json!({ "ok": true }))
+        }
         "batch_pause" => {
             let gids = opt_string_vec(&params, "gids");
             core.batch_pause(&gids).await?;
@@ -198,6 +224,7 @@ pub async fn dispatch_call(
             Ok(json!({ "ok": true }))
         }
         "get_missed_schedules" => to_val(core.get_missed_schedules().await?),
+        "get_scheduled_starts" => to_val(core.scheduled_starts().await?),
         "update_task" => {
             let gid = req_str(&params, "gid")?;
             let patch = params.get("patch").cloned().unwrap_or_else(|| json!({}));
@@ -246,7 +273,7 @@ pub async fn dispatch_call(
                 });
             let platform = HealthPlatformContext {
                 autostart_enabled: None,
-                sleep_inhibit_active: false,
+                sleep_inhibit_active: opt_bool(&params, "sleepInhibitActive", false),
                 vault_enabled: false,
             };
             to_val(
@@ -263,7 +290,13 @@ pub async fn dispatch_call(
                     .collect::<Vec<_>>()
             });
             let search = params.get("search").and_then(Value::as_str);
-            to_val(core.read_log_file(name, levels.as_deref(), search)?)
+            let mut log = to_val(core.read_log_file(name, levels.as_deref(), search)?)?;
+            if let Some(entries) = log.get_mut("entries").and_then(Value::as_array_mut) {
+                for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
+                    entry.remove("raw");
+                }
+            }
+            Ok(log)
         }
         "auth_snapshot" => to_val(core.auth_snapshot()),
         "request_otp" => {
@@ -377,6 +410,71 @@ pub async fn dispatch_call(
 mod tests {
     use super::*;
     use risuko_core::paths::AppPaths;
+
+    #[test]
+    fn list_tasks_entry_keeps_only_what_the_list_reads() {
+        let mut task = json!({
+            "gid": "a",
+            "chunkProgress": [1, 2],
+            "mirrors": [{ "uri": "https://a.example/f" }],
+            "bittorrent": { "info": { "name": "pack" }, "announceList": [["udp://t"]] },
+            "files": [
+                { "path": "/d/one", "uris": [{ "uri": "u1" }, { "uri": "u2" }] },
+                { "path": "/d/two", "uris": [] },
+            ],
+        });
+        trim_list_task(&mut task);
+        assert_eq!(
+            task,
+            json!({
+                "gid": "a",
+                "bittorrent": { "info": { "name": "pack" } },
+                "files": [{ "path": "/d/one", "uris": [{ "uri": "u1" }] }],
+            })
+        );
+    }
+
+    #[test]
+    fn read_log_file_sends_each_line_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let core =
+            RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
+                .expect("boot core");
+        let logs = tmp.path().join("logs");
+        std::fs::create_dir_all(&logs).expect("log dir");
+        std::fs::write(logs.join("risuko.log"), "a plain line\n").expect("write log");
+        core.runtime_handle().block_on(async {
+            let log = dispatch_call(&core, "read_log_file", json!({ "name": "risuko.log" }))
+                .await
+                .expect("read");
+            let entry = &log["entries"][0];
+            assert_eq!(entry["message"], "a plain line");
+            assert!(entry.get("raw").is_none());
+        });
+    }
+
+    #[test]
+    fn a_check_of_the_files_reaches_the_engine() {
+        let _guard = crate::ENGINE_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let core =
+            RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
+                .expect("boot core");
+        let free = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+        let port = free.local_addr().expect("address").port();
+        drop(free);
+        core.runtime_handle().block_on(async {
+            core.save_preference(json!({ "rpc-listen-port": port }), true)
+                .await
+                .expect("save the port");
+            core.start_engine().await.expect("start");
+            let refused = dispatch_call(&core, "check_task_files", json!({ "gid": "none" })).await;
+            assert_eq!(refused, Err("Torrent task none not found".to_string()));
+            core.stop_engine().await.expect("stop");
+        });
+    }
 
     #[test]
     fn dispatches_config_i18n_search_and_qr() {

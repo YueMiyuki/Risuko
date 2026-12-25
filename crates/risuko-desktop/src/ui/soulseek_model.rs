@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use risuko_core::i18n::I18n;
 use risuko_core::slsk_view::{HitFile, SearchHit};
 use risuko_engine::engine::slsk::{RemoteDir, RemoteFile};
 
@@ -35,7 +36,7 @@ impl Format {
         Format::Other,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn id(self) -> &'static str {
         match self {
             Format::Mp3 => "MP3",
             Format::Flac => "FLAC",
@@ -43,6 +44,15 @@ impl Format {
             Format::Aac => "AAC",
             Format::Wav => "WAV",
             Format::Other => "Other",
+        }
+    }
+
+    pub fn label(self, t: &I18n) -> String {
+        match self {
+            Format::Other => t.t("app.soulseek-format-other"),
+            Format::Mp3 | Format::Flac | Format::Ogg | Format::Aac | Format::Wav => {
+                self.id().to_string()
+            }
         }
     }
 
@@ -331,16 +341,35 @@ fn visible_files<'a>(
         .map(|(index, _)| index)
 }
 
-fn order_users(results: &Results, view: &View<'_>) -> Vec<usize> {
+fn filtered_user_counts(results: &Results, filters: &Filters) -> Vec<usize> {
+    results
+        .users
+        .iter()
+        .map(|user| {
+            if !filters.accepts_user(user) {
+                return 0;
+            }
+            if !filters.is_active() {
+                return user.files;
+            }
+            user.folders
+                .iter()
+                .map(|folder| visible_files(filters, folder).count())
+                .sum()
+        })
+        .collect()
+}
+
+fn order_users(results: &Results, view: &View<'_>, counts: &[usize]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..results.users.len())
-        .filter(|at| view.filters.accepts_user(&results.users[*at]))
+        .filter(|at| counts[*at] > 0)
         .collect();
     order.sort_by(|a, b| {
         let (x, y) = (&results.users[*a], &results.users[*b]);
         let ordering = match view.sort {
             SortKey::Speed => x.speed.cmp(&y.speed),
             SortKey::Queue => (!x.slot_free, x.queue).cmp(&(!y.slot_free, y.queue)),
-            SortKey::Files => x.files.cmp(&y.files),
+            SortKey::Files => counts[*a].cmp(&counts[*b]),
             SortKey::Name => x.user.to_lowercase().cmp(&y.user.to_lowercase()),
         };
         let ordering = if view.ascending {
@@ -353,10 +382,17 @@ fn order_users(results: &Results, view: &View<'_>) -> Vec<usize> {
     order
 }
 
-pub fn flatten(results: &Results, view: &View<'_>) -> (Vec<Flat>, Totals) {
+pub struct Flattened {
+    pub rows: Vec<Flat>,
+    pub totals: Totals,
+    pub user_counts: Vec<usize>,
+}
+
+pub fn flatten(results: &Results, view: &View<'_>) -> Flattened {
+    let user_counts = filtered_user_counts(results, view.filters);
     let mut rows = Vec::new();
     let mut totals = Totals::default();
-    for at in order_users(results, view) {
+    for at in order_users(results, view, &user_counts) {
         let user = &results.users[at];
         let mut folders: Vec<usize> = (0..user.folders.len())
             .filter(|f| {
@@ -375,13 +411,13 @@ pub fn flatten(results: &Results, view: &View<'_>) -> (Vec<Flat>, Totals) {
                 .cmp(&user.folders[*b].path.to_lowercase())
         });
         totals.users += 1;
+        totals.files += user_counts[at];
         rows.push(Flat::User(at));
+        if !view.open_users.contains(&at) {
+            continue;
+        }
         for f in folders {
             let folder = &user.folders[f];
-            totals.files += visible_files(view.filters, folder).count();
-            if !view.open_users.contains(&at) {
-                continue;
-            }
             rows.push(Flat::Folder(at, f));
             if view.open_folders.contains(&(at, f)) {
                 let mut files: Vec<usize> = visible_files(view.filters, folder).collect();
@@ -390,7 +426,11 @@ pub fn flatten(results: &Results, view: &View<'_>) -> (Vec<Flat>, Totals) {
             }
         }
     }
-    (rows, totals)
+    Flattened {
+        rows,
+        totals,
+        user_counts,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -403,6 +443,9 @@ pub struct LibraryFolder {
 pub struct Library {
     pub user: String,
     pub folders: Vec<LibraryFolder>,
+    lower_paths: Vec<String>,
+    known_lower: HashSet<String>,
+    depths: Vec<usize>,
     pub files: usize,
 }
 
@@ -416,33 +459,54 @@ impl Library {
             })
             .collect();
         folders.sort_by_cached_key(|folder| folder.path.to_lowercase());
+        let lower_paths: Vec<String> = folders.iter().map(|f| f.path.to_lowercase()).collect();
+        let known_lower: HashSet<String> = lower_paths.iter().cloned().collect();
+        let depths = lower_paths
+            .iter()
+            .map(|lower| {
+                lower
+                    .match_indices('\\')
+                    .filter(|(cut, _)| known_lower.contains(&lower[..*cut]))
+                    .count()
+            })
+            .collect();
         let files = folders.iter().map(|folder| folder.files.len()).sum();
         Library {
             user,
             folders,
+            lower_paths,
+            known_lower,
+            depths,
             files,
         }
     }
 
     pub fn depth(&self, at: usize) -> usize {
-        self.folders[at].path.matches('\\').count()
+        self.depths.get(at).copied().unwrap_or(0)
     }
 
     // Names such as "Music!" sort between a folder and its children
     pub fn has_children(&self, at: usize) -> bool {
-        let prefix = format!("{}\\", self.folders[at].path).to_lowercase();
-        let first = self
-            .folders
-            .partition_point(|folder| folder.path.to_lowercase() < prefix);
-        self.folders
+        let Some(lower) = self.lower_paths.get(at) else {
+            return false;
+        };
+        let prefix = format!("{lower}\\");
+        let first = self.lower_paths.partition_point(|path| *path < prefix);
+        self.lower_paths
             .get(first)
-            .is_some_and(|folder| folder.path.to_lowercase().starts_with(&prefix))
+            .is_some_and(|path| path.starts_with(&prefix))
     }
 
     pub fn matching_files(&self, at: usize, filter: &str) -> Vec<usize> {
+        let Some(folder) = self.folders.get(at) else {
+            return Vec::new();
+        };
         let needle = filter.trim().to_lowercase();
-        let folder = &self.folders[at];
-        let whole = needle.is_empty() || folder.path.to_lowercase().contains(&needle);
+        let whole = needle.is_empty()
+            || self
+                .lower_paths
+                .get(at)
+                .is_some_and(|lower| lower.contains(&needle));
         folder
             .files
             .iter()
@@ -457,33 +521,33 @@ impl Library {
         if !needle.is_empty() {
             return (0..self.folders.len())
                 .filter(|at| {
-                    let folder = &self.folders[*at];
-                    folder.path.to_lowercase().contains(&needle)
-                        || folder
+                    self.lower_paths[*at].contains(&needle)
+                        || self.folders[*at]
                             .files
                             .iter()
                             .any(|file| file.name.to_lowercase().contains(&needle))
                 })
                 .collect();
         }
-        let known: HashSet<&str> = self.folders.iter().map(|f| f.path.as_str()).collect();
         (0..self.folders.len())
             .filter(|at| {
-                let path = &self.folders[*at].path;
-                path.match_indices('\\').all(|(cut, _)| {
-                    let ancestor = &path[..cut];
-                    !known.contains(ancestor) || open.contains(ancestor)
+                let lower = &self.lower_paths[*at];
+                lower.match_indices('\\').all(|(cut, _)| {
+                    let ancestor = &lower[..cut];
+                    !self.known_lower.contains(ancestor) || open.contains(ancestor)
                 })
             })
             .collect()
     }
 
     pub fn subtree(&self, folder: &str) -> Vec<&FileItem> {
-        let prefix = format!("{folder}\\");
+        let target = folder.trim_end_matches('\\').to_lowercase();
+        let prefix = format!("{target}\\");
         self.folders
             .iter()
-            .filter(|f| f.path == folder || f.path.starts_with(&prefix))
-            .flat_map(|f| f.files.iter())
+            .zip(&self.lower_paths)
+            .filter(|(_, lower)| **lower == target || lower.starts_with(&prefix))
+            .flat_map(|(f, _)| f.files.iter())
             .collect()
     }
 }
@@ -554,9 +618,11 @@ mod tests {
             open_users: &users,
             open_folders: &folders,
         };
-        let (rows, totals) = flatten(&results, &view);
-        assert_eq!(totals, Totals { users: 1, files: 2 });
-        assert!(rows.iter().all(|row| !matches!(row, Flat::User(1))));
+        let out = flatten(&results, &view);
+        assert_eq!(out.totals, Totals { users: 1, files: 2 });
+        assert_eq!(out.user_counts[0], 2);
+        assert_eq!(out.user_counts[1], 0);
+        assert!(out.rows.iter().all(|row| !matches!(row, Flat::User(1))));
     }
 
     #[test]
@@ -573,11 +639,47 @@ mod tests {
                 open_users: &users,
                 open_folders: &folders,
             };
-            flatten(&results, &view).0.first().copied()
+            flatten(&results, &view).rows.first().copied()
         };
         assert_eq!(first_user(SortKey::Speed, false), Some(Flat::User(1)));
         assert_eq!(first_user(SortKey::Queue, true), Some(Flat::User(1)));
         assert_eq!(first_user(SortKey::Files, false), Some(Flat::User(0)));
+    }
+
+    #[test]
+    fn sort_by_files_uses_filtered_counts() {
+        let mut results = Results::default();
+        results.ingest(&[
+            hit(
+                json!({"username": "many_mp3", "slotFree": true, "uploadSpeed": 1, "queueLength": 0,
+                "files": [
+                    {"path": "a\\1.mp3", "size": 1},
+                    {"path": "a\\2.mp3", "size": 1},
+                    {"path": "a\\3.mp3", "size": 1},
+                    {"path": "a\\4.flac", "size": 1},
+                ]}),
+            ),
+            hit(
+                json!({"username": "two_flac", "slotFree": true, "uploadSpeed": 1, "queueLength": 0,
+                "files": [
+                    {"path": "b\\1.flac", "size": 1},
+                    {"path": "b\\2.flac", "size": 1},
+                ]}),
+            ),
+        ]);
+        let mut filters = Filters::default();
+        filters.toggle_format(Format::Flac);
+        let view = View {
+            filters: &filters,
+            sort: SortKey::Files,
+            ascending: false,
+            open_users: &HashSet::new(),
+            open_folders: &HashSet::new(),
+        };
+        assert_eq!(
+            flatten(&results, &view).rows.first().copied(),
+            Some(Flat::User(1))
+        );
     }
 
     #[test]
@@ -593,7 +695,7 @@ mod tests {
             open_users: &none,
             open_folders: &HashSet::new(),
         };
-        assert_eq!(flatten(&results, &view).0.len(), 2);
+        assert_eq!(flatten(&results, &view).rows.len(), 2);
         let users: HashSet<usize> = [0, 1].into_iter().collect();
         let view = View {
             filters: &filters,
@@ -602,7 +704,7 @@ mod tests {
             open_users: &users,
             open_folders: &HashSet::new(),
         };
-        assert_eq!(flatten(&results, &view).0.len(), 2 + 3);
+        assert_eq!(flatten(&results, &view).rows.len(), 2 + 3);
     }
 
     #[test]
@@ -628,9 +730,9 @@ mod tests {
             open_folders: &folders,
         };
         let started = std::time::Instant::now();
-        let (rows, totals) = flatten(&results, &view);
-        assert_eq!(totals.files, 80_000);
-        assert_eq!(rows.len(), 2000 + 2000 * 4 + 80_000);
+        let out = flatten(&results, &view);
+        assert_eq!(out.totals.files, 80_000);
+        assert_eq!(out.rows.len(), 2000 + 2000 * 4 + 80_000);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
@@ -692,16 +794,26 @@ mod tests {
     }
 
     #[test]
-    fn library_tree_hides_children_of_closed_folders() {
+    fn library_tree_hides_children_of_closed_folders_case_insensitively() {
         let lib = library();
         assert_eq!(lib.files, 3);
         let mut open = HashSet::new();
         assert_eq!(lib.visible_folders("", &open), vec![0, 3]);
-        open.insert("Music".to_string());
+        open.insert("music".to_string());
         assert_eq!(lib.visible_folders("", &open), vec![0, 1, 3]);
-        open.insert("Music\\Album".to_string());
+        open.insert("music\\album".to_string());
         assert_eq!(lib.visible_folders("", &open), vec![0, 1, 2, 3]);
         assert!(lib.has_children(0) && lib.has_children(1) && !lib.has_children(2));
+    }
+
+    #[test]
+    fn library_depth_counts_only_present_ancestors() {
+        let lib = library_of(&[
+            ("C:\\Users\\Alice\\Music", &[]),
+            ("C:\\Users\\Alice\\Music\\Album", &["01.mp3"]),
+        ]);
+        assert_eq!(lib.depth(0), 0);
+        assert_eq!(lib.depth(1), 1);
     }
 
     #[test]
@@ -712,10 +824,10 @@ mod tests {
     }
 
     #[test]
-    fn subtree_collects_nested_files_without_matching_siblings() {
+    fn subtree_collects_nested_files_case_insensitively() {
         let lib = library();
         let names: Vec<&str> = lib
-            .subtree("Music\\Album")
+            .subtree("music\\ALBUM")
             .iter()
             .map(|file| file.path.as_str())
             .collect();

@@ -170,6 +170,7 @@ fn render_speed_trend(model: &TaskDetailModel, t: &I18n, palette: RisukoPalette,
         .gap(gap::GROUP)
         .child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(gap::BOUND)
                 .text_size(sp(11.))
@@ -181,6 +182,7 @@ fn render_speed_trend(model: &TaskDetailModel, t: &I18n, palette: RisukoPalette,
     if uploads {
         legend = legend.child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(gap::BOUND)
                 .text_size(sp(11.))
@@ -304,6 +306,8 @@ fn render_split_bars(splits: &[(String, u8)], palette: RisukoPalette, cx: &App) 
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_row_dir(cx)
                             .flex_1()
                             .h(px(4.))
                             .rounded(px(2.))
@@ -332,7 +336,9 @@ fn render_split_bars(splits: &[(String, u8)], palette: RisukoPalette, cx: &App) 
 fn render_progress_section(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx: &App) -> Div {
     let is_active = matches!(task.status, TaskStatus::Active { .. });
     let is_seeder = matches!(task.status, TaskStatus::Active { seeding: true });
-    let eta = if is_active
+    let note = if matches!(task.status, TaskStatus::Checking { .. }) {
+        Some((t.t("task.checking-files"), palette.text_2))
+    } else if is_active
         && !is_seeder
         && task.download_speed > 0
         && task.total_length > task.completed_length
@@ -342,7 +348,10 @@ fn render_progress_section(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx
             task.download_speed,
             t,
         );
-        (!txt.is_empty()).then(|| format!("{} {txt}", t.t("task.remaining-prefix")))
+        (!txt.is_empty()).then(|| {
+            let left = format!("{} {txt}", t.t("task.remaining-prefix"));
+            (left, palette.text_3)
+        })
     } else {
         None
     };
@@ -365,7 +374,7 @@ fn render_progress_section(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx
                         .text_color(palette.text_1)
                         .child(format_progress_percent(
                             task.total_length,
-                            task.completed_length,
+                            task.shown_length(),
                         )),
                 )
                 .child(
@@ -374,7 +383,7 @@ fn render_progress_section(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx
                         .child(if task.total_length > 0 {
                             format!(
                                 "{} / {}",
-                                bytes_to_size_precision(task.completed_length, 2),
+                                bytes_to_size_precision(task.shown_length(), 2),
                                 bytes_to_size_precision(task.total_length, 2)
                             )
                         } else {
@@ -382,8 +391,8 @@ fn render_progress_section(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx
                         }),
                 ),
         );
-    if let Some(eta_text) = eta {
-        header = header.child(div().text_color(palette.text_3).child(eta_text));
+    if let Some((note, color)) = note {
+        header = header.child(div().text_color(color).child(note));
     }
 
     let mut box_el = card_box(palette)
@@ -394,6 +403,7 @@ fn render_progress_section(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx
             task.status.bar_color(&palette),
             5.,
             palette,
+            cx,
         ));
     if !task.split_progress.is_empty() {
         box_el = box_el.child(render_split_bars(&task.split_progress, palette, cx));
@@ -403,14 +413,15 @@ fn render_progress_section(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx
 
 fn render_activity_stats(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx: &App) -> Div {
     let is_seeder = matches!(task.status, TaskStatus::Active { seeding: true });
+    let checking = matches!(task.status, TaskStatus::Checking { .. });
     let mut tiles = Vec::new();
-    if !is_seeder {
+    if !is_seeder && !checking {
         tiles.push((
             t.t("task.task-download-speed"),
             format!("{}/s", bytes_to_size(task.download_speed)),
         ));
     }
-    if task.uploads {
+    if task.uploads && !checking {
         tiles.push((
             t.t("task.task-upload-speed"),
             format!("{}/s", bytes_to_size(task.upload_speed)),

@@ -10,14 +10,17 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _,
 };
 use risuko_core::i18n::I18n;
-use risuko_core::utils::format::{bytes_to_size, format_duration_localized, format_eta_localized};
+use risuko_core::utils::format::{
+    bytes_to_size, format_duration_localized, format_eta_localized, format_progress_percent,
+};
 
 use super::TaskDetailPanel;
 use crate::ui::model::{format_epoch_local, TaskItem, TaskStatus};
+use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, tabular_nums, RisukoPalette};
 use crate::ui::toast;
-use crate::ui::widgets::{card_box, pill_badge, BtnSize, IconBtn, UiBtn};
+use crate::ui::widgets::{card_box, items_flex_end, pill_badge, BtnSize, IconBtn, UiBtn};
 
 pub(super) fn stat_tile(label: String, value: String, palette: RisukoPalette) -> Div {
     v_flex()
@@ -70,7 +73,7 @@ pub(super) fn kv_row(
             h_flex()
                 .flex_row_dir(cx)
                 .items_start()
-                .justify_end()
+                .justify_flex_end()
                 .flex_1()
                 .gap(gap::BOUND)
                 .min_w_0()
@@ -81,7 +84,7 @@ pub(super) fn kv_row(
                         .text_end(cx)
                         .text_color(palette.text_1)
                         .when(mono, |el| el.font_family(mono_font_family()))
-                        .child(value),
+                        .child(paragraph(value)),
                 )
                 .when_some(extra, |el, x| el.child(x)),
         )
@@ -128,6 +131,15 @@ fn kv_row_trunc(
         )
 }
 
+fn size_text(task: &TaskItem) -> String {
+    let total = bytes_to_size(task.total_length);
+    if matches!(task.status, TaskStatus::Checking { .. }) {
+        total
+    } else {
+        format!("{} / {total}", bytes_to_size(task.completed_length))
+    }
+}
+
 fn render_stats_grid(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx: &App) -> Div {
     let is_seeder = matches!(task.status, TaskStatus::Active { seeding: true });
     let is_active = matches!(task.status, TaskStatus::Active { .. });
@@ -150,31 +162,31 @@ fn render_stats_grid(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx: &App
         "—".to_string()
     };
     let mut tiles = Vec::new();
-    if !is_seeder {
+    if matches!(task.status, TaskStatus::Checking { .. }) {
         tiles.push((
-            t.t("task.task-download-speed"),
-            format!("{}/s", bytes_to_size(task.download_speed)),
+            t.t("task.checking-files"),
+            format_progress_percent(task.total_length, task.shown_length()),
         ));
+    } else {
+        if !is_seeder {
+            tiles.push((
+                t.t("task.task-download-speed"),
+                format!("{}/s", bytes_to_size(task.download_speed)),
+            ));
+        }
+        if task.uploads {
+            tiles.push((
+                t.t("task.task-upload-speed"),
+                format!("{}/s", bytes_to_size(task.upload_speed)),
+            ));
+        }
+        tiles.push((t.t("task.remaining-prefix"), remaining));
     }
-    if task.uploads {
-        tiles.push((
-            t.t("task.task-upload-speed"),
-            format!("{}/s", bytes_to_size(task.upload_speed)),
-        ));
-    }
-    tiles.push((t.t("task.remaining-prefix"), remaining));
     tiles.push((t.t("task.task-connections"), task.connections.to_string()));
     if task.is_bt {
         tiles.push((t.t("task.task-num-seeders"), task.num_seeders.to_string()));
     }
-    tiles.push((
-        t.t("task.task-file-size"),
-        format!(
-            "{} / {}",
-            bytes_to_size(task.completed_length),
-            bytes_to_size(task.total_length)
-        ),
-    ));
+    tiles.push((t.t("task.task-file-size"), size_text(task)));
     let mut rows = v_flex().gap(gap::PEER);
     for pair in tiles.chunks(2) {
         let mut row = h_flex().flex_row_dir(cx).gap(gap::PEER);
@@ -318,11 +330,17 @@ fn render_error_row(
                     .child(t.t("task.task-error-info")),
             )
             .child(
-                v_flex()
+                items_flex_end(v_flex(), cx)
+                    .flex_1()
                     .min_w_0()
                     .gap(gap::BOUND)
-                    .items_end()
-                    .child(div().text_color(palette.danger).child(text))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_end(cx)
+                            .text_color(palette.danger)
+                            .child(paragraph(text)),
+                    )
                     .when_some(doc_url, |el, url| {
                         el.child(
                             UiBtn::new("detail-error-ref", t.t("task.open-error-code-reference"))
@@ -414,12 +432,10 @@ fn append_optional_general_rows(
             cx,
         ));
     }
-    if let Some(warn) = &task.usenet_warning {
-        let key = format!("task.usenet-warning-{warn}");
-        let label = t.t(&key);
+    if let Some(warning) = &task.warning {
         info = info.child(kv_row(
             t.t("task.task-warning"),
-            if label == key { warn.clone() } else { label },
+            warning.details(t),
             false,
             None,
             palette,
@@ -519,4 +535,24 @@ pub(super) fn render_general(
         col = col.child(render_bt_card(task, t, palette, cx));
     }
     col
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_check_does_not_make_a_download_look_smaller() {
+        let mut task = json!({
+            "gid": "g",
+            "status": "active",
+            "totalLength": "200",
+            "completedLength": "50"
+        });
+        assert_eq!(size_text(&TaskItem::from_value(&task)), "50 B / 200 B");
+        task["verifiedLength"] = json!("10");
+        assert_eq!(size_text(&TaskItem::from_value(&task)), "200 B");
+    }
 }

@@ -396,30 +396,57 @@ async fn searches_are_answered_from_the_shared_index() {
 #[tokio::test]
 async fn a_cancelled_download_stops_while_queued() {
     let (server, _) = fake_server().await;
-    let (_keep, shares) = library(&payload());
-    let alice = Session::connect(config(&server, "alice", true, shares))
+    let (_keep, shares) = many_files_library(2);
+    let alice = Session::connect(throttled(&server, 1, 5, shares))
         .await
         .unwrap();
-    alice.set_upload_slots(1);
     let bob = Session::connect(config(&server, "bob", true, SharedIndex::new()))
+        .await
+        .unwrap();
+    let carol = Session::connect(config(&server, "carol", true, SharedIndex::new()))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let out = tempfile::tempdir().unwrap();
-    let (job, _) = job("nobody", SONG, out.path());
-    let cancel = job.cancel.clone();
-    let task = tokio::spawn(async move { bob.download(job).await });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    cancel.cancel();
-    let result = tokio::time::timeout(Duration::from_secs(10), task)
+    let out_bob = tempfile::tempdir().unwrap();
+    let (job_bob, _) = job("alice", "Music\\Album\\song0.bin", out_bob.path());
+    let cancel_bob = job_bob.cancel.clone();
+    let bob_task = tokio::spawn(async move { bob.download(job_bob).await });
+    for _ in 0..50 {
+        if alice
+            .uploads()
+            .iter()
+            .any(|u| u.state == UploadState::Active)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let out_carol = tempfile::tempdir().unwrap();
+    let (job_carol, _) = job("alice", "Music\\Album\\song1.bin", out_carol.path());
+    let cancel_carol = job_carol.cancel.clone();
+    let carol_task = tokio::spawn(async move { carol.download(job_carol).await });
+    for _ in 0..50 {
+        if alice
+            .uploads()
+            .iter()
+            .any(|u| matches!(u.state, UploadState::Queued(_)))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    cancel_carol.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(10), carol_task)
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(
-        result,
-        Err(SlskError::Cancelled | SlskError::PeerUnreachable(_))
-    ));
+    assert!(matches!(result, Err(SlskError::Cancelled)), "{result:?}");
+    cancel_bob.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), bob_task).await;
+    alice.shutdown();
 }
 
 #[tokio::test]
@@ -896,7 +923,7 @@ async fn user_info_reports_slots_queue_and_sharing() {
     assert_eq!(r.u32(), 0);
     assert_eq!(r.0[0], 1);
     r.0 = &r.0[1..];
-    assert_eq!(r.u32(), 1);
+    assert_eq!(r.u32(), 0);
     assert!(r.0.is_empty());
 }
 
@@ -1191,4 +1218,102 @@ async fn a_lower_queue_limit_applies_to_the_running_session() {
     for cancel in cancels {
         cancel.cancel();
     }
+}
+
+#[tokio::test]
+async fn concurrent_browses_share_one_request_and_both_complete() {
+    let (server, _) = fake_server().await;
+    let alice = browser(&server, Duration::from_secs(10)).await;
+    let peer = RawPeer::join(&server, "slskd").await;
+    let first = tokio::spawn({
+        let s = alice.clone();
+        async move { s.browse("slskd").await }
+    });
+    let second = tokio::spawn({
+        let s = alice.clone();
+        async move { s.browse("slskd").await }
+    });
+    let mut link = peer.accept().await;
+    reply_to(&mut link, 4).await;
+    link.write_all(&frame(5, &listing_of(2, 3))).await.unwrap();
+    let (r1, r2) = tokio::time::timeout(Duration::from_secs(10), async {
+        (
+            first.await.unwrap().unwrap(),
+            second.await.unwrap().unwrap(),
+        )
+    })
+    .await
+    .expect("concurrent browses timed out");
+    assert_eq!(r1.len(), 2);
+    assert_eq!(r1, r2);
+}
+
+#[tokio::test]
+async fn dropping_session_releases_the_listening_port() {
+    let (server, _) = fake_server().await;
+    let session = Session::connect(config(&server, "alice", true, SharedIndex::new()))
+        .await
+        .unwrap();
+    let port = session.listening_port().expect("expected listening port");
+    drop(session);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if tokio::net::TcpListener::bind(("0.0.0.0", port))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("listener was not released after dropping Session");
+}
+
+#[tokio::test]
+async fn clear_upload_queue_keeps_active_upload_and_cancels_queued() {
+    let (_keep, _out, _shares, alice, mut tasks, cancels) = queued_behind_one_upload(2, 8).await;
+    assert_eq!(alice.uploads().len(), 2);
+    alice.clear_upload_queue();
+    assert_eq!(refusal(tasks.pop().unwrap()).await, "Cancelled");
+    let remaining = alice.uploads();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].state, UploadState::Active);
+    for cancel in cancels {
+        cancel.cancel();
+    }
+}
+
+#[tokio::test]
+async fn shares_changed_retires_stale_uploads() {
+    let (_keep, _out, shares, alice, tasks, _cancels) = queued_behind_one_upload(2, 8).await;
+    shares.rescan(&[]);
+    alice.shares_changed();
+    for task in tasks {
+        assert_eq!(refusal(task).await, "File not shared.");
+    }
+    assert!(alice.uploads().is_empty());
+}
+
+#[tokio::test]
+async fn transfer_request_direction_zero_reports_unshared_accurately() {
+    let (server, _) = fake_server().await;
+    let (_keep, shares) = library(b"abc");
+    let _alice = Session::connect(config(&server, "alice", true, shares))
+        .await
+        .unwrap();
+    let mut peer = RawPeer::join(&server, "slskd").await;
+    let mut link = peer.connect_direct("alice", "slskd").await;
+    let mut req = Vec::new();
+    req.extend_from_slice(&0u32.to_le_bytes());
+    req.extend_from_slice(&77u32.to_le_bytes());
+    put_str(&mut req, "Music\\missing.flac");
+    link.write_all(&frame(40, &req)).await.unwrap();
+    let body = reply_to(&mut link, 41).await;
+    let mut r = Reader(&body);
+    assert_eq!(r.u32(), 77);
+    assert_eq!(r.0[0], 0);
+    r.0 = &r.0[1..];
+    assert_eq!(r.str(), "File not shared.");
 }

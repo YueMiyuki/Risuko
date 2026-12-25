@@ -54,8 +54,9 @@ impl ServerStats {
         let entry = self.by_host.entry(host.to_string()).or_default();
         entry.fail_count = 0;
         entry.last_fail = None;
-        if secs > 0.001 {
-            let bps = bytes as f64 / secs;
+        // Without the first sample a very fast server would look as if it had no speed at all
+        if secs > 0.001 || (entry.ema_bps == 0.0 && bytes > 0) {
+            let bps = bytes as f64 / secs.max(0.001);
             entry.ema_bps = if entry.ema_bps == 0.0 {
                 bps
             } else {

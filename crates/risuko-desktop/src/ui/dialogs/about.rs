@@ -114,6 +114,7 @@ fn render_about_footer(
         .gap(gap::GROUP)
         .px(inset::DIALOG)
         .py(inset::WELL)
+        .rounded_b(px(9.))
         .bg(palette.surface_1)
         .border_t_1()
         .border_color(palette.border)

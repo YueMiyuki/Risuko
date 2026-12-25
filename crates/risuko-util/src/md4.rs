@@ -100,6 +100,7 @@ impl Md4 {
         }
     }
 
+    #[inline(never)]
     pub fn update(&mut self, mut data: &[u8]) {
         self.total = self.total.wrapping_add(data.len() as u64);
         if self.buf_len > 0 {
@@ -143,7 +144,6 @@ impl Md4 {
     }
 }
 
-#[cfg(test)]
 pub fn md4(data: &[u8]) -> [u8; 16] {
     let mut h = Md4::new();
     h.update(data);

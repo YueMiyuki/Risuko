@@ -22,7 +22,7 @@ use risuko_core::{TaskSortBy, TaskViewFilter};
 use super::action::{Dispatch, WorkspaceAction};
 use super::model::{filter_title_key, sort_label_key, BackgroundRefreshMode, TaskItem};
 use super::motion::{
-    inline_presence, mo_enter, popover_presence, risuko_ease_out, smooth_px, EnterPreset,
+    inline_presence, mo_enter, popover_presence, risuko_ease_out, rtl_icon, smooth_px, EnterPreset,
 };
 use super::shared_element::RowGeometry;
 use super::spacing::{gap, inset, page_inset};
@@ -91,7 +91,7 @@ fn spin_angle(at: Option<Instant>, window: &mut Window, cx: &App) -> Option<f32>
 fn header_icon_btn(
     id: &'static str,
     label: String,
-    icon: IconName,
+    icon: impl Into<Icon>,
     disabled: bool,
     rotate_rad: Option<f32>,
     palette: RisukoPalette,
@@ -196,7 +196,7 @@ fn render_header_actions(
             } else {
                 "task.select-all-task"
             }),
-            IconName::ListChecks,
+            rtl_icon(IconName::ListChecks, t.is_rtl()),
             total_tasks == 0,
             None,
             palette,
@@ -535,7 +535,7 @@ fn render_toolbar(
         .gap(gap::PEER)
         .flex_wrap()
         .child(
-            search_input(props.search_input, palette, 26.)
+            search_input(props.search_input, palette, 26., cx)
                 .w(search_w)
                 .bg(palette.surface_2)
                 .focus_bordered(false)
