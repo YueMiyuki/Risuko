@@ -23,7 +23,7 @@ use serde_json::json;
 
 use super::dialogs::add_task::{self, Seed};
 use super::dialogs::confirm::{Answer, Confirm};
-use super::dialogs::{about, create_torrent, terms};
+use super::dialogs::{about, create_torrent, login, terms};
 use super::kit::modal::{self, Modals};
 use super::kit::toast::{self, Kind, Toast, ToastStack};
 use super::kit::{Btn, TextStyle as _};
@@ -500,6 +500,7 @@ fn finish_login(link: &str, window: &Window, cx: &mut Context<Workspace>) {
                 toast::success(tr("sync.login-verify-success", cx), window, cx);
             }
             LinkLoginOutcome::Failed => {
+                login::stop_waiting(window, cx);
                 let server = core(cx).auth_snapshot().server_config;
                 let is_outdated = server.is_some_and(|server| !server.login_handoff);
                 let text = if is_outdated {

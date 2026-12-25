@@ -77,6 +77,7 @@ pub struct Row {
     hint: Option<SharedString>,
     control: Option<AnyElement>,
     below: Vec<AnyElement>,
+    one_line: bool,
 }
 
 impl Row {
@@ -86,7 +87,13 @@ impl Row {
             hint: None,
             control: None,
             below: Vec::new(),
+            one_line: false,
         }
+    }
+
+    pub fn one_line(mut self) -> Self {
+        self.one_line = true;
+        self
     }
 
     pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
@@ -109,6 +116,14 @@ impl RenderOnce for Row {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
         let is_named = !self.label.is_empty() || self.hint.is_some();
+        let one_line = self.one_line;
+        let text = move |text: SharedString| {
+            if one_line {
+                div().truncate().child(text)
+            } else {
+                div().child(paragraph(text))
+            }
+        };
         v_flex()
             .w_full()
             .px(inset::WELL)
@@ -129,15 +144,8 @@ impl RenderOnce for Row {
                                 .flex_grow(1000.)
                                 .flex_basis(px(LEAST_LABEL))
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(sp(13.))
-                                        .text_color(p.text_1)
-                                        .child(paragraph(self.label)),
-                                )
-                                .when_some(self.hint, |el, hint| {
-                                    el.child(div().note(&p).child(paragraph(hint)))
-                                }),
+                                .child(text(self.label).text_size(sp(13.)).text_color(p.text_1))
+                                .when_some(self.hint, |el, hint| el.child(text(hint).note(&p))),
                         )
                     })
                     .when_some(self.control, |head, control| {

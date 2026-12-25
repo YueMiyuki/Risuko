@@ -31,6 +31,7 @@ gpui_kit::assets::icon_assets!(
         Music,
         Package,
         Pencil,
+        Plug,
         Radio,
         RotateCcw,
         SearchX,

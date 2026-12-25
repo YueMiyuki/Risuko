@@ -106,6 +106,7 @@
 	"confirmRemoveRule": "该规则将被删除，存储不受影响。",
 	"errRuleSinkRequired": "请选择目标存储。",
 	"errRuleSizeRange": "最小大小不能超过最大大小。",
+	"errRuleSizeNumber": "大小必须是数字，例如 1.5。",
 	"cat_music": "音乐",
 	"cat_video": "视频",
 	"cat_image": "图片",

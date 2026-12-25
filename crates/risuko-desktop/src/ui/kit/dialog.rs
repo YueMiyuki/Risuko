@@ -72,6 +72,7 @@ impl RenderOnce for Sheet {
             .w(px(self.width))
             .max_w_full()
             .max_h_full()
+            .min_h_0()
             .p(inset::DIALOG)
             .gap(gap::SECTION)
             .rounded(px(14.))
