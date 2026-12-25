@@ -23,7 +23,7 @@ pub fn meter(fraction: f32, color: Hsla, height: f32, cx: &App) -> gpui_kit::Div
         .h(px(height))
         .rounded_full()
         .overflow_hidden()
-        .bg(p.fill)
+        .bg(p.track)
         .child(
             div()
                 .h_full()
@@ -98,7 +98,7 @@ impl RenderOnce for Meter {
             .h(px(height))
             .rounded_full()
             .overflow_hidden()
-            .bg(p.fill)
+            .bg(p.track)
             .map(|track| {
                 track.child(div().h_full().rounded_full().bg(color).with_animation(
                     turn,

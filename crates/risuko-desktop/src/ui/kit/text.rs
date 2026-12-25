@@ -1,6 +1,11 @@
-use gpui_kit::component::StyledExt as _;
-use gpui_kit::Styled;
+use gpui_kit::assets::IconName;
+use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::component::{h_flex, StyledExt as _};
+use gpui_kit::{div, px, App, Div, Hsla, ParentElement as _, SharedString, Styled};
 
+use super::icon::icon;
+use crate::ui::paragraph::paragraph;
+use crate::ui::spacing::gap;
 use crate::ui::theme::{sp, tabular_nums, Palette};
 
 pub trait TextStyle: Styled + Sized {
@@ -24,3 +29,20 @@ pub trait TextStyle: Styled + Sized {
 }
 
 impl<T: Styled> TextStyle for T {}
+
+// The colour stays on the mark, words in it are hard to read
+pub fn remark(mark: IconName, color: Hsla, text: impl Into<SharedString>, cx: &App) -> Div {
+    let p = Palette::current(cx);
+    h_flex()
+        .flex_row_dir(cx)
+        .items_start()
+        .gap(gap::PEER)
+        .child(icon(mark, 14., cx).mt(px(2.)).text_color(color))
+        .child(
+            div()
+                .min_w_0()
+                .note(&p)
+                .text_color(p.text_2)
+                .child(paragraph(text)),
+        )
+}

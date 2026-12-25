@@ -8,6 +8,7 @@ use gpui_kit::{
     SharedString, Stateful, StyleRefinement, Styled as _, Subscription, Window, WindowAppearance,
 };
 use risuko_core::i18n;
+use risuko_core::theme::contrast::{legible, SHAPE, TEXT};
 use risuko_core::theme::{ActiveColorScheme, PaletteSeed, SchemePolarity};
 
 use super::prefs::Prefs;
@@ -35,28 +36,54 @@ pub fn tabular_nums() -> FontFeatures {
     TABULAR_NUMS.clone()
 }
 
-struct ArabicLetters;
+// The font for letters that the system font lacks, or that GPUI draws badly
+struct Letters(Option<FontFallbacks>);
 
-impl Render for ArabicLetters {
+impl Global for Letters {}
+
+impl Letters {
+    fn of(locale: &str) -> Self {
+        let [mac, windows, linux] = match locale {
+            // The dots of the Arabic letters in the macOS system font land at the wrong height
+            "ar" | "fa" => ["Tahoma", "", ""],
+            "ja" => ["Hiragino Sans", "Yu Gothic UI", "Noto Sans CJK JP"],
+            "ko" => ["Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR"],
+            "zh-CN" => ["PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC"],
+            "zh-TW" => ["PingFang TC", "Microsoft JhengHei UI", "Noto Sans CJK TC"],
+            _ => return Self(None),
+        };
+        let name = if cfg!(target_os = "macos") {
+            mac
+        } else if cfg!(target_os = "windows") {
+            windows
+        } else {
+            linux
+        };
+        Self((!name.is_empty()).then(|| FontFallbacks::from_fonts(vec![name.into()])))
+    }
+}
+
+struct LetterFont;
+
+impl Render for LetterFont {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         Empty
     }
 }
 
-impl RootPlugin for ArabicLetters {
+impl RootPlugin for LetterFont {
     fn style(&self, surface: &mut Stateful<Div>, _: &mut Window, cx: &mut App) {
-        if LayoutDirection::global(cx).is_rtl() {
-            let fonts = FontFallbacks::from_fonts(vec!["Tahoma".into()]);
+        if let Some(fonts) = cx
+            .try_global()
+            .and_then(|letters: &Letters| letters.0.clone())
+        {
             surface.style().text.font_fallbacks = Some(fonts);
         }
     }
 }
 
-// GPUI draws the dots of the Arabic letters in the macOS system font at the wrong height
-pub fn replace_arabic_letters(cx: &mut App) {
-    if cfg!(target_os = "macos") {
-        Root::register_plugin(cx, |_, _| ArabicLetters);
-    }
+pub fn follow_letters(cx: &mut App) {
+    Root::register_plugin(cx, |_, _| LetterFont);
 }
 
 pub fn sp(px_at_default: f32) -> Rems {
@@ -75,6 +102,27 @@ pub fn mono_font_family() -> &'static str {
     MONO_FONT
 }
 
+// A strong colour behind a label
+#[derive(Debug, Clone, Copy)]
+pub struct Fill {
+    pub rest: Hsla,
+    pub hover: Hsla,
+    pub press: Hsla,
+    pub label: Hsla,
+}
+
+impl Fill {
+    fn new(color: u32, label: u32, step: f32) -> Self {
+        let rest = solid(legible(color, label, TEXT));
+        Self {
+            rest,
+            hover: lighter(rest, step),
+            press: lighter(rest, step * 1.8),
+            label: solid(label),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub is_dark: bool,
@@ -91,18 +139,15 @@ pub struct Palette {
     pub fill_hover: Hsla,
     pub fill_press: Hsla,
     pub thumb: Hsla,
+    pub track: Hsla,
     pub primary: Hsla,
-    pub primary_fg: Hsla,
-    pub primary_hover: Hsla,
-    pub primary_active: Hsla,
     pub primary_soft: Hsla,
+    pub primary_fill: Fill,
     pub success: Hsla,
     pub warning: Hsla,
     pub danger: Hsla,
-    pub danger_fg: Hsla,
-    pub danger_hover: Hsla,
-    pub danger_active: Hsla,
     pub danger_soft: Hsla,
+    pub danger_fill: Fill,
     pub seeding: Hsla,
     pub scheduled: Hsla,
     pub chart_download: Hsla,
@@ -110,6 +155,10 @@ pub struct Palette {
 }
 
 impl Global for Palette {}
+
+fn solid(color: u32) -> Hsla {
+    rgb(color).into()
+}
 
 fn lighter(color: Hsla, by: f32) -> Hsla {
     hsla(color.h, color.s, (color.l + by).clamp(0., 1.), color.a)
@@ -129,9 +178,9 @@ pub fn mix(base: Hsla, tint: Hsla, share: f32) -> Hsla {
 
 impl Palette {
     pub fn from_seed(seed: PaletteSeed) -> Self {
-        let solid = |color: u32| Hsla::from(rgb(color));
         let (bg, text_1) = (solid(seed.bg), solid(seed.text_1));
-        let (primary, danger) = (solid(seed.primary), solid(seed.danger));
+        let words = |color: u32| solid(legible(color, seed.bg, TEXT));
+        let mark = |color: u32| solid(legible(color, seed.bg, SHAPE));
         let (step, fills, soft) = if seed.is_dark {
             (0.05, [0.06, 0.1, 0.15], 0.16)
         } else {
@@ -148,7 +197,7 @@ impl Palette {
             border_strong: rgba(seed.border_strong_rgba).into(),
             text_1,
             text_2: solid(seed.text_2),
-            text_3: solid(seed.text_3),
+            text_3: solid(seed.faint_text()),
             fill,
             fill_hover,
             fill_press,
@@ -157,20 +206,17 @@ impl Palette {
             } else {
                 bg
             },
-            primary,
-            primary_fg: solid(seed.on_accent),
-            primary_hover: lighter(primary, step),
-            primary_active: lighter(primary, step * 1.8),
-            primary_soft: primary.opacity(soft),
-            success: solid(seed.success),
-            warning: solid(seed.warning),
-            danger,
-            danger_fg: solid(seed.danger_fg),
-            danger_hover: lighter(danger, step),
-            danger_active: lighter(danger, step * 1.8),
-            danger_soft: danger.opacity(soft),
-            seeding: solid(seed.seeding),
-            scheduled: solid(seed.scheduled),
+            track: fill_press,
+            primary: words(seed.primary),
+            primary_soft: solid(seed.primary).opacity(soft),
+            primary_fill: Fill::new(seed.primary, seed.on_accent, step),
+            success: mark(seed.success),
+            warning: mark(seed.warning),
+            danger: words(seed.danger),
+            danger_soft: solid(seed.danger).opacity(soft),
+            danger_fill: Fill::new(seed.danger, seed.danger_fg, step),
+            seeding: mark(seed.seeding),
+            scheduled: mark(seed.scheduled),
             chart_download: solid(seed.chart_download),
             chart_upload: solid(seed.chart_upload),
         }
@@ -319,6 +365,7 @@ pub fn apply(prefs: &Prefs, system: WindowAppearance, cx: &mut App) {
 
     let locale = i18n::match_supported_locale(prefs.text("locale"));
     LayoutDirection::set_global(LayoutDirection::from_locale(locale), cx);
+    cx.set_global(Letters::of(locale));
     cx.refresh_windows();
 }
 
@@ -329,10 +376,10 @@ fn paint_library(theme: &mut Theme, p: &Palette) {
     colors.muted = p.surface_2;
     colors.muted_foreground = p.text_3;
     colors.border = p.border;
-    colors.primary = p.primary;
-    colors.primary_hover = p.primary_hover;
-    colors.primary_active = p.primary_active;
-    colors.primary_foreground = p.primary_fg;
+    colors.primary = p.primary_fill.rest;
+    colors.primary_hover = p.primary_fill.hover;
+    colors.primary_active = p.primary_fill.press;
+    colors.primary_foreground = p.primary_fill.label;
     // Also the edge of a check box, which has nothing else to be seen by
     colors.input = p.text_1.opacity(0.3);
     colors.caret = p.text_1;
@@ -348,8 +395,8 @@ fn paint_library(theme: &mut Theme, p: &Palette) {
     colors.list_active = p.primary_soft;
     colors.list_hover = p.fill_hover;
     colors.ring = p.primary;
-    colors.danger = p.danger;
-    colors.danger_foreground = p.danger_fg;
+    colors.danger = p.danger_fill.rest;
+    colors.danger_foreground = p.danger_fill.label;
     colors.popover = p.popover;
     colors.popover_foreground = p.text_1;
     colors.scrollbar = transparent_black();
@@ -373,12 +420,12 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn only_a_right_to_left_mac_window_replaces_arabic_letters(cx: &mut TestAppContext) {
-        for dir in [LayoutDirection::Ltr, LayoutDirection::Rtl] {
+    fn a_window_brings_the_letters_of_its_language(cx: &mut TestAppContext) {
+        for locale in ["en-US", "zh-CN"] {
             let (_, probe) = cx.update(|cx| {
                 gpui_kit::init(cx);
-                replace_arabic_letters(cx);
-                LayoutDirection::set_global(dir, cx);
+                follow_letters(cx);
+                cx.set_global(Letters::of(locale));
                 gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
                     cx.new(|_| FontProbe(None))
                 })
@@ -386,8 +433,7 @@ mod tests {
             });
             cx.run_until_parked();
             let fonts = cx.read(|cx| probe.read(cx).0.clone());
-            let replaced = fonts.is_some_and(|fonts| fonts.fallback_list() == ["Tahoma"]);
-            assert_eq!(replaced, dir.is_rtl() && cfg!(target_os = "macos"));
+            assert_eq!(fonts.is_some(), locale == "zh-CN");
         }
     }
 }

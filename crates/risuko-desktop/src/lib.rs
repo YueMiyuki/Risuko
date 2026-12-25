@@ -79,7 +79,7 @@ fn prepare_ui(core: Arc<RisukoCore>, cx: &mut App) {
     shared::install(core, cx);
     theme::name_fonts_before_init(cx);
     gpui_kit::init(cx);
-    theme::replace_arabic_letters(cx);
+    theme::follow_letters(cx);
     theme::apply(&prefs(cx), cx.window_appearance(), cx);
 }
 

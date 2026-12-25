@@ -2,24 +2,14 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement,
-    RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    div, px, AnyElement, App, ElementId, InteractiveElement as _, IntoElement, ParentElement,
+    RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window,
 };
 
 use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, Palette};
-
-// The part of a dialog that scrolls, with room for the focus rings at its edges
-pub fn scrolling(id: impl Into<ElementId>) -> Stateful<Div> {
-    v_flex()
-        .id(id)
-        .min_h_0()
-        .overflow_y_scroll()
-        .m(-inset::CHIP)
-        .p(inset::CHIP)
-}
 
 #[derive(IntoElement)]
 pub struct Sheet {

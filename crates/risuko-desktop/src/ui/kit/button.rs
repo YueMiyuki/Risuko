@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use super::icon::{fold_mark, icon, spinner};
 use crate::ui::spacing::{gap, inset};
-use crate::ui::theme::{focus_ring, sp, Palette};
+use crate::ui::theme::{focus_ring, sp, Fill, Palette};
 
 pub type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -28,54 +28,33 @@ enum Look {
     QuietDanger,
 }
 
-struct Paint {
-    rest: Hsla,
-    hover: Hsla,
-    press: Hsla,
-    text: Hsla,
-    text_hover: Hsla,
-}
-
 impl Look {
-    fn paint(self, p: &Palette) -> Paint {
-        let (rest, hover, press, text, text_hover) = match self {
-            Self::Fill => (p.fill, p.fill_hover, p.fill_press, p.text_1, p.text_1),
-            Self::Primary => (
-                p.primary,
-                p.primary_hover,
-                p.primary_active,
-                p.primary_fg,
-                p.primary_fg,
-            ),
-            Self::Danger => (
-                p.danger,
-                p.danger_hover,
-                p.danger_active,
-                p.danger_fg,
-                p.danger_fg,
-            ),
-            Self::Quiet => (
-                transparent_black(),
-                p.fill_hover,
-                p.fill_press,
-                p.text_2,
-                p.text_1,
-            ),
-            Self::QuietDanger => (
-                transparent_black(),
-                p.danger_soft,
-                p.danger_soft,
-                p.text_2,
-                p.danger,
-            ),
-        };
-        Paint {
+    // The colours at rest and the label under the pointer
+    fn paint(self, p: &Palette) -> (Fill, Hsla) {
+        let plain = |rest, hover, press, label| Fill {
             rest,
             hover,
             press,
-            text,
-            text_hover,
+            label,
+        };
+        let none = transparent_black();
+        match self {
+            Self::Fill => (
+                plain(p.fill, p.fill_hover, p.fill_press, p.text_1),
+                p.text_1,
+            ),
+            Self::Primary => (p.primary_fill, p.primary_fill.label),
+            Self::Danger => (p.danger_fill, p.danger_fill.label),
+            Self::Quiet => (plain(none, p.fill_hover, p.fill_press, p.text_2), p.text_1),
+            Self::QuietDanger => (
+                plain(none, p.danger_soft, p.danger_soft, p.text_2),
+                p.danger,
+            ),
         }
+    }
+
+    fn is_bare(self) -> bool {
+        matches!(self, Self::Quiet | Self::QuietDanger)
     }
 }
 
@@ -96,6 +75,7 @@ enum Shape {
 pub struct Btn {
     id: ElementId,
     label: SharedString,
+    tip: Option<SharedString>,
     icon: Option<IconName>,
     shape: Shape,
     look: Look,
@@ -111,6 +91,7 @@ impl Btn {
         Self {
             id: id.into(),
             label: label.into(),
+            tip: None,
             icon: None,
             shape: Shape::Text,
             look: Look::Fill,
@@ -123,13 +104,27 @@ impl Btn {
     }
 
     pub fn icon(id: impl Into<ElementId>, icon: IconName, label: impl Into<SharedString>) -> Self {
+        let label = label.into();
         Self {
+            tip: Some(label.clone()),
             icon: Some(icon),
             shape: Shape::Icon,
             look: Look::Quiet,
             height: 28.,
             ..Self::new(id, label)
         }
+    }
+
+    // Says what a button does whose text only shows a value
+    pub fn tip(mut self, tip: impl Into<SharedString>) -> Self {
+        self.tip = Some(tip.into());
+        self
+    }
+
+    // The last button of a row: its picture ends where other controls end
+    pub fn last(mut self) -> Self {
+        self.hangs = true;
+        self
     }
 
     // A quiet button in a column of fields: its content starts where they do
@@ -221,24 +216,27 @@ pub fn keep_activation_key(event: &KeyDownEvent, _: &mut Window, cx: &mut App) {
 impl RenderOnce for Btn {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
-        let paint = self.look.paint(&p);
+        let (paint, text_hover) = self.look.paint(&p);
         let ready = self.state == State::Ready;
         let square = self.shape == Shape::Icon;
         let glyph = if self.height <= 24. { 13. } else { 15. };
         let spin = ElementId::from((self.id.clone(), "spin"));
-        let tip = self.label.clone();
-        let rest = if self.selected {
-            p.fill_press
-        } else {
-            paint.rest
+        let name = match &self.tip {
+            Some(tip) if !square => format!("{tip}: {}", self.label).into(),
+            Some(_) | None => self.label.clone(),
         };
-        let text = if self.selected { p.text_1 } else { paint.text };
+        let (rest, text) = match self.state {
+            State::Off if self.look.is_bare() => (paint.rest, p.text_3.opacity(0.6)),
+            State::Off => (p.fill, p.text_3.opacity(0.8)),
+            State::Ready | State::Busy if self.selected => (p.fill_press, p.text_1),
+            State::Ready | State::Busy => (paint.rest, paint.label),
+        };
 
         h_flex()
             .id(self.id)
             .flex_row_dir(cx)
             .role(Role::Button)
-            .aria_label(self.label.clone())
+            .aria_label(name)
             .h(px(self.height))
             .rounded(px(7.))
             .flex_shrink_0()
@@ -249,21 +247,23 @@ impl RenderOnce for Btn {
             .text_size(sp(if self.height <= 24. { 12. } else { 13. }))
             .font_medium()
             .text_color(text)
-            .when(square, |el| {
-                el.w(px(self.height))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .when(square, |el| el.w(px(self.height)))
+            .when_some(self.tip, |el, tip| {
+                el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .tooltip_show_delay(TIP_DELAY)
             })
             .when(!square, |el| el.px(inset::WELL))
-            .when(self.hangs, |el| el.ms(-inset::WELL, cx))
-            .when(self.state == State::Off, |el| el.opacity(0.4))
+            .when(self.hangs && square, |el| {
+                el.me(px((glyph - self.height) / 2.), cx)
+            })
+            .when(self.hangs && !square, |el| el.ms(-inset::WELL, cx))
             .when(self.state != State::Off, |el| {
                 el.focusable()
                     .tab_stop(true)
                     .focus_visible(move |s| focus_ring(s, &p))
             })
             .when(ready, |el| {
-                el.hover(move |s| s.bg(paint.hover).text_color(paint.text_hover))
+                el.hover(move |s| s.bg(paint.hover).text_color(text_hover))
                     .active(move |s| s.bg(paint.press))
                     .on_key_down(keep_activation_key)
                     .when_some(self.on_click, |el, f| {

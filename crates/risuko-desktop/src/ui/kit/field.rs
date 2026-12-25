@@ -79,6 +79,7 @@ pub fn text_area(state: &Entity<TextareaState>, cx: &App) -> Textarea {
     Textarea::new(state)
         .min_w_0()
         .min_h(px(64.))
+        .px(inset::CONTROL)
         .rounded(px(7.))
         .bg(field_color(&p))
         .border_color(p.border)
@@ -102,9 +103,11 @@ where
     Select::new(state)
         .w_full()
         .h(px(FIELD_HEIGHT))
+        .px(inset::CONTROL)
         .py_0()
         .bg(field_color(&p))
         .border_color(p.border)
+        .text_size(sp(13.))
 }
 
 pub fn check(

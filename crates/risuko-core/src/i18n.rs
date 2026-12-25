@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::io::Read;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -307,6 +308,24 @@ impl I18n {
         out
     }
 
+    // Facts beside each other, the first of them where reading starts
+    pub fn line<T: Display>(&self, facts: impl IntoIterator<Item = T>) -> String {
+        let is_rtl = self.is_rtl();
+        let facts = facts.into_iter().map(|fact| {
+            if is_rtl {
+                format!("\u{2068}{fact}\u{2069}")
+            } else {
+                fact.to_string()
+            }
+        });
+        let line = facts.collect::<Vec<_>>().join("  ·  ");
+        if is_rtl {
+            format!("\u{200F}{line}")
+        } else {
+            line
+        }
+    }
+
     pub fn export_bundle(&self) -> HashMap<String, String> {
         let mut out = (*self.fallback).clone();
         out.retain(|key, _| {
@@ -396,6 +415,9 @@ mod tests {
         let arabic = I18n::new("ar").t_args("task.download-complete-message", &args);
         assert!(arabic.contains("\u{2068}a.zip\u{2069}"));
         assert!(!sample.contains('\u{2068}'));
+        assert!(I18n::new("ar")
+            .line(["45.7%", "a"])
+            .starts_with("\u{200F}\u{2068}45.7%"));
         let counts = [("ok", "3"), ("total", "5")];
         let arabic = I18n::new("ar").t_args("task.batch-partial-success", &counts);
         assert!(arabic.contains("3/5"), "{arabic}");

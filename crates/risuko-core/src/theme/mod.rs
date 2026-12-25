@@ -1,3 +1,4 @@
+pub mod contrast;
 mod custom;
 mod palettes;
 
@@ -98,6 +99,18 @@ pub struct PaletteSeed {
     pub scheduled: u32,
     pub chart_download: u32,
     pub chart_upload: u32,
+}
+
+impl PaletteSeed {
+    // Small text reads on cards and in dialogs too
+    pub fn faint_text(self) -> u32 {
+        let ground = if self.is_dark {
+            self.popover
+        } else {
+            self.surface_1
+        };
+        contrast::legible(self.text_3, ground, contrast::TEXT)
+    }
 }
 
 impl LightColorScheme {

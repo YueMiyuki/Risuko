@@ -40,7 +40,7 @@ fn button(spec: Spec, cx: &App) -> impl IntoElement {
         .text_color(p.text_2)
         .hover(move |s| {
             if is_close {
-                s.bg(p.danger).text_color(p.danger_fg)
+                s.bg(p.danger_fill.rest).text_color(p.danger_fill.label)
             } else {
                 s.bg(p.fill_hover).text_color(p.text_1)
             }

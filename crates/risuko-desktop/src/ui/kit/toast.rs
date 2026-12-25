@@ -5,7 +5,6 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, App, AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -13,15 +12,17 @@ use gpui_kit::{
 };
 
 use super::button::Btn;
-use super::header::HEADER_HEIGHT;
 use super::icon::{icon, spinner};
 use super::modal;
 use super::motion::{fade_in, FADE};
+use super::text::TextStyle as _;
 use crate::ui::paragraph::paragraph;
-use crate::ui::shared::{attach_to_window, part_of_window};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::shared::{attach_to_window, part_of_window, tr};
+use crate::ui::spacing::{gap, inset, page_inset};
 use crate::ui::theme::{sp, Palette};
 
+const WIDTH: f32 = 340.;
+const BESIDE_DIALOG: f32 = 260.;
 const MOST: usize = 4;
 const MOST_WAITING: usize = 10;
 
@@ -62,6 +63,7 @@ type OnAction = Rc<dyn Fn(&mut Window, &mut App)>;
 pub struct Toast {
     kind: Kind,
     text: SharedString,
+    detail: Option<SharedString>,
     lasts: Option<Duration>,
     key: Option<&'static str>,
     action: Option<(SharedString, OnAction)>,
@@ -72,10 +74,16 @@ impl Toast {
         Self {
             kind,
             text: text.into(),
+            detail: None,
             lasts: kind.lasts(),
             key: None,
             action: None,
         }
+    }
+
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into()).filter(|detail| !detail.trim().is_empty());
+        self
     }
 
     pub fn lasting(mut self, seconds: u64) -> Self {
@@ -234,10 +242,12 @@ impl ToastStack {
         cx.notify();
     }
 
-    fn card(&self, shown: &Shown, cx: &mut Context<Self>) -> impl IntoElement {
+    fn card(&self, shown: &Shown, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
         let (mark, color) = shown.toast.kind.mark(&p);
         let id = shown.id;
+        let detail = shown.toast.detail.clone();
+        let detail = detail.map(|detail| div().note(&p).line_clamp(3).child(paragraph(detail)));
         let action = shown.toast.action.clone().map(|(label, run)| {
             let stack = cx.weak_entity();
             Btn::new(("toast-action", id), label)
@@ -252,7 +262,7 @@ impl ToastStack {
             .flex_row_dir(cx)
             .role(Role::Alert)
             .aria_label(shown.toast.text.clone())
-            .w(px(340.))
+            .w(px(width))
             .max_w_full()
             .p(inset::WELL)
             .gap(gap::PEER)
@@ -260,9 +270,8 @@ impl ToastStack {
             .rounded(px(10.))
             .bg(p.popover)
             .border_1()
-            .border_color(p.border)
+            .border_color(p.border_strong)
             .shadow(p.shadow_2())
-            .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.leave(id, cx)))
             .child(
                 div()
@@ -281,8 +290,18 @@ impl ToastStack {
                     .gap(gap::PEER)
                     .text_size(sp(13.))
                     .text_color(p.text_1)
-                    .child(paragraph(shown.toast.text.clone()))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .child(paragraph(shown.toast.text.clone()))
+                            .children(detail),
+                    )
                     .children(action),
+            )
+            .child(
+                Btn::icon(("toast-close", id), IconName::X, tr("window.close", cx))
+                    .height(22.)
+                    .on_click(cx.listener(move |this, _, _, cx| this.leave(id, cx))),
             )
             .test_support();
         fade_in(("toast-fade", id), shown.leaving, 8., card, cx)
@@ -294,24 +313,21 @@ impl Render for ToastStack {
         if self.shown.is_empty() {
             return div().into_any_element();
         }
-        // The buttons of a dialog are at its bottom
-        let is_above = modal::is_open(window, cx);
+        // Beside a dialog there is less room, and its buttons are at the bottom
+        let has_dialog = modal::is_open(window, cx);
+        let width = if has_dialog { BESIDE_DIALOG } else { WIDTH };
         let cards: Vec<_> = self
             .shown
             .iter()
-            .map(|shown| self.card(shown, cx).into_any_element())
+            .map(|shown| self.card(shown, width, cx).into_any_element())
             .collect();
-        v_flex()
-            .id("toasts")
-            .absolute()
-            .map(|el| {
-                if is_above {
-                    el.top(HEADER_HEIGHT)
-                } else {
-                    el.bottom(inset::CARD)
-                }
-            })
-            .inset_e(inset::CARD, cx)
+        let stack = v_flex().id("toasts").absolute();
+        let stack = if has_dialog {
+            stack.top(inset::CARD).inset_e(inset::CARD, cx)
+        } else {
+            stack.bottom(inset::CARD).inset_e(page_inset(window), cx)
+        };
+        stack
             .max_w_full()
             .gap(gap::PEER)
             .on_hover(cx.listener(|this, held, _, cx| this.hold(*held, cx)))

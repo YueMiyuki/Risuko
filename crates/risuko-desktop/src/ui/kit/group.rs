@@ -69,6 +69,7 @@ pub struct Row {
     control: Option<AnyElement>,
     below: Vec<AnyElement>,
     one_line: bool,
+    is_off: bool,
 }
 
 impl Row {
@@ -79,11 +80,18 @@ impl Row {
             control: None,
             below: Vec::new(),
             one_line: false,
+            is_off: false,
         }
     }
 
     pub fn one_line(mut self) -> Self {
         self.one_line = true;
+        self
+    }
+
+    // Greys the label along with a disabled control
+    pub fn off(mut self, is_off: bool) -> Self {
+        self.is_off = is_off;
         self
     }
 
@@ -108,6 +116,7 @@ impl RenderOnce for Row {
         let p = Palette::current(cx);
         let is_named = !self.label.is_empty() || self.hint.is_some();
         let one_line = self.one_line;
+        let ink = if self.is_off { p.text_3 } else { p.text_1 };
         let text = move |text: SharedString| {
             if one_line {
                 div().truncate().child(text)
@@ -135,7 +144,7 @@ impl RenderOnce for Row {
                                 .flex_grow(1000.)
                                 .flex_basis(px(LEAST_LABEL))
                                 .min_w_0()
-                                .child(text(self.label).text_size(sp(13.)).text_color(p.text_1))
+                                .child(text(self.label).text_size(sp(13.)).text_color(ink))
                                 .when_some(self.hint, |el, hint| el.child(text(hint).note(&p))),
                         )
                     })

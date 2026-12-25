@@ -13,14 +13,15 @@ pub mod modal;
 pub mod motion;
 mod nav;
 mod progress;
+mod scroll;
 mod tabs;
 mod text;
 pub mod toast;
 
 pub use button::{keep_activation_key, Btn, OnClick, TIP_DELAY};
 pub use chart::{line_chart, trace, Line, Stroke, Under};
-pub use date_time::{DateTimeField, TimeChosen};
-pub use dialog::{scrolling, Sheet};
+pub use date_time::{Clock, DateTimeField, TimeChosen};
+pub use dialog::Sheet;
 pub use drag::drag_area;
 pub use empty::empty;
 pub use field::{
@@ -33,5 +34,6 @@ pub use icon::{fold_mark, icon, spinner};
 pub use menu::{menu_button, MenuItems};
 pub use nav::NavItem;
 pub use progress::{meter, Meter};
+pub use scroll::{scroll_edge, scrolling};
 pub use tabs::Tabs;
-pub use text::TextStyle;
+pub use text::{remark, TextStyle};

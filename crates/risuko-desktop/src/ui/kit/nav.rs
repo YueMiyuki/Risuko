@@ -20,6 +20,7 @@ pub struct NavItem {
     count: usize,
     is_on: bool,
     is_rail: bool,
+    height: f32,
     on_click: OnClick,
 }
 
@@ -37,6 +38,7 @@ impl NavItem {
             count: 0,
             is_on: false,
             is_rail: false,
+            height: 30.,
             on_click: Box::new(on_click),
         }
     }
@@ -55,6 +57,11 @@ impl NavItem {
         self.is_rail = is_rail;
         self
     }
+
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
 }
 
 impl RenderOnce for NavItem {
@@ -67,7 +74,7 @@ impl RenderOnce for NavItem {
             .role(Role::Button)
             .aria_label(self.label.clone())
             .aria_selected(self.is_on)
-            .h(px(30.))
+            .h(px(self.height))
             .rounded(px(7.))
             .gap(gap::PEER)
             .text_size(sp(13.))

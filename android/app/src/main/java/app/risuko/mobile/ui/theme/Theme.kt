@@ -35,19 +35,20 @@ import app.risuko.mobile.bridge.Repository
 data class Accents(val success: Color, val warning: Color, val download: Color, val upload: Color)
 
 val LocalAccents = staticCompositionLocalOf {
-    Accents(Color(0xFF22C55E), Color(0xFFF59E0B), Color(0xFF619EFF), Color(0xFF5C5F66))
+    Accents(Color(0xFF09AC45), Color(0xFFD78000), Color(0xFF619EFF), Color(0xFF5C5F66))
 }
 
 // Shown only until the core has answered with the chosen scheme
 private val StartLight = Palette(
     bg = 0xFFFFFF, surface1 = 0xF8F8F9, surface2 = 0xF0F0F2, line = 0x00000024,
-    text1 = 0x17181A, text2 = 0x5C5F66, text3 = 0x9498A1, accent = 0x619EFF, onAccent = 0xFFFFFF,
-    danger = 0xEF4444, onDanger = 0xFFFFFF, success = 0x22C55E, warning = 0xF59E0B,
+    text1 = 0x17181A, text2 = 0x5C5F66, text3 = 0x6E727B, accent = 0x3774D5, onAccent = 0xFFFFFF,
+    danger = 0xDE3333, onDanger = 0xFFFFFF, success = 0x09AC45, warning = 0xD78000,
     download = 0x619EFF, upload = 0x5C5F66,
 )
 private val StartDark = StartLight.copy(
     bg = 0x16161D, surface1 = 0x1C1C25, surface2 = 0x262631, line = 0xFFFFFF29.toInt(),
-    text1 = 0xECECF3, text2 = 0xA6A6B5, text3 = 0x7A7A8C, upload = 0xA6A6B5,
+    text1 = 0xECECF3, text2 = 0xA6A6B5, text3 = 0x8C8C9E, accent = 0x619EFF, onAccent = 0x111111,
+    danger = 0xEF4444, onDanger = 0x111111, success = 0x22C55E, warning = 0xF59E0B, upload = 0xA6A6B5,
 )
 
 val CardRadius = 20.dp

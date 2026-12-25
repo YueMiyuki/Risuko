@@ -6,7 +6,7 @@ use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
+    Global, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
     WeakEntity, Window,
 };
@@ -24,6 +24,38 @@ const DAY_SECS: i64 = 86_400;
 
 pub struct TimeChosen;
 
+// One choice of 12 or 24 hours for the whole app
+#[derive(Clone, Copy)]
+pub struct Clock {
+    pub is_24h: bool,
+}
+
+impl Global for Clock {}
+
+impl Clock {
+    pub fn of(cx: &mut App) -> Self {
+        if let Some(clock) = cx.try_global::<Self>() {
+            return *clock;
+        }
+        let saved = std::fs::read_to_string(core(cx).paths.cache_dir.join(CLOCK_FILE));
+        let is_24h = match saved.as_deref().map(str::trim) {
+            Ok("true") => true,
+            Ok("false") => false,
+            _ => i18n(cx).locale() != "en-US",
+        };
+        let clock = Self { is_24h };
+        cx.set_global(clock);
+        clock
+    }
+
+    fn choose(is_24h: bool, cx: &mut App) {
+        let folder = core(cx).paths.cache_dir.clone();
+        let _ = std::fs::create_dir_all(&folder);
+        let _ = std::fs::write(folder.join(CLOCK_FILE), is_24h.to_string());
+        cx.set_global(Self { is_24h });
+    }
+}
+
 // A button with the chosen date and time that opens a calendar
 pub struct DateTimeField {
     id: &'static str,
@@ -33,7 +65,7 @@ pub struct DateTimeField {
     is_24h: bool,
     is_for_later: bool,
     clock: Entity<InputState>,
-    _typed: Subscription,
+    _watched: [Subscription; 2],
 }
 
 impl EventEmitter<TimeChosen> for DateTimeField {}
@@ -51,15 +83,20 @@ impl DateTimeField {
             InputEvent::Blur | InputEvent::PressEnter { .. } => field.write_clock(window, cx),
             InputEvent::Focus => {}
         });
+        let clocks = cx.observe_global_in::<Clock>(window, |field, window, cx| {
+            field.is_24h = Clock::of(cx).is_24h;
+            field.write_clock(window, cx);
+            cx.notify();
+        });
         let field = Self {
             id,
             empty: SharedString::default(),
             at,
             shown: month_of(at),
-            is_24h: saved_clock(cx),
+            is_24h: Clock::of(cx).is_24h,
             is_for_later: false,
             clock,
-            _typed: typed,
+            _watched: [typed, clocks],
         };
         field.write_clock(window, cx);
         field
@@ -136,15 +173,6 @@ impl DateTimeField {
         cx.notify();
     }
 
-    fn use_clock(&mut self, is_24h: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.is_24h = is_24h;
-        let folder = core(cx).paths.cache_dir.clone();
-        let _ = std::fs::create_dir_all(&folder);
-        let _ = std::fs::write(folder.join(CLOCK_FILE), is_24h.to_string());
-        self.write_clock(window, cx);
-        cx.notify();
-    }
-
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let forward = if LayoutDirection::global(cx).is_rtl() {
             -1
@@ -187,15 +215,6 @@ fn month_of(at: Option<u64>) -> (i32, u32) {
 
 const CLOCK_FILE: &str = "time_24h.json";
 
-fn saved_clock(cx: &App) -> bool {
-    let saved = std::fs::read_to_string(core(cx).paths.cache_dir.join(CLOCK_FILE));
-    match saved.as_deref().map(str::trim) {
-        Ok("true") => true,
-        Ok("false") => false,
-        _ => i18n(cx).locale() != "en-US",
-    }
-}
-
 struct Calendar {
     field: WeakEntity<DateTimeField>,
     month: Month,
@@ -222,7 +241,7 @@ impl Calendar {
         let is_chosen = self.chosen == Some((day.year, day.month, day.day));
         let is_off = self.is_for_later && day.is_past;
         let color = match (is_chosen, day.is_today) {
-            (true, _) => p.primary_fg,
+            (true, _) => p.primary_fill.label,
             (false, true) => p.primary,
             _ if is_off || day.month != self.shown => p.text_3,
             _ => p.text_1,
@@ -238,7 +257,7 @@ impl Calendar {
             .text_size(sp(13.))
             .font_features(tabular_nums())
             .text_color(color)
-            .when(is_chosen, |el| el.bg(p.primary).font_medium())
+            .when(is_chosen, |el| el.bg(p.primary_fill.rest).font_medium())
             .when(is_off, |el| el.opacity(0.5))
             .when(!is_off, |el| {
                 el.cursor_pointer()
@@ -296,10 +315,7 @@ impl Calendar {
                 let _ = field.update(cx, |field, cx| field.on_key(event, window, cx));
             })
             .children(weeks);
-        let field = self.field.clone();
-        let clock = Tabs::new(self.is_24h, move |is_24h, window, cx| {
-            let _ = field.update(cx, |field, cx| field.use_clock(is_24h, window, cx));
-        });
+        let clock = Tabs::new(self.is_24h, |is_24h, _, cx| Clock::choose(is_24h, cx));
         let time = h_flex()
             .flex_row_dir(cx)
             .gap(gap::PEER)

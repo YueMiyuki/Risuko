@@ -16,6 +16,7 @@ use risuko_core::share_service::{generate_qr_matrix, parse_share_input, Resolved
 use risuko_core::slsk_ops::PasswordStore;
 use risuko_core::stats_timeline::StatsPreset;
 use risuko_core::tasks::{DetailParts, TaskQuery};
+use risuko_core::theme::contrast::{ink_on, legible, SHAPE, TEXT};
 use risuko_core::theme::{
     ActiveColorScheme, BuiltInColorScheme, DarkColorScheme, LightColorScheme, PaletteSeed,
     SchemeName, SchemePolarity, CUSTOM_SCHEME_ID,
@@ -252,6 +253,8 @@ fn texts(core: &RisukoCore, system_locale: &str) -> Texts {
 }
 
 fn seed(seed: PaletteSeed) -> Value {
+    let accent = legible(seed.primary, seed.bg, TEXT);
+    let danger = legible(seed.danger, seed.bg, TEXT);
     json!({
         "bg": seed.bg,
         "surface1": seed.surface_1,
@@ -259,13 +262,13 @@ fn seed(seed: PaletteSeed) -> Value {
         "line": seed.border_strong_rgba,
         "text1": seed.text_1,
         "text2": seed.text_2,
-        "text3": seed.text_3,
-        "accent": seed.primary,
-        "onAccent": seed.on_accent,
-        "danger": seed.danger,
-        "onDanger": seed.danger_fg,
-        "success": seed.success,
-        "warning": seed.warning,
+        "text3": seed.faint_text(),
+        "accent": accent,
+        "onAccent": ink_on(accent, seed.on_accent, TEXT),
+        "danger": danger,
+        "onDanger": ink_on(danger, seed.danger_fg, TEXT),
+        "success": legible(seed.success, seed.bg, SHAPE),
+        "warning": legible(seed.warning, seed.bg, SHAPE),
         "download": seed.chart_download,
         "upload": seed.chart_upload,
     })

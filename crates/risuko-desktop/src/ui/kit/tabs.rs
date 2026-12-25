@@ -4,8 +4,9 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    px, App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    div, px, App, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
+    RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window,
 };
 
 use super::button::keep_activation_key;
@@ -54,6 +55,11 @@ impl<T: Copy + PartialEq + 'static> Tabs<T> {
     }
 }
 
+fn underline(p: &Palette) -> Div {
+    let line = div().absolute().bottom_0().left_0().right_0().h(px(2.));
+    line.rounded_full().bg(p.primary)
+}
+
 impl<T: Copy + PartialEq + 'static> RenderOnce for Tabs<T> {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
@@ -66,7 +72,8 @@ impl<T: Copy + PartialEq + 'static> RenderOnce for Tabs<T> {
                 .role(Role::Tab)
                 .aria_label(label.clone())
                 .aria_selected(on)
-                .h(px(if segments { 24. } else { 28. }))
+                .relative()
+                .h(px(if segments { 26. } else { 28. }))
                 .rounded(px(6.))
                 .justify_center()
                 .focusable()
@@ -83,7 +90,10 @@ impl<T: Copy + PartialEq + 'static> RenderOnce for Tabs<T> {
                         .px(inset::CONTROL)
                         .when(on, |el| el.bg(p.thumb).shadow(p.shadow_1()))
                 })
-                .when(!on, |el| el.hover(move |s| s.text_color(p.text_1)))
+                .when(on && !segments, |el| {
+                    el.font_semibold().child(underline(&p))
+                })
+                .when(!on, |el| el.hover(move |s| s.text_color(p.text_2)))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     select(value, window, cx);

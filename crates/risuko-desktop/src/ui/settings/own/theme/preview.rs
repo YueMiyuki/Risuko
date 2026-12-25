@@ -3,7 +3,7 @@ use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, relative, transparent_black, App, ClickEvent, ElementId, InteractiveElement as _,
-    IntoElement, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, TestSupportExt as _, Toggled, Window,
 };
 
@@ -12,6 +12,9 @@ use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{focus_ring, sp, Palette};
 
 // A tiny window painted with the colors of one palette
+// A rounded frame does not clip what is in it, so the picture is rounded itself
+const INNER: Pixels = px(4.);
+
 pub fn window_of(p: &Palette, width: f32, height: f32, cx: &App) -> impl IntoElement {
     let line = |share: f32, color| div().h(px(3.)).w(relative(share)).rounded(px(2.)).bg(color);
     let side = v_flex()
@@ -19,6 +22,7 @@ pub fn window_of(p: &Palette, width: f32, height: f32, cx: &App) -> impl IntoEle
         .h_full()
         .p(inset::CHIP)
         .gap(gap::BOUND)
+        .rounded_s(INNER, cx)
         .bg(p.surface_2)
         .child(line(1., p.text_3))
         .child(line(0.7, p.text_3));
@@ -35,7 +39,7 @@ pub fn window_of(p: &Palette, width: f32, height: f32, cx: &App) -> impl IntoEle
         .w(px(width))
         .h(px(height))
         .items_start()
-        .overflow_hidden()
+        .rounded(INNER)
         .bg(p.bg)
         .child(side)
         .child(main)
@@ -64,8 +68,7 @@ pub fn tile(
         })
         .child(
             div()
-                .rounded(px(5.))
-                .overflow_hidden()
+                .rounded(INNER + px(1.))
                 .border_1()
                 .border_color(p.border_strong)
                 .child(picture),
