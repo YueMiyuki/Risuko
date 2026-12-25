@@ -9,6 +9,7 @@ use risuko_engine::engine::torrent::{self, decode_thunder_uri, is_magnet_uri};
 use risuko_engine::engine::upload::UploadSinkRecord;
 use serde::Serialize;
 use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
 
 use super::{manager, RisukoCore};
 use crate::policies::lock;
@@ -91,12 +92,33 @@ fn name_in_nzb_link(link: &str) -> Option<String> {
     Some(name.trim().to_string())
 }
 
+// Two links without a name must not write one file, and an edited link goes on with what it has
+fn keep_name(link: &str, options: &mut TaskOptions) {
+    let given = options.get("out").and_then(Value::as_str);
+    let is_named = given.is_some_and(|name| !name.trim().is_empty());
+    if is_named || !matches!(uri_kind(link, options), UriKind::Http | UriKind::Ftp) {
+        return;
+    }
+    let mut name = engine::http::infer_filename_from_uri(link);
+    if !name.contains('.')
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains(['/', '\\'])
+    {
+        let hash = Sha256::digest(link.as_bytes());
+        let hash = u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]);
+        name = format!("download-{hash:08x}");
+    }
+    options.insert("out".into(), name.into());
+}
+
 async fn add_link(
     mgr: &TaskManager,
     link: &str,
     mut options: TaskOptions,
 ) -> Result<String, String> {
     let Some(name) = name_in_nzb_link(link) else {
+        keep_name(link, &mut options);
         return mgr.add_link(link, options).await;
     };
     options.entry("usenet-source-name").or_insert(name.into());
@@ -178,6 +200,7 @@ impl RisukoCore {
             }
         }
         self.policies.refresh();
+        let _ = mgr.save_session().await;
         match first_error {
             Some(e) if gids.is_empty() => Err(e),
             _ => Ok(gids),
@@ -187,7 +210,7 @@ impl RisukoCore {
     pub async fn add_mirrors(
         &self,
         links: Vec<String>,
-        options: TaskOptions,
+        mut options: TaskOptions,
     ) -> Result<String, String> {
         let mgr = manager().await?;
         let links = clean_links(links)?;
@@ -197,8 +220,10 @@ impl RisukoCore {
         if let Some(link) = links.iter().find(|link| !is_plain(link)) {
             return Err(format!("{NOT_PLAIN}: {link}"));
         }
+        keep_name(&links[0], &mut options);
         let gid = mgr.add_http_task(links, options).await?;
         self.policies.refresh();
+        let _ = mgr.save_session().await;
         Ok(gid)
     }
 
@@ -220,6 +245,7 @@ impl RisukoCore {
             added.push(AddedFile { path, gid, error });
         }
         self.policies.refresh();
+        let _ = mgr.save_session().await;
         Ok(added)
     }
 

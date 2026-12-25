@@ -365,6 +365,7 @@
 	"netrc-path-placeholder": "自定义 .netrc 路径（可选）",
 	"no-netrc": "禁用 .netrc",
 	"app-log-path": "应用日志路径",
+	"after-next-start": "下次启动 Risuko 时生效",
 	"session-reset": "重置下载会话记录",
 	"session-reset-confirm": "你确定要重置下载会话记录吗？",
 	"factory-reset": "恢复初始设置",

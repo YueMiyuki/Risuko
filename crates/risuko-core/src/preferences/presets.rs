@@ -1,3 +1,5 @@
+use serde_json::{Map, Value};
+
 #[derive(Debug, Clone, Copy)]
 pub struct TrackerSourceOption {
     pub group: &'static str,
@@ -128,6 +130,17 @@ pub const DOH_PROVIDERS: &[(&str, &str, &str)] = &[
     ),
     ("custom", "", ""),
 ];
+
+// The address settings of a known provider
+pub fn doh_server(provider: &str) -> Map<String, Value> {
+    let known = DOH_PROVIDERS.iter().find(|(id, _, _)| *id == provider);
+    let settings =
+        known.map(|(_, url, addresses)| [("doh-url", url), ("doh-bootstrap", addresses)]);
+    let settings = settings.into_iter().flatten();
+    settings
+        .map(|(key, value)| (key.to_string(), (*value).into()))
+        .collect()
+}
 
 pub fn resolve_doh_provider(stored_provider: &str, stored_url: &str) -> &'static str {
     let provider = stored_provider.trim();

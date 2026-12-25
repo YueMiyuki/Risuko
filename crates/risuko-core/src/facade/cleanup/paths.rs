@@ -2,8 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use risuko_engine::engine::slsk;
-use risuko_engine::engine::task::{DownloadTask, TaskKind};
+use risuko_engine::engine::task::DownloadTask;
 use risuko_engine::engine::torrent::disk_component;
 
 const IGNORES_CASE: bool = cfg!(windows);
@@ -58,13 +57,10 @@ fn normalize(path: &str) -> String {
 
 pub(super) fn own_paths(task: &DownloadTask, has_final_files: bool) -> Vec<String> {
     let dir = Folder::new(&task.dir);
-    // Until it finishes, a Soulseek task owns its partial file and not whatever has its final name
-    if task.kind == TaskKind::Slsk && !has_final_files {
-        let part = task
-            .link()
-            .and_then(|link| slsk::partial_path_for_uri(link, task.dir.trim()));
-        let part = part.map(|part| part.to_string_lossy().into_owned());
-        return part.filter(|part| dir.holds(part)).into_iter().collect();
+    // Until it finishes, a swarm task owns its partial file and not whatever has its final name
+    if let Some(part) = task.swarm_partial().filter(|_| !has_final_files) {
+        let part = part.to_string_lossy().into_owned();
+        return Vec::from_iter(dir.holds(&part).then_some(part));
     }
     let mut seen = HashSet::new();
     let selected = task.files.iter().filter(|file| file.selected);
@@ -141,7 +137,7 @@ fn hash_in_magnet(link: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use risuko_engine::engine::task::{DownloadFile, FileUri};
+    use risuko_engine::engine::task::{DownloadFile, TaskKind};
 
     fn task(kind: TaskKind, paths: &[&str]) -> DownloadTask {
         let file = |path: &&str| DownloadFile::only(path.to_string(), 1, &[]);
@@ -195,8 +191,7 @@ mod tests {
     #[test]
     fn an_unfinished_soulseek_task_never_targets_a_file_with_its_final_name() {
         let mut song = task(TaskKind::Slsk, &["/downloads/song.mp3"]);
-        let link = "slsk://bob/Music/song.mp3?size=3".to_string();
-        song.files[0].uris = vec![FileUri::waiting(link)];
+        song.uris = vec!["slsk://bob/Music/song.mp3?size=3".into()];
         let own = own_paths(&song, false);
         assert_eq!(own.len(), 1);
         assert!(own[0].contains("song.mp3.") && own[0].ends_with(".part"));

@@ -366,6 +366,7 @@
 	"netrc-path-placeholder": "Override .netrc path (optional)",
 	"no-netrc": "Disable .netrc lookup",
 	"app-log-path": "App log path",
+	"after-next-start": "Applies the next time Risuko starts",
 	"session-reset": "Reset download session",
 	"session-reset-confirm": "Are you sure you want to reset download session?",
 	"factory-reset": "Factory Reset",

@@ -1,9 +1,12 @@
+use std::path::Path;
+
 use risuko_engine::config::defaults::{system_defaults, user_defaults};
+use risuko_engine::engine::options::json_bool;
 use serde_json::{json, Map, Value};
 
 use super::{Kind, Setting};
 use crate::preferences::{
-    is_port_list, is_port_value, is_valid_doh_url, resolve_doh_provider, DOH_PROVIDERS,
+    doh_server, is_port_list, is_port_value, is_valid_doh_url, resolve_doh_provider,
 };
 
 const MAX_SPEED: u64 = 65_535;
@@ -46,7 +49,7 @@ impl Setting {
             _ => self.fallback.to_string(),
         };
         match self.kind {
-            Kind::Switch => (plain() == "true").to_string(),
+            Kind::Switch => (json_bool(&plain().into()) == Some(true)).to_string(),
             Kind::Either { on, .. } => plain().eq_ignore_ascii_case(on).to_string(),
             Kind::LowestSpeed { .. } => (plain().parse::<u64>().unwrap_or(0) / 1024).to_string(),
             Kind::Speed => {
@@ -65,6 +68,9 @@ impl Setting {
                     "require".to_string()
                 }
                 ("log-level", "verbose" | "silly" | "trace") => "debug".to_string(),
+                ("usenet-cleanup-mode", "delete-par2-and-volumes" | "delete-par2-and-archives") => {
+                    "delete-par2".to_string()
+                }
                 ("doh-provider", provider) => {
                     let url = all.get("doh-url").and_then(Value::as_str);
                     resolve_doh_provider(provider, url.unwrap_or_default()).to_string()
@@ -103,11 +109,7 @@ impl Setting {
         let trimmed = text.trim();
         let is_blank = trimmed.is_empty();
         match self.kind {
-            Kind::Number { .. }
-            | Kind::Port { .. }
-            | Kind::Ports { .. }
-            | Kind::Decimal { .. }
-            | Kind::Text { .. }
+            Kind::Number { .. } | Kind::Port { .. } | Kind::Ports { .. } | Kind::Text { .. }
                 if is_blank =>
             {
                 Ok(self.default_value().unwrap_or_else(|| json!("")))
@@ -118,6 +120,7 @@ impl Setting {
                 let number: u64 = trimmed.parse().map_err(|_| Refused::Unreadable)?;
                 Ok(json!(number.clamp(min, max)))
             }
+            Kind::Decimal { .. } if is_blank => Ok(json!(0)),
             Kind::Decimal { max } => {
                 let number: f64 = trimmed
                     .replace(',', ".")
@@ -139,7 +142,7 @@ impl Setting {
                 Ok(json!(number.min(max) * 1024))
             }
             Kind::Speed => {
-                let (amount, unit) = split_speed(trimmed);
+                let (amount, unit) = read_speed(trimmed).ok_or(Refused::Unreadable)?;
                 Ok(match join_speed(amount, unit).as_str() {
                     "0" => json!(0),
                     text => json!(text),
@@ -168,6 +171,11 @@ impl Setting {
                 Ok(json!(text.chars().take(MAX_PBH_SECRET).collect::<String>()))
             }
             Kind::Secret { .. } => Ok(json!(text)),
+            Kind::Path {
+                is_folder: true, ..
+            } if !is_blank && !Path::new(trimmed).is_absolute() => {
+                Err(Refused::Problem("share.folder-not-full"))
+            }
             Kind::Url { problem, .. } if !is_valid_doh_url(trimmed) => {
                 Err(Refused::Problem(problem))
             }
@@ -185,13 +193,7 @@ impl Setting {
             "media-format" => {
                 patch.insert("youtube-format".into(), value.clone());
             }
-            "doh-provider" => {
-                let mut presets = DOH_PROVIDERS.iter();
-                if let Some((_, url, addresses)) = presets.find(|(id, _, _)| value == *id) {
-                    patch.insert("doh-url".into(), json!(url));
-                    patch.insert("doh-bootstrap".into(), json!(addresses));
-                }
-            }
+            "doh-provider" => patch.extend(doh_server(value.as_str().unwrap_or_default())),
             "bt-encryption-policy" => {
                 patch.insert("bt-force-encryption".into(), json!(false));
             }
@@ -211,18 +213,28 @@ fn entries(text: &str, ends: impl Fn(char) -> bool) -> Vec<&str> {
 
 // Speeds are stored as "10M", "500K" or a plain number of bytes
 pub fn split_speed(text: &str) -> (u64, char) {
+    read_speed(text).unwrap_or((0, 'M'))
+}
+
+fn read_speed(text: &str) -> Option<(u64, char)> {
     let text = text.trim().to_ascii_uppercase();
-    let digits = text.trim_end_matches(|c: char| !c.is_ascii_digit());
-    let Ok(amount) = digits.trim().parse::<u64>() else {
-        return (0, 'M');
-    };
-    match text[digits.len()..].trim_start().chars().next() {
-        Some('M') => (amount, 'M'),
-        Some('K') => (amount, 'K'),
-        _ if amount == 0 => (0, 'M'),
-        _ if amount.is_multiple_of(1024 * 1024) => (amount / (1024 * 1024), 'M'),
-        _ => (amount.div_ceil(1024), 'K'),
+    let number = text.trim_end_matches(|c: char| !c.is_ascii_digit());
+    if number.is_empty() {
+        let is_blank = text.chars().all(|c| "KMGB/S ".contains(c));
+        return is_blank.then_some((0, 'M'));
     }
+    let amount: f64 = number.trim().replace(',', ".").parse().ok()?;
+    let is_whole = amount.fract() == 0.;
+    let kib = |count: f64| (count.ceil() as u64, 'K');
+    let mib = |count: f64| (count.ceil() as u64, 'M');
+    (amount >= 0.).then(|| match text[number.len()..].trim_start().chars().next() {
+        Some('G') => mib(amount * 1024.),
+        Some('M') if is_whole || amount * 1024. > MAX_SPEED as f64 => mib(amount),
+        Some('M') => kib(amount * 1024.),
+        Some('K') => kib(amount),
+        _ if amount % 1_048_576. == 0. => mib(amount / 1_048_576.),
+        _ => kib(amount / 1024.),
+    })
 }
 
 pub fn join_speed(amount: u64, unit: char) -> String {
@@ -272,9 +284,12 @@ mod tests {
             ("connect-timeout", " ", json!(60)),
             ("seed-ratio", "1,5", json!(1.5)),
             ("seed-ratio", "2.0", json!(2)),
+            ("seed-ratio", "", json!(0)),
             ("lowest-speed-limit", "10", json!(10_240)),
             ("max-overall-download-limit", "10 MB/s", json!("10M")),
-            ("max-overall-download-limit", "0", json!(0)),
+            ("max-overall-download-limit", "1.5M", json!("1536K")),
+            ("max-overall-download-limit", "2G", json!("2048M")),
+            ("max-overall-download-limit", "K", json!(0)),
             ("listen-port", "6881-6889, 7000", json!("6881-6889, 7000")),
             ("listen-port", "6881", json!(6881)),
             ("run-mode", "2", json!(2)),
@@ -290,7 +305,9 @@ mod tests {
         ] {
             assert_eq!(setting(key).parse(text), Ok(value), "{key} {text}");
         }
-        assert_eq!(setting("split").parse("many"), Err(Refused::Unreadable));
+        for (key, text) in [("split", "many"), ("max-overall-download-limit", "fastM")] {
+            assert_eq!(setting(key).parse(text), Err(Refused::Unreadable));
+        }
         let problem = Refused::Problem("preferences.listen-port-invalid");
         assert_eq!(setting("listen-port").parse("70000"), Err(problem));
     }
@@ -298,7 +315,7 @@ mod tests {
     #[test]
     fn stored_values_become_field_texts() {
         let all = json!({
-            "remote-time": true,
+            "remote-time": "yes",
             "bt-encryption-policy": "prefer",
             "bt-force-encryption": true,
             "lowest-speed-limit": 10240,

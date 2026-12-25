@@ -136,15 +136,23 @@ impl Policies {
     fn remember_folder(&self, folder: &str) {
         const SETTING: &str = "history-directories";
         let mut config = lock(&self.config);
-        let known = config.get_user_config().get(SETTING);
-        let known = known.and_then(Value::as_array).into_iter().flatten();
-        let known: Vec<String> = known.filter_map(Value::as_str).map(String::from).collect();
+        let list = |key: &str| -> Vec<String> {
+            let folders = config.get_user_config().get(key).and_then(Value::as_array);
+            let folders = folders.into_iter().flatten().filter_map(Value::as_str);
+            folders.map(String::from).collect()
+        };
+        let known = list(SETTING);
         let mut folders = known.clone();
-        record_history_directory(&mut folders, folder);
-        if folders != known {
-            let update = Map::from_iter([(SETTING.to_string(), folders.into())]);
-            let _ = config.set_user_config_map(&update);
+        if !list("favorite-directories").iter().any(|f| f == folder) {
+            record_history_directory(&mut folders, folder);
         }
+        if folders == known {
+            return;
+        }
+        let update = Map::from_iter([(SETTING.to_string(), folders.into())]);
+        let _ = config.set_user_config_map(&update);
+        drop(config);
+        self.tell(CoreEvent::PreferencesChanged);
     }
 
     pub(crate) fn expect_pause(&self, gid: &str) {

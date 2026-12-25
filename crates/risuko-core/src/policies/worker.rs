@@ -281,7 +281,10 @@ impl Worker {
         if take_due(&mut self.pause_notice) {
             self.tell_paused(policies).await;
         }
-        self.resume_failed(policies).await;
+        let retries = lock(&policies.retries).take_due();
+        for gid in retries {
+            tokio::spawn(retry(policies.clone(), gid));
+        }
         if take_due(&mut self.sample) {
             self.sample = self.take_sample(policies).await;
         }
@@ -330,21 +333,6 @@ impl Worker {
                 user_initiated: false,
                 count,
             });
-        }
-    }
-
-    async fn resume_failed(&mut self, policies: &Policies) {
-        let due = lock(&policies.retries).take_due();
-        for gid in due {
-            let is_resumed = match engine::get_manager().await {
-                Some(mgr) if policies.is_on("auto-retry", false) => mgr.retry(&gid).await,
-                _ => false,
-            };
-            if !is_resumed {
-                policies.forget_retry(&gid);
-                self.sample.get_or_insert_with(Instant::now);
-                self.notice_list_change();
-            }
         }
     }
 
@@ -411,6 +399,17 @@ impl Worker {
             self.is_awake = awake;
             policies.tell(CoreEvent::KeepAwake { awake });
         }
+    }
+}
+
+async fn retry(policies: Arc<Policies>, gid: String) {
+    let is_resumed = match engine::get_manager().await {
+        Some(mgr) if policies.is_on("auto-retry", false) => mgr.retry(&gid).await,
+        _ => false,
+    };
+    if !is_resumed {
+        policies.forget_retry(&gid);
+        let _ = policies.inbox.send(AppEvent::TaskListChanged);
     }
 }
 

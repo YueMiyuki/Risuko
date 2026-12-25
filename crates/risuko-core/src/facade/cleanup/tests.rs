@@ -158,6 +158,16 @@ fn an_unfinished_download_keeps_the_file_whose_name_it_wants() {
 }
 
 #[test]
+fn a_renamed_swarm_download_takes_only_the_partial_named_after_its_link() {
+    let dir = Folder::new().with(&["song.mp3.part", "chosen.mp3.part"]);
+    let mut task = dir.task(TaskKind::Adc, TaskStatus::Paused, &["chosen.mp3"]);
+    let hash = "A".repeat(39);
+    task.uris = vec![format!("adc://hub:1/?TTH={hash}&xl=10&dn=song.mp3")];
+    assert_eq!(dir.delete(plan(&task), &[]), None);
+    assert!(!dir.has("song.mp3.part") && dir.has("chosen.mp3.part"));
+}
+
+#[test]
 fn a_usenet_download_leaves_no_partial_files_or_records() {
     let files = [
         "README.download.part",

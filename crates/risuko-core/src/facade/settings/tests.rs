@@ -48,6 +48,18 @@ async fn seeding_switches_preserve_saved_limits_across_restarts() {
 }
 
 #[tokio::test]
+async fn encrypted_dns_is_never_switched_on_without_an_address() {
+    let _engine = ENGINE_TESTS.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AppPaths::with_root(tmp.path().to_path_buf());
+    let core = RisukoCore::boot_with_paths(paths, false).unwrap();
+    let google = json!({ "doh-provider": "google", "doh-url": "", "doh-enable": true });
+    core.save_preference(google, true).await.unwrap();
+    let saved = core.get_config().unwrap();
+    assert_eq!(saved["doh-url"], "https://dns.google/dns-query");
+}
+
+#[tokio::test]
 async fn an_unchanged_directory_history_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = AppPaths::with_root(tmp.path().to_path_buf());

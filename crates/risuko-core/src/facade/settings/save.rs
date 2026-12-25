@@ -15,7 +15,8 @@ use crate::config_keys::is_startup_only_key;
 use crate::i18n::I18n;
 use crate::policies::CoreEvent;
 use crate::preferences::{
-    p2p_profile_value, prepare_preference_patch, LIVE_TASK_OPTION_KEYS, P2P_RUNTIME_OPTION_KEYS,
+    doh_server, p2p_profile_value, prepare_preference_patch, resolve_doh_provider,
+    LIVE_TASK_OPTION_KEYS, P2P_RUNTIME_OPTION_KEYS,
 };
 
 // User settings the running engine takes over as they are
@@ -137,6 +138,7 @@ impl RisukoCore {
         refuse_open_rpc_without_secret(updates, &previous_user, &previous_system)?;
         let previous_p2p = p2p_profile_value(&previous_system, &previous_user);
         let new_server_url = forget_old_server(updates, &previous_user);
+        name_dns_server(updates, &previous_user, &previous_system);
         if !skip_sync {
             mark_dirty_keys(&mut updates.user, &previous_user, &updates.system);
         }
@@ -302,6 +304,29 @@ fn refuse_open_rpc_without_secret(
         return Err("rpc-secret must be non-empty when rpc-host is not a loopback address".into());
     }
     Ok(())
+}
+
+// Encrypted DNS without an address would quietly ask the plain DNS server
+fn name_dns_server(
+    updates: &mut Updates,
+    previous_user: &Map<String, Value>,
+    previous_system: &Map<String, Value>,
+) {
+    if updates.system.get("doh-enable").and_then(json_bool) != Some(true) {
+        return;
+    }
+    let text = |now: &Map<String, Value>, before: &Map<String, Value>, key: &str| {
+        let value = now.get(key).or_else(|| before.get(key));
+        let text = value.and_then(Value::as_str).unwrap_or_default();
+        text.trim().to_string()
+    };
+    if text(&updates.system, previous_system, "doh-url").is_empty() {
+        let provider = text(&updates.user, previous_user, "doh-provider");
+        match resolve_doh_provider(&provider, "") {
+            "custom" => {}
+            provider => updates.system.extend(doh_server(provider)),
+        }
+    }
 }
 
 // Another server knows nothing of this account, so its sync starts over

@@ -268,7 +268,7 @@ pub const SECTIONS: &[Section] = &[
             number(
                 "max-concurrent-downloads",
                 "preferences.max-concurrent-downloads",
-                (1, 10),
+                (1, 100),
                 "",
             ),
             number("split", "preferences.connections-per-task", (1, 128), ""),
@@ -461,7 +461,7 @@ pub const SECTIONS: &[Section] = &[
                     placeholder: "preferences.doh-bootstrap-placeholder",
                 },
             )
-            .when(&[("doh-enable", "true"), ("doh-provider", "custom")]),
+            .when(&[("doh-enable", "true")]),
             set("doh-fallback", "preferences.doh-fallback", Switch)
                 .hint("preferences.doh-fallback-tips")
                 .when(&[("doh-enable", "true")]),
@@ -1019,7 +1019,8 @@ pub const SECTIONS: &[Section] = &[
                         ("debug", "health.log-levels.debug"),
                     ],
                 },
-            ),
+            )
+            .hint("preferences.after-next-start"),
             set(
                 "log-dir-override",
                 "preferences.app-log-path",
@@ -1028,6 +1029,7 @@ pub const SECTIONS: &[Section] = &[
                     placeholder: "",
                 },
             )
+            .hint("preferences.after-next-start")
             .on(Desktop),
             own(
                 "engine-overrides",

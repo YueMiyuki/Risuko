@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::{blocking, HealthCheck, HealthFix};
+use super::{look, HealthCheck, HealthFix};
 use crate::logging::{is_valid_log_filename, scan_log_line};
 use crate::utils::format::bytes_to_size;
 
@@ -12,8 +12,7 @@ const TAIL_BYTES: u64 = 1024 * 1024;
 const LIMIT: Duration = Duration::from_secs(10);
 
 pub(super) async fn checks(log_dir: &Path) -> Vec<HealthCheck> {
-    let dir = log_dir.to_path_buf();
-    blocking(LIMIT, move || inspect(&dir))
+    look(log_dir, LIMIT, inspect)
         .await
         .unwrap_or_else(|| vec![HealthCheck::unanswered("log-dir", "The log folder")])
 }

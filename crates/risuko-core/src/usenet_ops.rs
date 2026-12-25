@@ -223,13 +223,20 @@ pub fn has_credentials(
     vault: &VaultManager,
     profile_id: &str,
 ) -> Result<bool, String> {
-    if vault.enabled() {
-        if let Ok(Some(_)) = vault.get(&credential_key(profile_id)) {
-            return Ok(true);
-        }
+    let in_vault = if vault.enabled() {
+        vault.get(&credential_key(profile_id))
+    } else {
+        Ok(None)
+    };
+    if matches!(in_vault, Ok(Some(_))) {
+        return Ok(true);
     }
     let fallback_path = risuko_engine::engine::usenet_credential_fallback_path(config_dir);
-    Ok(load_fallback(&fallback_path)?.contains_key(profile_id))
+    let is_in_file = load_fallback(&fallback_path)?.contains_key(profile_id);
+    // A vault that cannot be read may still hold the login
+    in_vault
+        .map(|_| is_in_file)
+        .or_else(|error| if is_in_file { Ok(true) } else { Err(error) })
 }
 
 pub async fn test_profile(

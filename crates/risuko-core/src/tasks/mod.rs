@@ -95,6 +95,7 @@ pub struct TaskView {
     pub error: Option<TaskError>,
     pub warning: Option<String>,
     pub files: usize,
+    pub has_link: bool,
     pub can_check_files: bool,
     pub created_at: u64,
 }
@@ -123,6 +124,7 @@ impl TaskView {
             error: TaskError::shown_for(task),
             warning: warning(task),
             files: task.files.len(),
+            has_link: task.info_hash.is_some() || task.link().is_some(),
             can_check_files: can_check_files(task, state),
             created_at: task.created_at,
         }

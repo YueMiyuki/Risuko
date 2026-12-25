@@ -8,8 +8,10 @@ mod network;
 mod tools;
 mod trackers;
 
+use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use risuko_engine::engine::ed2k::kad::KadHealthSnapshot;
@@ -141,15 +143,33 @@ fn worst(statuses: impl Iterator<Item = HealthStatus>) -> HealthStatus {
     statuses.max().unwrap_or(HealthStatus::Ok)
 }
 
-// None when the file system, which may sit on a dead mount, does not answer
-async fn blocking<T: Send + 'static>(
+// A look at a dead mount never ends, so no other may start while one still waits
+static UNANSWERED: Mutex<BTreeMap<PathBuf, Weak<()>>> = Mutex::new(BTreeMap::new());
+
+// None when the file system does not answer in time
+async fn look<T: Send + 'static>(
+    path: &Path,
     limit: Duration,
-    work: impl FnOnce() -> T + Send + 'static,
+    work: impl FnOnce(&Path) -> T + Send + 'static,
 ) -> Option<T> {
-    tokio::time::timeout(limit, tokio::task::spawn_blocking(work))
-        .await
-        .ok()?
-        .ok()
+    let waiting = |look: &Weak<()>| look.strong_count() > 0;
+    if UNANSWERED.lock().ok()?.get(path).is_some_and(waiting) {
+        return None;
+    }
+    let look = Arc::new(());
+    let seen = Arc::downgrade(&look);
+    let place = path.to_path_buf();
+    let work = tokio::task::spawn_blocking(move || {
+        let _look = look;
+        work(&place)
+    });
+    if let Ok(answer) = tokio::time::timeout(limit, work).await {
+        return answer.ok();
+    }
+    let mut unanswered = UNANSWERED.lock().ok()?;
+    unanswered.retain(|_, look| waiting(look));
+    unanswered.insert(path.to_path_buf(), seen);
+    None
 }
 
 #[derive(Default)]

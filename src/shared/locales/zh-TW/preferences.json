@@ -365,6 +365,7 @@
 	"netrc-path-placeholder": "自訂 .netrc 路徑（可選）",
 	"no-netrc": "停用 .netrc",
 	"app-log-path": "應用程式記錄檔位置",
+	"after-next-start": "下次啟動 Risuko 時生效",
 	"session-reset": "重設下載工作階段",
 	"session-reset-confirm": "您確定要重設下載工作階段嗎？",
 	"factory-reset": "還原出廠預設值",

@@ -12,7 +12,8 @@ impl RisukoCore {
     pub async fn pause_tasks(&self, gids: &[String]) -> Result<(), String> {
         let mgr = manager().await?;
         let mut result = Ok(());
-        for gid in running_last(gids, &mgr.active_gids().await) {
+        let gids = fitting(&mgr, gids, DownloadTask::can_pause).await;
+        for gid in running_last(&gids, &mgr.active_gids().await) {
             self.policies.expect_pause(gid);
             result = result.and(mgr.pause(gid).await);
         }
@@ -23,8 +24,8 @@ impl RisukoCore {
     pub async fn resume_tasks(&self, gids: &[String]) -> Result<(), String> {
         let mgr = manager().await?;
         let mut result = Ok(());
-        for gid in gids {
-            result = result.and(mgr.unpause(gid).await);
+        for gid in fitting(&mgr, gids, DownloadTask::can_resume).await {
+            result = result.and(mgr.unpause(&gid).await);
         }
         self.policies.refresh();
         result
@@ -154,6 +155,25 @@ impl RisukoCore {
         self.policies.refresh();
         Ok(())
     }
+}
+
+// Of a mixed selection only the tasks it applies to; when there are none, a refusal says why
+async fn fitting(
+    mgr: &TaskManager,
+    gids: &[String],
+    fits: fn(&DownloadTask) -> bool,
+) -> Vec<String> {
+    let choose = |tasks: &[DownloadTask]| {
+        let fitting = tasks.iter().filter(|task| fits(task));
+        let fitting: HashSet<&str> = fitting.map(|task| task.gid.as_str()).collect();
+        let chosen = gids.iter().filter(|gid| fitting.contains(gid.as_str()));
+        chosen.cloned().collect::<Vec<_>>()
+    };
+    let chosen = mgr.read_tasks(choose).await;
+    if chosen.is_empty() {
+        return gids.to_vec();
+    }
+    chosen
 }
 
 // A slot freed by a running task would start a queued one that is next in the same batch

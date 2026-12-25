@@ -7,7 +7,7 @@ use risuko_engine::engine::options::EngineOptions;
 use serde_json::{json, Map, Value};
 use tokio::task::JoinSet;
 
-use super::{blocking, HealthCheck, HealthFix};
+use super::{look, HealthCheck, HealthFix};
 use crate::utils::format::bytes_to_size;
 
 const FOLDER_LIMIT: Duration = Duration::from_secs(5);
@@ -56,13 +56,13 @@ async fn download_dir(dir: String) -> HealthCheck {
         let message = "Download directory is not configured";
         return HealthCheck::fail(DOWNLOAD_DIR, message, basic());
     }
-    blocking(FOLDER_LIMIT, move || probe_download_dir(&dir))
+    look(Path::new(&dir), FOLDER_LIMIT, probe_download_dir)
         .await
         .unwrap_or_else(|| HealthCheck::unanswered(DOWNLOAD_DIR, "The download folder"))
 }
 
-fn probe_download_dir(dir: &str) -> HealthCheck {
-    let path = Path::new(dir);
+fn probe_download_dir(path: &Path) -> HealthCheck {
+    let dir = path.to_string_lossy();
     let problem = if !path.exists() {
         Some("Path does not exist")
     } else if !path.is_dir() {
@@ -78,7 +78,7 @@ fn probe_download_dir(dir: &str) -> HealthCheck {
     let space = risuko_util::available_space(path)
         .ok()
         .zip(risuko_util::total_space(path).ok());
-    space_check(dir, space)
+    space_check(&dir, space)
 }
 
 fn space_check(dir: &str, space: Option<(u64, u64)>) -> HealthCheck {
@@ -138,9 +138,7 @@ fn unusable_reason(path: &Path) -> Option<&'static str> {
 
 async fn recent_dir(index: usize, path: String) -> Option<HealthCheck> {
     let id = format!("recent-dir-{index}");
-    let looked_at = path.clone();
-    let reason = blocking(FOLDER_LIMIT, move || unusable_reason(Path::new(&looked_at))).await;
-    let problem = match reason {
+    let problem = match look(Path::new(&path), FOLDER_LIMIT, unusable_reason).await {
         Some(reason) => reason?,
         None => "did not answer in time",
     };

@@ -43,15 +43,14 @@ async fn stored_secrets(
     mgr: &UploadSinkManager,
     vault: &Arc<VaultManager>,
     id: &str,
-) -> Option<Value> {
+) -> Result<Option<Value>, String> {
     if let Some(secrets) = mgr.get_sink_secret_fallback(id).await {
-        return Some(secrets);
+        return Ok(Some(secrets));
     }
     let id = id.to_string();
     with_vault(vault, move |vault| vault.get_sink(&id))
-        .await?
-        .ok()
-        .flatten()
+        .await
+        .unwrap_or(Ok(None))
 }
 
 // The keychain holds the secrets when it can, the destination file when it cannot
@@ -81,7 +80,7 @@ async fn persist_sink_secrets(
 
 pub async fn rehydrate_upload_sinks(mgr: &UploadSinkManager, vault: &Arc<VaultManager>) {
     for sink in mgr.list_sinks().await {
-        let Some(secrets) = stored_secrets(mgr, vault, &sink.id).await else {
+        let Ok(Some(secrets)) = stored_secrets(mgr, vault, &sink.id).await else {
             continue;
         };
         // The keychain can take long, and the destination may have been edited since
@@ -124,8 +123,12 @@ pub async fn update_sink(
         .iter()
         .any(|sink| sink.id == record.id && same_sink_destination(&sink.config, &record.config));
     if keeps_destination {
-        if let Some(secrets) = stored_secrets(mgr, vault, &record.id).await {
-            apply_sink_secrets(&mut record.config, &secrets);
+        match stored_secrets(mgr, vault, &record.id).await {
+            Ok(Some(secrets)) => apply_sink_secrets(&mut record.config, &secrets),
+            Ok(None) => {}
+            // Going on without them would delete what the keychain still holds
+            Err(error) if extract_sink_secrets(&record.config).is_none() => return Err(error),
+            Err(_) => {}
         }
     }
     let id = record.id.clone();

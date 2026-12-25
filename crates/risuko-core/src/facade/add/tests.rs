@@ -14,6 +14,23 @@ fn a_link_to_an_nzb_is_known_by_its_file_name() {
     assert_eq!(name("ftp://index.example/show.nzb"), "");
 }
 
+#[test]
+fn links_without_a_file_name_never_share_one() {
+    let name = |link| {
+        let mut options = TaskOptions::new();
+        keep_name(link, &mut options);
+        options.remove("out").unwrap_or_default().to_string()
+    };
+    assert_eq!(
+        name("https://a.example/b/My%20film.mkv?x=1"),
+        "\"My film.mkv\""
+    );
+    let first = name("https://a.example/get?id=1");
+    assert!(first.starts_with("\"download-"), "{first}");
+    assert_ne!(first, name("https://a.example/get?id=2"));
+    assert_eq!(name("magnet:?xt=urn:btih:0"), "null");
+}
+
 #[tokio::test]
 async fn adding_reports_what_did_not_work_and_keeps_the_rest() {
     let test = TestCore::start().await;
