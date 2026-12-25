@@ -23,7 +23,7 @@ const FIRST_POLL_WAIT: Duration = Duration::from_millis(20);
 pub async fn watch_download(client: &RpcClient, gid: &str, json_output: bool) -> CliResult {
     let start = Instant::now();
     let mut name: Option<String> = None;
-    let mut wait = FIRST_POLL_WAIT;
+    let mut looks = Looks::new();
     let mut printed: Option<(Instant, String)> = None;
     let mut line = StatusLine::new(std::io::stdout());
 
@@ -74,24 +74,42 @@ pub async fn watch_download(client: &RpcClient, gid: &str, json_output: bool) ->
             _ => {}
         }
 
-        let (pause, next) = next_look(&status, wait);
-        tokio::time::sleep(pause).await;
-        wait = next;
+        tokio::time::sleep(looks.next(&status)).await;
     }
 }
 
-// Looks again when the rest should have arrived, so the end is noticed at once
-fn next_look(status: &Value, wait: Duration) -> (Duration, Duration) {
-    let rest = number(status, "totalLength").saturating_sub(number(status, "completedLength"));
-    let speed = number(status, "downloadSpeed");
-    if rest > 0 && speed > 0 {
-        let left = u128::from(rest) * 1000 / u128::from(speed);
-        if left < wait.as_millis() {
-            let left = Duration::from_millis(left as u64);
-            return (left.max(FIRST_POLL_WAIT), FIRST_POLL_WAIT);
+struct Looks {
+    wait: Duration,
+    had_rest: bool,
+}
+
+impl Looks {
+    fn new() -> Self {
+        Self {
+            wait: FIRST_POLL_WAIT,
+            had_rest: false,
         }
     }
-    (wait, (wait * 2).min(POLL_INTERVAL))
+
+    // Looks again when the rest should have arrived and soon after it has, so the end is noticed at once
+    fn next(&mut self, status: &Value) -> Duration {
+        let rest = number(status, "totalLength").saturating_sub(number(status, "completedLength"));
+        let speed = number(status, "downloadSpeed");
+        let left = (rest > 0 && speed > 0)
+            .then(|| Duration::from_secs_f64(rest as f64 / speed as f64))
+            .filter(|left| *left < self.wait);
+        if left.is_some() || (rest == 0 && self.had_rest) {
+            self.wait = FIRST_POLL_WAIT;
+        }
+        self.had_rest = rest > 0;
+        left.map_or_else(
+            || {
+                let next = (self.wait * 2).min(POLL_INTERVAL);
+                std::mem::replace(&mut self.wait, next)
+            },
+            |left| left.max(FIRST_POLL_WAIT),
+        )
+    }
 }
 
 fn print_due(last: Option<(Instant, &str)>, now: Instant, state: &str) -> bool {
@@ -191,15 +209,19 @@ mod tests {
     #[test]
     fn the_next_look_comes_when_the_rest_should_be_there() {
         let status = |completed: u64, speed: u64| json!({"totalLength": "1000", "completedLength": completed.to_string(), "downloadSpeed": speed.to_string()});
-        let look = |completed, speed| next_look(&status(completed, speed), POLL_INTERVAL);
-        assert_eq!(look(0, 100), (POLL_INTERVAL, POLL_INTERVAL));
-        assert_eq!(
-            look(970, 100),
-            (Duration::from_millis(300), FIRST_POLL_WAIT)
-        );
-        assert_eq!(look(970, 0), (POLL_INTERVAL, POLL_INTERVAL));
-        let checking = next_look(&status(1000, 100), FIRST_POLL_WAIT);
-        assert_eq!(checking, (FIRST_POLL_WAIT, FIRST_POLL_WAIT * 2));
+        let mut looks = Looks {
+            wait: POLL_INTERVAL,
+            had_rest: false,
+        };
+        assert_eq!(looks.next(&status(0, 100)), POLL_INTERVAL);
+        assert_eq!(looks.next(&status(950, 0)), POLL_INTERVAL);
+        // being checked, or seeding for hours
+        for wait in [20, 40, 80, 160, 320, 640, 1000, 1000] {
+            let wait = Duration::from_millis(wait);
+            assert_eq!(looks.next(&status(1000, 100)), wait);
+        }
+        assert_eq!(looks.next(&status(970, 100)), Duration::from_millis(300));
+        assert_eq!(looks.next(&status(970, 0)), FIRST_POLL_WAIT);
     }
 
     #[test]
