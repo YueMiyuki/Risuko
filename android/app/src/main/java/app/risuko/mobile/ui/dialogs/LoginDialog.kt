@@ -22,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,22 +30,22 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import app.risuko.mobile.bridge.RisukoBridge
-import app.risuko.mobile.bridge.RisukoUiState
-import app.risuko.mobile.bridge.optNullableString
+import app.risuko.mobile.bridge.AccountState
+import app.risuko.mobile.bridge.Texts
+import app.risuko.mobile.bridge.orSay
 import app.risuko.mobile.ui.theme.Gap
 import kotlinx.coroutines.launch
-import org.json.JSONObject
 
 @Composable
 fun LoginDialog(
-    state: RisukoUiState,
+    texts: Texts,
     onOpenExternalUrl: (String) -> Unit,
-    onChanged: () -> Unit,
+    account: AccountState,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val openedLoggedOut = remember { !state.isLoggedIn }
+    val signedIn by account.account.collectAsState()
+    val openedLoggedOut = remember { !signedIn.isLoggedIn }
     var email by remember { mutableStateOf("") }
     var otpCode by remember { mutableStateOf("") }
     var otpRequested by remember { mutableStateOf(false) }
@@ -53,21 +54,18 @@ fun LoginDialog(
     var githubBusy by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(state.isLoggedIn) {
-        if (openedLoggedOut && state.isLoggedIn) {
-            onChanged()
-            onDismiss()
-        }
+    LaunchedEffect(signedIn.isLoggedIn) {
+        if (openedLoggedOut && signedIn.isLoggedIn) onDismiss()
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                if (state.isLoggedIn) {
-                    state.t("sync.cloud-sync", "Cloud Sync")
+                if (signedIn.isLoggedIn) {
+                    texts.t("sync.cloud-sync", "Cloud Sync")
                 } else {
-                    state.t("sync.login-title", "Log in to Risuko Sync")
+                    texts.t("sync.login-title", "Log in to Risuko Sync")
                 },
             )
         },
@@ -76,12 +74,12 @@ fun LoginDialog(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(Gap.Group),
             ) {
-                if (state.isLoggedIn) {
+                if (signedIn.isLoggedIn) {
                     Text(
-                        text = state.tArgs(
+                        text = texts.tArgs(
                             "sync.login-logged-in-as",
                             "Logged in as {{email}}",
-                            "email" to state.userLabel.orEmpty(),
+                            "email" to signedIn.label.orEmpty(),
                         ),
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -90,9 +88,8 @@ fun LoginDialog(
                         onClick = {
                             busy = true
                             scope.launch {
-                                RisukoBridge.call("logout")
+                                account.logout().orSay()
                                 busy = false
-                                onChanged()
                                 onDismiss()
                             }
                         },
@@ -106,7 +103,7 @@ fun LoginDialog(
                             )
                             Spacer(Modifier.width(Gap.Peer))
                         }
-                        Text(state.t("sync.logout", "Logout"))
+                        Text(texts.t("sync.logout", "Logout"))
                     }
                 } else {
                     AnimatedContent(
@@ -124,7 +121,7 @@ fun LoginDialog(
                                     onValueChange = { email = it },
                                     modifier = Modifier.fillMaxWidth(),
                                     singleLine = true,
-                                    label = { Text(state.t("sync.login-email", "Email")) },
+                                    label = { Text(texts.t("sync.login-email", "Email")) },
                                 )
                                 Button(
                                     enabled = email.isNotBlank() && !busy,
@@ -132,18 +129,18 @@ fun LoginDialog(
                                         busy = true
                                         statusMsg = null
                                         scope.launch {
-                                            val res = RisukoBridge.call("request_otp", JSONObject().put("email", email.trim()))
+                                            val result = account.requestOtp(email)
                                             busy = false
-                                            if (res.isSuccess) {
-                                                linkOnly = (res.getOrNull() as? JSONObject)?.optBoolean("sent", false) == true
+                                            result.onSuccess {
+                                                linkOnly = it
                                                 otpRequested = true
                                                 statusMsg = if (linkOnly) {
-                                                    state.t("sync.login-link-only", "A login link has been sent to your email")
+                                                    texts.t("sync.login-link-only", "A login link has been sent to your email")
                                                 } else {
-                                                    state.t("sync.login-code-sent", "A login link and verification code have been sent to your email")
+                                                    texts.t("sync.login-code-sent", "A login link and verification code have been sent to your email")
                                                 }
-                                            } else {
-                                                statusMsg = res.exceptionOrNull()?.message ?: state.t("sync.login-otp-fail", "Failed to send verification code")
+                                            }.onFailure {
+                                                statusMsg = it.message ?: texts.t("sync.login-otp-fail", "Failed to send verification code")
                                             }
                                         }
                                     },
@@ -157,7 +154,7 @@ fun LoginDialog(
                                         )
                                         Spacer(Modifier.width(Gap.Peer))
                                     }
-                                    Text(state.t("sync.login-send-code", "Send login link"))
+                                    Text(texts.t("sync.login-send-code", "Send login link"))
                                 }
 
                                 HorizontalDivider()
@@ -168,13 +165,12 @@ fun LoginDialog(
                                         githubBusy = true
                                         statusMsg = null
                                         scope.launch {
-                                            val res = RisukoBridge.call("github_oauth_url")
+                                            val url = account.githubUrl().getOrNull()
                                             githubBusy = false
-                                            val url = (res.getOrNull() as? JSONObject)?.optNullableString("url")
                                             if (!url.isNullOrBlank()) {
                                                 onOpenExternalUrl(url)
                                             } else {
-                                                statusMsg = state.t("sync.login-github-fail", "GitHub login failed")
+                                                statusMsg = texts.t("sync.login-github-fail", "GitHub login failed")
                                             }
                                         }
                                     },
@@ -187,7 +183,7 @@ fun LoginDialog(
                                         )
                                         Spacer(Modifier.width(Gap.Peer))
                                     }
-                                    Text(state.t("sync.login-github", "Continue with GitHub"))
+                                    Text(texts.t("sync.login-github", "Continue with GitHub"))
                                 }
                             } else {
                                 if (!linkOnly) {
@@ -196,7 +192,7 @@ fun LoginDialog(
                                         onValueChange = { otpCode = it },
                                         modifier = Modifier.fillMaxWidth(),
                                         singleLine = true,
-                                        label = { Text(state.t("sync.login-verify-code", "Verification Code")) },
+                                        label = { Text(texts.t("sync.login-verify-code", "Verification Code")) },
                                     )
                                 }
                                 Row(
@@ -212,7 +208,7 @@ fun LoginDialog(
                                         },
                                         modifier = Modifier.weight(1f),
                                     ) {
-                                        Text(state.t("sync.login-back", "Back"))
+                                        Text(texts.t("sync.login-back", "Back"))
                                     }
                                     if (!linkOnly) {
                                         Button(
@@ -221,16 +217,10 @@ fun LoginDialog(
                                                 busy = true
                                                 statusMsg = null
                                                 scope.launch {
-                                                    val res = RisukoBridge.call(
-                                                        "verify_otp",
-                                                        JSONObject().put("email", email.trim()).put("code", otpCode.trim()),
-                                                    )
+                                                    val result = account.verifyOtp(email, otpCode)
                                                     busy = false
-                                                    if (res.isSuccess) {
-                                                        onChanged()
-                                                        onDismiss()
-                                                    } else {
-                                                        statusMsg = res.exceptionOrNull()?.message ?: state.t("sync.login-verify-fail", "Invalid or expired verification code")
+                                                    result.onSuccess { onDismiss() }.onFailure {
+                                                        statusMsg = it.message ?: texts.t("sync.login-verify-fail", "Invalid or expired verification code")
                                                     }
                                                 }
                                             },
@@ -244,7 +234,7 @@ fun LoginDialog(
                                                 )
                                                 Spacer(Modifier.width(Gap.Peer))
                                             }
-                                            Text(state.t("sync.login-verify", "Verify"))
+                                            Text(texts.t("sync.login-verify", "Verify"))
                                         }
                                     }
                                 }
@@ -254,7 +244,7 @@ fun LoginDialog(
 
                     statusMsg?.let {
                         Text(
-                            text = state.isolate(it),
+                            text = texts.isolate(it),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -264,7 +254,7 @@ fun LoginDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) {
-                Text(state.t("window.close", "Close"))
+                Text(texts.t("window.close", "Close"))
             }
         },
     )

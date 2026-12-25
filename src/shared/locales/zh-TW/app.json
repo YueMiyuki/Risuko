@@ -149,6 +149,7 @@
 	"legal-agree-note": "繼續即表示您同意上述條款。",
 	"legal-save-failed": "無法儲存您的選擇，請重試。",
 	"mobile": {
+		"import-failed": "部分檔案無法開啟（{{count}} 個）",
 		"tab-network": "網路",
 		"tab-system": "系統",
 		"dynamic-color": "Material You 動態配色",

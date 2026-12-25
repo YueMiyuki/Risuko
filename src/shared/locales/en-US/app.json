@@ -149,6 +149,7 @@
 	"legal-agree-note": "By continuing, you agree to both.",
 	"legal-save-failed": "Could not save your choice. Please try again.",
 	"mobile": {
+		"import-failed": "Couldn't open some of the files ({{count}})",
 		"tab-network": "Network",
 		"tab-system": "System",
 		"dynamic-color": "Material You dynamic color",

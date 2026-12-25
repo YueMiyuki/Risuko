@@ -16,14 +16,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import app.risuko.mobile.BuildConfig
-import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AboutSheet(
-    state: RisukoUiState,
+    texts: Texts,
     onOpenUrl: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -45,7 +45,7 @@ fun AboutSheet(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                text = state.t("about.tagline", "A full-featured download manager"),
+                text = texts.t("about.tagline", "A full-featured download manager"),
                 style = MaterialTheme.typography.bodyMedium,
             )
             Row(
@@ -62,7 +62,7 @@ fun AboutSheet(
                     onClick = { onOpenUrl("https://risuko.app") },
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text(state.t("app.mobile.website", "Website"))
+                    Text(texts.t("app.mobile.website", "Website"))
                 }
             }
             Spacer(Modifier.height(Gap.Section))

@@ -41,6 +41,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -53,22 +54,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import app.risuko.mobile.bridge.RisukoBridge
-import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.bridge.AddOptions
+import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.bridge.RisukoViewModel
-import app.risuko.mobile.bridge.optCleanString
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddTaskSheet(
-    state: RisukoUiState,
+    texts: Texts,
     viewModel: RisukoViewModel,
     initialUri: String?,
     initialFiles: List<String>,
@@ -83,10 +81,11 @@ fun AddTaskSheet(
     var urlsText by remember { mutableStateOf(initialUri.orEmpty()) }
     var curlText by remember { mutableStateOf("") }
     var selectedFiles by remember { mutableStateOf(initialFiles) }
-    var dir by remember { mutableStateOf(state.config.optCleanString("dir")) }
+    val config by viewModel.config.collectAsState()
+    var dir by remember { mutableStateOf(config.dir) }
     var outName by remember { mutableStateOf("") }
     var renamePattern by remember { mutableStateOf("") }
-    var split by remember { mutableStateOf(state.config.optCleanString("split", "16")) }
+    var split by remember { mutableStateOf(config.split) }
     var userAgent by remember { mutableStateOf("") }
     var referer by remember { mutableStateOf("") }
     var cookie by remember { mutableStateOf("") }
@@ -103,15 +102,9 @@ fun AddTaskSheet(
         label = "advanced-chevron",
     )
 
-    LaunchedEffect(state.config) {
-        if (dir.isBlank()) {
-            val cfgDir = state.config.optCleanString("dir")
-            if (cfgDir.isNotBlank()) dir = cfgDir
-        }
-        if (split.isBlank()) {
-            val cfgSplit = state.config.optCleanString("split", "16")
-            if (cfgSplit.isNotBlank()) split = cfgSplit
-        }
+    LaunchedEffect(config) {
+        if (dir.isBlank()) dir = config.dir
+        if (split.isBlank()) split = config.split
     }
 
     LaunchedEffect(initialUri) {
@@ -153,12 +146,12 @@ fun AddTaskSheet(
                     .padding(horizontal = Inset.Dialog),
                 verticalArrangement = Arrangement.spacedBy(Gap.Group),
             ) {
-                Text(state.t("task.new-task", "New Task"), style = MaterialTheme.typography.titleLarge)
+                Text(texts.t("task.new-task", "New Task"), style = MaterialTheme.typography.titleLarge)
 
                 TabRow(selectedTabIndex = tabIndex) {
-                    Tab(selected = tabIndex == 0, onClick = { tabIndex = 0 }, text = { Text(state.t("task.add-tab-links", "Links")) })
-                    Tab(selected = tabIndex == 1, onClick = { tabIndex = 1 }, text = { Text(state.t("app.mobile.tab-files", "Torrent / NZB")) })
-                    Tab(selected = tabIndex == 2, onClick = { tabIndex = 2 }, text = { Text(state.t("app.mobile.tab-curl", "cURL")) })
+                    Tab(selected = tabIndex == 0, onClick = { tabIndex = 0 }, text = { Text(texts.t("task.add-tab-links", "Links")) })
+                    Tab(selected = tabIndex == 1, onClick = { tabIndex = 1 }, text = { Text(texts.t("app.mobile.tab-files", "Torrent / NZB")) })
+                    Tab(selected = tabIndex == 2, onClick = { tabIndex = 2 }, text = { Text(texts.t("app.mobile.tab-curl", "cURL")) })
                 }
 
                 AnimatedContent(
@@ -175,7 +168,7 @@ fun AddTaskSheet(
                                 OutlinedTextField(
                                     value = urlsText,
                                     onValueChange = { urlsText = it },
-                                    label = { Text(state.t("app.mobile.url-input-label", "HTTP(S), Magnet, eD2K, FTP, HLS URLs")) },
+                                    label = { Text(texts.t("app.mobile.url-input-label", "HTTP(S), Magnet, eD2K, FTP, HLS URLs")) },
                                     minLines = 3,
                                     maxLines = 5,
                                     modifier = Modifier.fillMaxWidth(),
@@ -187,35 +180,29 @@ fun AddTaskSheet(
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Checkbox(checked = mirrorMode, onCheckedChange = { mirrorMode = it })
-                                        Text(state.t("app.mobile.mirrors-one-file", "Mirrors of one file"), style = MaterialTheme.typography.bodySmall)
+                                        Text(texts.t("app.mobile.mirrors-one-file", "Mirrors of one file"), style = MaterialTheme.typography.bodySmall)
                                     }
                                     TextButton(
                                         enabled = !magnetBusy,
                                         onClick = {
                                             val mag = urlsText.lines().map { it.trim() }.firstOrNull { it.lowercase().startsWith("magnet:") }
                                             if (mag == null) {
-                                                statusMsg = state.t("app.mobile.enter-magnet-first", "Enter a magnet: link first")
+                                                statusMsg = texts.t("app.mobile.enter-magnet-first", "Enter a magnet: link first")
                                             } else {
                                                 magnetBusy = true
-                                                statusMsg = state.t("task.loading-resolve-magnet", "Resolving magnet metadata...")
+                                                statusMsg = texts.t("task.loading-resolve-magnet", "Resolving magnet metadata...")
                                                 scope.launch {
-                                                    val res = RisukoBridge.call("resolve_magnet", JSONObject().put("uri", mag))
+                                                    val result = viewModel.add.resolveMagnet(mag)
                                                     magnetBusy = false
-                                                    val obj = res.getOrNull() as? JSONObject
-                                                    val arr = obj?.optJSONArray("files")
-                                                    magnetFiles = buildList {
-                                                        if (arr != null) {
-                                                            for (i in 0 until arr.length()) {
-                                                                val f = arr.optJSONObject(i) ?: continue
-                                                                add("${state.isolate(f.optCleanString("path"))} (${state.size(f.optLong("length"))})")
-                                                            }
-                                                        }
+                                                    magnetFiles = result.getOrNull()?.files.orEmpty().map {
+                                                        "${texts.isolate(it.path)} (${texts.size(it.length)})"
                                                     }
-                                                    statusMsg = if (res.isFailure) {
-                                                        res.exceptionOrNull()?.message ?: state.t("task.resolve-magnet-error", "Failed to resolve magnet metadata")
-                                                    } else {
-                                                        state.tArgs("task.bt-files-count", "{{count}} files", "count" to magnetFiles.size)
-                                                    }
+                                                    statusMsg = result.fold(
+                                                        onSuccess = {
+                                                            texts.tArgs("task.bt-files-count", "{{count}} files", "count" to magnetFiles.size)
+                                                        },
+                                                        onFailure = { it.message },
+                                                    )
                                                 }
                                             }
                                         },
@@ -224,7 +211,7 @@ fun AddTaskSheet(
                                             CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
                                             Spacer(Modifier.width(Gap.Peer))
                                         }
-                                        Text(state.t("app.mobile.preview-magnet", "Preview magnet"))
+                                        Text(texts.t("app.mobile.preview-magnet", "Preview magnet"))
                                     }
                                 }
                                 if (magnetFiles.isNotEmpty()) {
@@ -238,10 +225,10 @@ fun AddTaskSheet(
                                     onClick = { onPickMetadataFiles { picked -> selectedFiles = picked } },
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(state.t("app.mobile.choose-metadata-files", "Choose .torrent / .nzb / .meta4 files"))
+                                    Text(texts.t("app.mobile.choose-metadata-files", "Choose .torrent / .nzb / .meta4 files"))
                                 }
                                 Text(
-                                    if (selectedFiles.isEmpty()) state.t("app.mobile.no-files-selected", "No files selected") else selectedFiles.joinToString("\n") { state.isolate(it) },
+                                    if (selectedFiles.isEmpty()) texts.t("app.mobile.no-files-selected", "No files selected") else selectedFiles.joinToString("\n") { texts.isolate(it) },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -250,7 +237,7 @@ fun AddTaskSheet(
                                 OutlinedTextField(
                                     value = curlText,
                                     onValueChange = { curlText = it },
-                                    label = { Text(state.t("app.mobile.paste-curl", "Paste cURL command")) },
+                                    label = { Text(texts.t("app.mobile.paste-curl", "Paste cURL command")) },
                                     minLines = 3,
                                     maxLines = 5,
                                     modifier = Modifier.fillMaxWidth(),
@@ -260,21 +247,19 @@ fun AddTaskSheet(
                                     onClick = {
                                         curlBusy = true
                                         scope.launch {
-                                            val parsed = RisukoBridge.call("parse_curl", JSONObject().put("raw", curlText))
-                                                .getOrNull() as? JSONObject
+                                            val command = viewModel.add.parseCurlCommand(curlText).getOrNull()
                                             curlBusy = false
-                                            if (parsed == null) {
-                                                statusMsg = state.t("app.mobile.parse-curl-failed", "Could not parse cURL command")
+                                            if (command == null) {
+                                                statusMsg = texts.t("app.mobile.parse-curl-failed", "Could not parse cURL command")
                                             } else {
-                                                urlsText = parsed.optCleanString("uri")
-                                                outName = parsed.optCleanString("out")
-                                                val hdr = parsed.optJSONObject("headers")
-                                                userAgent = hdr?.optCleanString("userAgent").orEmpty()
-                                                referer = hdr?.optCleanString("referer").orEmpty()
-                                                cookie = hdr?.optCleanString("cookie").orEmpty()
+                                                urlsText = command.uri
+                                                outName = command.out
+                                                userAgent = command.userAgent
+                                                referer = command.referer
+                                                cookie = command.cookie
                                                 showAdvanced = true
                                                 tabIndex = 0
-                                                statusMsg = state.t("app.mobile.parse-curl-ok", "Parsed cURL command")
+                                                statusMsg = texts.t("app.mobile.parse-curl-ok", "Parsed cURL command")
                                             }
                                         }
                                     },
@@ -287,7 +272,7 @@ fun AddTaskSheet(
                                         )
                                         Spacer(Modifier.width(Gap.Peer))
                                     }
-                                    Text(state.t("app.mobile.parse-curl", "Parse cURL"))
+                                    Text(texts.t("app.mobile.parse-curl", "Parse cURL"))
                                 }
                             }
                         }
@@ -297,13 +282,13 @@ fun AddTaskSheet(
                 OutlinedTextField(
                     value = dir,
                     onValueChange = { dir = it },
-                    label = { Text(state.t("task.task-dir", "Save to")) },
+                    label = { Text(texts.t("task.task-dir", "Save to")) },
                     singleLine = true,
                     trailingIcon = {
                         IconButton(onClick = { onPickDirectory { picked -> if (!picked.isNullOrBlank()) dir = picked } }) {
                             Icon(
                                 RisukoIcons.FolderOpen,
-                                contentDescription = state.t("app.browse", "Browse"),
+                                contentDescription = texts.t("app.browse", "Browse"),
                             )
                         }
                     },
@@ -328,15 +313,15 @@ fun AddTaskSheet(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = if (showAdvanced) {
-                                    state.t("app.mobile.hide-advanced", "Hide advanced options")
+                                    texts.t("app.mobile.hide-advanced", "Hide advanced options")
                                 } else {
-                                    state.t("task.show-advanced-options", "Advanced Options")
+                                    texts.t("task.show-advanced-options", "Advanced Options")
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Medium,
                             )
                             Text(
-                                text = state.t("app.mobile.advanced-hint", "File name, splits, headers & batch rename"),
+                                text = texts.t("app.mobile.advanced-hint", "File name, splits, headers & batch rename"),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -359,17 +344,17 @@ fun AddTaskSheet(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(Gap.Group),
                     ) {
-                        OutlinedTextField(value = outName, onValueChange = { outName = it }, label = { Text(state.t("task.task-out", "File name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = renamePattern, onValueChange = { renamePattern = it }, label = { Text(state.t("app.mobile.rename-pattern", "Batch rename pattern (e.g. ep_(01+1).mp4)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = split, onValueChange = { split = it }, label = { Text(state.t("task.task-split", "Splits")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = userAgent, onValueChange = { userAgent = it }, label = { Text(state.t("task.task-user-agent", "User-Agent")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = referer, onValueChange = { referer = it }, label = { Text(state.t("task.task-referer", "Referer")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = cookie, onValueChange = { cookie = it }, label = { Text(state.t("task.task-cookie", "Cookie")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = outName, onValueChange = { outName = it }, label = { Text(texts.t("task.task-out", "File name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = renamePattern, onValueChange = { renamePattern = it }, label = { Text(texts.t("app.mobile.rename-pattern", "Batch rename pattern (e.g. ep_(01+1).mp4)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = split, onValueChange = { split = it }, label = { Text(texts.t("task.task-split", "Splits")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = userAgent, onValueChange = { userAgent = it }, label = { Text(texts.t("task.task-user-agent", "User-Agent")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = referer, onValueChange = { referer = it }, label = { Text(texts.t("task.task-referer", "Referer")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = cookie, onValueChange = { cookie = it }, label = { Text(texts.t("task.task-cookie", "Cookie")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
                 }
 
                 statusMsg?.let {
-                    Text(state.isolate(it), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+                    Text(texts.isolate(it), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
                 }
             }
 
@@ -385,76 +370,24 @@ fun AddTaskSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 TextButton(onClick = onDismiss, enabled = !submitBusy) {
-                    Text(state.t("app.cancel", "Cancel"))
+                    Text(texts.t("app.cancel", "Cancel"))
                 }
                 Button(
                     enabled = !submitBusy,
                     onClick = {
-                        val opts = JSONObject()
-                        if (dir.isNotBlank()) opts.put("dir", dir.trim())
-                        if (outName.isNotBlank()) opts.put("out", outName.trim())
-                        if (split.isNotBlank()) opts.put("split", split.trim())
-                        if (userAgent.isNotBlank()) opts.put("user-agent", userAgent.trim())
-                        if (referer.isNotBlank()) opts.put("referer", referer.trim())
-                        if (cookie.isNotBlank()) opts.put("header", JSONArray(listOf("Cookie: ${cookie.trim()}")))
-
-                        if (tabIndex == 1) {
-                            if (selectedFiles.isEmpty()) {
-                                statusMsg = state.t("task.new-task-file-required", "Please select a torrent or metalink file")
-                            } else {
-                                submitBusy = true
-                                viewModel.addLocalMetadataFiles(selectedFiles, opts) { ok ->
-                                    submitBusy = false
-                                    if (ok) onDismiss()
-                                }
-                            }
+                        val options = AddOptions(dir, outName, split, userAgent, referer, cookie)
+                        if (tabIndex == 1 && selectedFiles.isEmpty()) {
+                            statusMsg = texts.t("task.new-task-file-required", "Please select a torrent or metalink file")
                         } else {
                             submitBusy = true
                             scope.launch {
-                                val parsedRes = RisukoBridge.call("parse_links", JSONObject().put("raw", urlsText))
-                                if (parsedRes.isFailure) {
-                                    submitBusy = false
-                                    statusMsg = parsedRes.exceptionOrNull()?.message
-                                        ?: state.t("task.new-task-uris-required", "Please enter at least one valid resource url")
-                                    return@launch
+                                val result = if (tabIndex == 1) {
+                                    viewModel.add.addFiles(selectedFiles, options)
+                                } else {
+                                    viewModel.add.addLinks(urlsText, mirrorMode, renamePattern, options)
                                 }
-                                val parsedArr = parsedRes.getOrNull() as? JSONArray
-                                val uris = mutableListOf<String>()
-                                val inlineOuts = mutableListOf<String>()
-                                if (parsedArr != null) {
-                                    for (i in 0 until parsedArr.length()) {
-                                        val item = parsedArr.optJSONObject(i) ?: continue
-                                        val uri = item.optCleanString("uri")
-                                        if (uri.isNotBlank()) {
-                                            uris.add(uri)
-                                            inlineOuts.add(item.optCleanString("out"))
-                                        }
-                                    }
-                                }
-                                if (uris.isEmpty()) {
-                                    submitBusy = false
-                                    statusMsg = state.t("task.new-task-uris-required", "Please enter at least one valid resource url")
-                                    return@launch
-                                }
-                                val finalOuts = when {
-                                    mirrorMode -> outName.trim().takeIf { it.isNotEmpty() }?.let { listOf(it) }
-                                    renamePattern.isNotBlank() -> {
-                                        val built = RisukoBridge.call(
-                                            "build_rename_outs",
-                                            JSONObject().put("count", uris.size).put("pattern", renamePattern.trim()),
-                                        ).getOrNull() as? JSONArray
-                                        buildList {
-                                            if (built != null) {
-                                                for (i in 0 until built.length()) add(built.optString(i).takeUnless { it == "null" }.orEmpty())
-                                            }
-                                        }.takeIf { it.isNotEmpty() }
-                                    }
-                                    else -> inlineOuts.takeIf { list -> list.any { it.isNotBlank() } }
-                                }
-                                viewModel.addUris(uris, finalOuts, opts, mirrorMode = mirrorMode) { ok ->
-                                    submitBusy = false
-                                    if (ok) onDismiss()
-                                }
+                                submitBusy = false
+                                result.onSuccess { onDismiss() }.onFailure { statusMsg = it.message }
                             }
                         }
                     },
@@ -467,7 +400,7 @@ fun AddTaskSheet(
                         )
                         Spacer(Modifier.width(Gap.Peer))
                     }
-                    Text(state.t("task.clipboard-download-accept", "Download"))
+                    Text(texts.t("task.clipboard-download-accept", "Download"))
                 }
             }
         }

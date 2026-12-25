@@ -1,10 +1,10 @@
 package app.risuko.mobile
 
-import app.risuko.mobile.bridge.RisukoNotifications
-import app.risuko.mobile.bridge.RisukoNotifications.needsService
-import app.risuko.mobile.bridge.TaskCountsModel
-import kotlinx.coroutines.runBlocking
-import org.json.JSONArray
+import app.risuko.mobile.bridge.ShareStatus
+import app.risuko.mobile.bridge.ShareTransfer
+import app.risuko.mobile.bridge.StatUpdate
+import app.risuko.mobile.bridge.TaskCounts
+import app.risuko.mobile.bridge.Work
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -53,12 +53,34 @@ class ScheduleAlarmTest {
 
     @Test
     fun onlyAnIdleScheduleWithAnAlarmDropsTheService() {
-        val idle = TaskCountsModel(scheduled = 2)
-        assertTrue(needsService(idle, alarmCovers = false))
-        assertFalse(needsService(idle, alarmCovers = true))
-        assertTrue(needsService(TaskCountsModel(active = 1, scheduled = 1), alarmCovers = true))
-        assertTrue(needsService(TaskCountsModel(retrying = 1, scheduled = 1), alarmCovers = true))
-        assertFalse(needsService(TaskCountsModel(scheduled = 1, missed = 1), alarmCovers = false))
+        fun needs(counts: TaskCounts, isAlarmSet: Boolean, retrying: Int = 0) =
+            Work(StatUpdate(counts, retrying)).needsService(isAlarmSet)
+        val idle = TaskCounts(scheduled = 2)
+        assertTrue(needs(idle, isAlarmSet = false))
+        assertFalse(needs(idle, isAlarmSet = true))
+        assertTrue(needs(TaskCounts(active = 1, scheduled = 1), isAlarmSet = true))
+        assertTrue(needs(TaskCounts(scheduled = 1), isAlarmSet = true, retrying = 1))
+        assertFalse(needs(TaskCounts(scheduled = 1, missed = 1), isAlarmSet = false))
+    }
+
+    @Test
+    fun pausedTasksAreNotPendingWork() {
+        fun held(counts: TaskCounts, retrying: Int = 0) = Work(StatUpdate(counts, retrying)).held
+        assertEquals(1, held(TaskCounts(waiting = 3, paused = 2)))
+        assertEquals(0, held(TaskCounts(waiting = 2, paused = 2)))
+        assertEquals(1, held(TaskCounts(waiting = 2, paused = 2, scheduled = 1)))
+        assertEquals(2, held(TaskCounts(scheduled = 2)))
+        assertEquals(0, held(TaskCounts(active = 1, scheduled = 2)))
+        assertEquals(1, held(TaskCounts(scheduled = 2, missed = 1)))
+        assertEquals(1, held(TaskCounts(), retrying = 1))
+    }
+
+    @Test
+    fun sharesAndUploadsKeepTheService() {
+        val share = ShareTransfer("s", isSend = true, ShareStatus.Waiting)
+        assertTrue(Work(shares = listOf(share)).needsService(isAlarmSet = true))
+        assertFalse(Work(shares = listOf(share.copy(status = ShareStatus.Completed))).needsService(isAlarmSet = true))
+        assertTrue(Work(isAwake = true).needsService(isAlarmSet = true))
     }
 
     @Test
@@ -68,119 +90,10 @@ class ScheduleAlarmTest {
     }
 
     @Test
-    fun wakeLockHolderReleasesPreviousLockAndSupportsExplicitRelease() {
-        class FakeLock : AwakeLock {
-            override var isHeld: Boolean = false
-            var acquiredTimeout: Long = -1L
-            var releaseCalls: Int = 0
-
-            override fun acquire(timeoutMs: Long) {
-                isHeld = true
-                acquiredTimeout = timeoutMs
-            }
-
-            override fun release() {
-                releaseCalls += 1
-                isHeld = false
-            }
-        }
-
-        val holder = WakeLockHolder()
-        val first = FakeLock()
-        val second = FakeLock()
-
-        holder.hold(120_000L) { first }
-        assertTrue(holder.isHolding())
-        assertEquals(120_000L, first.acquiredTimeout)
-        assertEquals(0, first.releaseCalls)
-
-        holder.hold(240_000L) { second }
-        assertEquals(1, first.releaseCalls)
-        assertFalse(first.isHeld)
-        assertTrue(holder.isHolding())
-        assertEquals(240_000L, second.acquiredTimeout)
-
-        holder.release()
-        assertEquals(1, second.releaseCalls)
-        assertFalse(holder.isHolding())
-
-        holder.release()
-        assertEquals(1, second.releaseCalls)
-
-        val expired = FakeLock()
-        holder.hold(60_000L) { expired }
-        expired.isHeld = false
-        holder.release()
-        assertEquals(0, expired.releaseCalls)
-    }
-
-    @Test
     fun hasNearbyStartMatchesOnlyUpcomingStartsWithinWindow() {
         assertFalse(hasNearbyStart(listOf(secs - 1, secs + 601), now))
         assertTrue(hasNearbyStart(listOf(secs, secs + 3600), now))
         assertTrue(hasNearbyStart(listOf(secs + 600), now))
         assertFalse(hasNearbyStart(emptyList(), now))
-    }
-
-    @Test
-    fun failedScheduleRefreshDoesNotAdvanceStartsRead() = runBlocking {
-        RisukoNotifications.resetForTest()
-        try {
-            var stored = listOf(100L)
-            var applied = 0
-            assertFalse(
-                ScheduleAlarm.refreshWith(
-                    fetch = { null },
-                    readCurrent = { stored },
-                    writeAndApply = { stored = it; applied += 1 },
-                ),
-            )
-            assertEquals(0, applied)
-
-            assertTrue(
-                ScheduleAlarm.refreshWith(
-                    fetch = { JSONArray("[100]") },
-                    readCurrent = { stored },
-                    writeAndApply = { stored = it; applied += 1 },
-                ),
-            )
-            assertEquals(0, applied)
-
-            assertTrue(
-                ScheduleAlarm.refreshWith(
-                    fetch = { JSONArray("[100,200]") },
-                    readCurrent = { stored },
-                    writeAndApply = { stored = it; applied += 1 },
-                ),
-            )
-            assertEquals(listOf(100L, 200L), stored)
-            assertEquals(1, applied)
-
-            val change = RisukoNotifications.recordListChange()
-            assertTrue(RisukoNotifications.isIdleWaitingForStartsRead())
-
-            var resyncCalls = 0
-            assertFalse(
-                RisukoNotifications.handleListChange(
-                    change = change,
-                    refresh = { false },
-                    onRefreshed = { resyncCalls += 1 },
-                ),
-            )
-            assertTrue(RisukoNotifications.isIdleWaitingForStartsRead())
-            assertEquals(0, resyncCalls)
-
-            assertTrue(
-                RisukoNotifications.handleListChange(
-                    change = change,
-                    refresh = { true },
-                    onRefreshed = { resyncCalls += 1 },
-                ),
-            )
-            assertFalse(RisukoNotifications.isIdleWaitingForStartsRead())
-            assertEquals(1, resyncCalls)
-        } finally {
-            RisukoNotifications.resetForTest()
-        }
     }
 }

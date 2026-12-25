@@ -40,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,13 +51,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.risuko.mobile.MainActivity
-import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.OpenOutcome
+import app.risuko.mobile.openFile
+import app.risuko.mobile.revealFolder
 import app.risuko.mobile.bridge.RisukoViewModel
-import app.risuko.mobile.bridge.TaskItemModel
+import app.risuko.mobile.bridge.TaskFilter
+import app.risuko.mobile.bridge.TaskState
+import app.risuko.mobile.bridge.TaskView
+import app.risuko.mobile.bridge.Texts
+import app.risuko.mobile.bridge.formatBytes
 import app.risuko.mobile.ui.ProgressBar
 import app.risuko.mobile.ui.TaskFlight
 import app.risuko.mobile.ui.TaskFlightEnd
+import app.risuko.mobile.ui.WhileVisible
 import app.risuko.mobile.ui.taskSurface
 import app.risuko.mobile.ui.taskTitle
 import app.risuko.mobile.ui.theme.FabClearance
@@ -69,62 +76,68 @@ import java.util.Locale
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun TasksScreen(
-    state: RisukoUiState,
+    texts: Texts,
     viewModel: RisukoViewModel,
     flight: TaskFlight,
     onOpenDetail: (String) -> Unit,
-    onEditTask: (TaskItemModel) -> Unit,
+    onEditTask: (TaskView) -> Unit,
 ) {
+    val list by viewModel.tasks.list.collectAsState()
+    val query by viewModel.tasks.query.collectAsState()
+    val selection by viewModel.tasks.selection.collectAsState()
+    val config by viewModel.config.collectAsState()
+    WhileVisible(Unit) { viewModel.tasks.watch() }
     var showSearch by rememberSaveable { mutableStateOf(false) }
     var confirmDeleteGids by remember { mutableStateOf<List<String>?>(null) }
     var deleteFilesChecked by remember { mutableStateOf(false) }
+    val context = LocalContext.current
 
     Column(modifier = Modifier.fillMaxSize()) {
-        if (state.selectedGids.isNotEmpty()) {
+        if (selection.isNotEmpty()) {
             TopAppBar(
                 title = {
                     Text(
-                        state.tArgs(
+                        texts.tArgs(
                             "share.selected-count",
                             "{{count}} selected",
-                            "count" to state.selectedGids.size,
+                            "count" to selection.size,
                         ),
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = { viewModel.clearSelection() }) {
+                    IconButton(onClick = { viewModel.tasks.clearSelection() }) {
                         Icon(
                             RisukoIcons.Close,
-                            contentDescription = state.t("app.cancel", "Clear selection"),
+                            contentDescription = texts.t("app.cancel", "Clear selection"),
                         )
                     }
                 },
                 actions = {
-                    IconButton(onClick = { viewModel.selectAllVisible() }) {
+                    IconButton(onClick = { viewModel.tasks.selectAll() }) {
                         Icon(
                             RisukoIcons.SelectAll,
-                            contentDescription = state.t("task.select-all", "Select all"),
+                            contentDescription = texts.t("task.select-all", "Select all"),
                         )
                     }
-                    IconButton(onClick = { viewModel.batchResumeSelected() }) {
+                    IconButton(onClick = { viewModel.tasks.resumeSelected() }) {
                         Icon(
                             RisukoIcons.PlayArrow,
-                            contentDescription = state.t("task.resume-selected", "Resume selected"),
+                            contentDescription = texts.t("task.resume-selected", "Resume selected"),
                         )
                     }
-                    IconButton(onClick = { viewModel.batchPauseSelected() }) {
+                    IconButton(onClick = { viewModel.tasks.pauseSelected() }) {
                         Icon(
                             RisukoIcons.Pause,
-                            contentDescription = state.t("task.pause-selected", "Pause selected"),
+                            contentDescription = texts.t("task.pause-selected", "Pause selected"),
                         )
                     }
                     IconButton(onClick = {
-                        confirmDeleteGids = state.selectedGids.toList()
+                        confirmDeleteGids = selection.toList()
                         deleteFilesChecked = false
                     }) {
                         Icon(
                             RisukoIcons.Delete,
-                            contentDescription = state.t("task.delete-selected-tasks", "Delete selected tasks"),
+                            contentDescription = texts.t("task.delete-selected-tasks", "Delete selected tasks"),
                         )
                     }
                 },
@@ -135,7 +148,7 @@ fun TasksScreen(
                     Column {
                         Text("Risuko", style = MaterialTheme.typography.titleLarge)
                         Text(
-                            "↓ ${state.speed(state.downloadSpeed)}  ↑ ${state.speed(state.uploadSpeed)}",
+                            "↓ ${texts.speed(list.stat.downloadSpeed)}  ↑ ${texts.speed(list.stat.uploadSpeed)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -143,26 +156,26 @@ fun TasksScreen(
                 },
                 actions = {
                     AssistChip(
-                        onClick = { viewModel.toggleEngineMode() },
-                        label = { Text(state.engineMode) },
+                        onClick = { viewModel.tasks.toggleEngineMode() },
+                        label = { Text(config.engineMode) },
                         leadingIcon = { Icon(RisukoIcons.Speed, contentDescription = null) },
                     )
                     IconButton(onClick = { showSearch = !showSearch }) {
                         Icon(
                             RisukoIcons.Search,
-                            contentDescription = state.t("task.filter-placeholder", "Filter tasks"),
+                            contentDescription = texts.t("task.filter-placeholder", "Filter tasks"),
                         )
                     }
-                    IconButton(onClick = { viewModel.resumeAll() }) {
+                    IconButton(onClick = { viewModel.tasks.resumeAll() }) {
                         Icon(
                             RisukoIcons.PlayArrow,
-                            contentDescription = state.t("task.resume-all-task", "Resume all"),
+                            contentDescription = texts.t("task.resume-all-task", "Resume all"),
                         )
                     }
-                    IconButton(onClick = { viewModel.pauseAll() }) {
+                    IconButton(onClick = { viewModel.tasks.pauseAll() }) {
                         Icon(
                             RisukoIcons.Pause,
-                            contentDescription = state.t("task.pause-all-task", "Pause all"),
+                            contentDescription = texts.t("task.pause-all-task", "Pause all"),
                         )
                     }
                 },
@@ -175,9 +188,9 @@ fun TasksScreen(
             exit = shrinkVertically() + fadeOut(),
         ) {
             OutlinedTextField(
-                value = state.searchQuery,
-                onValueChange = { viewModel.setSearchQuery(it) },
-                placeholder = { Text(state.t("task.filter-placeholder", "Filter by name...")) },
+                value = query.text,
+                onValueChange = { viewModel.tasks.setSearch(it) },
+                placeholder = { Text(texts.t("task.filter-placeholder", "Filter by name...")) },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -186,12 +199,12 @@ fun TasksScreen(
         }
 
         val filters = listOf(
-            Triple("all", state.t("task.all", "All"), state.counts.all),
-            Triple("active", state.t("task.active", "Downloading"), state.counts.active),
-            Triple("waiting", state.t("task.waiting", "Waiting"), state.counts.waiting),
-            Triple("scheduled", state.t("task.scheduled", "Scheduled"), state.counts.scheduled),
-            Triple("completed", state.t("task.completed", "Completed"), state.counts.completed),
-            Triple("stopped", state.t("task.stopped", "Stopped"), state.counts.stopped),
+            Triple(TaskFilter.All, texts.t("task.all", "All"), list.stat.counts.all),
+            Triple(TaskFilter.Active, texts.t("task.active", "Downloading"), list.stat.counts.active),
+            Triple(TaskFilter.Waiting, texts.t("task.waiting", "Waiting"), list.stat.counts.waiting),
+            Triple(TaskFilter.Scheduled, texts.t("task.scheduled", "Scheduled"), list.stat.counts.scheduled),
+            Triple(TaskFilter.Completed, texts.t("task.completed", "Completed"), list.stat.counts.completed),
+            Triple(TaskFilter.Stopped, texts.t("task.stopped", "Stopped"), list.stat.counts.stopped),
         )
         Row(
             modifier = Modifier
@@ -202,21 +215,21 @@ fun TasksScreen(
         ) {
             for ((key, label, count) in filters) {
                 FilterChip(
-                    selected = state.filter == key,
-                    onClick = { viewModel.setFilter(key) },
+                    selected = query.view == key,
+                    onClick = { viewModel.tasks.setView(key) },
                     label = { Text(if (count > 0) "$label ($count)" else label) },
                 )
             }
         }
 
-        if (state.tasks.isEmpty()) {
+        if (list.tasks.isEmpty()) {
             Column(
                 modifier = Modifier.fillMaxSize().padding(Inset.Empty),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    state.t("task.no-task", "No downloads yet"),
+                    texts.t("task.no-task", "No downloads yet"),
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -227,8 +240,8 @@ fun TasksScreen(
                 contentPadding = PaddingValues(start = Inset.Page, end = Inset.Page, top = Gap.Peer, bottom = FabClearance),
                 verticalArrangement = Arrangement.spacedBy(Gap.Group),
             ) {
-                items(state.tasks, key = { it.gid }) { task ->
-                    val selected = state.selectedGids.contains(task.gid)
+                items(list.tasks, key = { it.gid }) { task ->
+                    val selected = task.gid in selection
                     ElevatedCard(
                         colors = CardDefaults.elevatedCardColors(
                             containerColor = if (selected) {
@@ -243,13 +256,13 @@ fun TasksScreen(
                             .fillMaxWidth()
                             .combinedClickable(
                                 onClick = {
-                                    if (state.selectedGids.isNotEmpty()) {
-                                        viewModel.toggleSelectGid(task.gid)
+                                    if (selection.isNotEmpty()) {
+                                        viewModel.tasks.toggleSelected(task.gid)
                                     } else {
                                         onOpenDetail(task.gid)
                                     }
                                 },
-                                onLongClick = { viewModel.toggleSelectGid(task.gid) },
+                                onLongClick = { viewModel.tasks.toggleSelected(task.gid) },
                             ),
                     ) {
                         Column(modifier = Modifier.padding(Inset.Card)) {
@@ -269,7 +282,7 @@ fun TasksScreen(
                                 }
                                 Spacer(Modifier.width(Gap.Peer))
                                 Text(
-                                    state.isolate(task.name),
+                                    texts.isolate(task.name),
                                     style = MaterialTheme.typography.titleSmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -283,13 +296,13 @@ fun TasksScreen(
                             )
                             Spacer(Modifier.height(Gap.Peer))
                             val percent = "%.1f%%".format(Locale.US, task.progress * 100f)
-                            val total = if (task.totalLength > 0) RisukoViewModel.formatBytes(task.totalLength) else "—"
-                            val checking = task.verifiedLength != null
+                            val total = if (task.total > 0) formatBytes(task.total) else "—"
+                            val checking = task.state == TaskState.Checking
                             val special = when {
-                                checking -> "${state.t("task.checking-files", "Checking files")}  •  $percent"
+                                checking -> "${texts.t("task.checking-files", "Checking files")}  •  $percent"
                                 task.startAt != null -> {
-                                    val time = startTime(LocalContext.current, state.locale, task.startAt)
-                                    "${state.t("task.scheduled", "Scheduled")}  •  $time"
+                                    val time = startTime(LocalContext.current, texts.locale, task.startAt)
+                                    "${texts.t("task.scheduled", "Scheduled")}  •  $time"
                                 }
                                 else -> null
                             }
@@ -310,10 +323,10 @@ fun TasksScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         if (checking) {
-                                            state.isolate(total)
+                                            texts.isolate(total)
                                         } else {
-                                            val sizes = "${RisukoViewModel.formatBytes(task.completedLength)} / $total"
-                                            "${state.isolate(sizes)}  •  $percent"
+                                            val sizes = "${formatBytes(task.completed)} / $total"
+                                            "${texts.isolate(sizes)}  •  $percent"
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -322,16 +335,16 @@ fun TasksScreen(
                                     )
                                     if (task.downloadSpeed > 0 || task.uploadSpeed > 0) {
                                         Text(
-                                            "↓ ${state.speed(task.downloadSpeed)}  ↑ ${state.speed(task.uploadSpeed)}",
+                                            "↓ ${texts.speed(task.downloadSpeed)}  ↑ ${texts.speed(task.uploadSpeed)}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    if (!task.errorMessage.isNullOrBlank()) {
+                                    if (task.error != null) {
                                         Text(
-                                            state.isolate(task.errorMessage),
+                                            texts.isolate(task.error.message),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.error,
                                             maxLines = 1,
@@ -340,62 +353,59 @@ fun TasksScreen(
                                     }
                                 }
                                 Row {
-                                    when (task.status) {
-                                        "error", "removed" -> {
-                                            IconButton(onClick = { viewModel.restartTask(task.gid) }) {
+                                    when (task.state) {
+                                        TaskState.Error, TaskState.Removed -> {
+                                            IconButton(onClick = { viewModel.tasks.restart(task.gid) }) {
                                                 Icon(
                                                     RisukoIcons.Refresh,
-                                                    contentDescription = state.t("task.restart-task", "Restart"),
+                                                    contentDescription = texts.t("task.restart-task", "Restart"),
                                                 )
                                             }
                                         }
-                                        "complete" -> {}
+                                        TaskState.Complete -> {}
                                         else -> {
-                                            val isRunning = task.status == "active" || task.status == "waiting"
-                                            IconButton(onClick = { viewModel.pauseOrResumeTask(task) }) {
+                                            val isRunning = task.state.isRunning || task.state == TaskState.Waiting
+                                            IconButton(onClick = { viewModel.tasks.toggle(task) }) {
                                                 Icon(
                                                     if (isRunning) RisukoIcons.Pause else RisukoIcons.PlayArrow,
                                                     contentDescription = when {
-                                                        task.status == "active" && task.isSeeding ->
-                                                            state.t("task.stop-seeding", "Stop seeding")
+                                                        task.state == TaskState.Seeding ->
+                                                            texts.t("task.stop-seeding", "Stop seeding")
                                                         isRunning ->
-                                                            state.t("task.pause-task", "Pause")
+                                                            texts.t("task.pause-task", "Pause")
                                                         else ->
-                                                            state.t("task.resume-task", "Resume")
+                                                            texts.t("task.resume-task", "Resume")
                                                     },
                                                 )
                                             }
                                         }
                                     }
-                                    if (task.primaryPath != null) {
+                                    val path = task.path.ifBlank { task.dir }
+                                    if (path.isNotBlank()) {
                                         IconButton(onClick = {
-                                            val outcome = if (task.status == "complete") {
-                                                MainActivity.openFile(task.primaryPath)
+                                            val outcome = if (task.state == TaskState.Complete) {
+                                                openFile(context, path, texts.t("task.open-file", "Open file"))
                                             } else {
-                                                MainActivity.revealFolder(task.dir.ifBlank { task.primaryPath })
+                                                val folder = task.dir.ifBlank { path }
+                                                revealFolder(context, folder, texts.t("task.show-in-folder", "Show in folder"))
                                             }
-                                            if (outcome != "ok") {
-                                                viewModel.showToast(
-                                                    when (outcome) {
-                                                        "no_handler" -> state.t(
-                                                            "app.mobile.no-app-handler",
-                                                            "No app available to open this item",
-                                                        )
-                                                        "invalid_path", "empty_path" -> state.t(
-                                                            "app.mobile.invalid-path",
-                                                            "File or folder path is unavailable",
-                                                        )
-                                                        else -> outcome
-                                                    },
+                                            when (outcome) {
+                                                OpenOutcome.Opened -> {}
+                                                OpenOutcome.NoHandler -> viewModel.showToast(
+                                                    texts.t("app.mobile.no-app-handler", "No app available to open this item"),
                                                 )
+                                                OpenOutcome.BadPath -> viewModel.showToast(
+                                                    texts.t("app.mobile.invalid-path", "File or folder path is unavailable"),
+                                                )
+                                                is OpenOutcome.Failed -> viewModel.showToast(outcome.message)
                                             }
                                         }) {
                                             Icon(
                                                 RisukoIcons.FolderOpen,
-                                                contentDescription = if (task.status == "complete") {
-                                                    state.t("task.open-file", "Open file")
+                                                contentDescription = if (task.state == TaskState.Complete) {
+                                                    texts.t("task.open-file", "Open file")
                                                 } else {
-                                                    state.t("task.show-in-folder", "Show in folder")
+                                                    texts.t("task.show-in-folder", "Show in folder")
                                                 },
                                             )
                                         }
@@ -403,7 +413,7 @@ fun TasksScreen(
                                     IconButton(onClick = { onEditTask(task) }) {
                                         Icon(
                                             RisukoIcons.Edit,
-                                            contentDescription = state.t("task.edit-dialog-title", "Edit task"),
+                                            contentDescription = texts.t("task.edit-dialog-title", "Edit task"),
                                         )
                                     }
                                     IconButton(onClick = {
@@ -412,7 +422,7 @@ fun TasksScreen(
                                     }) {
                                         Icon(
                                             RisukoIcons.Delete,
-                                            contentDescription = state.t("task.delete-task", "Delete task"),
+                                            contentDescription = texts.t("task.delete-task", "Delete task"),
                                         )
                                     }
                                 }
@@ -426,7 +436,7 @@ fun TasksScreen(
 
     confirmDeleteGids?.let { gids ->
         val singleTaskName = if (gids.size == 1) {
-            state.tasks.find { it.gid == gids[0] }?.name ?: gids[0]
+            list.tasks.find { it.gid == gids[0] }?.name ?: gids[0]
         } else {
             null
         }
@@ -435,9 +445,9 @@ fun TasksScreen(
             title = {
                 Text(
                     if (gids.size == 1) {
-                        state.t("task.delete-task", "Delete Task")
+                        texts.t("task.delete-task", "Delete Task")
                     } else {
-                        state.t("task.delete-selected-tasks", "Delete Selected Tasks")
+                        texts.t("task.delete-selected-tasks", "Delete Selected Tasks")
                     },
                 )
             },
@@ -445,13 +455,13 @@ fun TasksScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                     Text(
                         if (singleTaskName != null) {
-                            state.tArgs(
+                            texts.tArgs(
                                 "task.delete-task-confirm",
                                 "Are you sure you want to remove download task \"{{taskName}}\"?",
                                 "taskName" to singleTaskName,
                             )
                         } else {
-                            state.tArgs(
+                            texts.tArgs(
                                 "task.batch-delete-task-confirm",
                                 "Are you sure you want to remove {{count}} download tasks in batch?",
                                 "count" to gids.size,
@@ -463,20 +473,20 @@ fun TasksScreen(
                             checked = deleteFilesChecked,
                             onCheckedChange = { deleteFilesChecked = it },
                         )
-                        Text(state.t("task.delete-task-label", "Delete with Files"))
+                        Text(texts.t("task.delete-task-label", "Delete with Files"))
                     }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.removeTasks(gids, deleteFilesChecked)
+                    viewModel.tasks.remove(gids, deleteFilesChecked)
                     confirmDeleteGids = null
                 }) {
-                    Text(state.t("app.yes", "Yes"), color = MaterialTheme.colorScheme.error)
+                    Text(texts.t("app.yes", "Yes"), color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { confirmDeleteGids = null }) { Text(state.t("app.cancel", "Cancel")) }
+                TextButton(onClick = { confirmDeleteGids = null }) { Text(texts.t("app.cancel", "Cancel")) }
             },
         )
     }

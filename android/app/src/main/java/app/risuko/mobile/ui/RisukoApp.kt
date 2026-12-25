@@ -26,21 +26,21 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import app.risuko.mobile.ScheduleAlarm
 import app.risuko.mobile.bridge.RisukoViewModel
-import app.risuko.mobile.bridge.TaskItemModel
+import app.risuko.mobile.bridge.TaskView
 import app.risuko.mobile.ui.dialogs.AboutSheet
 import app.risuko.mobile.ui.dialogs.CloudflareChallengeSheet
 import app.risuko.mobile.ui.dialogs.ExactAlarmDialog
@@ -69,14 +69,19 @@ fun RisukoApp(
     onRequestStorageAccess: () -> Boolean,
     onFinishApp: () -> Unit,
 ) {
-    val state by viewModel.state.collectAsState()
-    // These screens read no task or speed data, so this keeps them out of the once-a-second updates
-    val chrome by remember { derivedStateOf(structuralEqualityPolicy()) { state.withoutLiveTaskData() } }
+    val texts by viewModel.texts.collectAsState()
+    val config by viewModel.config.collectAsState()
+    val isInitialized by viewModel.isInitialized.collectAsState()
+    val incoming by viewModel.incoming.collectAsState()
+    val message by viewModel.message.collectAsState()
+    val selection by viewModel.tasks.selection.collectAsState()
+    val missed by viewModel.missed.collectAsState()
+    val cloudflare by viewModel.challenge.collectAsState()
     var currentTab by rememberSaveable { mutableStateOf(MobileTab.Tasks) }
     var storagePrompted by rememberSaveable { mutableStateOf(false) }
     var showAddSheet by remember { mutableStateOf(false) }
     var detailGid by remember { mutableStateOf<String?>(null) }
-    var editTask by remember { mutableStateOf<TaskItemModel?>(null) }
+    var editTask by remember { mutableStateOf<TaskView?>(null) }
     var askExactAlarm by rememberSaveable { mutableStateOf(false) }
     var inAlarmSettings by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
@@ -87,31 +92,32 @@ fun RisukoApp(
     var scannedShareCode by remember { mutableStateOf<String?>(null) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
 
-    LaunchedEffect(state.toastMessage) {
-        val msg = state.toastMessage
-        if (!msg.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(state.isolate(msg))
-            viewModel.clearToast()
+    LaunchedEffect(message) {
+        val shown = message
+        if (!shown.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(texts.isolate(shown))
+            viewModel.message.compareAndSet(shown, null)
         }
     }
 
-    LaunchedEffect(state.pendingAddUri, state.pendingAddFiles, state.pendingShareCode) {
-        if (state.pendingAddUri != null || state.pendingAddFiles.isNotEmpty()) {
+    LaunchedEffect(incoming) {
+        if (incoming.link != null || incoming.files.isNotEmpty()) {
             currentTab = MobileTab.Tasks
             showAddSheet = true
-        } else if (state.pendingShareCode != null) {
-            scannedShareCode = state.pendingShareCode
+        } else if (incoming.shareLink != null) {
+            scannedShareCode = incoming.shareLink
             detailGid = null
             currentTab = MobileTab.Share
-            viewModel.consumePendingIntents()
+            viewModel.consumeIncoming()
         }
     }
 
     BackHandler {
         when {
             showHealth -> showHealth = false
-            state.selectedGids.isNotEmpty() -> viewModel.clearSelection()
+            selection.isNotEmpty() -> viewModel.tasks.clearSelection()
             currentTab != MobileTab.Tasks -> currentTab = MobileTab.Tasks
             else -> {
                 val now = System.currentTimeMillis()
@@ -119,7 +125,7 @@ fun RisukoApp(
                     onFinishApp()
                 } else {
                     lastBackPressMs = now
-                    viewModel.showToast(state.t("app.android-back-again-to-quit", "Swipe back again to quit Risuko"))
+                    viewModel.showToast(texts.t("app.android-back-again-to-quit", "Swipe back again to quit Risuko"))
                 }
             }
         }
@@ -136,15 +142,15 @@ fun RisukoApp(
             val flight = TaskFlight(this@SharedTransitionLayout, this@AnimatedContent)
             if (openGid != null) {
                 BackHandler(enabled = detailGid == openGid) { detailGid = null }
+                val list by viewModel.tasks.list.collectAsState()
                 TaskDetailScreen(
                     gid = openGid,
-                    item = state.tasks.find { it.gid == openGid },
-                    state = state,
+                    item = list.tasks.find { it.gid == openGid },
+                    texts = texts,
+                    viewModel = viewModel,
                     flight = flight,
                     snackbarHostState = snackbarHostState,
                     onBack = { detailGid = null },
-                    onChanged = { viewModel.refreshTasks() },
-                    onCheckFiles = { name -> viewModel.checkTaskFiles(openGid, name) },
                 )
             } else {
                 home.SaveableStateProvider("home") {
@@ -160,38 +166,38 @@ fun RisukoApp(
                                         selected = currentTab == MobileTab.Tasks,
                                         onClick = { currentTab = MobileTab.Tasks },
                                         icon = { Icon(RisukoIcons.Download, contentDescription = null) },
-                                        label = { Text(state.t("app.nav-tasks", "Tasks")) },
+                                        label = { Text(texts.t("app.nav-tasks", "Tasks")) },
                                     )
                                     NavigationBarItem(
                                         selected = currentTab == MobileTab.Share,
                                         onClick = {
                                             currentTab = MobileTab.Share
-                                            viewModel.refreshShares()
+                                            viewModel.share.refresh()
                                         },
                                         icon = { Icon(RisukoIcons.Share, contentDescription = null) },
-                                        label = { Text(state.t("app.nav-share", "Share")) },
+                                        label = { Text(texts.t("app.nav-share", "Share")) },
                                     )
                                     NavigationBarItem(
                                         selected = currentTab == MobileTab.Stats,
                                         onClick = {
                                             // Switching in is loaded by StatsScreen itself
-                                            if (currentTab == MobileTab.Stats) viewModel.refreshStats()
+                                            if (currentTab == MobileTab.Stats) viewModel.stats.refresh()
                                             currentTab = MobileTab.Stats
                                         },
                                         icon = { Icon(RisukoIcons.BarChart, contentDescription = null) },
-                                        label = { Text(state.t("app.nav-stats", "Stats")) },
+                                        label = { Text(texts.t("app.nav-stats", "Stats")) },
                                     )
                                     NavigationBarItem(
                                         selected = currentTab == MobileTab.Settings,
                                         onClick = { currentTab = MobileTab.Settings },
                                         icon = { Icon(RisukoIcons.Settings, contentDescription = null) },
-                                        label = { Text(state.t("app.nav-settings", "Settings")) },
+                                        label = { Text(texts.t("app.nav-settings", "Settings")) },
                                     )
                                 }
                             }
                         },
                         floatingActionButton = {
-                            if (!showHealth && currentTab == MobileTab.Tasks && state.selectedGids.isEmpty()) {
+                            if (!showHealth && currentTab == MobileTab.Tasks && selection.isEmpty()) {
                                 ExtendedFloatingActionButton(
                                     onClick = {
                                         if (!storagePrompted) {
@@ -201,7 +207,7 @@ fun RisukoApp(
                                         showAddSheet = true
                                     },
                                     icon = { Icon(RisukoIcons.Add, contentDescription = null) },
-                                    text = { Text(state.t("task.new-task", "Add")) },
+                                    text = { Text(texts.t("task.new-task", "Add")) },
                                 )
                             }
                         },
@@ -213,7 +219,7 @@ fun RisukoApp(
                         ) {
                             if (showHealth) {
                                 HealthScreen(
-                                    state = chrome,
+                                    texts = texts,
                                     viewModel = viewModel,
                                     onBack = { showHealth = false },
                                 )
@@ -225,14 +231,14 @@ fun RisukoApp(
                                 ) { tab ->
                                     when (tab) {
                                         MobileTab.Tasks -> TasksScreen(
-                                            state = state,
+                                            texts = texts,
                                             viewModel = viewModel,
                                             flight = flight,
                                             onOpenDetail = { detailGid = it },
                                             onEditTask = { editTask = it },
                                         )
                                         MobileTab.Share -> ShareScreen(
-                                            state = chrome,
+                                            texts = texts,
                                             viewModel = viewModel,
                                             initialCode = scannedShareCode,
                                             onConsumeCode = { scannedShareCode = null },
@@ -242,14 +248,14 @@ fun RisukoApp(
                                             onOpenQrScanner = { showQrScanner = true },
                                             onOpenLogin = { showLogin = true },
                                         )
-                                        MobileTab.Stats -> StatsScreen(state = chrome, viewModel = viewModel)
+                                        MobileTab.Stats -> StatsScreen(texts = texts, viewModel = viewModel)
                                         MobileTab.Settings -> SettingsScreen(
-                                            state = chrome,
+                                            texts = texts,
                                             viewModel = viewModel,
                                             onPickDirectory = onPickDirectory,
                                             onOpenLogin = { showLogin = true },
                                             onOpenHealth = {
-                                                viewModel.runHealthChecks(false)
+                                                viewModel.health.run(false)
                                                 showHealth = true
                                             },
                                             onOpenAbout = { showAbout = true },
@@ -267,10 +273,10 @@ fun RisukoApp(
 
     if (showAddSheet) {
         AddTaskSheet(
-            state = state,
+            texts = texts,
             viewModel = viewModel,
-            initialUri = state.pendingAddUri,
-            initialFiles = state.pendingAddFiles,
+            initialUri = incoming.link,
+            initialFiles = incoming.files,
             onPickDirectory = onPickDirectory,
             onPickMetadataFiles = { cb ->
                 onPickFiles(
@@ -280,7 +286,7 @@ fun RisukoApp(
             },
             onDismiss = {
                 showAddSheet = false
-                viewModel.consumePendingIntents()
+                viewModel.consumeIncoming()
             },
         )
     }
@@ -288,30 +294,30 @@ fun RisukoApp(
     editTask?.let { task ->
         EditTaskSheet(
             task = task,
-            state = state,
+            texts = texts,
+            tasks = viewModel.tasks,
             onDismiss = { editTask = null },
             onSaved = { scheduled ->
                 editTask = null
-                viewModel.refreshTasks()
                 if (scheduled && ScheduleAlarm.takeAsk(context)) askExactAlarm = true
             },
         )
     }
 
     fun warnOfLateStarts() = viewModel.showToast(
-        state.t(
+        texts.t(
             "app.mobile.exact-alarm-off",
             "Scheduled downloads may start late or be missed. You can change this in Settings.",
         ),
     )
     if (askExactAlarm) {
         ExactAlarmDialog(
-            state = state,
+            texts = texts,
             onOpenSettings = {
                 askExactAlarm = false
                 inAlarmSettings = ScheduleAlarm.openSettings(context)
                 if (!inAlarmSettings) {
-                    viewModel.showToast(state.t("app.mobile.exact-alarm-open-failed", "Couldn't open the settings"))
+                    viewModel.showToast(texts.t("app.mobile.exact-alarm-open-failed", "Couldn't open the settings"))
                 }
             },
             onDismiss = {
@@ -330,7 +336,7 @@ fun RisukoApp(
 
     if (showQrScanner) {
         QrScannerSheet(
-            state = state,
+            texts = texts,
             onScanned = { code ->
                 showQrScanner = false
                 scannedShareCode = code
@@ -341,49 +347,49 @@ fun RisukoApp(
 
     if (showLogin) {
         LoginDialog(
-            state = state,
+            texts = texts,
             onOpenExternalUrl = onOpenExternalUrl,
-            onChanged = { viewModel.refreshAuth() },
+            account = viewModel.account,
             onDismiss = { showLogin = false },
         )
     }
 
     if (showAbout) {
         AboutSheet(
-            state = state,
+            texts = texts,
             onOpenUrl = onOpenExternalUrl,
             onDismiss = { showAbout = false },
         )
     }
 
-    if (state.missedScheduleGids.isNotEmpty()) {
+    if (missed.isNotEmpty()) {
         MissedSchedulesSheet(
-            state = state,
-            gids = state.missedScheduleGids,
-            onStartAll = { viewModel.startMissedSchedules(state.missedScheduleGids) },
-            onDismiss = { viewModel.dismissMissedSchedules() },
+            texts = texts,
+            tasks = missed,
+            onStartAll = { scope.launch { viewModel.tasks.startMissed(missed) } },
+            onDismiss = { viewModel.tasks.dismissMissed() },
         )
     }
 
-    state.cloudflareChallenge?.let { challenge ->
+    cloudflare?.let { challenge ->
         CloudflareChallengeSheet(
-            state = state,
+            texts = texts,
             challenge = challenge,
             onOpenUrl = onOpenExternalUrl,
-            onRetry = { cookie, ua, persist, onDone ->
-                viewModel.retryCloudflareWithCookies(challenge.gid, cookie, ua, persist, onDone)
+            onRetry = { cookie, ua, _, onDone ->
+                scope.launch { onDone(viewModel.tasks.retryWithCookies(challenge.gid, cookie, ua)) }
             },
-            onSkipHost = { viewModel.dismissCloudflareChallenge(skipHost = true) },
-            onDismiss = { viewModel.dismissCloudflareChallenge(skipHost = false) },
+            onSkipHost = { viewModel.tasks.dismissChallenge(skipHost = true) },
+            onDismiss = { viewModel.tasks.dismissChallenge(skipHost = false) },
         )
     }
 
-    if (state.initialized && !state.legalAccepted) {
+    if (isInitialized && !config.isLegalAccepted) {
         LegalGateDialog(
-            state = state,
+            texts = texts,
             onOpenExternalUrl = onOpenExternalUrl,
             onAccept = { viewModel.acceptLegal() },
-            onDecline = { viewModel.stopEngine { onFinishApp() } },
+            onDecline = { viewModel.declineLegal(onFinishApp) },
         )
     }
 }

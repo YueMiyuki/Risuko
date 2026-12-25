@@ -23,16 +23,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import app.risuko.mobile.bridge.CloudflareChallengeModel
-import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.bridge.CoreEvent
+import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CloudflareChallengeSheet(
-    state: RisukoUiState,
-    challenge: CloudflareChallengeModel,
+    texts: Texts,
+    challenge: CoreEvent.CloudflareChallenge,
     onOpenUrl: (String) -> Unit,
     onRetry: (cookieHeader: String, userAgent: String, persist: Boolean, onDone: (Boolean) -> Unit) -> Unit,
     onSkipHost: () -> Unit,
@@ -51,25 +51,25 @@ fun CloudflareChallengeSheet(
             verticalArrangement = Arrangement.spacedBy(Gap.Group),
         ) {
             Text(
-                text = state.t("task.cloudflare-title", "Site Verification Required"),
+                text = texts.t("task.cloudflare-title", "Site Verification Required"),
                 style = MaterialTheme.typography.titleLarge,
             )
             Text(
                 text = if (challenge.host.isNotBlank()) {
-                    state.tArgs(
+                    texts.tArgs(
                         "task.cloudflare-desc",
                         "{{host}} requires verification before this file can be downloaded.",
                         "host" to challenge.host,
                     )
                 } else {
-                    challenge.taskName
+                    challenge.name
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (challenge.retried) {
+            if (challenge.wasRetried) {
                 Text(
-                    text = state.t(
+                    text = texts.t(
                         "task.cloudflare-retried-hint",
                         "Previous cookies were rejected. Please solve the challenge again and paste updated cookies.",
                     ),
@@ -82,13 +82,13 @@ fun CloudflareChallengeSheet(
                     onClick = { onOpenUrl(challenge.url) },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(state.t("task.cloudflare-open-in-browser", "Open in browser"))
+                    Text(texts.t("task.cloudflare-open-in-browser", "Open in browser"))
                 }
             }
             OutlinedTextField(
                 value = cookieInput,
                 onValueChange = { cookieInput = it },
-                label = { Text(state.t("task.cloudflare-cookie-label", "Cookie header")) },
+                label = { Text(texts.t("task.cloudflare-cookie-label", "Cookie header")) },
                 minLines = 2,
                 maxLines = 4,
                 modifier = Modifier.fillMaxWidth(),
@@ -96,7 +96,7 @@ fun CloudflareChallengeSheet(
             OutlinedTextField(
                 value = userAgentInput,
                 onValueChange = { userAgentInput = it },
-                label = { Text(state.t("task.task-user-agent", "User-Agent")) },
+                label = { Text(texts.t("task.task-user-agent", "User-Agent")) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -109,7 +109,7 @@ fun CloudflareChallengeSheet(
                     onCheckedChange = { persistCookies = it },
                 )
                 Text(
-                    text = state.t("task.cloudflare-persist", "Save cookies for this domain"),
+                    text = texts.t("task.cloudflare-persist", "Save cookies for this domain"),
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -119,12 +119,12 @@ fun CloudflareChallengeSheet(
             ) {
                 if (challenge.host.isNotBlank()) {
                     TextButton(onClick = onSkipHost) {
-                        Text(state.t("task.cloudflare-skip-host", "Skip host"))
+                        Text(texts.t("task.cloudflare-skip-host", "Skip host"))
                     }
                 }
                 Spacer(Modifier.weight(1f))
                 OutlinedButton(onClick = onDismiss) {
-                    Text(state.t("app.cancel", "Cancel"))
+                    Text(texts.t("app.cancel", "Cancel"))
                 }
                 Button(
                     enabled = !submitting && cookieInput.isNotBlank(),
@@ -136,7 +136,7 @@ fun CloudflareChallengeSheet(
                         }
                     },
                 ) {
-                    Text(state.t("task.cloudflare-retry", "Retry"))
+                    Text(texts.t("task.cloudflare-retry", "Retry"))
                 }
             }
             Spacer(Modifier.height(Gap.Section))

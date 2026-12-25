@@ -48,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -69,25 +70,21 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import app.risuko.mobile.bridge.RisukoBridge
-import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.bridge.QrMatrix
+import app.risuko.mobile.bridge.ShareSession
+import app.risuko.mobile.bridge.ShareTransfer
+import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.bridge.RisukoViewModel
-import app.risuko.mobile.bridge.optCleanString
-import app.risuko.mobile.bridge.optNullableString
 import app.risuko.mobile.ui.ProgressBar
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
 import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
-
-private data class QrData(val width: Int, val modules: BooleanArray)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ShareScreen(
-    state: RisukoUiState,
+    texts: Texts,
     viewModel: RisukoViewModel,
     initialCode: String?,
     onConsumeCode: () -> Unit,
@@ -104,9 +101,12 @@ fun ShareScreen(
     var sendBusy by remember { mutableStateOf(false) }
     var lookupBusy by remember { mutableStateOf(false) }
     var receiveBusy by remember { mutableStateOf(false) }
-    var resolvedSession by remember { mutableStateOf<JSONObject?>(null) }
-    var receiveDir by remember(state.config) { mutableStateOf(state.config.optCleanString("dir", "")) }
-    var qrCache by remember { mutableStateOf<Map<String, QrData>>(emptyMap()) }
+    var resolvedSession by remember { mutableStateOf<ShareSession?>(null) }
+    val config by viewModel.config.collectAsState()
+    var receiveDir by remember(config.dir) { mutableStateOf(config.dir) }
+    var qrCache by remember { mutableStateOf<Map<String, QrMatrix>>(emptyMap()) }
+    val transfers by viewModel.share.transfers.collectAsState()
+    val account by viewModel.account.account.collectAsState()
 
     fun performLookup(raw: String) {
         val trimmed = raw.trim()
@@ -114,25 +114,17 @@ fun ShareScreen(
         lookupBusy = true
         resolvedSession = null
         scope.launch {
-            val deepLinkId = RisukoViewModel.extractShareIdFromLink(trimmed)
-            val res = if (deepLinkId != null) {
-                val byId = RisukoBridge.call("share_resolve_id", JSONObject().put("shareId", deepLinkId))
-                if (byId.isSuccess) byId else RisukoBridge.call("share_lookup_code", JSONObject().put("input", trimmed))
-            } else {
-                RisukoBridge.call("share_lookup_code", JSONObject().put("input", trimmed))
-            }
+            val result = viewModel.share.lookUp(trimmed)
             lookupBusy = false
-            val obj = res.getOrNull() as? JSONObject
-            if (obj != null) {
-                resolvedSession = obj
-            } else {
-                viewModel.showToast(res.exceptionOrNull()?.message ?: state.t("share.scan-failed", "Share code not found"))
+            resolvedSession = result.getOrNull()
+            result.onFailure {
+                viewModel.showToast(it.message ?: texts.t("share.scan-failed", "Share code not found"))
             }
         }
     }
 
-    LaunchedEffect(initialCode, state.isLoggedIn) {
-        if (state.isLoggedIn && !initialCode.isNullOrBlank()) {
+    LaunchedEffect(initialCode, account.isLoggedIn) {
+        if (account.isLoggedIn && !initialCode.isNullOrBlank()) {
             mode = 1
             receiveCode = initialCode
             onConsumeCode()
@@ -140,28 +132,21 @@ fun ShareScreen(
         }
     }
 
-    LaunchedEffect(state.shareTransfers) {
-        for (item in state.shareTransfers) {
-            val url = item.optNullableString("url") ?: continue
-            if (!qrCache.containsKey(url)) {
-                val res = RisukoBridge.call("generate_qr", JSONObject().put("content", url))
-                val obj = res.getOrNull() as? JSONObject ?: continue
-                val width = obj.optInt("width", 0)
-                val arr = obj.optJSONArray("modules") ?: continue
-                if (width > 0 && arr.length() == width * width) {
-                    val mods = BooleanArray(arr.length()) { idx -> arr.optBoolean(idx) }
-                    qrCache = qrCache + (url to QrData(width, mods))
-                }
+    LaunchedEffect(transfers) {
+        for (url in transfers.mapNotNull { it.url }) {
+            if (url !in qrCache) {
+                val qr = viewModel.share.qrCode(url).getOrNull() ?: continue
+                qrCache = qrCache + (url to qr)
             }
         }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
-            title = { Text(state.t("share.title", "Share")) },
+            title = { Text(texts.t("share.title", "Share")) },
         )
 
-        if (!state.isLoggedIn) {
+        if (!account.isLoggedIn) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -194,13 +179,13 @@ fun ShareScreen(
                             )
                         }
                         Text(
-                            text = state.t("share.login-required-title", "Sign in to share files"),
+                            text = texts.t("share.login-required-title", "Sign in to share files"),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                             textAlign = TextAlign.Center,
                         )
                         Text(
-                            text = state.t("share.login-required-description", "P2P file sharing requires an account. Sign in to send and receive files securely."),
+                            text = texts.t("share.login-required-description", "P2P file sharing requires an account. Sign in to send and receive files securely."),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
@@ -209,7 +194,7 @@ fun ShareScreen(
                             onClick = onOpenLogin,
                             modifier = Modifier.padding(top = Gap.Bound),
                         ) {
-                            Text(state.t("sync.login", "Login"))
+                            Text(texts.t("sync.login", "Login"))
                         }
                     }
                 }
@@ -226,13 +211,13 @@ fun ShareScreen(
                 selected = mode == 0,
                 onClick = { mode = 0 },
                 shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                label = { Text(state.t("share.send", "Send")) },
+                label = { Text(texts.t("share.send", "Send")) },
             )
             SegmentedButton(
                 selected = mode == 1,
                 onClick = { mode = 1 },
                 shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                label = { Text(state.t("share.receive", "Receive")) },
+                label = { Text(texts.t("share.receive", "Receive")) },
             )
         }
 
@@ -257,12 +242,12 @@ fun ShareScreen(
                                 verticalArrangement = Arrangement.spacedBy(Gap.Group),
                             ) {
                                 Text(
-                                    text = state.t("share.send-title", "Send files"),
+                                    text = texts.t("share.send-title", "Send files"),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    text = state.t("share.send-description", "Pick files to share. The recipient enters the code or opens the link."),
+                                    text = texts.t("share.send-description", "Pick files to share. The recipient enters the code or opens the link."),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -276,7 +261,7 @@ fun ShareScreen(
                                             onPickFiles { paths ->
                                                 if (paths.isNotEmpty()) {
                                                     sendBusy = true
-                                                    viewModel.startShareSend(paths) { sendBusy = false }
+                                                    viewModel.share.send(paths, viewModel.stagingDir) { sendBusy = false }
                                                 }
                                             }
                                         },
@@ -294,14 +279,14 @@ fun ShareScreen(
                                             Icon(RisukoIcons.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                                         }
                                         Spacer(Modifier.width(Gap.Peer))
-                                        Text(state.t("share.add-files", "Add files"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(texts.t("share.add-files", "Add files"), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                     FilledTonalButton(
                                         enabled = !sendBusy,
                                         onClick = {
                                             if (!onRequestStorageAccess()) {
                                                 viewModel.showToast(
-                                                    state.t("app.mobile.storage-access-required", "Please grant storage access to share a folder"),
+                                                    texts.t("app.mobile.storage-access-required", "Please grant storage access to share a folder"),
                                                 )
                                                 return@FilledTonalButton
                                             }
@@ -309,12 +294,12 @@ fun ShareScreen(
                                                 if (!dir.isNullOrBlank()) {
                                                     if (dir.startsWith("content://")) {
                                                         viewModel.showToast(
-                                                            state.t("app.mobile.folder-unmapped", "Selected folder cannot be mapped to a local storage path"),
+                                                            texts.t("app.mobile.folder-unmapped", "Selected folder cannot be mapped to a local storage path"),
                                                         )
                                                         return@onPickDirectory
                                                     }
                                                     sendBusy = true
-                                                    viewModel.startShareSend(listOf(dir)) { sendBusy = false }
+                                                    viewModel.share.send(listOf(dir), viewModel.stagingDir) { sendBusy = false }
                                                 }
                                             }
                                         },
@@ -324,7 +309,7 @@ fun ShareScreen(
                                     ) {
                                         Icon(RisukoIcons.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(Gap.Peer))
-                                        Text(state.t("share.add-folder", "Add folder"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(texts.t("share.add-folder", "Add folder"), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                             }
@@ -341,7 +326,7 @@ fun ShareScreen(
                                 verticalArrangement = Arrangement.spacedBy(Gap.Group),
                             ) {
                                 Text(
-                                    text = state.t("share.receive-title", "Receive files"),
+                                    text = texts.t("share.receive-title", "Receive files"),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
                                 )
@@ -350,12 +335,12 @@ fun ShareScreen(
                                     onValueChange = { receiveCode = it },
                                     modifier = Modifier.fillMaxWidth(),
                                     singleLine = true,
-                                    label = { Text(state.t("share.code-placeholder", "Enter code")) },
+                                    label = { Text(texts.t("share.code-placeholder", "Enter code")) },
                                     trailingIcon = {
                                         IconButton(onClick = onOpenQrScanner) {
                                             Icon(
                                                 RisukoIcons.QrCodeScanner,
-                                                contentDescription = state.t("share.scan-qr", "Scan QR code"),
+                                                contentDescription = texts.t("share.scan-qr", "Scan QR code"),
                                             )
                                         }
                                     },
@@ -379,7 +364,7 @@ fun ShareScreen(
                                             )
                                             Spacer(Modifier.width(Gap.Peer))
                                         }
-                                        Text(state.t("share.look-up", "Look up"))
+                                        Text(texts.t("share.look-up", "Look up"))
                                     }
                                     OutlinedButton(
                                         onClick = onOpenQrScanner,
@@ -387,7 +372,7 @@ fun ShareScreen(
                                     ) {
                                         Icon(RisukoIcons.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(Gap.Peer))
-                                        Text(state.t("share.scan-qr", "Scan QR code"))
+                                        Text(texts.t("share.scan-qr", "Scan QR code"))
                                     }
                                 }
 
@@ -396,11 +381,8 @@ fun ShareScreen(
                                     enter = expandVertically() + fadeIn(),
                                     exit = shrinkVertically() + fadeOut(),
                                 ) {
-                                    resolvedSession?.let { sess ->
-                                        val filesArr = sess.optJSONArray("files") ?: JSONArray()
-                                        val totalBytes = (0 until filesArr.length()).sumOf { i ->
-                                            filesArr.optJSONObject(i)?.optLong("size", 0L) ?: 0L
-                                        }
+                                    resolvedSession?.let { session ->
+                                        val totalBytes = session.files.sumOf { it.size }
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -410,15 +392,13 @@ fun ShareScreen(
                                             verticalArrangement = Arrangement.spacedBy(Gap.Group),
                                         ) {
                                             Text(
-                                                text = "${state.isolate(sess.optCleanString("deviceCode"))} · ${state.tArgs("share.n-files", "{{count}} files", "count" to filesArr.length())} · ${state.size(totalBytes)}",
+                                                text = "${texts.isolate(session.deviceCode)} · ${texts.tArgs("share.n-files", "{{count}} files", "count" to session.files.size)} · ${texts.size(totalBytes)}",
                                                 style = MaterialTheme.typography.titleSmall,
                                                 fontWeight = FontWeight.SemiBold,
                                             )
-                                            for (i in 0 until minOf(filesArr.length(), 5)) {
-                                                val f = filesArr.optJSONObject(i) ?: continue
-                                                val fname = f.optNullableString("relPath") ?: f.optCleanString("name")
+                                            for (shared in session.files.take(5)) {
                                                 Text(
-                                                    text = "${state.isolate(fname)} (${state.size(f.optLong("size", 0L))})",
+                                                    text = "${texts.isolate(shared.name)} (${texts.size(shared.size)})",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
@@ -430,14 +410,14 @@ fun ShareScreen(
                                                 onValueChange = { receiveDir = it },
                                                 modifier = Modifier.fillMaxWidth(),
                                                 singleLine = true,
-                                                label = { Text(state.t("task.task-dir", "Save to")) },
+                                                label = { Text(texts.t("task.task-dir", "Save to")) },
                                                 trailingIcon = {
                                                     IconButton(onClick = {
                                                         onPickDirectory { d ->
                                                             if (!d.isNullOrBlank()) {
                                                                 if (d.startsWith("content://")) {
                                                                     viewModel.showToast(
-                                                                        state.t("app.mobile.folder-unmapped", "Selected folder cannot be mapped to a local storage path"),
+                                                                        texts.t("app.mobile.folder-unmapped", "Selected folder cannot be mapped to a local storage path"),
                                                                     )
                                                                 } else {
                                                                     receiveDir = d
@@ -445,7 +425,7 @@ fun ShareScreen(
                                                             }
                                                         }
                                                     }) {
-                                                        Icon(RisukoIcons.FolderOpen, contentDescription = state.t("app.browse", "Browse"))
+                                                        Icon(RisukoIcons.FolderOpen, contentDescription = texts.t("app.browse", "Browse"))
                                                     }
                                                 },
                                             )
@@ -453,33 +433,25 @@ fun ShareScreen(
                                                 onClick = {
                                                     if (!onRequestStorageAccess()) {
                                                         viewModel.showToast(
-                                                            state.t("app.mobile.storage-access-required", "Please grant storage access to save received files"),
+                                                            texts.t("app.mobile.storage-access-required", "Please grant storage access to save received files"),
                                                         )
                                                         return@Button
                                                     }
                                                     if (receiveDir.startsWith("content://")) {
                                                         viewModel.showToast(
-                                                            state.t("app.mobile.folder-unmapped", "Selected folder cannot be mapped to a local storage path"),
+                                                            texts.t("app.mobile.folder-unmapped", "Selected folder cannot be mapped to a local storage path"),
                                                         )
                                                         return@Button
                                                     }
                                                     receiveBusy = true
                                                     scope.launch {
-                                                        val res = RisukoBridge.call(
-                                                            "share_start_receive",
-                                                            JSONObject()
-                                                                .put("session", sess)
-                                                                .put("destDir", receiveDir),
-                                                        )
+                                                        val result = viewModel.share.receive(session, receiveDir)
                                                         receiveBusy = false
-                                                        if (res.isFailure) {
-                                                            viewModel.showToast(
-                                                                res.exceptionOrNull()?.message ?: state.t("share.status-error", "Failed"),
-                                                            )
-                                                        } else {
+                                                        result.onSuccess {
                                                             resolvedSession = null
                                                             receiveCode = ""
-                                                            viewModel.refreshShares()
+                                                        }.onFailure {
+                                                            viewModel.showToast(it.message ?: texts.t("share.status-error", "Failed"))
                                                         }
                                                     }
                                                 },
@@ -499,7 +471,7 @@ fun ShareScreen(
                                                     Icon(RisukoIcons.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                                                     Spacer(Modifier.width(Gap.Peer))
                                                 }
-                                                Text(state.t("share.choose-folder-receive", "Receive Files"))
+                                                Text(texts.t("share.choose-folder-receive", "Receive Files"))
                                             }
                                         }
                                     }
@@ -510,7 +482,7 @@ fun ShareScreen(
                 }
             }
 
-            if (state.shareTransfers.isEmpty()) {
+            if (transfers.isEmpty()) {
                 item {
                     Box(
                         modifier = Modifier
@@ -519,7 +491,7 @@ fun ShareScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = state.t("share.empty-hint", "Add files or a folder to start sharing."),
+                            text = texts.t("share.empty-hint", "Add files or a folder to start sharing."),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
@@ -527,17 +499,17 @@ fun ShareScreen(
                     }
                 }
             } else {
-                items(state.shareTransfers, key = { it.optCleanString("id") }) { transfer ->
+                items(transfers, key = { it.id }) { transfer ->
                     ShareTransferCard(
-                        state = state,
+                        texts = texts,
                         transfer = transfer,
-                        qrData = transfer.optNullableString("url")?.let { qrCache[it] },
+                        qrData = transfer.url?.let { qrCache[it] },
                         onCopy = { text ->
                             clipboard.setText(AnnotatedString(text))
-                            viewModel.showToast(state.t("share.copied", "Copied to clipboard"))
+                            viewModel.showToast(texts.t("share.copied", "Copied to clipboard"))
                         },
-                        onCancel = { viewModel.cancelShare(transfer.optCleanString("id")) },
-                        onRemove = { viewModel.removeShare(transfer.optCleanString("id")) },
+                        onCancel = { viewModel.share.cancel(transfer.id) },
+                        onRemove = { viewModel.share.remove(transfer.id) },
                     )
                 }
             }
@@ -547,34 +519,34 @@ fun ShareScreen(
 
 @Composable
 private fun ShareTransferCard(
-    state: RisukoUiState,
-    transfer: JSONObject,
-    qrData: QrData?,
+    texts: Texts,
+    transfer: ShareTransfer,
+    qrData: QrMatrix?,
     onCopy: (String) -> Unit,
     onCancel: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    val direction = transfer.optCleanString("direction", "send")
-    val status = transfer.optCleanString("status", "")
-    val code = transfer.optNullableString("deviceCode")
-    val url = transfer.optNullableString("url")
-    val path = transfer.optCleanString("path", "").lowercase()
-    val transferred = transfer.optLong("transferred", 0L)
-    val total = transfer.optLong("total", 0L)
-    val speed = transfer.optDouble("speedBps", 0.0).toLong()
-    val error = transfer.optNullableString("error")
-    val fileCount = transfer.optInt("fileCount", 0)
-    val firstName = transfer.optNullableString("firstFile")
-        ?: if (direction == "send") state.t("share.send-title", "Send files") else state.t("share.receive-title", "Receive files")
+    val direction = if (transfer.isSend) "send" else "receive"
+    val status = transfer.status.name.lowercase()
+    val code = transfer.deviceCode
+    val url = transfer.url
+    val path = transfer.path
+    val transferred = transfer.transferred
+    val total = transfer.total
+    val speed = transfer.speed
+    val error = transfer.error
+    val fileCount = transfer.fileCount
+    val firstName = transfer.firstFile
+        ?: if (transfer.isSend) texts.t("share.send-title", "Send files") else texts.t("share.receive-title", "Receive files")
     val rawProgress = if (total > 0L) (transferred.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
     val animatedProgress by animateFloatAsState(targetValue = rawProgress, label = "share-progress")
-    val active = status in setOf("preparing", "waiting", "connecting", "transferring")
-    val directionLabel = if (direction == "send") state.t("share.send", "Send") else state.t("share.receive", "Receive")
-    val statusLabel = state.t("share.status-${status.lowercase()}", status.replaceFirstChar { it.uppercase() })
+    val active = transfer.status.isLive
+    val directionLabel = if (direction == "send") texts.t("share.send", "Send") else texts.t("share.receive", "Receive")
+    val statusLabel = texts.t("share.status-$status", transfer.status.name)
     val pathBadge: Pair<String, Color>? = when (path) {
-        "direct" -> state.t("share.path-direct-short", "P2P") to MaterialTheme.colorScheme.primary
-        "relay" -> state.t("share.path-relay-short", "Relay") to MaterialTheme.colorScheme.secondary
-        "mixed" -> state.t("share.path-mixed-short", "Mixed") to MaterialTheme.colorScheme.tertiary
+        "direct" -> texts.t("share.path-direct-short", "P2P") to MaterialTheme.colorScheme.primary
+        "relay" -> texts.t("share.path-relay-short", "Relay") to MaterialTheme.colorScheme.secondary
+        "mixed" -> texts.t("share.path-mixed-short", "Mixed") to MaterialTheme.colorScheme.tertiary
         else -> null
     }
 
@@ -610,7 +582,7 @@ private fun ShareTransferCard(
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Gap.Bound)) {
                     Text(
-                        text = shareCardTitle(state, firstName, fileCount),
+                        text = shareCardTitle(texts, firstName, fileCount),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -625,7 +597,7 @@ private fun ShareTransferCard(
                 IconButton(onClick = if (active) onCancel else onRemove) {
                     Icon(
                         imageVector = if (active) RisukoIcons.Close else RisukoIcons.Delete,
-                        contentDescription = if (active) state.t("share.cancel", "Cancel") else state.t("share.remove", "Remove"),
+                        contentDescription = if (active) texts.t("share.cancel", "Cancel") else texts.t("share.remove", "Remove"),
                     )
                 }
             }
@@ -648,7 +620,7 @@ private fun ShareTransferCard(
                                 .aspectRatio(1f),
                         )
                         Text(
-                            text = state.t("share.qr-hint", "Scan to open on another device"),
+                            text = texts.t("share.qr-hint", "Scan to open on another device"),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
@@ -660,7 +632,7 @@ private fun ShareTransferCard(
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     ) {
                         Text(
-                            text = state.isolate(code),
+                            text = texts.isolate(code),
                             style = MaterialTheme.typography.headlineMedium,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
@@ -681,7 +653,7 @@ private fun ShareTransferCard(
                         ) {
                             Icon(RisukoIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(Gap.Peer))
-                            Text(state.t("share.copy-code", "Copy code"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(texts.t("share.copy-code", "Copy code"), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (url != null) {
                             OutlinedButton(
@@ -692,7 +664,7 @@ private fun ShareTransferCard(
                             ) {
                                 Icon(RisukoIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(Gap.Peer))
-                                Text(state.t("share.copy-url", "Copy link"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(texts.t("share.copy-url", "Copy link"), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -745,7 +717,7 @@ private fun ShareTransferCard(
                             if (total > 0L) {
                                 val pct = (rawProgress * 100f).toInt()
                                 Text(
-                                    text = "$pct% · ${state.sizeOf(transferred, total)}",
+                                    text = "$pct% · ${texts.sizeOf(transferred, total)}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -753,7 +725,7 @@ private fun ShareTransferCard(
                         }
                         if (speed > 0L && status == "transferring") {
                             Text(
-                                text = state.speed(speed),
+                                text = texts.speed(speed),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.primary,
@@ -765,7 +737,7 @@ private fun ShareTransferCard(
 
             if (error != null) {
                 Text(
-                    text = state.isolate(error),
+                    text = texts.isolate(error),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
@@ -775,7 +747,7 @@ private fun ShareTransferCard(
 }
 
 @Composable
-private fun QrCanvas(qr: QrData, modifier: Modifier = Modifier) {
+private fun QrCanvas(qr: QrMatrix, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
             .aspectRatio(1f)
@@ -804,5 +776,5 @@ private fun QrCanvas(qr: QrData, modifier: Modifier = Modifier) {
     }
 }
 
-internal fun shareCardTitle(state: RisukoUiState, firstName: String, fileCount: Int): String =
-    state.isolate(firstName) + if (fileCount > 1) " ${state.isolate("(+${fileCount - 1})")}" else ""
+internal fun shareCardTitle(texts: Texts, firstName: String, fileCount: Int): String =
+    texts.isolate(firstName) + if (fileCount > 1) " ${texts.isolate("(+${fileCount - 1})")}" else ""

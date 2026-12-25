@@ -15,15 +15,16 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.bridge.MissedTask
+import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MissedSchedulesSheet(
-    state: RisukoUiState,
-    gids: List<String>,
+    texts: Texts,
+    tasks: List<MissedTask>,
     onStartAll: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -35,11 +36,11 @@ fun MissedSchedulesSheet(
             verticalArrangement = Arrangement.spacedBy(Gap.Group),
         ) {
             Text(
-                text = state.t("task.missed-schedule-title", "Missed scheduled downloads"),
+                text = texts.t("task.missed-schedule-title", "Missed scheduled downloads"),
                 style = MaterialTheme.typography.titleLarge,
             )
             Text(
-                text = "${state.t("task.missed-schedule-hint", "These downloads were due while the app was closed.")} (${gids.size})",
+                text = "${texts.t("task.missed-schedule-hint", "These downloads were due while the app was closed.")} (${tasks.size})",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -48,10 +49,10 @@ fun MissedSchedulesSheet(
                 horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
             ) {
                 OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
-                    Text(state.t("task.missed-schedule-dismiss", "Dismiss"))
+                    Text(texts.t("task.missed-schedule-dismiss", "Dismiss"))
                 }
                 Button(onClick = onStartAll, modifier = Modifier.weight(1f)) {
-                    Text(state.t("task.missed-schedule-start-all", "Start all"))
+                    Text(texts.t("task.missed-schedule-start-all", "Start all"))
                 }
             }
             Spacer(Modifier.height(Gap.Section))

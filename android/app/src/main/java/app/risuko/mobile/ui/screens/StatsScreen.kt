@@ -19,7 +19,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,12 +41,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.bridge.RisukoViewModel
-import app.risuko.mobile.bridge.optCleanString
+import app.risuko.mobile.ui.WhileVisible
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
-import org.json.JSONArray
 import kotlin.math.ceil
 import kotlin.math.floor
 
@@ -116,78 +115,46 @@ private data class SpeedSlotPoint(val label: String, val download: Long, val upl
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StatsScreen(
-    state: RisukoUiState,
+    texts: Texts,
     viewModel: RisukoViewModel,
 ) {
-    var selectedRange by remember { mutableStateOf(statsRanges[2]) }
+    val preset by viewModel.stats.preset.collectAsState()
+    val stats by viewModel.stats.timeline.collectAsState()
     var selectedProtocol by remember { mutableStateOf("all") }
 
-    LaunchedEffect(selectedRange) {
-        viewModel.refreshStats(selectedRange.preset)
-    }
+    WhileVisible(Unit) { viewModel.stats.watch() }
 
-    val stats = state.statsView
-    val bucketsArr = stats?.optJSONArray("buckets") ?: JSONArray()
-    val speedArr = stats?.optJSONArray("speedSlots") ?: JSONArray()
-    val protoArr = stats?.optJSONArray("protocolTotals") ?: JSONArray()
-
-    val protocols = buildList {
-        add("all")
-        for (i in 0 until protoArr.length()) {
-            protoArr.optJSONObject(i)?.optCleanString("protocol")?.takeIf { it.isNotBlank() }?.let { add(it) }
-        }
-    }.distinct()
-
+    val protocolTotals = stats?.protocols.orEmpty()
+    val protocols = (listOf("all") + protocolTotals.map { it.protocol }.filter { it.isNotBlank() }).distinct()
     val effectiveProtocol = if (selectedProtocol in protocols) selectedProtocol else "all"
 
-    val volumeBuckets = buildList {
-        for (i in 0 until bucketsArr.length()) {
-            val b = bucketsArr.optJSONObject(i) ?: continue
-            val label = b.optCleanString("label")
-            val bytes = if (effectiveProtocol == "all") {
-                b.optLong("total", 0L)
-            } else {
-                val ps = b.optJSONArray("protocols") ?: JSONArray()
-                (0 until ps.length()).sumOf { idx ->
-                    val p = ps.optJSONObject(idx)
-                    if (p?.optCleanString("protocol") == effectiveProtocol) p.optLong("receivedBytes", 0L) else 0L
-                }
-            }
-            add(VolumeBucketPoint(label, bytes))
+    val volumeBuckets = stats?.buckets.orEmpty().map { bucket ->
+        val bytes = if (effectiveProtocol == "all") {
+            bucket.total
+        } else {
+            bucket.protocols.filter { it.protocol == effectiveProtocol }.sumOf { it.receivedBytes }
         }
+        VolumeBucketPoint(bucket.label, bytes)
     }
 
-    val speedSeries = buildList {
-        for (i in 0 until speedArr.length()) {
-            val pt = speedArr.optJSONObject(i) ?: continue
-            val label = pt.optCleanString("label")
-            if (effectiveProtocol == "all") {
-                add(SpeedSlotPoint(label, pt.optLong("downloadSpeed", 0L), pt.optLong("uploadSpeed", 0L)))
-            } else {
-                val ps = pt.optJSONArray("protocols") ?: JSONArray()
-                var dl = 0L
-                var ul = 0L
-                for (j in 0 until ps.length()) {
-                    val p = ps.optJSONObject(j) ?: continue
-                    if (p.optCleanString("protocol") == effectiveProtocol) {
-                        dl += p.optLong("downloadSpeed", 0L)
-                        ul += p.optLong("uploadSpeed", 0L)
-                    }
-                }
-                add(SpeedSlotPoint(label, dl, ul))
-            }
+    val speedSeries = stats?.speeds.orEmpty().map { slot ->
+        if (effectiveProtocol == "all") {
+            SpeedSlotPoint(slot.label, slot.download, slot.upload)
+        } else {
+            val own = slot.protocols.filter { it.protocol == effectiveProtocol }
+            SpeedSlotPoint(slot.label, own.sumOf { it.download }, own.sumOf { it.upload })
         }
     }
 
     val totalDownloaded = volumeBuckets.sumOf { it.bytes }
     val maxBucketBytes = volumeBuckets.maxOfOrNull { it.bytes } ?: 0L
     val peakDl = if (effectiveProtocol == "all") {
-        maxOf(stats?.optLong("peakDownloadSpeed", 0L) ?: 0L, speedSeries.maxOfOrNull { it.download } ?: 0L)
+        maxOf(stats?.peakDownloadSpeed ?: 0L, speedSeries.maxOfOrNull { it.download } ?: 0L)
     } else {
         speedSeries.maxOfOrNull { it.download } ?: 0L
     }
     val avgDl = if (effectiveProtocol == "all") {
-        stats?.optLong("avgDownloadSpeed", 0L) ?: 0L
+        stats?.averageDownloadSpeed ?: 0L
     } else {
         val active = speedSeries.filter { it.download > 0L }
         if (active.isNotEmpty()) active.sumOf { it.download } / active.size else 0L
@@ -200,7 +167,7 @@ fun StatsScreen(
     )
 
     Column(modifier = Modifier.fillMaxSize()) {
-        TopAppBar(title = { Text(state.t("app.nav-stats", "Stats")) })
+        TopAppBar(title = { Text(texts.t("app.nav-stats", "Stats")) })
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -216,9 +183,9 @@ fun StatsScreen(
                 ) {
                     for (opt in statsRanges) {
                         FilterChip(
-                            selected = selectedRange == opt,
-                            onClick = { selectedRange = opt },
-                            label = { Text(state.t(opt.key, opt.fallback)) },
+                            selected = preset == opt.preset,
+                            onClick = { viewModel.stats.show(opt.preset) },
+                            label = { Text(texts.t(opt.key, opt.fallback)) },
                         )
                     }
                 }
@@ -239,7 +206,7 @@ fun StatsScreen(
                                 label = {
                                     Text(
                                         if (proto == "all") {
-                                            state.t("app.mobile.all-protocols", "All protocols")
+                                            texts.t("app.mobile.all-protocols", "All protocols")
                                         } else {
                                             proto.uppercase()
                                         },
@@ -257,18 +224,18 @@ fun StatsScreen(
                     horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                 ) {
                     KpiCard(
-                        title = state.t("stats.received", "Received"),
-                        value = state.size(totalDownloaded),
+                        title = texts.t("stats.received", "Received"),
+                        value = texts.size(totalDownloaded),
                         modifier = Modifier.weight(1f),
                     )
                     KpiCard(
-                        title = state.t("app.mobile.peak-speed", "Peak speed"),
-                        value = state.speed(peakDl),
+                        title = texts.t("app.mobile.peak-speed", "Peak speed"),
+                        value = texts.speed(peakDl),
                         modifier = Modifier.weight(1f),
                     )
                     KpiCard(
-                        title = state.t("app.mobile.avg-speed", "Average"),
-                        value = state.speed(avgDl),
+                        title = texts.t("app.mobile.avg-speed", "Average"),
+                        value = texts.speed(avgDl),
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -286,18 +253,18 @@ fun StatsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                state.t("stats.volume-chart-label", "Received volume"),
+                                texts.t("stats.volume-chart-label", "Received volume"),
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                state.size(maxBucketBytes),
+                                texts.size(maxBucketBytes),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         if (volumeBuckets.isEmpty()) {
                             Text(
-                                state.t("stats.loading", "Loading..."),
+                                texts.t("stats.loading", "Loading..."),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -379,18 +346,18 @@ fun StatsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                state.t("app.mobile.speed-timeline", "Speed timeline"),
+                                texts.t("app.mobile.speed-timeline", "Speed timeline"),
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                state.speed(speedSeries.maxOfOrNull { maxOf(it.download, it.upload) } ?: 0L),
+                                texts.speed(speedSeries.maxOfOrNull { maxOf(it.download, it.upload) } ?: 0L),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         if (speedSeries.size < 2) {
                             Text(
-                                state.t("stats.loading", "Loading..."),
+                                texts.t("stats.loading", "Loading..."),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -444,27 +411,26 @@ fun StatsScreen(
                 }
             }
 
-            if (protoArr.length() > 0) {
+            if (protocolTotals.isNotEmpty()) {
                 item {
                     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                         Column(
                             modifier = Modifier.padding(Inset.Card),
                             verticalArrangement = Arrangement.spacedBy(Gap.Peer),
                         ) {
-                            Text(state.t("app.mobile.by-protocol", "By protocol"), style = MaterialTheme.typography.titleMedium)
-                            for (i in 0 until protoArr.length()) {
-                                val p = protoArr.optJSONObject(i) ?: continue
+                            Text(texts.t("app.mobile.by-protocol", "By protocol"), style = MaterialTheme.typography.titleMedium)
+                            for (p in protocolTotals) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Text(
-                                        p.optCleanString("protocol").uppercase(),
+                                        p.protocol.uppercase(),
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
-                                        state.size(p.optLong("receivedBytes", 0L)),
+                                        texts.size(p.receivedBytes),
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )

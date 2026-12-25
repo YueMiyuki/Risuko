@@ -49,6 +49,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,11 +65,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import app.risuko.mobile.ScheduleAlarm
-import app.risuko.mobile.bridge.RisukoBridge
-import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.bridge.Setting
+import app.risuko.mobile.bridge.SettingsSection
+import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.bridge.RisukoViewModel
-import app.risuko.mobile.bridge.optCleanString
-import app.risuko.mobile.bridge.optNullableString
+import app.risuko.mobile.ui.WhileVisible
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
 import kotlinx.coroutines.launch
@@ -87,7 +88,7 @@ private enum class SettingsTab(val key: String, val fallback: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
-    state: RisukoUiState,
+    texts: Texts,
     viewModel: RisukoViewModel,
     onPickDirectory: ((String?) -> Unit) -> Unit,
     onOpenLogin: () -> Unit,
@@ -96,10 +97,14 @@ fun SettingsScreen(
     onRequestStorageAccess: () -> Boolean,
 ) {
     val scope = rememberCoroutineScope()
-    val cfg = state.config
+    val config by viewModel.config.collectAsState()
+    val cfg = config.json
+    val dynamicColor by viewModel.dynamicColor.collectAsState()
+    val account by viewModel.account.account.collectAsState()
+    WhileVisible(Unit) { viewModel.settings.watch() }
     var activeTab by remember { mutableStateOf(SettingsTab.Basic) }
     var searchQuery by remember { mutableStateOf("") }
-    var searchHits by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var searchHits by remember { mutableStateOf<List<Pair<SettingsSection, Setting>>>(emptyList()) }
     var localeMenuExpanded by remember { mutableStateOf(false) }
     val context = LocalContext.current
     var startsOnTime by remember { mutableStateOf(ScheduleAlarm.canSchedule(context)) }
@@ -204,21 +209,11 @@ fun SettingsScreen(
     }
 
     LaunchedEffect(searchQuery) {
-        if (searchQuery.isBlank()) {
-            searchHits = emptyList()
-        } else {
-            val arr = RisukoBridge.call("search_preferences", JSONObject().put("query", searchQuery))
-                .getOrNull() as? JSONArray
-            searchHits = buildList {
-                if (arr != null) {
-                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { add(it) }
-                }
-            }
-        }
+        searchHits = viewModel.settings.search(searchQuery)
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        TopAppBar(title = { Text(state.t("subnav.preferences", "Preferences").trimEnd('.', '…')) })
+        TopAppBar(title = { Text(texts.t("subnav.preferences", "Preferences").trimEnd('.', '…')) })
 
         OutlinedTextField(
             value = searchQuery,
@@ -233,12 +228,12 @@ fun SettingsScreen(
                     IconButton(onClick = { searchQuery = "" }) {
                         Icon(
                             RisukoIcons.Close,
-                            contentDescription = state.t("preferences.search-clear", "Clear search"),
+                            contentDescription = texts.t("preferences.search-clear", "Clear search"),
                         )
                     }
                 }
             },
-            placeholder = { Text(state.t("preferences.search-placeholder", "Search all preferences")) },
+            placeholder = { Text(texts.t("preferences.search-placeholder", "Search all preferences")) },
         )
 
         if (searchQuery.isNotBlank()) {
@@ -250,16 +245,15 @@ fun SettingsScreen(
                 if (searchHits.isEmpty()) {
                     item {
                         Text(
-                            state.t("preferences.search-no-results", "No matching settings found"),
+                            texts.t("preferences.search-no-results", "No matching settings found"),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
                 items(searchHits.size) { idx ->
-                    val hit = searchHits[idx]
-                    val hitId = hit.optString("id")
-                    val targetTab = when (hitId) {
+                    val (section, hit) = searchHits[idx]
+                    val targetTab = when (hit.key) {
                         "enable-seeding", "keep-seeding", "seed-ratio", "seed-time", "bt-tracker", "listen-port" -> SettingsTab.BitTorrent
                         "app-log-path" -> SettingsTab.Maintenance
                         "rpc-listen-port",
@@ -273,7 +267,8 @@ fun SettingsScreen(
                         "max-overall-download-limit",
                         "max-overall-upload-limit",
                         -> SettingsTab.Network
-                        else -> when (hit.optString("tab")) {
+                        else -> when (section.tab) {
+                            "p2p" -> SettingsTab.BitTorrent
                             "usenet" -> SettingsTab.Usenet
                             "sync", "cloud-sinks" -> SettingsTab.Sync
                             "advanced" -> SettingsTab.Network
@@ -289,9 +284,9 @@ fun SettingsScreen(
                             },
                     ) {
                         Column(modifier = Modifier.padding(Inset.Card)) {
-                            Text(hit.optString("label"), style = MaterialTheme.typography.titleSmall)
+                            Text(hit.label, style = MaterialTheme.typography.titleSmall)
                             Text(
-                                state.t(targetTab.key, targetTab.fallback),
+                                texts.t(targetTab.key, targetTab.fallback),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -313,7 +308,7 @@ fun SettingsScreen(
                 FilterChip(
                     selected = activeTab == tab,
                     onClick = { activeTab = tab },
-                    label = { Text(state.t(tab.key, tab.fallback)) },
+                    label = { Text(texts.t(tab.key, tab.fallback)) },
                 )
             }
         }
@@ -331,17 +326,17 @@ fun SettingsScreen(
             when (currentTab) {
                 SettingsTab.Basic -> {
                     item {
-                        SectionCard(state.t("preferences.appearance", "Appearance")) {
+                        SectionCard(texts.t("preferences.appearance", "Appearance")) {
                             val themeOptions = listOf(
-                                "auto" to state.t("preferences.theme-auto", "Auto"),
-                                "light" to state.t("preferences.theme-light", "Light"),
-                                "dark" to state.t("preferences.theme-dark", "Dark"),
+                                "auto" to texts.t("preferences.theme-auto", "Auto"),
+                                "light" to texts.t("preferences.theme-light", "Light"),
+                                "dark" to texts.t("preferences.theme-dark", "Dark"),
                             )
                             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                                 themeOptions.forEachIndexed { idx, (key, label) ->
                                     SegmentedButton(
-                                        selected = state.themePref == key,
-                                        onClick = { viewModel.savePreference(JSONObject().put("theme", key)) },
+                                        selected = config.theme == key,
+                                        onClick = { viewModel.settings.save(JSONObject().put("theme", key)) },
                                         shape = SegmentedButtonDefaults.itemShape(idx, themeOptions.size),
                                         label = { Text(label) },
                                     )
@@ -349,14 +344,14 @@ fun SettingsScreen(
                             }
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                                 ToggleRow(
-                                    label = state.t("app.mobile.dynamic-color", "Material You dynamic color"),
-                                    checked = state.dynamicColor,
+                                    label = texts.t("app.mobile.dynamic-color", "Material You dynamic color"),
+                                    checked = dynamicColor,
                                     onCheckedChange = { viewModel.setDynamicColor(it) },
                                 )
                             }
-                            val autoLabel = state.t("preferences.theme-auto", "Auto")
-                            val currentLocaleLabel = state.availableLocales.find { it.tag == state.locale }?.label ?: state.locale
-                            val currentLabel = if (state.localePref.equals("auto", ignoreCase = true)) {
+                            val autoLabel = texts.t("preferences.theme-auto", "Auto")
+                            val currentLocaleLabel = texts.languages.find { it.tag == texts.locale }?.label ?: texts.locale
+                            val currentLabel = if (config.locale.equals("auto", ignoreCase = true)) {
                                 "$autoLabel ($currentLocaleLabel)"
                             } else {
                                 currentLocaleLabel
@@ -369,7 +364,7 @@ fun SettingsScreen(
                                     value = currentLabel,
                                     onValueChange = {},
                                     readOnly = true,
-                                    label = { Text(state.t("preferences.language", "Language")) },
+                                    label = { Text(texts.t("preferences.language", "Language")) },
                                     trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(localeMenuExpanded) },
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -383,15 +378,15 @@ fun SettingsScreen(
                                         text = { Text(autoLabel) },
                                         onClick = {
                                             localeMenuExpanded = false
-                                            viewModel.savePreference(JSONObject().put("locale", "auto"))
+                                            viewModel.settings.save(JSONObject().put("locale", "auto"))
                                         },
                                     )
-                                    for (loc in state.availableLocales) {
+                                    for (loc in texts.languages) {
                                         DropdownMenuItem(
                                             text = { Text("${loc.label} (${loc.tag})") },
                                             onClick = {
                                                 localeMenuExpanded = false
-                                                viewModel.savePreference(JSONObject().put("locale", loc.tag))
+                                                viewModel.settings.save(JSONObject().put("locale", loc.tag))
                                             },
                                         )
                                     }
@@ -401,93 +396,93 @@ fun SettingsScreen(
                     }
 
                     item {
-                        SectionCard(state.t("preferences.storage", "Storage")) {
+                        SectionCard(texts.t("preferences.storage", "Storage")) {
                             OutlinedTextField(
                                 value = downloadDir,
                                 onValueChange = { downloadDir = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.default-dir", "Default Path")) },
+                                label = { Text(texts.t("preferences.default-dir", "Default Path")) },
                                 trailingIcon = {
                                     IconButton(onClick = {
                                         onPickDirectory { d ->
                                             if (!d.isNullOrBlank()) {
                                                 downloadDir = d
-                                                viewModel.savePreference(JSONObject().put("dir", d))
+                                                viewModel.settings.save(JSONObject().put("dir", d))
                                             }
                                         }
                                     }) {
                                         Icon(
                                             RisukoIcons.FolderOpen,
-                                            contentDescription = state.t("app.browse", "Browse"),
+                                            contentDescription = texts.t("app.browse", "Browse"),
                                         )
                                     }
                                 },
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                                 Button(onClick = {
-                                    viewModel.savePreference(JSONObject().put("dir", downloadDir)) {
-                                        viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                    viewModel.settings.save(JSONObject().put("dir", downloadDir)) {
+                                        viewModel.showToast(texts.t("preferences.save-success-message", "Preferences saved successfully"))
                                     }
                                 }) {
-                                    Text(state.t("app.save", "Save"))
+                                    Text(texts.t("app.save", "Save"))
                                 }
                                 OutlinedButton(onClick = {
                                     val granted = onRequestStorageAccess()
                                     if (granted) {
                                         viewModel.showToast(
-                                            state.t("app.mobile.storage-access-granted", "All-files access already granted"),
+                                            texts.t("app.mobile.storage-access-granted", "All-files access already granted"),
                                         )
                                     }
                                 }) {
-                                    Text(state.t("app.mobile.storage-access", "Storage access"))
+                                    Text(texts.t("app.mobile.storage-access", "Storage access"))
                                 }
                             }
                             ToggleRow(
-                                label = state.t("preferences.auto-resume-all", "Automatically resume all unfinished tasks"),
+                                label = texts.t("preferences.auto-resume-all", "Automatically resume all unfinished tasks"),
                                 checked = cfg.optBoolean("resume-all-when-app-launched", false),
-                                onCheckedChange = { viewModel.savePreference(JSONObject().put("resume-all-when-app-launched", it)) },
+                                onCheckedChange = { viewModel.settings.save(JSONObject().put("resume-all-when-app-launched", it)) },
                             )
                             ToggleRow(
-                                label = state.t("preferences.auto-retry", "Auto-retry failed tasks"),
+                                label = texts.t("preferences.auto-retry", "Auto-retry failed tasks"),
                                 checked = cfg.optBoolean("auto-retry", true),
-                                onCheckedChange = { viewModel.savePreference(JSONObject().put("auto-retry", it)) },
+                                onCheckedChange = { viewModel.settings.save(JSONObject().put("auto-retry", it)) },
                             )
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                                 ToggleRow(
-                                    label = state.t("app.mobile.exact-alarm-setting", "Start scheduled downloads on time"),
+                                    label = texts.t("app.mobile.exact-alarm-setting", "Start scheduled downloads on time"),
                                     checked = startsOnTime,
-                                    hint = state.t(
+                                    hint = texts.t(
                                         "app.mobile.exact-alarm-hint",
                                         "Opens \"Alarms & reminders\" in the system settings. When off, scheduled downloads may start late or be missed.",
                                     ),
                                     onCheckedChange = {
                                         if (!ScheduleAlarm.openSettings(context)) {
                                             viewModel.showToast(
-                                                state.t("app.mobile.exact-alarm-open-failed", "Couldn't open the settings"),
+                                                texts.t("app.mobile.exact-alarm-open-failed", "Couldn't open the settings"),
                                             )
                                         }
                                     },
                                 )
                             }
                             ToggleRow(
-                                label = state.t(
+                                label = texts.t(
                                     "preferences.prevent-sleep-while-downloading",
                                     "Prevent system sleep while downloading",
                                 ),
                                 checked = cfg.optBoolean("prevent-sleep-while-downloading", true),
-                                hint = state.t(
+                                hint = texts.t(
                                     "app.mobile.prevent-sleep-hint",
                                     "Downloads go on while the screen is off. This uses more battery.",
                                 ),
                                 onCheckedChange = {
-                                    viewModel.savePreference(JSONObject().put("prevent-sleep-while-downloading", it))
+                                    viewModel.settings.save(JSONObject().put("prevent-sleep-while-downloading", it))
                                 },
                             )
                             ToggleRow(
-                                label = state.t("preferences.task-completed-notify", "Notify after download is complete"),
+                                label = texts.t("preferences.task-completed-notify", "Notify after download is complete"),
                                 checked = cfg.optBoolean("task-notification", true),
-                                onCheckedChange = { viewModel.savePreference(JSONObject().put("task-notification", it)) },
+                                onCheckedChange = { viewModel.settings.save(JSONObject().put("task-notification", it)) },
                             )
                         }
                     }
@@ -495,44 +490,44 @@ fun SettingsScreen(
 
                 SettingsTab.Network -> {
                     item {
-                        SectionCard(state.t("preferences.transfer-settings", "Transmission")) {
+                        SectionCard(texts.t("preferences.transfer-settings", "Transmission")) {
                             OutlinedTextField(
                                 value = maxConcurrent,
                                 onValueChange = { maxConcurrent = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.max-concurrent-downloads", "Maximum active tasks")) },
+                                label = { Text(texts.t("preferences.max-concurrent-downloads", "Maximum active tasks")) },
                             )
                             OutlinedTextField(
                                 value = split,
                                 onValueChange = { split = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.connections-per-task", "Connections per task")) },
+                                label = { Text(texts.t("preferences.connections-per-task", "Connections per task")) },
                             )
                             OutlinedTextField(
                                 value = dlLimit,
                                 onValueChange = { dlLimit = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.transfer-speed-download", "Download limit")) },
+                                label = { Text(texts.t("preferences.transfer-speed-download", "Download limit")) },
                             )
                             OutlinedTextField(
                                 value = ulLimit,
                                 onValueChange = { ulLimit = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.transfer-speed-upload", "Upload limit")) },
+                                label = { Text(texts.t("preferences.transfer-speed-upload", "Upload limit")) },
                             )
                             OutlinedTextField(
                                 value = userAgent,
                                 onValueChange = { userAgent = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.user-agent", "User-Agent")) },
+                                label = { Text(texts.t("preferences.user-agent", "User-Agent")) },
                             )
                             Button(onClick = {
-                                viewModel.savePreference(
+                                viewModel.settings.save(
                                     JSONObject()
                                         .put("max-concurrent-downloads", maxConcurrent.toIntOrNull() ?: 5)
                                         .put("split", split.toIntOrNull() ?: 16)
@@ -540,22 +535,22 @@ fun SettingsScreen(
                                         .put("max-overall-upload-limit", ulLimit)
                                         .put("user-agent", userAgent),
                                 ) {
-                                    viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                    viewModel.showToast(texts.t("preferences.save-success-message", "Preferences saved successfully"))
                                 }
                             }) {
-                                Text(state.t("preferences.save", "Save & Apply"))
+                                Text(texts.t("preferences.save", "Save & Apply"))
                             }
                         }
                     }
 
                     item {
-                        SectionCard(state.t("preferences.proxy", "Proxy")) {
+                        SectionCard(texts.t("preferences.proxy", "Proxy")) {
                             ToggleRow(
-                                label = state.t("preferences.enable-proxy", "Enable Proxy"),
+                                label = texts.t("preferences.enable-proxy", "Enable Proxy"),
                                 checked = httpProxy?.optBoolean("enable", false) ?: false,
                                 onCheckedChange = { enabled ->
                                     val p = buildProxyPatch(enabled, proxyServer, proxyBypass)
-                                    viewModel.savePreference(JSONObject().put("proxy", p))
+                                    viewModel.settings.save(JSONObject().put("proxy", p))
                                 },
                             )
                             OutlinedTextField(
@@ -563,26 +558,26 @@ fun SettingsScreen(
                                 onValueChange = { proxyServer = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.proxy-http-profile", "HTTP / FTP / Usenet proxy")) },
+                                label = { Text(texts.t("preferences.proxy-http-profile", "HTTP / FTP / Usenet proxy")) },
                             )
                             OutlinedTextField(
                                 value = proxyBypass,
                                 onValueChange = { proxyBypass = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.proxy-bypass-input-tips", "Bypass proxy settings")) },
+                                label = { Text(texts.t("preferences.proxy-bypass-input-tips", "Bypass proxy settings")) },
                             )
                             ToggleRow(
-                                label = state.t("preferences.doh-enable", "Enable DNS over HTTPS"),
+                                label = texts.t("preferences.doh-enable", "Enable DNS over HTTPS"),
                                 checked = cfg.optBoolean("doh-enable", false),
-                                onCheckedChange = { viewModel.savePreference(JSONObject().put("doh-enable", it)) },
+                                onCheckedChange = { viewModel.settings.save(JSONObject().put("doh-enable", it)) },
                             )
                             OutlinedTextField(
                                 value = rpcPort,
                                 onValueChange = { rpcPort = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.rpc-listen-port", "RPC Listen Port")) },
+                                label = { Text(texts.t("preferences.rpc-listen-port", "RPC Listen Port")) },
                             )
                             OutlinedTextField(
                                 value = rpcSecret,
@@ -590,15 +585,15 @@ fun SettingsScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
                                 visualTransformation = PasswordVisualTransformation(),
-                                label = { Text(state.t("preferences.rpc-secret", "RPC Secret")) },
+                                label = { Text(texts.t("preferences.rpc-secret", "RPC Secret")) },
                             )
                             ToggleRow(
-                                label = state.t("preferences.rpc-allow-origin-all"),
+                                label = texts.t("preferences.rpc-allow-origin-all"),
                                 checked = rpcAllowOriginAll,
                                 onCheckedChange = { rpcAllowOriginAll = it },
                             )
                             Text(
-                                state.t("preferences.rpc-allow-origin-all-tips"),
+                                texts.t("preferences.rpc-allow-origin-all-tips"),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -608,17 +603,17 @@ fun SettingsScreen(
                                     proxyServer,
                                     proxyBypass,
                                 )
-                                viewModel.savePreference(
+                                viewModel.settings.save(
                                     JSONObject()
                                         .put("proxy", p)
                                         .put("rpc-listen-port", rpcPort.toIntOrNull() ?: 16800)
                                         .put("rpc-secret", rpcSecret)
                                         .put("rpc-allow-origin-all", rpcAllowOriginAll),
                                 ) {
-                                    viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                    viewModel.showToast(texts.t("preferences.save-success-message", "Preferences saved successfully"))
                                 }
                             }) {
-                                Text(state.t("preferences.save", "Save & Apply"))
+                                Text(texts.t("preferences.save", "Save & Apply"))
                             }
                         }
                     }
@@ -626,20 +621,20 @@ fun SettingsScreen(
 
                 SettingsTab.BitTorrent -> {
                     item {
-                        SectionCard(state.t("preferences.bt-settings", "BitTorrent")) {
+                        SectionCard(texts.t("preferences.bt-settings", "BitTorrent")) {
                             val seedingEnabled = cfg.optBoolean("enable-seeding", false)
                             val keepSeeding = cfg.optBoolean("keep-seeding", false)
                             val useLimits = seedingEnabled && !keepSeeding
                             ToggleRow(
-                                label = state.t("preferences.enable-seeding", "Seed after downloading"),
+                                label = texts.t("preferences.enable-seeding", "Seed after downloading"),
                                 checked = seedingEnabled,
-                                onCheckedChange = { viewModel.savePreference(JSONObject().put("enable-seeding", it)) },
+                                onCheckedChange = { viewModel.settings.save(JSONObject().put("enable-seeding", it)) },
                             )
                             if (seedingEnabled) {
                                 ToggleRow(
-                                    label = state.t("preferences.keep-seeding", "Keep seeding until manually stopped"),
+                                    label = texts.t("preferences.keep-seeding", "Keep seeding until manually stopped"),
                                     checked = keepSeeding,
-                                    onCheckedChange = { viewModel.savePreference(JSONObject().put("keep-seeding", it)) },
+                                    onCheckedChange = { viewModel.settings.save(JSONObject().put("keep-seeding", it)) },
                                 )
                             }
                             if (useLimits) {
@@ -649,7 +644,7 @@ fun SettingsScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                     singleLine = true,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                    label = { Text(state.t("preferences.seed-ratio", "Seed Ratio")) },
+                                    label = { Text(texts.t("preferences.seed-ratio", "Seed Ratio")) },
                                 )
                                 OutlinedTextField(
                                     value = seedTime,
@@ -658,28 +653,28 @@ fun SettingsScreen(
                                     singleLine = true,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                     label = {
-                                        val label = state.t("preferences.seed-time", "Seed Time")
-                                        val unit = state.t("preferences.seed-time-unit", "minutes")
+                                        val label = texts.t("preferences.seed-time", "Seed Time")
+                                        val unit = texts.t("preferences.seed-time-unit", "minutes")
                                         Text("$label ($unit)")
                                     },
                                 )
                                 Text(
-                                    state.t("preferences.seeding-limits-hint", "Seeding stops at the first limit reached. Set a limit to 0 to ignore it. If both are 0, seeding stops at a 1:1 ratio."),
+                                    texts.t("preferences.seeding-limits-hint", "Seeding stops at the first limit reached. Set a limit to 0 to ignore it. If both are 0, seeding stops at a 1:1 ratio."),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                             ToggleRow(
-                                label = state.t("preferences.auto-sync-tracker", "Update tracker list every day automatically"),
+                                label = texts.t("preferences.auto-sync-tracker", "Update tracker list every day automatically"),
                                 checked = cfg.optBoolean("auto-sync-tracker", true),
-                                onCheckedChange = { viewModel.savePreference(JSONObject().put("auto-sync-tracker", it)) },
+                                onCheckedChange = { viewModel.settings.save(JSONObject().put("auto-sync-tracker", it)) },
                             )
                             OutlinedTextField(
                                 value = listenPort,
                                 onValueChange = { listenPort = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.bt-port", "BT Listen Port")) },
+                                label = { Text(texts.t("preferences.bt-port", "BT Listen Port")) },
                             )
                             OutlinedTextField(
                                 value = btTracker,
@@ -687,7 +682,7 @@ fun SettingsScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 minLines = 3,
                                 maxLines = 6,
-                                label = { Text(state.t("preferences.bt-tracker", "Tracker Servers")) },
+                                label = { Text(texts.t("preferences.bt-tracker", "Tracker Servers")) },
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                                 Button(onClick = {
@@ -704,31 +699,25 @@ fun SettingsScreen(
                                     }
                                     val submittedRatio = seedRatio
                                     val submittedTime = seedTime
-                                    viewModel.savePreference(patch) {
+                                    viewModel.settings.save(patch) {
                                         if (patch.has("seed-ratio") && seedRatio == submittedRatio) seedRatio = patch.optCleanString("seed-ratio")
                                         if (patch.has("seed-time") && seedTime == submittedTime) seedTime = patch.optCleanString("seed-time")
-                                        viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                        viewModel.showToast(texts.t("preferences.save-success-message", "Preferences saved successfully"))
                                     }
                                 }) {
-                                    Text(state.t("app.save", "Save"))
+                                    Text(texts.t("app.save", "Save"))
                                 }
                                 OutlinedButton(
                                     enabled = !trackerSyncBusy,
                                     onClick = {
                                         trackerSyncBusy = true
                                         scope.launch {
-                                            val res = RisukoBridge.call("sync_trackers")
+                                            val result = viewModel.settings.syncTrackers()
                                             trackerSyncBusy = false
-                                            if (res.isFailure) {
-                                                viewModel.showToast(
-                                                    res.exceptionOrNull()?.message ?: state.t("sync.cloud-sync-fail", "Sync failed"),
-                                                )
-                                            } else {
-                                                val merged = (res.getOrNull() as? JSONObject)?.optCleanString("trackers").orEmpty()
+                                            result.onSuccess { merged ->
                                                 if (merged.isNotBlank()) btTracker = merged
-                                                viewModel.loadConfigAndI18n()
-                                                viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
-                                            }
+                                                viewModel.showToast(texts.t("preferences.save-success-message", "Preferences saved successfully"))
+                                            }.onFailure { viewModel.showToast(it.message.orEmpty()) }
                                         }
                                     },
                                 ) {
@@ -736,7 +725,7 @@ fun SettingsScreen(
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                         Spacer(Modifier.width(Gap.Peer))
                                     }
-                                    Text(state.t("preferences.sync-tracker-tips", "Sync"))
+                                    Text(texts.t("preferences.sync-tracker-tips", "Sync"))
                                 }
                             }
                         }
@@ -745,48 +734,48 @@ fun SettingsScreen(
 
                 SettingsTab.Usenet -> {
                     item {
-                        SectionCard(state.t("preferences.usenet-archive-safety", "Archive safety")) {
+                        SectionCard(texts.t("preferences.usenet-archive-safety", "Archive safety")) {
                             OutlinedTextField(
                                 value = archiveMaxEntries,
                                 onValueChange = { archiveMaxEntries = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.usenet-max-entries", "Maximum entries")) },
+                                label = { Text(texts.t("preferences.usenet-max-entries", "Maximum entries")) },
                             )
                             OutlinedTextField(
                                 value = archiveMaxExpandedBytes,
                                 onValueChange = { archiveMaxExpandedBytes = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.usenet-max-expanded", "Total expanded size")) },
+                                label = { Text(texts.t("preferences.usenet-max-expanded", "Total expanded size")) },
                             )
                             OutlinedTextField(
                                 value = archiveMaxEntryBytes,
                                 onValueChange = { archiveMaxEntryBytes = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.usenet-max-entry", "Single-entry size")) },
+                                label = { Text(texts.t("preferences.usenet-max-entry", "Single-entry size")) },
                             )
                             OutlinedTextField(
                                 value = archiveMaxCompressionRatio,
                                 onValueChange = { archiveMaxCompressionRatio = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.usenet-max-ratio", "Compression ratio")) },
+                                label = { Text(texts.t("preferences.usenet-max-ratio", "Compression ratio")) },
                             )
                             OutlinedTextField(
                                 value = archiveFreeSpaceReserveBytes,
                                 onValueChange = { archiveFreeSpaceReserveBytes = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.usenet-free-space-reserve", "Free-space reserve")) },
+                                label = { Text(texts.t("preferences.usenet-free-space-reserve", "Free-space reserve")) },
                             )
                             OutlinedTextField(
                                 value = archiveMaxActiveSeconds,
                                 onValueChange = { archiveMaxActiveSeconds = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.usenet-max-active-time", "Active processing time")) },
+                                label = { Text(texts.t("preferences.usenet-max-active-time", "Active processing time")) },
                             )
                             Button(onClick = {
                                 val existingLimits = cfg.optJSONObject("usenet-archive-limits")
@@ -806,35 +795,35 @@ fun SettingsScreen(
                                     .put("maxCompressionRatio", archiveMaxCompressionRatio.toLongOrNull() ?: 1000L)
                                     .put("freeSpaceReserveBytes", archiveFreeSpaceReserveBytes.toLongOrNull() ?: (2L * 1024L * 1024L * 1024L))
                                     .put("maxActiveSeconds", archiveMaxActiveSeconds.toLongOrNull() ?: 7200L)
-                                viewModel.savePreference(
+                                viewModel.settings.save(
                                     JSONObject().put("usenet-archive-limits", limits),
                                 ) {
-                                    viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                    viewModel.showToast(texts.t("preferences.save-success-message", "Preferences saved successfully"))
                                 }
                             }) {
-                                Text(state.t("preferences.save", "Save & Apply"))
+                                Text(texts.t("preferences.save", "Save & Apply"))
                             }
                         }
                     }
 
                     item {
-                        SectionCard(state.t("app.mobile.usenet-test-provider", "Test NNTP provider")) {
+                        SectionCard(texts.t("app.mobile.usenet-test-provider", "Test NNTP provider")) {
                             OutlinedTextField(
                                 value = usenetHost,
                                 onValueChange = { usenetHost = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.usenet-profile-host", "NNTP host")) },
+                                label = { Text(texts.t("preferences.usenet-profile-host", "NNTP host")) },
                             )
                             OutlinedTextField(
                                 value = usenetPort,
                                 onValueChange = { usenetPort = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.usenet-profile-port", "Port")) },
+                                label = { Text(texts.t("preferences.usenet-profile-port", "Port")) },
                             )
                             ToggleRow(
-                                label = state.t("preferences.usenet-tls", "Implicit TLS"),
+                                label = texts.t("preferences.usenet-tls", "Implicit TLS"),
                                 checked = usenetTls,
                                 onCheckedChange = { usenetTls = it },
                             )
@@ -843,7 +832,7 @@ fun SettingsScreen(
                                 onValueChange = { usenetUser = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text(state.t("preferences.usenet-username", "Username")) },
+                                label = { Text(texts.t("preferences.usenet-username", "Username")) },
                             )
                             OutlinedTextField(
                                 value = usenetPass,
@@ -851,38 +840,27 @@ fun SettingsScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
                                 visualTransformation = PasswordVisualTransformation(),
-                                label = { Text(state.t("preferences.usenet-password", "Password")) },
+                                label = { Text(texts.t("preferences.usenet-password", "Password")) },
                             )
                             Button(
                                 enabled = usenetHost.isNotBlank() && !usenetTestBusy,
                                 onClick = {
                                     usenetTestBusy = true
                                     scope.launch {
-                                        val profile = JSONObject()
-                                            .put("id", "mobile-test-profile")
-                                            .put("name", usenetHost)
-                                            .put("host", usenetHost.trim())
-                                            .put("port", usenetPort.toIntOrNull() ?: 563)
-                                            .put("securityMode", if (usenetTls) "implicit-tls" else "plain")
-                                            .put("enabled", true)
-                                            .put("priority", 0)
-                                            .put("maxConnections", 4)
-                                            .put("allowPlain", !usenetTls)
-                                        val res = RisukoBridge.call(
-                                            "usenet_test_profile",
-                                            JSONObject()
-                                                .put("profile", profile)
-                                                .put("username", usenetUser.ifBlank { JSONObject.NULL })
-                                                .put("password", usenetPass.ifBlank { JSONObject.NULL }),
+                                        val result = viewModel.settings.testUsenetServer(
+                                            usenetHost,
+                                            usenetPort.toIntOrNull() ?: 563,
+                                            usenetTls,
+                                            usenetUser,
+                                            usenetPass,
                                         )
                                         usenetTestBusy = false
-                                        usenetTestResult = res.fold(
+                                        usenetTestResult = result.fold(
                                             onSuccess = {
-                                                (it as? JSONObject)?.optNullableString("message")
-                                                    ?: state.tArgs("preferences.usenet-test-success", "Connected to {{name}}.", "name" to usenetHost.trim())
+                                                texts.tArgs("preferences.usenet-test-success", "Connected to {{name}}.", "name" to usenetHost.trim())
                                             },
                                             onFailure = {
-                                                state.tArgs(
+                                                texts.tArgs(
                                                     "preferences.usenet-test-failed",
                                                     "Connection failed: {{message}}",
                                                     "message" to (it.message.orEmpty()),
@@ -900,10 +878,10 @@ fun SettingsScreen(
                                     )
                                     Spacer(Modifier.width(Gap.Peer))
                                 }
-                                Text(state.t("preferences.usenet-test", "Test"))
+                                Text(texts.t("preferences.usenet-test", "Test"))
                             }
                             usenetTestResult?.let {
-                                Text(state.isolate(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                Text(texts.isolate(it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                             }
                         }
                     }
@@ -911,43 +889,43 @@ fun SettingsScreen(
 
                 SettingsTab.Sync -> {
                     item {
-                        SectionCard(state.t("sync.cloud-sync", "Cloud Sync")) {
+                        SectionCard(texts.t("sync.cloud-sync", "Cloud Sync")) {
                             Text(
-                                text = if (state.isLoggedIn) {
-                                    state.tArgs(
+                                text = if (account.isLoggedIn) {
+                                    texts.tArgs(
                                         "sync.login-logged-in-as",
                                         "Logged in as {{email}}",
-                                        "email" to state.userLabel.orEmpty(),
+                                        "email" to account.label.orEmpty(),
                                     )
                                 } else {
-                                    state.t("sync.cloud-sync-login-required", "Please log in to enable cloud sync")
+                                    texts.t("sync.cloud-sync-login-required", "Please log in to enable cloud sync")
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                                 Button(onClick = onOpenLogin) {
-                                    Text(if (state.isLoggedIn) state.t("sync.logout", "Logout") else state.t("sync.login", "Login"))
+                                    Text(if (account.isLoggedIn) texts.t("sync.logout", "Logout") else texts.t("sync.login", "Login"))
                                 }
-                                if (state.isLoggedIn) {
+                                if (account.isLoggedIn) {
                                     OutlinedButton(
                                         enabled = !cloudSyncBusy,
                                         onClick = {
                                             cloudSyncBusy = true
-                                            viewModel.syncNow { cloudSyncBusy = false }
+                                            viewModel.account.syncNow { cloudSyncBusy = false }
                                         },
                                     ) {
                                         if (cloudSyncBusy) {
                                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                             Spacer(Modifier.width(Gap.Peer))
                                         }
-                                        Text(state.t("subnav.sync", "Sync"))
+                                        Text(texts.t("subnav.sync", "Sync"))
                                     }
                                 }
                             }
                             ToggleRow(
-                                label = state.t("sync.cloud-sync-auto", "Auto-sync"),
+                                label = texts.t("sync.cloud-sync-auto", "Auto-sync"),
                                 checked = cfg.optBoolean("cloud-sync-auto", false),
-                                onCheckedChange = { viewModel.savePreference(JSONObject().put("cloud-sync-auto", it)) },
+                                onCheckedChange = { viewModel.settings.save(JSONObject().put("cloud-sync-auto", it)) },
                             )
                         }
                     }
@@ -955,46 +933,46 @@ fun SettingsScreen(
 
                 SettingsTab.Maintenance -> {
                     item {
-                        SectionCard(state.t("app.mobile.diagnostics-logs", "Diagnostics & logs")) {
+                        SectionCard(texts.t("app.mobile.diagnostics-logs", "Diagnostics & logs")) {
                             OutlinedTextField(
                                 value = logLevel,
                                 onValueChange = { logLevel = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
-                                label = { Text("${state.t("app.mobile.log-level", "Log level")} (error, warn, info, debug)") },
+                                label = { Text("${texts.t("app.mobile.log-level", "Log level")} (error, warn, info, debug)") },
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                                 Button(onClick = onOpenHealth) {
-                                    Text(state.t("health.title", "Health Checks"))
+                                    Text(texts.t("health.title", "Health Checks"))
                                 }
                                 OutlinedButton(onClick = {
-                                    viewModel.savePreference(JSONObject().put("log-level", logLevel)) {
-                                        viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                    viewModel.settings.save(JSONObject().put("log-level", logLevel)) {
+                                        viewModel.showToast(texts.t("preferences.save-success-message", "Preferences saved successfully"))
                                     }
                                 }) {
-                                    Text(state.t("app.save", "Save"))
+                                    Text(texts.t("app.save", "Save"))
                                 }
                             }
                         }
                     }
 
                     item {
-                        SectionCard(state.t("app.mobile.engine-app", "Engine & app")) {
+                        SectionCard(texts.t("app.mobile.engine-app", "Engine & app")) {
                             Row(horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                                 OutlinedButton(
                                     enabled = !engineRestartBusy,
                                     onClick = {
                                         engineRestartBusy = true
                                         scope.launch {
-                                            val res = RisukoBridge.call("restart_engine")
+                                            val res = viewModel.settings.restartEngine()
                                             engineRestartBusy = false
                                             if (res.isFailure) {
                                                 viewModel.showToast(
                                                     res.exceptionOrNull()?.message
-                                                        ?: state.t("preferences.save-fail-message", "Preferences failed to save"),
+                                                        ?: texts.t("preferences.save-fail-message", "Preferences failed to save"),
                                                 )
                                             } else {
-                                                viewModel.showToast(state.t("app.mobile.engine-restarted", "Engine restarted"))
+                                                viewModel.showToast(texts.t("app.mobile.engine-restarted", "Engine restarted"))
                                             }
                                         }
                                     },
@@ -1003,7 +981,7 @@ fun SettingsScreen(
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                         Spacer(Modifier.width(Gap.Peer))
                                     }
-                                    Text(state.t("health.fixes.restart-engine", "Restart engine"))
+                                    Text(texts.t("health.fixes.restart-engine", "Restart engine"))
                                 }
                                 OutlinedButton(
                                     enabled = !resetSessionBusy,
@@ -1013,12 +991,12 @@ fun SettingsScreen(
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                         Spacer(Modifier.width(Gap.Peer))
                                     }
-                                    Text(state.t("preferences.session-reset", "Reset download session"))
+                                    Text(texts.t("preferences.session-reset", "Reset download session"))
                                 }
                             }
                             Spacer(Modifier.height(Gap.Bound))
                             OutlinedButton(onClick = onOpenAbout, modifier = Modifier.fillMaxWidth()) {
-                                Text(state.t("app.about", "About Risuko"))
+                                Text(texts.t("app.about", "About Risuko"))
                             }
                         }
                     }
@@ -1031,8 +1009,8 @@ fun SettingsScreen(
     if (confirmResetSession) {
         AlertDialog(
             onDismissRequest = { confirmResetSession = false },
-            title = { Text(state.t("preferences.session-reset", "Reset download session")) },
-            text = { Text(state.t("preferences.session-reset-confirm", "Are you sure you want to reset download session?")) },
+            title = { Text(texts.t("preferences.session-reset", "Reset download session")) },
+            text = { Text(texts.t("preferences.session-reset-confirm", "Are you sure you want to reset download session?")) },
             confirmButton = {
                 TextButton(
                     enabled = !resetSessionBusy,
@@ -1040,31 +1018,33 @@ fun SettingsScreen(
                         confirmResetSession = false
                         resetSessionBusy = true
                         scope.launch {
-                            val res = RisukoBridge.call("reset_session")
+                            val res = viewModel.settings.resetSession()
                             resetSessionBusy = false
                             if (res.isFailure) {
                                 viewModel.showToast(
                                     res.exceptionOrNull()?.message
-                                        ?: state.t("preferences.save-fail-message", "Preferences failed to save"),
+                                        ?: texts.t("preferences.save-fail-message", "Preferences failed to save"),
                                 )
                             } else {
-                                viewModel.refreshTasks()
-                                viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                viewModel.showToast(texts.t("preferences.save-success-message", "Preferences saved successfully"))
                             }
                         }
                     },
                 ) {
-                    Text(state.t("app.yes", "Yes"), color = MaterialTheme.colorScheme.error)
+                    Text(texts.t("app.yes", "Yes"), color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { confirmResetSession = false }) {
-                    Text(state.t("app.cancel", "Cancel"))
+                    Text(texts.t("app.cancel", "Cancel"))
                 }
             },
         )
     }
 }
+
+private fun JSONObject.optCleanString(key: String, fallback: String = ""): String =
+    if (isNull(key)) fallback else optString(key, fallback)
 
 @Composable
 private fun SectionCard(title: String, content: @Composable () -> Unit) {
