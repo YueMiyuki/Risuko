@@ -17,13 +17,14 @@ const POLL_KEYS: [&str; 8] = [
     "missingParts",
 ];
 
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const FIRST_POLL_WAIT: Duration = Duration::from_millis(20);
+const LONGEST_POLL_WAIT: Duration = Duration::from_millis(100);
+const PRINT_INTERVAL: Duration = Duration::from_secs(1);
 
 pub async fn watch_download(client: &RpcClient, gid: &str, json_output: bool) -> CliResult {
     let start = Instant::now();
     let mut name: Option<String> = None;
-    let mut looks = Looks::new();
+    let mut wait = FIRST_POLL_WAIT;
     let mut printed: Option<(Instant, String)> = None;
     let mut line = StatusLine::new(std::io::stdout());
 
@@ -74,46 +75,13 @@ pub async fn watch_download(client: &RpcClient, gid: &str, json_output: bool) ->
             _ => {}
         }
 
-        tokio::time::sleep(looks.next(&status)).await;
-    }
-}
-
-struct Looks {
-    wait: Duration,
-    had_rest: bool,
-}
-
-impl Looks {
-    fn new() -> Self {
-        Self {
-            wait: FIRST_POLL_WAIT,
-            had_rest: false,
-        }
-    }
-
-    // Looks again when the rest should have arrived and soon after it has, so the end is noticed at once
-    fn next(&mut self, status: &Value) -> Duration {
-        let rest = number(status, "totalLength").saturating_sub(number(status, "completedLength"));
-        let speed = number(status, "downloadSpeed");
-        let left = (rest > 0 && speed > 0)
-            .then(|| Duration::from_secs_f64(rest as f64 / speed as f64))
-            .filter(|left| *left < self.wait);
-        if left.is_some() || (rest == 0 && self.had_rest) {
-            self.wait = FIRST_POLL_WAIT;
-        }
-        self.had_rest = rest > 0;
-        left.map_or_else(
-            || {
-                let next = (self.wait * 2).min(POLL_INTERVAL);
-                std::mem::replace(&mut self.wait, next)
-            },
-            |left| left.max(FIRST_POLL_WAIT),
-        )
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(LONGEST_POLL_WAIT);
     }
 }
 
 fn print_due(last: Option<(Instant, &str)>, now: Instant, state: &str) -> bool {
-    last.is_none_or(|(at, printed)| printed != state || now.duration_since(at) >= POLL_INTERVAL)
+    last.is_none_or(|(at, printed)| printed != state || now.duration_since(at) >= PRINT_INTERVAL)
 }
 
 fn progress_line(name: &str, state: &str, status: &Value) -> String {
@@ -207,24 +175,6 @@ mod tests {
     }
 
     #[test]
-    fn the_next_look_comes_when_the_rest_should_be_there() {
-        let status = |completed: u64, speed: u64| json!({"totalLength": "1000", "completedLength": completed.to_string(), "downloadSpeed": speed.to_string()});
-        let mut looks = Looks {
-            wait: POLL_INTERVAL,
-            had_rest: false,
-        };
-        assert_eq!(looks.next(&status(0, 100)), POLL_INTERVAL);
-        assert_eq!(looks.next(&status(950, 0)), POLL_INTERVAL);
-        // being checked, or seeding for hours
-        for wait in [20, 40, 80, 160, 320, 640, 1000, 1000] {
-            let wait = Duration::from_millis(wait);
-            assert_eq!(looks.next(&status(1000, 100)), wait);
-        }
-        assert_eq!(looks.next(&status(970, 100)), Duration::from_millis(300));
-        assert_eq!(looks.next(&status(970, 0)), FIRST_POLL_WAIT);
-    }
-
-    #[test]
     fn faster_polls_print_only_once_a_second_or_on_a_new_status() {
         let start = Instant::now();
         let soon = start + FIRST_POLL_WAIT;
@@ -233,7 +183,7 @@ mod tests {
         assert!(print_due(Some((start, "active")), soon, "complete"));
         assert!(print_due(
             Some((start, "active")),
-            start + POLL_INTERVAL,
+            start + PRINT_INTERVAL,
             "active"
         ));
     }
