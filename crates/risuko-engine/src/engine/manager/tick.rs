@@ -47,7 +47,11 @@ impl TaskManager {
                 torrents.push(task.gid.clone());
                 continue;
             }
+            let had_size = task.total_length > 0;
             self.workers.show(task);
+            if !had_size && task.total_length > 0 {
+                self.request_save();
+            }
             if finish_seeding_if_due(task, seed_goal, &self.events) {
                 self.workers.stop(&task.gid);
             }
