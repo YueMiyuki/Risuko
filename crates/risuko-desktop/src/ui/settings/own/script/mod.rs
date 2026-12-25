@@ -271,6 +271,7 @@ impl Script {
             IconName::FolderOpen,
             tr("app.browse", cx),
         )
+        .last()
         .on_click(cx.listener(|view, _, window, cx| view.browse(window, cx)));
         let command = h_flex()
             .flex_row_dir(cx)

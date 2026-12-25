@@ -8,7 +8,6 @@ use gpui_kit::{
     Window,
 };
 use risuko_core::engine::upload::UploadRule;
-use risuko_core::i18n::ltr_value;
 use risuko_core::policies::CoreEvent;
 use risuko_core::settings::Setting;
 use risuko_core::utils::format::bytes_to_size;
@@ -48,11 +47,9 @@ fn summary(rule: &UploadRule, targets: &Targets, cx: &gpui_kit::App) -> String {
     parts.push(categories.collect::<Vec<_>>().join(", "));
     let extensions = wanted.extensions.iter().map(|end| format!(".{end}"));
     parts.push(extensions.collect::<Vec<_>>().join(" "));
-    let locale = i18n(cx).locale();
     let size = |sign: &str, bytes: Option<u64>| {
-        bytes
-            .filter(|bytes| *bytes > 0)
-            .map(|bytes| ltr_value(locale, &format!("{sign} {}", bytes_to_size(bytes))))
+        let bytes = bytes.filter(|bytes| *bytes > 0)?;
+        Some(format!("{sign} {}", bytes_to_size(bytes)))
     };
     parts.extend(size("≥", wanted.min_size));
     parts.extend(size("≤", wanted.max_size));
@@ -60,7 +57,7 @@ fn summary(rule: &UploadRule, targets: &Targets, cx: &gpui_kit::App) -> String {
     if parts.len() == 1 {
         parts.push(tr("cloudSinks.ruleMatchAny", cx));
     }
-    parts.join(" · ")
+    i18n(cx).line(parts)
 }
 
 pub struct UploadRules {
@@ -153,6 +150,7 @@ impl UploadRules {
             tr("cloudSinks.deleteRule", cx),
         )
         .danger()
+        .last()
         .on_click({
             let rule = rule.clone();
             cx.listener(move |_, _, window, cx| Self::ask_remove(&rule, window, cx))
@@ -182,15 +180,13 @@ impl Render for UploadRules {
             .enumerate()
             .map(|(index, rule)| Self::row(index, rule, targets, cx))
             .collect();
-        let no_sinks = targets.sinks.is_empty();
-        let note = match (no_sinks, rows.is_empty()) {
-            (true, _) => tr("cloudSinks.rulesNeedSink", cx),
-            (false, true) => tr("cloudSinks.rulesEmpty", cx),
-            (false, false) => String::new(),
+        let note = if rows.is_empty() {
+            tr("cloudSinks.rulesEmpty", cx)
+        } else {
+            String::new()
         };
         let add = Btn::new("rule-add", tr("cloudSinks.addRule", cx))
             .with_icon(IconName::Plus)
-            .disabled(no_sinks)
             .on_click(cx.listener(|view, _, window, cx| view.edit(None, window, cx)));
         Group::new()
             .children(rows)

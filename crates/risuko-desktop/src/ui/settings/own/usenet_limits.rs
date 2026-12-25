@@ -232,7 +232,7 @@ impl UsenetLimits {
                 ("hours", &shown(limits.max_active_seconds, 3600)),
             ],
         );
-        format!("{first} · {second}")
+        locale.line([first, second])
     }
 
     fn editor(&self, cx: &mut Context<Self>) -> impl IntoElement {

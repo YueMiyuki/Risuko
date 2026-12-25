@@ -71,8 +71,8 @@ mod tests {
             Some(&"auto-check-update")
         );
         assert!(keys("catppuccin", "en-US").contains(&"theme"));
-        assert!(keys("exponential", "en-US").contains(&"auto-retry-strategy"));
+        assert!(keys("longer each", "en-US").contains(&"auto-retry-strategy"));
         assert!(keys("proxy bypass", "zh-CN").contains(&"proxy"));
-        assert_eq!(keys("retry wait", "en-US").len(), 0);
+        assert_eq!(keys("catppuccin retry", "en-US").len(), 0);
     }
 }

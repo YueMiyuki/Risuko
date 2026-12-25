@@ -66,7 +66,7 @@ impl CategoryFolders {
         let folder = folder.filter(|folder| !folder.trim().is_empty());
         let shown = match folder {
             Some(folder) => ltr_value(i18n(cx).locale(), folder),
-            None => "\u{2014}".to_string(),
+            None => tr("preferences.default-dir", cx),
         };
         let id = |part: &str| SharedString::from(format!("category-{category}-{part}"));
         let path = div()
@@ -80,15 +80,15 @@ impl CategoryFolders {
             .note(&p)
             .child(shown)
             .test_support();
-        let browse = Btn::icon(id("browse"), IconName::FolderOpen, tr("app.browse", cx)).on_click(
-            cx.listener(move |_, _, window, cx| {
+        let browse = Btn::icon(id("browse"), IconName::FolderOpen, tr("app.browse", cx))
+            .last()
+            .on_click(cx.listener(move |_, _, window, cx| {
                 let view = cx.weak_entity();
                 pick(Pick::Folder, window, cx, move |paths, _, cx| {
                     let folder = paths.into_iter().next();
                     let _ = view.update(cx, |view, cx| view.set(category, folder, cx));
                 });
-            }),
-        );
+            }));
         let clear = folder.map(|_| {
             Btn::icon(id("clear"), IconName::X, tr("app.reset", cx))
                 .on_click(cx.listener(move |view, _, _, cx| view.set(category, None, cx)))

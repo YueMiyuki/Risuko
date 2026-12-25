@@ -234,6 +234,7 @@ impl Sinks {
         });
         let remove = Btn::icon(id("remove"), IconName::Trash, tr("cloudSinks.delete", cx))
             .danger()
+            .last()
             .on_click({
                 let sink = sink.clone();
                 cx.listener(move |_, _, window, cx| Self::ask_remove(&sink, window, cx))
@@ -247,7 +248,7 @@ impl Sinks {
             .child(remove);
         Row::new(name_of(sink))
             .one_line()
-            .hint(hint.join(" · "))
+            .hint(i18n(cx).line(hint))
             .control(actions)
     }
 }

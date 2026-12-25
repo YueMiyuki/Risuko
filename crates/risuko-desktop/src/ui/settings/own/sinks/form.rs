@@ -173,8 +173,31 @@ impl SinkForm {
                 form.offer_logins(window, cx);
             }
         }
+        form.give_examples(window, cx);
         form.focus = form.fields.label.focus_handle(cx);
         form
+    }
+
+    fn give_examples(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let optional = tr("task.task-out-tips", cx);
+        let label = tr("cloudSinks.labelPlaceholder", cx);
+        let (endpoint, user) = match self.protocol {
+            Protocol::Webdav => ("https://dav.example.com", optional.as_str()),
+            Protocol::S3 => ("https://s3.amazonaws.com", ""),
+            Protocol::Sftp => ("", ""),
+            Protocol::Ftp => ("", optional.as_str()),
+        };
+        let at = &self.fields;
+        for (field, example) in [
+            (&at.label, label.as_str()),
+            (&at.endpoint, endpoint),
+            (&at.host, "nas.example.com"),
+            (&at.user, user),
+            (&at.path, &optional),
+        ] {
+            let example = example.to_string();
+            field.update(cx, |field, cx| field.set_placeholder(example, window, cx));
+        }
     }
 
     // Saved passwords and keys never go back into a field
@@ -239,6 +262,7 @@ impl SinkForm {
         if protocol == Protocol::S3 && self.fields.region.read(cx).value().is_empty() {
             set(&self.fields.region, "us-east-1", window, cx);
         }
+        self.give_examples(window, cx);
         self.offer_logins(window, cx);
         cx.notify();
     }
@@ -377,8 +401,8 @@ impl Render for SinkForm {
         });
         let fields = scrolling("sink-fields")
             .gap(gap::GROUP)
+            .child(labelled(tr("stats.protocol", cx), kinds, cx))
             .child(labelled(tr("cloudSinks.label", cx), label, cx))
-            .child(kinds)
             .children(self.connection(cx))
             .child(after)
             .children(move_to);

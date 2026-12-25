@@ -151,7 +151,7 @@ impl UploadJobs {
             } else {
                 size
             };
-            hint.push(ltr_value(locale, &size));
+            hint.push(size);
         }
         // The mark at the end keeps trailing brackets with the server's text in Arabic
         let error = job.error.as_deref();
@@ -159,19 +159,19 @@ impl UploadJobs {
             error.map(|error| ltr_value(locale, &format!("{error}{}", ltr_value(locale, ""))));
         let mut row = Row::new(job.name().to_string())
             .one_line()
-            .hint(hint.join(" · "));
+            .hint(i18n(cx).line(hint));
         if job.is_running() {
             let id = SharedString::from(format!("upload-job-{index}-cancel"));
             let target = job.id.clone();
-            let cancel = Btn::icon(id, IconName::X, tr("cloudSinks.cancelJob", cx)).on_click(
-                move |_, window, cx| {
+            let cancel = Btn::icon(id, IconName::X, tr("cloudSinks.cancelJob", cx))
+                .last()
+                .on_click(move |_, window, cx| {
                     let target = target.clone();
                     let work = async move |core: std::sync::Arc<RisukoCore>| {
                         core.cancel_upload_job(&target).await
                     };
                     ask_core(work, window, cx, crate::ui::shared::tell_error);
-                },
-            );
+                });
             row = row.control(cancel);
         }
         if job.status == JobStatus::Active {

@@ -260,8 +260,10 @@ impl RoutingRules {
             tr("cloudSinks.deleteRule", cx),
         )
         .danger()
+        .last()
         .on_click(cx.listener(move |view, _, _, cx| view.remove(index, cx)));
         let browse = Btn::icon(id("browse"), IconName::FolderOpen, tr("app.browse", cx))
+            .last()
             .on_click(cx.listener(move |view, _, window, cx| view.browse(index, window, cx)));
         let row = || h_flex().flex_row_dir(cx).w_full().gap(gap::BOUND);
         let buttons = h_flex()

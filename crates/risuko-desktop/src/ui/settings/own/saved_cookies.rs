@@ -111,6 +111,7 @@ impl SavedCookies {
                 delete.clone(),
             )
             .danger()
+            .last()
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.delete(host.clone(), window, cx);
             }));

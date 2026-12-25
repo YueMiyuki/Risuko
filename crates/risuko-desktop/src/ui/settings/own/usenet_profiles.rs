@@ -12,7 +12,6 @@ use gpui_kit::{
     Render, SharedString, Styled as _, Subscription, TestSupportExt as _, Window,
 };
 use risuko_core::engine::usenet::UsenetProviderProfile;
-use risuko_core::i18n::ltr_value;
 use risuko_core::settings::Setting;
 use risuko_core::RisukoCore;
 use serde_json::{json, Value};
@@ -230,7 +229,7 @@ impl UsenetProfiles {
         let priority = profile.priority.to_string();
         let connections = profile.max_connections.to_string();
         let mut parts = vec![
-            ltr_value(locale.locale(), &place),
+            place,
             locale.t(security),
             locale.t_args("preferences.usenet-priority-value", &[("value", &priority)]),
             locale.t_args(
@@ -239,7 +238,7 @@ impl UsenetProfiles {
             ),
         ];
         parts.extend(login.map(|key| locale.t(key)));
-        parts.join(" · ")
+        locale.line(parts)
     }
 
     fn row(&self, index: usize, profile: UsenetProviderProfile, cx: &mut Context<Self>) -> Row {
@@ -280,6 +279,7 @@ impl UsenetProfiles {
             tr("preferences.usenet-remove", cx),
         )
         .danger()
+        .last()
         .on_click(cx.listener(move |_, _, window, cx| {
             Self::ask_to_remove(removed.clone(), window, cx);
         }));

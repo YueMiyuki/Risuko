@@ -16,7 +16,8 @@ use risuko_http::Url;
 
 use super::parts::{link, Synced};
 use crate::ui::kit::{
-    check, code_area, fold_mark, problem, switch, text_field, toast, Btn, Row, TextStyle as _,
+    check, code_area, fold_mark, problem, switch, text_field, toast, Btn, Group, Row,
+    TextStyle as _,
 };
 use crate::ui::settings::change_one;
 use crate::ui::shared::{ask_core, i18n, prefs, tr};
@@ -168,15 +169,10 @@ impl Trackers {
             .child(toggle)
             .child(sync);
         let row = Row::new(tr("preferences.bt-tracker-sources", cx));
-        let locale = i18n(cx);
-        let names: Vec<_> = chosen
-            .iter()
-            .map(|url| ltr_value(locale.locale(), &source_name(url)))
-            .collect();
-        let row = if names.is_empty() {
+        let row = if chosen.is_empty() {
             row
         } else {
-            row.hint(names.join(" · "))
+            row.hint(i18n(cx).line(chosen.iter().map(|url| source_name(url))))
         };
         row.control(both)
     }
@@ -216,6 +212,7 @@ impl Trackers {
             IconName::Plus,
             tr("preferences.bt-tracker-add-source", cx),
         )
+        .last()
         .on_click(cx.listener(|view, _, window, cx| view.add_own(window, cx)));
         let field = text_field(&self.own, cx)
             .id("trackers-url")
@@ -280,6 +277,6 @@ impl Render for Trackers {
             .below(div().id("pref-bt-tracker").child(area).test_support())
             .below(links);
 
-        v_flex().w_full().child(auto).child(sources).child(list)
+        Group::new().child(auto).child(sources).child(list)
     }
 }

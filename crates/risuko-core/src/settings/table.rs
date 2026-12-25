@@ -67,7 +67,7 @@ impl Setting {
 pub const SECTIONS: &[Section] = &[
     Section {
         tab: Tab::General,
-        title: "preferences.startup",
+        title: "",
         settings: &[
             set("locale", "preferences.language", Language),
             set(
@@ -81,6 +81,12 @@ pub const SECTIONS: &[Section] = &[
                 },
             )
             .on(Mac),
+        ],
+    },
+    Section {
+        tab: Tab::General,
+        title: "preferences.startup",
+        settings: &[
             set("open-at-login", "preferences.open-at-login", Switch).on(Desktop),
             set(
                 "resume-all-when-app-launched",
@@ -96,7 +102,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         tab: Tab::General,
-        title: "",
+        title: "preferences.task-manage",
         settings: &[
             set(
                 "new-task-show-downloading",
@@ -227,7 +233,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         tab: Tab::Downloads,
-        title: "",
+        title: "sync.category-directories",
         settings: &[
             own(
                 "dir",
@@ -678,7 +684,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         tab: Tab::P2p,
-        title: "",
+        title: "task.detail-tab-peers",
         settings: &[
             number(
                 "bt-max-connections",
@@ -957,7 +963,7 @@ pub const SECTIONS: &[Section] = &[
             own(
                 "rpc-link",
                 Own::RpcLink,
-                "preferences.copy-rpc-url",
+                "preferences.rpc-address",
                 &["json-rpc aria2"],
             ),
             set(

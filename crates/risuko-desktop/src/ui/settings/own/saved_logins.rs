@@ -1,6 +1,6 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::{
     div, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     Styled as _, TestSupportExt as _, Window,
@@ -9,10 +9,10 @@ use risuko_core::i18n::ltr_value;
 use risuko_core::settings::Setting;
 use risuko_core::utils::saved_login::{saved_logins, SavedLogin};
 
-use crate::ui::kit::{icon, Group, Row, TextStyle as _};
+use crate::ui::kit::{remark, Group, Row, TextStyle as _};
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{i18n, tr, AskCore as _};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::inset;
 use crate::ui::theme::Palette;
 
 struct Known {
@@ -77,12 +77,7 @@ impl Render for SavedLogins {
         } else {
             (IconName::ShieldOff, p.warning, "preferences.vault-disabled")
         };
-        let vault = h_flex()
-            .flex_row_dir(cx)
-            .gap(gap::PEER)
-            .child(icon(mark, 14., cx).text_color(color))
-            .child(div().min_w_0().note(&p).child(paragraph(tr(text, cx))));
-        header = header.below(vault);
+        header = header.below(remark(mark, color, tr(text, cx), cx));
         if known.logins.is_empty() {
             let none = paragraph(tr("preferences.saved-logins-empty", cx));
             header = header.below(div().note(&p).child(none));

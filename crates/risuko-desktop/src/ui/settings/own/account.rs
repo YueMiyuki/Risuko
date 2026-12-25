@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::ui::dialogs::confirm::{Answer, Confirm};
 use crate::ui::dialogs::login;
-use crate::ui::kit::{problem, switch, text_field, toast, Btn, Group, Row, TextStyle as _};
+use crate::ui::kit::{problem, remark, switch, text_field, toast, Btn, Group, Row};
 use crate::ui::settings::change_one;
 use crate::ui::shared::{ask_core, core, core_events, i18n, prefs, tr, AskCore as _};
 use crate::ui::spacing::gap;
@@ -197,27 +197,32 @@ impl Account {
     fn server_row(&self, cx: &mut Context<Self>) -> Row {
         let typed = self.url.read(cx).value().to_string();
         let is_unsaved = normalize_sync_server_url(Some(&typed)) != self.known_url;
-        let save = Btn::new("account-server-save", tr("app.save", cx))
-            .disabled(!is_unsaved)
-            .on_click(cx.listener(|view, _, window, cx| view.save_url(window, cx)));
+        // A new address signs the user out, so it waits for a click or Enter
+        let save = is_unsaved.then(|| {
+            Btn::new("account-server-save", tr("app.save", cx))
+                .on_click(cx.listener(|view, _, window, cx| view.save_url(window, cx)))
+        });
         let field = text_field(&self.url, cx).id("pref-cloud-sync-server-url");
         let line = h_flex()
             .flex_row_dir(cx)
             .gap(gap::PEER)
             .child(div().flex_1().min_w_0().child(field))
-            .child(save);
+            .children(save);
         let row = Row::new(tr("sync.cloud-sync-server-url", cx)).below(line);
         let row = match self.server {
-            Server::Asking => row,
-            Server::Reached => row.hint(tr("sync.server-connected", cx)),
-            Server::Unreachable => row.hint(tr("sync.server-unreachable", cx)),
+            Server::Asking | Server::Reached => row,
+            Server::Unreachable => {
+                let text = tr("sync.server-unreachable", cx);
+                let color = Palette::current(cx).danger;
+                row.below(remark(IconName::CircleAlert, color, text, cx))
+            }
         };
         if !sends_token_unencrypted(&typed) {
             return row;
         }
-        let p = Palette::current(cx);
         let warning = tr("sync.cloud-sync-server-url-unencrypted", cx);
-        row.below(div().note(&p).text_color(p.warning).child(warning))
+        let color = Palette::current(cx).warning;
+        row.below(remark(IconName::TriangleAlert, color, warning, cx))
     }
 
     fn account_row(cx: &mut Context<Self>) -> Row {
@@ -283,11 +288,12 @@ impl Render for Account {
         );
         let auto = Row::new(tr("sync.cloud-sync-auto", cx))
             .hint(tr("sync.cloud-sync-auto-description", cx))
-            .control(auto.disabled(!is_signed_in));
+            .control(auto.disabled(!is_signed_in))
+            .off(!is_signed_in);
         Group::new()
-            .child(self.server_row(cx))
             .child(Self::account_row(cx))
-            .child(auto)
             .children(is_signed_in.then(|| self.sync_row(cx)))
+            .child(auto)
+            .child(self.server_row(cx))
     }
 }

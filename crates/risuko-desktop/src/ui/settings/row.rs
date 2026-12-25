@@ -6,7 +6,7 @@ use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext as _, Context, ElementId, Entity, Focusable as _,
+    div, px, AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, Focusable as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
 };
 use risuko_core::i18n::AVAILABLE_LOCALES;
@@ -20,7 +20,7 @@ use crate::ui::kit::{
 };
 use crate::ui::shared::{i18n, prefs, tr};
 use crate::ui::spacing::gap;
-use crate::ui::system::{open_log_folder, pick, Pick};
+use crate::ui::system::{copy, open_log_folder, pick, Pick};
 use crate::ui::theme::Palette;
 
 const LOG_FOLDER: &str = "log-dir-override";
@@ -202,7 +202,9 @@ impl SettingRow {
                 Some(control.into_any_element())
             }
             Kind::Number { unit, .. } => Some(with_unit(line?, unit, cx)),
-            Kind::LowestSpeed { .. } => Some(with_unit(line?, "preferences.unit-kib-per-sec", cx)),
+            Kind::LowestSpeed { .. } => {
+                Some(with_unit(line?, "preferences.low-speed-threshold-unit", cx))
+            }
             Kind::Decimal { .. } => Some(line?.w(px(NARROW)).into_any_element()),
             Kind::Speed => {
                 let row = cx.weak_entity();
@@ -225,18 +227,27 @@ impl SettingRow {
                     IconName::Dices,
                     tr("preferences.randomize-port", cx),
                 )
+                .last()
                 .on_click(cx.listener(|row, _, window, cx| row.generate(window, cx)));
                 Some(beside(line?.w(px(NARROW)), roll, cx))
             }
             Kind::Secret { can_generate } => {
-                let line = line?.mask_toggle().w(px(WIDE));
+                let line = wide(line?.mask_toggle());
                 if !can_generate {
                     return Some(line.into_any_element());
                 }
                 let tip = tr("preferences.generate-rpc-secret", cx);
                 let roll = Btn::icon(self.id("-roll"), IconName::Dices, tip)
+                    .last()
                     .on_click(cx.listener(|row, _, window, cx| row.generate(window, cx)));
-                Some(beside(line, roll, cx))
+                let secret = self.known.clone();
+                let tip = tr("preferences.rpc-copy-secret", cx);
+                let copy = Btn::icon(self.id("-copy"), IconName::Copy, tip)
+                    .disabled(secret.is_empty())
+                    .on_click(move |_, window, cx| {
+                        copy(secret.clone(), "share.copied", window, cx);
+                    });
+                Some(beside(beside(line, copy, cx), roll, cx))
             }
             Kind::Path { is_folder, .. } => {
                 let browse = Btn::icon(
@@ -245,16 +256,17 @@ impl SettingRow {
                     tr("app.browse", cx),
                 )
                 .on_click(cx.listener(move |_, _, window, cx| browse(is_folder, window, cx)));
-                let field = beside(line?.w(px(WIDE)), browse, cx);
                 if self.setting.key != LOG_FOLDER {
-                    return Some(field);
+                    return Some(beside(wide(line?), browse.last(), cx));
                 }
+                let field = beside(wide(line?), browse, cx);
                 let tip = tr("health.fixes.open-log-dir", cx);
                 let open = Btn::icon(self.id("-open"), IconName::ExternalLink, tip)
+                    .last()
                     .on_click(|_, window, cx| open_log_folder(window, cx));
                 Some(beside(field, open, cx))
             }
-            Kind::Text { .. } | Kind::Url { .. } => Some(line?.w(px(WIDE)).into_any_element()),
+            Kind::Text { .. } | Kind::Url { .. } => Some(wide(line?).into_any_element()),
             Kind::Choice { .. } | Kind::Language => self.choices(window, cx),
             Kind::Lines | Kind::Folders | Kind::Extensions | Kind::Own { .. } => None,
         }
@@ -265,13 +277,7 @@ impl SettingRow {
             let picker = picker(state, cx)
                 .id(self.id(""))
                 .accessibility_label(tr(self.setting.label, cx));
-            return Some(
-                div()
-                    .flex_shrink_0()
-                    .w(px(WIDE))
-                    .child(picker)
-                    .into_any_element(),
-            );
+            return Some(wide(picker).into_any_element());
         }
         let Kind::Choice { options } = self.setting.kind else {
             return None;
@@ -306,8 +312,13 @@ fn browse(is_folder: bool, window: &mut Window, cx: &mut Context<SettingRow>) {
     });
 }
 
+// Fills the line it has for itself in a narrow window
+fn wide(field: impl IntoElement) -> Div {
+    div().flex_grow(1.).w(px(WIDE)).min_w_0().child(field)
+}
+
 fn beside(field: impl IntoElement, el: impl IntoElement, cx: &Context<SettingRow>) -> AnyElement {
-    let row = h_flex().flex_row_dir(cx).gap(gap::BOUND);
+    let row = h_flex().flex_row_dir(cx).flex_grow(1.).gap(gap::BOUND);
     row.child(field).child(el).into_any_element()
 }
 

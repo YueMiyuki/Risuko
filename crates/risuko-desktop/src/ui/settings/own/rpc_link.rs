@@ -19,11 +19,13 @@ use crate::ui::theme::Palette;
 const MANUAL: &str = "https://risuko.app/docs/architecture/rpc";
 const DEFAULT_PORT: u16 = 16800;
 
-pub struct RpcLink {}
+pub struct RpcLink {
+    setting: &'static Setting,
+}
 
 impl RpcLink {
-    pub fn new(_: &'static Setting, _: &mut Window, _: &mut Context<Self>) -> Self {
-        Self {}
+    pub fn new(setting: &'static Setting, _: &mut Window, _: &mut Context<Self>) -> Self {
+        Self { setting }
     }
 }
 
@@ -38,24 +40,13 @@ impl Render for RpcLink {
         let is_exposed = !host.is_empty() && !is_loopback_host(host);
         let is_open_to_websites = prefs.on("rpc-allow-origin-all") && secret.is_empty();
 
-        let docs = Btn::icon(
-            "rpc-link-docs",
-            IconName::ExternalLink,
-            tr("preferences.rpc-secret-tips", cx),
-        )
-        .on_click(|_, window, cx| open_url(MANUAL, window, cx));
+        let docs = Btn::new("rpc-link-docs", tr("preferences.rpc-secret-tips", cx))
+            .with_icon(IconName::ExternalLink)
+            .quiet()
+            .on_click(|_, window, cx| open_url(MANUAL, window, cx));
         let token = secret.clone();
-        let copy_secret = Btn::icon(
-            "rpc-link-copy-secret",
-            IconName::KeyRound,
-            tr("preferences.rpc-copy-secret", cx),
-        )
-        .disabled(secret.is_empty())
-        .on_click(move |_, window, cx| copy(token.clone(), "share.copied", window, cx));
-        let token = secret.clone();
-        let copy_url = Btn::new("rpc-link-copy", tr("preferences.copy-rpc-url", cx))
-            .with_icon(IconName::Copy)
-            .on_click(move |_, window, cx| {
+        let copy_url =
+            Btn::new("rpc-link-copy", tr("edit.copy", cx)).on_click(move |_, window, cx| {
                 let url = build_rpc_url("127.0.0.1", port, &token);
                 copy(url, "share.copied", window, cx);
             });
@@ -63,13 +54,12 @@ impl Render for RpcLink {
             .flex_row_dir(cx)
             .gap(gap::BOUND)
             .child(docs)
-            .child(copy_secret)
             .child(copy_url);
 
         // The secret stays out of what is on screen
         let shown = build_rpc_url("127.0.0.1", port, "");
         let locale = i18n(cx);
-        let row = Row::new(ltr_value(locale.locale(), &shown));
+        let row = Row::new(tr(self.setting.label, cx)).hint(ltr_value(locale.locale(), &shown));
         let p = Palette::current(cx);
         row.control(buttons)
             .when(is_exposed, |row| {

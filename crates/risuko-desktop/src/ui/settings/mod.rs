@@ -5,29 +5,33 @@ mod save;
 use std::collections::HashMap;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::base::{IndexPath, LogicalStyledExt as _};
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     div, point, px, AnyView, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
+use risuko_core::policies::CoreEvent;
 use risuko_core::settings::{search, Kind, Setting, Tab, SECTIONS};
+use risuko_core::RisukoCore;
 
 pub use row::SettingRow;
 pub use save::{change, change_one, take_unsaved};
 
 use super::frame::Page;
-use super::kit::{empty, search_field, Group, Header, NavItem};
-use super::shared::{i18n, prefs, tr};
+use super::kit::{empty, picker, scroll_edge, search_field, Choice, Group, Header, NavItem};
+use super::shared::{core_events, i18n, prefs, tr, AskCore as _};
 use super::spacing::{gap, inset, page_inset};
 
 const TABS_WIDTH: f32 = 192.;
 const CONTENT_WIDTH: f32 = 680.;
-// Below this window width the tabs show only their icons
-const RAIL_BELOW: f32 = 900.;
+// A narrower window offers the tabs in a menu above the settings
+const TABS_FROM: f32 = 900.;
 const MOST_HITS: usize = 40;
+const UPLOADS: &[&str] = &["upload-rules", "upload-jobs"];
 
 const fn mark_of(tab: Tab) -> IconName {
     match tab {
@@ -45,13 +49,18 @@ const fn mark_of(tab: Tab) -> IconName {
 
 type Titled = (&'static str, Vec<&'static Setting>);
 
+type TabMenu = SelectState<Vec<Choice<Tab>>>;
+
 pub struct SettingsPage {
     tab: Tab,
+    menu: Entity<TabMenu>,
     query: Entity<InputState>,
     // Only the settings on screen have a view
     rows: HashMap<&'static str, AnyView>,
     scroll: ScrollHandle,
-    _typed: Subscription,
+    // Upload rules and history before there is anything to upload to
+    pointless: &'static [&'static str],
+    _watched: [Subscription; 3],
 }
 
 impl SettingsPage {
@@ -64,13 +73,51 @@ impl SettingsPage {
                 cx.notify();
             }
         });
-        Self {
+        let tabs = Tab::ALL
+            .map(|tab| Choice(tr(tab.label(), cx), tab))
+            .to_vec();
+        let menu = cx.new(|cx| TabMenu::new(tabs, Some(IndexPath::default()), window, cx));
+        let picked = cx.subscribe_in(&menu, window, |page, _, event, window, cx| {
+            if let SelectEvent::Confirm(Some(tab)) = event {
+                page.open(*tab, window, cx);
+            }
+        });
+        let events = core_events(cx);
+        let uploads = cx.subscribe_in(&events, window, |page, _, event, window, cx| {
+            if matches!(event, CoreEvent::UploadsChanged) {
+                page.look_for_uploads(window, cx);
+            }
+        });
+        let mut page = Self {
             tab: Tab::General,
+            menu,
             query,
             rows: HashMap::new(),
             scroll: ScrollHandle::new(),
-            _typed: typed,
-        }
+            pointless: UPLOADS,
+            _watched: [typed, picked, uploads],
+        };
+        page.look_for_uploads(window, cx);
+        page
+    }
+
+    fn look_for_uploads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let work = async move |core: std::sync::Arc<RisukoCore>| {
+            if !core.list_upload_sinks().await.is_empty() {
+                return &[][..];
+            }
+            let jobs = core.list_upload_jobs().await;
+            let has_jobs = jobs.as_array().is_some_and(|jobs| !jobs.is_empty());
+            if has_jobs {
+                &UPLOADS[..1]
+            } else {
+                UPLOADS
+            }
+        };
+        cx.ask(window, work, |page, pointless, _, cx| {
+            page.pointless = pointless;
+            cx.notify();
+        });
     }
 
     // A field saves when it loses the focus, so its view has to live until then
@@ -90,6 +137,9 @@ impl SettingsPage {
 
     fn open(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
+        self.menu.update(cx, |menu, cx| {
+            menu.set_selected_value(&tab, window, cx);
+        });
         self.find("", window, cx);
     }
 
@@ -99,7 +149,11 @@ impl SettingsPage {
 
     fn sections(&self, cx: &Context<Self>) -> Vec<Titled> {
         let prefs = prefs(cx);
-        let is_shown = |setting: &&Setting| setting.is_here() && setting.is_shown(prefs.all());
+        let is_shown = |setting: &&Setting| {
+            setting.is_here()
+                && setting.is_shown(prefs.all())
+                && !self.pointless.contains(&setting.key)
+        };
         let own = SECTIONS.iter().filter(|section| section.tab == self.tab);
         let own = own.map(|section| {
             (
@@ -111,7 +165,7 @@ impl SettingsPage {
             .collect()
     }
 
-    fn hits(query: &str, cx: &Context<Self>) -> Vec<Titled> {
+    fn hits(&self, query: &str, cx: &Context<Self>) -> Vec<Titled> {
         let prefs = prefs(cx);
         let mut found: Vec<&'static Setting> = Vec::new();
         for hit in search(query, &i18n(cx)) {
@@ -122,9 +176,10 @@ impl SettingsPage {
             } else {
                 waits_for.next_back()
             };
-            if let Some(shown) =
-                shown.filter(|shown| found.iter().all(|other| other.key != shown.key))
-            {
+            let is_new = |shown: &&Setting| {
+                !self.pointless.contains(&shown.key) && found.iter().all(|s| s.key != shown.key)
+            };
+            if let Some(shown) = shown.filter(is_new) {
                 found.push(shown);
             }
         }
@@ -168,7 +223,7 @@ impl SettingsPage {
         row.clone()
     }
 
-    fn tabs(&self, is_searching: bool, is_rail: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tabs(&self, is_searching: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = Tab::ALL.map(|tab| {
             let id = SharedString::from(format!("pref-tab-{tab:?}"));
             let open = cx.listener(move |page, click: &ClickEvent, window, cx| {
@@ -180,10 +235,8 @@ impl SettingsPage {
             });
             NavItem::new(id, tr(tab.label(), cx), mark_of(tab), open)
                 .on(!is_searching && tab == self.tab)
-                .rail(is_rail)
         });
-        let width = if is_rail { px(52.) } else { px(TABS_WIDTH) };
-        let list = v_flex().flex_shrink_0().w(width).gap(px(2.));
+        let list = v_flex().flex_shrink_0().w(px(TABS_WIDTH)).gap(px(2.));
         list.ps(inset::PAGE - inset::CONTROL, cx).children(tabs)
     }
 }
@@ -207,7 +260,7 @@ impl Render for SettingsPage {
         let query = self.query(cx);
         let is_searching = !query.is_empty();
         let sections = if is_searching {
-            Self::hits(&query, cx)
+            self.hits(&query, cx)
         } else {
             self.sections(cx)
         };
@@ -238,7 +291,13 @@ impl Render for SettingsPage {
             let list = v_flex().w_full().max_w(px(CONTENT_WIDTH)).gap(gap::REGION);
             list.pb(inset::PAGE).children(groups).into_any_element()
         };
-        let is_rail = window.viewport_size().width < px(RAIL_BELOW);
+        let has_tabs = window.viewport_size().width >= px(TABS_FROM);
+        let menu = (!has_tabs).then(|| {
+            let menu = picker(&self.menu, cx).id("pref-tabs");
+            let menu = menu.accessibility_label(tr("app.nav-settings", cx));
+            let menu = div().w_full().max_w(px(CONTENT_WIDTH)).child(menu);
+            div().px(page_inset(window)).pb(inset::WELL).child(menu)
+        });
         v_flex()
             .size_full()
             .child(
@@ -248,13 +307,15 @@ impl Render for SettingsPage {
                         .child(search_field(&self.query, cx).id("pref-search")),
                 ),
             )
+            .children(menu)
             .child(
                 h_flex()
                     .flex_row_dir(cx)
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .items_start()
-                    .child(self.tabs(is_searching, is_rail, cx))
+                    .children(has_tabs.then(|| self.tabs(is_searching, cx)))
                     .child(
                         div()
                             .id("pref-content")
@@ -265,7 +326,8 @@ impl Render for SettingsPage {
                             .track_scroll(&self.scroll)
                             .px(page_inset(window))
                             .child(content),
-                    ),
+                    )
+                    .child(scroll_edge(&self.scroll, cx)),
             )
     }
 }
