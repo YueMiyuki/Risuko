@@ -8,8 +8,10 @@ const ROOT = resolve(import.meta.dirname, "..");
 
 const DOC_COMMENT_ALLOWLIST = new Set([
 	"crates/risuko-cli/src/args.rs",
+	"crates/risuko-cli/src/config.rs",
 	"crates/risuko-cli/src/main.rs",
-	"crates/risuko-core/src/cli.rs",
+	"crates/risuko-cli/src/torrent.rs",
+	"crates/src/cli.rs",
 	"crates/risuko-napi/src/lib.rs",
 ]);
 

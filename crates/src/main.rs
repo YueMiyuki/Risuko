@@ -3,43 +3,31 @@
     windows_subsystem = "windows"
 )]
 
-use clap::Parser;
-use risuko_core::cli;
+mod cli;
 
 fn main() {
-    let args: Vec<String> = std::env::args_os()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    let command = if cli::is_cli_invocation(&args) {
-        cli::Cli::parse().command
-    } else {
-        None
-    };
-
-    if let Some(command) = command {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .max_blocking_threads(if cfg!(target_pointer_width = "64") {
-                2048
-            } else {
-                512
-            })
-            .enable_all()
-            .build()
-            .expect("Failed to build tokio runtime");
-
-        let code = rt.block_on(async {
-            match cli::run(command).await {
-                Ok(()) => 0,
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    1
-                }
-            }
-        });
-
-        std::process::exit(code);
+    if cli::is_cli_invocation() {
+        #[cfg(windows)]
+        attach_console();
+        if let Some(command) = cli::parse() {
+            risuko_cli::run_to_exit(cli::run(command));
+        }
     }
 
     #[cfg(not(target_os = "android"))]
     risuko_desktop::run();
+}
+
+// The release build has no console of its own, so a terminal would see nothing
+#[cfg(windows)]
+fn attach_console() {
+    const PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    // SAFETY: takes a plain number and changes nothing but the console of this process
+    unsafe {
+        AttachConsole(PARENT_PROCESS);
+    }
 }

@@ -8480,9 +8480,10 @@ name = "risuko"
 version = "2.1.0"
 dependencies = [
  "clap",
+ "risuko-cli",
  "risuko-core",
  "risuko-desktop",
- "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -8555,7 +8556,6 @@ dependencies = [
  "apple-native-keyring-store",
  "base64 0.23.1",
  "chrono",
- "clap",
  "dirs 6.0.0",
  "flate2",
  "futures-lite",
@@ -8567,7 +8567,6 @@ dependencies = [
  "qrcode",
  "rand 0.10.4",
  "risuko-bt",
- "risuko-cli",
  "risuko-cookies",
  "risuko-engine",
  "risuko-http",
@@ -8745,7 +8744,6 @@ dependencies = [
  "risuko-engine",
  "serde_json",
  "tokio",
- "tracing",
 ]
 
 [[package]]

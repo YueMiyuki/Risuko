@@ -1,5 +1,3 @@
-#[cfg(not(target_os = "android"))]
-pub mod cli;
 pub mod cloud_auth;
 pub mod cloud_sync;
 pub mod config_keys;

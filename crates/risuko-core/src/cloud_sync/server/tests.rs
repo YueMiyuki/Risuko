@@ -137,7 +137,9 @@ async fn a_stats_conflict_is_merged_into_the_history() {
         .unwrap();
 
     assert_eq!((saved.updated_at, saved.rev), (1_700_000_500, 4));
-    let exported = stats.export().await;
+    let exported = stats
+        .with_store(|store| serde_json::to_value(store).unwrap())
+        .await;
     assert_eq!(exported["monthly"]["2026-12"]["http"], json!(1000));
     assert_eq!(exported["monthly"]["2026-11"]["bt"], json!(2500));
     let resent = requests.await.unwrap();

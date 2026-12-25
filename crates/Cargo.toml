@@ -157,8 +157,9 @@ opt-level = 2
 
 [dependencies]
 risuko-core = { workspace = true }
+risuko-cli = { workspace = true }
 clap = { workspace = true }
-tokio = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 risuko-desktop = { workspace = true }
