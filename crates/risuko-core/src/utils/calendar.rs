@@ -69,6 +69,31 @@ pub fn clock_text(hour: u32, minute: u32, is_24h: bool) -> String {
     format!("{}:{minute:02} {half}", (hour + 11) % 12 + 1)
 }
 
+// "12-25"
+pub fn short_day(epoch_secs: u64) -> String {
+    let at = parts_or_now(Some(epoch_secs));
+    format!("{:02}-{:02}", at.month, at.day)
+}
+
+pub fn short_time(epoch_secs: u64, is_24h: bool) -> String {
+    let at = parts_or_now(Some(epoch_secs));
+    let clock = clock_text(at.hour, at.minute, is_24h);
+    format!("{} {clock}", short_day(epoch_secs))
+}
+
+// Names the years only when they differ
+pub fn short_range(start: u64, end: u64) -> String {
+    let years = [start, end].map(|at| parts_or_now(Some(at)).year);
+    let day = |at, year| {
+        if years[0] == years[1] {
+            short_day(at)
+        } else {
+            format!("{year}-{}", short_day(at))
+        }
+    };
+    format!("{} – {}", day(start, years[0]), day(end, years[1]))
+}
+
 // "18:30", "6:30 pm", "6pm", "1830" and "18" all name a time
 pub fn read_clock(text: &str) -> Option<(u32, u32)> {
     let text = text.trim().to_lowercase();
@@ -93,6 +118,7 @@ pub fn read_clock(text: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::format::epoch_from_local_parts;
 
     #[test]
     fn a_month_page_begins_on_the_first_weekday_of_the_language() {
@@ -123,5 +149,27 @@ mod tests {
         }
         assert_eq!(clock_text(0, 5, false), "12:05 AM");
         assert_eq!(clock_text(18, 5, true), "18:05");
+    }
+
+    #[test]
+    fn a_range_names_the_years_only_when_they_differ() {
+        let at = |year, month, day| {
+            let (hour, minute) = (18, 5);
+            let parts = LocalDateTimeParts {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+            };
+            epoch_from_local_parts(parts).unwrap()
+        };
+        let (fall, winter) = (at(2026, 11, 5), at(2026, 12, 16));
+        assert_eq!(short_range(fall, winter), "11-05 – 12-16");
+        assert_eq!(
+            short_range(winter, at(2027, 1, 1)),
+            "2026-12-16 – 2027-01-01"
+        );
+        assert_eq!(short_time(fall, false), "11-05 6:05 PM");
     }
 }

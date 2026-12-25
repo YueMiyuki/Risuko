@@ -42,26 +42,6 @@ pub fn epoch_to_year_month(epoch_secs: i64) -> String {
     format!("{:04}-{:02}", local.year(), local.month())
 }
 
-pub fn format_short_date_time(epoch_secs: i64) -> String {
-    let Some(utc) = DateTime::from_timestamp(epoch_secs, 0) else {
-        return String::new();
-    };
-    utc.with_timezone(&Local).format("%b %-d %H:%M").to_string()
-}
-
-pub fn format_short_date_range(start: i64, end: i64) -> String {
-    let local = |secs| DateTime::from_timestamp(secs, 0).map(|utc| utc.with_timezone(&Local));
-    let (Some(from), Some(to)) = (local(start), local(end)) else {
-        return String::new();
-    };
-    let fmt = if from.year() == to.year() {
-        "%b %-d"
-    } else {
-        "%b %-d, %Y"
-    };
-    format!("{} – {}", from.format(fmt), to.format(fmt))
-}
-
 pub fn local_parts_from_epoch(epoch_secs: u64) -> Option<LocalDateTimeParts> {
     let local = DateTime::from_timestamp(epoch_secs as i64, 0)?.with_timezone(&Local);
     Some(LocalDateTimeParts {
@@ -142,26 +122,8 @@ pub fn bytes_to_size(bytes: u64) -> String {
     }
 }
 
-fn bytes_to_size_precision(bytes: u64, precision: usize) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB", "PB"];
-    if bytes == 0 {
-        return "0 KB".to_string();
-    }
-    let mut val = bytes as f64;
-    let mut unit = 0;
-    while val >= 1024.0 && unit + 1 < UNITS.len() {
-        val /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{val:.precision$} {}", UNITS[unit])
-    }
-}
-
-pub fn format_speed_precision(bytes_per_sec: u64, precision: usize) -> String {
-    format!("{}/s", bytes_to_size_precision(bytes_per_sec, precision))
+pub fn format_speed(bytes_per_second: u64) -> String {
+    format!("{}/s", bytes_to_size(bytes_per_second))
 }
 
 pub fn format_progress_percent(total: u64, completed: u64) -> String {
@@ -246,28 +208,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn date_ranges_name_the_year_only_when_it_changes() {
-        let at = |y, m, d| {
-            let noon = NaiveDate::from_ymd_opt(y, m, d).and_then(|day| day.and_hms_opt(12, 0, 0));
-            let local = noon.and_then(|noon| Local.from_local_datetime(&noon).earliest());
-            local.map_or(0, |dt| dt.timestamp())
-        };
-        assert_eq!(
-            format_short_date_range(at(2026, 11, 16), at(2026, 12, 16)),
-            "Nov 16 – Dec 16"
-        );
-        assert_eq!(
-            format_short_date_range(at(2025, 12, 31), at(2026, 1, 1)),
-            "Dec 31, 2025 – Jan 1, 2026"
-        );
-    }
-
-    #[test]
     fn formats_sizes() {
         assert_eq!(bytes_to_size(0), "0 B");
         assert_eq!(bytes_to_size(1536), "1.50 KB");
-        assert_eq!(format_speed_precision(0, 1), "0 KB/s");
-        assert_eq!(format_speed_precision(1536, 1), "1.5 KB/s");
+        assert_eq!(format_speed(1536), "1.50 KB/s");
         assert_eq!(format_progress_percent(1000, 425), "42.5%");
         assert_eq!(format_progress_percent(1000, 1000), "100%");
     }

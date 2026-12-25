@@ -15,11 +15,11 @@ use risuko_core::policies::CoreEvent;
 use risuko_core::stats_timeline::StatsPreset;
 
 use self::chart::{Chart, Labels};
-use self::data::{Direction, Range, Split, Stats};
+use self::data::{Dates, Direction, Range, Split, Stats};
 use crate::ui::dialogs::confirm::{Answer, Confirm};
 use crate::ui::frame::Page;
-use crate::ui::kit::{empty, problem, toast, Btn, DateTimeField, Header, TimeChosen};
-use crate::ui::shared::{core_events, tr, AskCore as _, CoreEvents, Turn};
+use crate::ui::kit::{empty, problem, toast, Btn, Clock, DateTimeField, Header, TimeChosen};
+use crate::ui::shared::{core_events, i18n, tr, AskCore as _, CoreEvents, Turn};
 use crate::ui::spacing::{gap, page_inset};
 
 // A live range is asked for again this long after the last time, the samples are per minute
@@ -54,7 +54,7 @@ pub struct StatsPage {
     to: Entity<DateTimeField>,
     speed: Entity<Chart>,
     volume: Entity<Chart>,
-    _chosen: [Subscription; 2],
+    _watched: [Subscription; 3],
 }
 
 impl StatsPage {
@@ -63,10 +63,13 @@ impl StatsPage {
         let (start, end) = range.bounds(now_secs());
         let from = cx.new(|cx| DateTimeField::new("stats-from", Some(start as u64), window, cx));
         let to = cx.new(|cx| DateTimeField::new("stats-to", Some(end as u64), window, cx));
-        let chosen = [&from, &to].map(|field| {
+        let [from_chosen, to_chosen] = [&from, &to].map(|field| {
             cx.subscribe_in(field, window, |page, _, _: &TimeChosen, window, cx| {
                 page.take_dates(window, cx);
             })
+        });
+        let clock = cx.observe_global_in::<Clock>(window, |page, window, cx| {
+            page.load(window, cx);
         });
         Self {
             range,
@@ -83,7 +86,7 @@ impl StatsPage {
             to,
             speed: cx.new(|cx| Chart::new("stats-speed", "stats.speed", window, cx)),
             volume: cx.new(|cx| Chart::new("stats-volume", "stats.volume-chart-label", window, cx)),
-            _chosen: chosen,
+            _watched: [from_chosen, to_chosen, clock],
         }
     }
 
@@ -94,6 +97,10 @@ impl StatsPage {
         self.asked_at = Some(Instant::now());
         let range = self.range;
         let (start, end) = range.bounds(now_secs());
+        let dates = Dates {
+            is_24h: Clock::of(cx).is_24h,
+            locale: i18n(cx).locale().to_string(),
+        };
         if matches!(range, Range::Last(_)) {
             for (field, at) in [(&self.from, start), (&self.to, end)] {
                 field.update(cx, |field, cx| field.set(Some(at as u64), window, cx));
@@ -103,7 +110,7 @@ impl StatsPage {
             window,
             move |core| async move {
                 let view = core.get_download_stats(Range::query(start, end)).await?;
-                Ok::<_, String>(Stats::new(&view, start, end))
+                Ok::<_, String>(Stats::new(&view, start, end, dates))
             },
             move |page, answer, window, cx| {
                 let is_stale = page.turn.end();
@@ -258,7 +265,7 @@ impl Render for StatsPage {
             )),
             Some(stats) => body
                 .child(panels::totals(stats, is_wide, cx))
-                .child(self.speed_card(cx))
+                .child(self.speed_card(stats, cx))
                 .child(self.bottom_row(stats, is_wide, cx)),
         };
         gpui_kit::component::v_flex()

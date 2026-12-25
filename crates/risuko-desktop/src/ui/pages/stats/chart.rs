@@ -10,12 +10,13 @@ use gpui_kit::{
     Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
     Window,
 };
-use risuko_core::utils::format::bytes_to_size;
+use risuko_core::utils::format::{bytes_to_size, format_speed};
 
 use super::data::{Form, Series, Stop, Trace, Way};
 use super::look::{line_key, protocol_name, trace_color, trace_name};
 use super::paint::Drawing;
 use crate::ui::kit::TextStyle as _;
+use crate::ui::shared::i18n;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, Palette};
 
@@ -180,10 +181,6 @@ impl Chart {
     }
 
     fn row(&self, line: &Trace, value: u64, p: &Palette, cx: &App) -> TipRow {
-        let per_second = match self.series.form {
-            Form::Lines => "/s",
-            Form::Bars => "",
-        };
         TipRow {
             color: trace_color(line, p),
             way: line.way,
@@ -191,7 +188,10 @@ impl Chart {
                 (Form::Bars, Some(protocol)) => protocol_name(protocol, cx),
                 (Form::Bars | Form::Lines, _) => trace_name(line, cx),
             },
-            value: format!("{}{per_second}", bytes_to_size(value)),
+            value: match self.series.form {
+                Form::Lines => format_speed(value),
+                Form::Bars => bytes_to_size(value),
+            },
         }
     }
 
@@ -207,9 +207,9 @@ impl Chart {
         }
         if self.series.form == Form::Bars {
             let total = lines.iter().map(|line| at(line)).sum();
-            title = format!("{title} · {}", bytes_to_size(total));
+            title = i18n(cx).line([title, bytes_to_size(total)]);
         } else if lines.is_empty() {
-            title = format!("{title} · {}/s", bytes_to_size(0));
+            title = i18n(cx).line([title, format_speed(0)]);
         }
         lines.sort_by_key(|line| std::cmp::Reverse(at(line)));
         let rows = lines.iter().map(|line| self.row(line, at(line), p, cx));

@@ -156,7 +156,7 @@ fn received_periods_follow_the_length_of_the_range() {
     assert_eq!(totals, [("http", 300), ("torrent", 0)]);
 
     let (days, hit, _) = filled(30);
-    assert_eq!((days, hit), (31, vec![("Dec 16".to_string(), 300)]));
+    assert_eq!((days, hit), (31, vec![("12-16".to_string(), 300)]));
     let (months, hit, _) = filled(365);
     assert_eq!((months, hit), (13, vec![("2026-12".to_string(), 9_000)]));
 }

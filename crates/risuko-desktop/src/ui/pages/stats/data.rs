@@ -1,14 +1,42 @@
+use risuko_core::i18n::ltr_value;
 use risuko_core::stats_timeline::{received_breakdown, StatsPeriodBucket, StatsPreset};
+use risuko_core::utils::calendar::{clock_text, read_clock, short_day, short_range, short_time};
 use risuko_core::utils::downsample::bucket_by_time;
-use risuko_core::utils::format::{epoch_to_year_month, format_short_date_time};
+use risuko_core::utils::format::epoch_to_year_month;
 use risuko_engine::engine::stats::{
     DownloadStatsQuery, DownloadStatsView, ProtocolTotal, SpeedPoint,
 };
 
 const MAX_SPEED_POINTS: usize = 1000;
 const SPEED_STEP_SECONDS: f64 = 60.;
-const TIME_MARKS: u32 = 4;
+const TIME_MARKS: u32 = 5;
 const DAY: i64 = 24 * 60 * 60;
+// Fewer say nothing about how the speed went
+const LEAST_SPEEDS: usize = 3;
+
+// How the page writes dates
+#[derive(Clone, Default)]
+pub struct Dates {
+    pub is_24h: bool,
+    pub locale: String,
+}
+
+impl Dates {
+    fn moment(&self, at: i64) -> String {
+        ltr_value(&self.locale, &short_time(at.max(0) as u64, self.is_24h))
+    }
+
+    fn day(&self, at: i64) -> String {
+        ltr_value(&self.locale, &short_day(at.max(0) as u64))
+    }
+
+    // An hour follows the chosen clock
+    fn period(&self, label: &str) -> String {
+        let hour = label.contains(':').then(|| read_clock(label)).flatten();
+        let text = hour.map(|(hour, minute)| clock_text(hour, minute, self.is_24h));
+        ltr_value(&self.locale, text.as_deref().unwrap_or(label))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Range {
@@ -131,24 +159,25 @@ impl Speeds {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Peak {
-    pub speed: u64,
-    pub at: i64,
+struct Peak {
+    speed: u64,
+    at: i64,
 }
 
 pub struct Stats {
+    dates: Dates,
     start: i64,
     end: i64,
     // What the received numbers cover, whole months for long ranges
-    pub covered: (i64, i64),
+    covered: (i64, i64),
     times: Vec<i64>,
     overall: Speeds,
     protocols: Vec<(String, Speeds)>,
     buckets: Vec<StatsPeriodBucket>,
     pub totals: Vec<ProtocolTotal>,
     pub received: u64,
-    pub peak_down: Option<Peak>,
-    pub peak_up: Option<Peak>,
+    peak_down: Option<Peak>,
+    peak_up: Option<Peak>,
 }
 
 fn peak_of(speed: &[SpeedPoint], way: Way) -> Option<Peak> {
@@ -194,8 +223,11 @@ fn speeds(speed: &[SpeedPoint]) -> (Vec<i64>, Speeds, Vec<(String, Speeds)>) {
 }
 
 impl Stats {
-    pub fn new(view: &DownloadStatsView, start: i64, end: i64) -> Self {
-        let received = received_breakdown(view, start, end);
+    pub fn new(view: &DownloadStatsView, start: i64, end: i64, dates: Dates) -> Self {
+        let mut received = received_breakdown(view, start, end);
+        for bucket in &mut received.buckets {
+            bucket.label = dates.period(&bucket.label);
+        }
         let (times, overall, mut protocols) = speeds(&view.speed);
         let order = |name: &str| {
             let totals = received.protocol_totals.iter();
@@ -208,6 +240,7 @@ impl Stats {
         let mut totals = received.protocol_totals;
         totals.retain(|total| total.received_bytes > 0);
         Self {
+            dates,
             start,
             end,
             covered: (received.start, received.end),
@@ -227,6 +260,27 @@ impl Stats {
 
     pub fn is_empty(&self) -> bool {
         self.received == 0 && self.peak_down.is_none() && self.peak_up.is_none()
+    }
+
+    pub fn covered(&self) -> String {
+        let (start, end) = self.covered;
+        let range = short_range(start.max(0) as u64, end.max(0) as u64);
+        ltr_value(&self.dates.locale, &range)
+    }
+
+    pub fn has_few_speeds(&self) -> bool {
+        self.times.len() < LEAST_SPEEDS
+    }
+
+    // The highest speed and when it was
+    pub fn peak(&self, way: Way) -> (u64, String) {
+        let peak = match way {
+            Way::Down => self.peak_down,
+            Way::Up => self.peak_up,
+        };
+        peak.map_or_else(Default::default, |peak| {
+            (peak.speed, self.dates.moment(peak.at))
+        })
     }
 
     // The hour, day or month that brought the most
@@ -268,12 +322,17 @@ impl Stats {
         let at = |time: i64| ((time - self.start) as f32 / span).clamp(0., 1.);
         let stops = self.times.iter().map(|&time| Stop {
             at: at(time),
-            title: format_short_date_time(time),
+            title: self.dates.moment(time),
         });
         let marks = (0..TIME_MARKS).map(|i| {
             let share = i as f32 / (TIME_MARKS - 1) as f32;
             let time = self.start + (f64::from(span) * f64::from(share)) as i64;
-            (share, format_short_date_time(time))
+            let text = if self.end - self.start > 2 * DAY {
+                self.dates.day(time)
+            } else {
+                self.dates.moment(time)
+            };
+            (share, text)
         });
         Series {
             form: Form::Lines,
@@ -365,7 +424,7 @@ mod tests {
             speed: vec![point(60, &[("ftp", 50, 0), ("torrent", 0, 10)])],
             protocol_totals: Vec::new(),
         };
-        let stats = Stats::new(&view, 0, 3600);
+        let stats = Stats::new(&view, 0, 3600, Dates::default());
         let lines = |split, direction| {
             let series = stats.speed_series(split, direction);
             let names = series.traces.into_iter();
@@ -379,6 +438,6 @@ mod tests {
             lines(Split::Overall, Direction::Both),
             [(None, Way::Down), (None, Way::Up)]
         );
-        assert_eq!(stats.peak_down, Some(Peak { speed: 50, at: 60 }));
+        assert_eq!(stats.peak(Way::Down).0, 50);
     }
 }

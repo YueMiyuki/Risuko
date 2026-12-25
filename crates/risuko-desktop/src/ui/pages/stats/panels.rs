@@ -1,19 +1,19 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
-use gpui_kit::component::{h_flex, v_flex, Selectable as _, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, App, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     Role, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
 };
 use risuko_core::stats_timeline::StatsPreset;
-use risuko_core::utils::format::{bytes_to_size, format_short_date_range, format_short_date_time};
+use risuko_core::utils::format::{bytes_to_size, format_speed};
 
 use super::chart::{Chart, Labels, BLEED};
-use super::data::{Direction, Peak, Range, Split, Stats};
+use super::data::{Direction, Range, Split, Stats, Way};
 use super::look::{line_key, protocol_color, protocol_name, trace_color, trace_name};
 use super::StatsPage;
-use crate::ui::kit::{icon, meter, Btn, DateTimeField, Tabs, TextStyle as _};
+use crate::ui::kit::{check, icon, meter, DateTimeField, Tabs, TextStyle as _};
 use crate::ui::shared::tr;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, Palette};
@@ -66,18 +66,15 @@ fn total(mark: IconName, label: String, value: String, note: String, p: &Palette
 
 pub fn totals(stats: &Stats, is_wide: bool, cx: &App) -> impl IntoElement {
     let p = Palette::current(cx);
-    let peak = |mark, way: &str, peak: Option<Peak>| {
-        let label = format!("{} · {}", tr("stats.speed", cx), tr(way, cx));
-        let speed = peak.map_or(0, |peak| peak.speed);
-        let at = peak.map_or_else(String::new, |peak| format_short_date_time(peak.at));
-        let value = format!("{}/s", bytes_to_size(speed));
-        total(mark, label, value, at, &p, cx)
+    let peak = |mark, label: &str, way| {
+        let (speed, at) = stats.peak(way);
+        total(mark, tr(label, cx), format_speed(speed), at, &p, cx)
     };
     let received = total(
         IconName::Download,
         tr("stats.received", cx),
         bytes_to_size(stats.received),
-        format_short_date_range(stats.covered.0, stats.covered.1),
+        stats.covered(),
         &p,
         cx,
     );
@@ -95,9 +92,9 @@ pub fn totals(stats: &Stats, is_wide: bool, cx: &App) -> impl IntoElement {
     );
     let first = [
         received,
-        peak(IconName::ArrowDown, "stats.down", stats.peak_down),
+        peak(IconName::ArrowDown, "stats.peak-down", Way::Down),
     ];
-    let second = [peak(IconName::ArrowUp, "stats.up", stats.peak_up), busiest];
+    let second = [peak(IconName::ArrowUp, "stats.peak-up", Way::Up), busiest];
     let row = |boxes: [Div; 2]| h_flex().flex_row_dir(cx).flex_1().children(boxes);
     let card = v_flex().rounded(px(10.)).bg(p.surface_1).flex_shrink_0();
     let card = if is_wide {
@@ -209,27 +206,25 @@ impl StatsPage {
         .tab("stats-dir-down", tr("stats.down", cx), Direction::Down)
         .tab("stats-dir-up", tr("stats.up", cx), Direction::Up)
         .tab("stats-dir-both", tr("stats.both", cx), Direction::Both);
-        let labels = Btn::new("stats-labels", tr("stats.labels", cx))
-            .quiet()
-            .small()
-            .selected(self.labels == Labels::Shown)
-            .on_click(cx.listener(|page, _, _, cx| {
-                page.labels = match page.labels {
-                    Labels::Shown => Labels::Hidden,
-                    Labels::Hidden => Labels::Shown,
-                };
+        let page = cx.weak_entity();
+        let has_labels = self.labels == Labels::Shown;
+        let labels = tr("stats.labels", cx);
+        let labels = check("stats-labels", has_labels, labels, move |on, _, cx| {
+            let _ = page.update(cx, |page, cx| {
+                page.labels = if on { Labels::Shown } else { Labels::Hidden };
                 page.draw_speed(cx);
-            }));
+            });
+        });
         h_flex()
             .flex_row_dir(cx)
             .flex_wrap()
-            .gap(gap::BOUND)
+            .gap(gap::PEER)
+            .child(labels)
             .child(split)
             .child(direction)
-            .child(labels)
     }
 
-    pub(super) fn speed_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn speed_card(&self, stats: &Stats, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
         let head = h_flex()
             .flex_row_dir(cx)
@@ -246,21 +241,24 @@ impl StatsPage {
                 .note(&p)
                 .child(line_key(trace_color(line, &p), line.way))
                 .child(trace_name(line, cx))
-                .child(
-                    div()
-                        .text_color(p.text_1)
-                        .child(format!("{}/s", bytes_to_size(line.peak))),
-                )
+                .child(div().text_color(p.text_1).child(format_speed(line.peak)))
         });
         let legend: Vec<Div> = legend.collect();
-        let has_lines = !legend.is_empty();
+        let missing = if legend.is_empty() {
+            Some("stats.speed-empty")
+        } else {
+            stats.has_few_speeds().then_some("stats.speed-few")
+        };
         card(&p)
             .id("stats-speed-card")
             .flex_1()
             .gap(gap::PEER)
             .child(head)
             .map(|el| {
-                if has_lines {
+                if let Some(missing) = missing {
+                    el.min_h(px(SPEED_MIN_HEIGHT))
+                        .child(nothing(tr(missing, cx), &p))
+                } else {
                     el.child(
                         div()
                             .relative()
@@ -276,9 +274,6 @@ impl StatsPage {
                             .gap_y(gap::BOUND)
                             .children(legend),
                     )
-                } else {
-                    el.min_h(px(SPEED_MIN_HEIGHT))
-                        .child(nothing(tr("stats.speed-empty", cx), &p))
                 }
             })
             .test_support()

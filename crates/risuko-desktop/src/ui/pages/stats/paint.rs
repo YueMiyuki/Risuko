@@ -16,6 +16,8 @@ use crate::ui::theme::{sp, Palette};
 const TOP_ROOM: f32 = 7.;
 const AXIS_TEXT: f32 = 10.5;
 const BAR_MAX: f32 = 24.;
+// Keeps the first and the last line off the ends of the grid
+const LINE_INSET: f32 = 8.;
 
 struct Tick {
     value: u64,
@@ -68,6 +70,8 @@ pub struct Drawing {
     // Value labels with their height, then the labels below
     ticks: Vec<(u64, Option<ShapedLine>)>,
     marks: Vec<(f32, ShapedLine)>,
+    grid: Bounds<Pixels>,
+    // The part of the grid that the values fill
     pub plot: Bounds<Pixels>,
     line: Pixels,
 }
@@ -126,12 +130,20 @@ impl Drawing {
             whole.left() + side
         };
         let top = whole.top() + px(TOP_ROOM);
-        let plot = Bounds::new(
+        let grid = Bounds::new(
             point(left, top),
             size(
                 (whole.size.width - side).max(px(1.)),
                 (whole.size.height - px(TOP_ROOM) - below).max(px(1.)),
             ),
+        );
+        let inset = match series.form {
+            Form::Lines => px(LINE_INSET),
+            Form::Bars => px(0.),
+        };
+        let plot = Bounds::new(
+            point(grid.left() + inset, grid.top()),
+            size((grid.size.width - inset * 2.).max(px(1.)), grid.size.height),
         );
         Self {
             series,
@@ -140,6 +152,7 @@ impl Drawing {
             p,
             ticks,
             marks,
+            grid,
             plot,
             line,
         }
@@ -169,30 +182,28 @@ impl Drawing {
                 self.p.border
             };
             let rule = Bounds::new(
-                point(self.plot.left(), y),
-                size(self.plot.size.width, px(1.)),
+                point(self.grid.left(), y),
+                size(self.grid.size.width, px(1.)),
             );
             window.paint_quad(fill(rule, color));
             if let Some(label) = label {
                 let x = if self.is_mirrored {
-                    self.plot.right() + gap::PEER
+                    self.grid.right() + gap::PEER
                 } else {
-                    self.plot.left() - gap::PEER - label.width
+                    self.grid.left() - gap::PEER - label.width
                 };
                 self.text(label, point(x, y - self.line / 2.), window, cx);
             }
         }
-        // The newest mark always shows, older ones only where there is room
-        let mut taken: Vec<(Pixels, Pixels)> = Vec::new();
-        for (at, label) in self.marks.iter().rev() {
-            let most = (self.plot.right() - label.width).max(self.plot.left());
-            let x = (self.x(*at) - label.width / 2.).clamp(self.plot.left(), most);
-            let (from, to) = (x - gap::GROUP, x + label.width + gap::GROUP);
-            if taken.iter().any(|(a, b)| from < *b && *a < to) {
-                continue;
-            }
-            taken.push((x, x + label.width));
-            let at = point(x, self.plot.bottom() + gap::BOUND);
+        // Every nth mark from the newest back. The outer ones move inwards by half their width
+        let widest = self.marks.iter().map(|(_, label)| label.width);
+        let room = widest.fold(px(0.), Pixels::max) * 1.5 + gap::GROUP;
+        let fitting = (self.grid.size.width / room).floor().max(1.) as usize;
+        let every = self.marks.len().div_ceil(fitting).max(1);
+        for (at, label) in self.marks.iter().rev().step_by(every) {
+            let most = (self.grid.right() - label.width).max(self.grid.left());
+            let x = (self.x(*at) - label.width / 2.).clamp(self.grid.left(), most);
+            let at = point(x, self.grid.bottom() + gap::BOUND);
             self.text(label, at, window, cx);
         }
     }

@@ -122,7 +122,7 @@ fn daily_slots<Tz: TimeZone>(
         .map(|day| {
             (
                 day.format("%Y-%m-%d").to_string(),
-                day.format("%b %-d").to_string(),
+                day.format("%m-%d").to_string(),
                 BTreeMap::new(),
             )
         })
