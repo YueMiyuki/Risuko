@@ -16,6 +16,7 @@
 	"schedule-dialog-title": "Schedule Download",
 	"schedule-dialog-hint": "The download stays paused and starts automatically at the time you pick.",
 	"schedule-pick-time": "Pick a start time",
+	"schedule-pick-later": "Pick a time that is still ahead",
 	"schedule-confirm": "Schedule",
 	"schedule-start-at": "Time",
 	"schedule-start-at-placeholder": "Not scheduled — starts immediately",

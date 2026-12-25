@@ -1,0 +1,343 @@
+use gpui_kit::assets::IconName;
+use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, px, AnyElement, App, AppContext as _, Context, Entity, EventEmitter,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    WeakEntity, Window,
+};
+use risuko_core::i18n::ltr_value;
+use risuko_core::utils::calendar::{clock_text, month_page, parts_or_now, read_clock, Day, Month};
+use risuko_core::utils::format::{epoch_from_local_parts, format_local_datetime, shift_month};
+
+use super::{text_field, Btn, Tabs, TextStyle as _};
+use crate::ui::shared::{core, i18n, tr};
+use crate::ui::spacing::{gap, inset};
+use crate::ui::theme::{focus_ring, sp, tabular_nums, Palette};
+
+const DAY_SIZE: f32 = 32.;
+const DAY_SECS: i64 = 86_400;
+
+pub struct TimeChosen;
+
+// A button with the chosen date and time that opens a calendar
+pub struct DateTimeField {
+    id: &'static str,
+    empty: SharedString,
+    at: Option<u64>,
+    shown: (i32, u32),
+    is_24h: bool,
+    is_for_later: bool,
+    clock: Entity<InputState>,
+    _typed: Subscription,
+}
+
+impl EventEmitter<TimeChosen> for DateTimeField {}
+
+impl DateTimeField {
+    pub fn new(
+        id: &'static str,
+        at: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let clock = cx.new(|cx| InputState::new(window, cx));
+        let typed = cx.subscribe_in(&clock, window, |field, _, event, window, cx| match event {
+            InputEvent::Change => field.take_typed(window, cx),
+            InputEvent::Blur | InputEvent::PressEnter { .. } => field.write_clock(window, cx),
+            InputEvent::Focus => {}
+        });
+        let mut field = Self {
+            id,
+            empty: SharedString::default(),
+            at: None,
+            shown: (0, 1),
+            is_24h: saved_clock(cx),
+            is_for_later: false,
+            clock,
+            _typed: typed,
+        };
+        field.set(at, window, cx);
+        field
+    }
+
+    // The text while nothing is chosen; the calendar then also has a button to clear the time
+    pub fn may_be_empty(mut self, text: impl Into<SharedString>) -> Self {
+        self.empty = text.into();
+        self
+    }
+
+    pub fn for_later(mut self) -> Self {
+        self.is_for_later = true;
+        self
+    }
+
+    pub fn at(&self) -> Option<u64> {
+        self.at
+    }
+
+    pub fn is_past(&self) -> bool {
+        let now = epoch_from_local_parts(parts_or_now(None));
+        self.at <= now
+    }
+
+    pub fn set(&mut self, at: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        self.at = at;
+        let parts = parts_or_now(at);
+        self.shown = (parts.year, parts.month);
+        self.write_clock(window, cx);
+        cx.notify();
+    }
+
+    fn choose(&mut self, at: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        self.set(at, window, cx);
+        cx.emit(TimeChosen);
+    }
+
+    fn write_clock(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let parts = parts_or_now(self.at);
+        let text = clock_text(parts.hour, parts.minute, self.is_24h);
+        self.clock
+            .update(cx, |clock, cx| clock.set_value(text, window, cx));
+    }
+
+    fn take_typed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((hour, minute)) = read_clock(&self.clock.read(cx).value()) else {
+            return;
+        };
+        let mut parts = parts_or_now(self.at);
+        if (parts.hour, parts.minute) != (hour, minute) {
+            (parts.hour, parts.minute) = (hour, minute);
+            self.at = epoch_from_local_parts(parts);
+            cx.emit(TimeChosen);
+            cx.notify();
+        }
+    }
+
+    fn choose_day(&mut self, day: Day, window: &mut Window, cx: &mut Context<Self>) {
+        let mut parts = parts_or_now(self.at);
+        (parts.year, parts.month, parts.day) = (day.year, day.month, day.day);
+        self.choose(epoch_from_local_parts(parts), window, cx);
+    }
+
+    fn turn_page(&mut self, months: i32, cx: &mut Context<Self>) {
+        self.shown = shift_month(self.shown.0, self.shown.1, months);
+        cx.notify();
+    }
+
+    fn use_clock(&mut self, is_24h: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_24h = is_24h;
+        let folder = core(cx).paths.cache_dir.clone();
+        let _ = std::fs::create_dir_all(&folder);
+        let _ = std::fs::write(folder.join(CLOCK_FILE), is_24h.to_string());
+        self.write_clock(window, cx);
+        cx.notify();
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let forward = if LayoutDirection::global(cx).is_rtl() {
+            -1
+        } else {
+            1
+        };
+        let days = match event.keystroke.key.as_str() {
+            "left" => -forward,
+            "right" => forward,
+            "up" => -7,
+            "down" => 7,
+            "pageup" => return self.turn_page(-1, cx),
+            "pagedown" => return self.turn_page(1, cx),
+            _ => return,
+        };
+        cx.stop_propagation();
+        let from = self.at.or_else(|| epoch_from_local_parts(parts_or_now(None)));
+        let to = from.and_then(|at| at.checked_add_signed(days * DAY_SECS));
+        self.choose(to, window, cx);
+    }
+
+    fn label(&self, cx: &App) -> SharedString {
+        let Some(at) = self.at else {
+            return self.empty.clone();
+        };
+        let parts = parts_or_now(Some(at));
+        let text = format_local_datetime(at);
+        let date = text.split(' ').next().unwrap_or_default();
+        let clock = clock_text(parts.hour, parts.minute, self.is_24h);
+        ltr_value(i18n(cx).locale(), &format!("{date}  {clock}")).into()
+    }
+}
+
+const CLOCK_FILE: &str = "time_24h.json";
+
+fn saved_clock(cx: &App) -> bool {
+    let saved = std::fs::read_to_string(core(cx).paths.cache_dir.join(CLOCK_FILE));
+    match saved.as_deref().map(str::trim) {
+        Ok("true") => true,
+        Ok("false") => false,
+        _ => i18n(cx).locale() != "en-US",
+    }
+}
+
+struct Calendar {
+    field: WeakEntity<DateTimeField>,
+    month: Month,
+    shown: u32,
+    chosen: Option<(i32, u32, u32)>,
+    clock: Entity<InputState>,
+    is_24h: bool,
+    is_for_later: bool,
+    can_clear: bool,
+}
+
+type Act = fn(&mut DateTimeField, &mut Window, &mut Context<DateTimeField>);
+
+impl Calendar {
+    fn act(&self, act: Act) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static {
+        let field = self.field.clone();
+        move |_, window, cx| {
+            let _ = field.update(cx, |field, cx| act(field, window, cx));
+        }
+    }
+
+    fn day(&self, day: Day, p: Palette) -> impl IntoElement {
+        let field = self.field.clone();
+        let is_chosen = self.chosen == Some((day.year, day.month, day.day));
+        let is_off = self.is_for_later && day.is_past;
+        let color = match (is_chosen, day.is_today) {
+            (true, _) => p.primary_fg,
+            (false, true) => p.primary,
+            _ if is_off || day.month != self.shown => p.text_3,
+            _ => p.text_1,
+        };
+        let id = format!("day-{}-{:02}-{:02}", day.year, day.month, day.day);
+        h_flex()
+            .id(SharedString::from(id))
+            .role(Role::Button)
+            .aria_label(format!("{}-{:02}-{:02}", day.year, day.month, day.day))
+            .size(px(DAY_SIZE))
+            .justify_center()
+            .rounded_full()
+            .text_size(sp(13.))
+            .font_features(tabular_nums())
+            .text_color(color)
+            .when(is_chosen, |el| el.bg(p.primary).font_medium())
+            .when(is_off, |el| el.opacity(0.5))
+            .when(!is_off, |el| {
+                el.cursor_pointer()
+                    .when(!is_chosen, |el| el.hover(move |s| s.bg(p.fill)))
+                    .on_click(move |_, window, cx| {
+                        let _ = field.update(cx, |field, cx| field.choose_day(day, window, cx));
+                    })
+            })
+            .child(day.day.to_string())
+            .test_support()
+    }
+
+    fn view(&self, cx: &App) -> AnyElement {
+        let p = Palette::current(cx);
+        let field = self.field.clone();
+        let head = h_flex()
+            .flex_row_dir(cx)
+            .justify_between()
+            .child(
+                Btn::icon("month-before", IconName::ChevronLeft, tr("app.previous-month", cx))
+                    .on_click(self.act(|field, _, cx| field.turn_page(-1, cx))),
+            )
+            .child(div().heading(&p).child(self.month.title.clone()))
+            .child(
+                Btn::icon("month-after", IconName::ChevronRight, tr("app.next-month", cx))
+                    .on_click(self.act(|field, _, cx| field.turn_page(1, cx))),
+            );
+        let weekdays = self.month.weekdays.iter().map(|name| {
+            h_flex()
+                .w(px(DAY_SIZE))
+                .justify_center()
+                .text_size(sp(11.))
+                .text_color(p.text_3)
+                .child(name.clone())
+        });
+        let weeks = self.month.days.chunks(7).map(|week| {
+            let days = week.iter().map(|day| self.day(*day, p));
+            h_flex().flex_row_dir(cx).children(days)
+        });
+        let grid = v_flex()
+            .id("calendar-days")
+            .focusable()
+            .tab_stop(true)
+            .rounded(px(7.))
+            .focus_visible(move |s| focus_ring(s, &p))
+            .on_key_down(move |event, window, cx| {
+                let _ = field.update(cx, |field, cx| field.on_key(event, window, cx));
+            })
+            .children(weeks);
+        let field = self.field.clone();
+        let clock = Tabs::new(self.is_24h, move |is_24h, window, cx| {
+            let _ = field.update(cx, |field, cx| field.use_clock(is_24h, window, cx));
+        });
+        let time = h_flex()
+            .flex_row_dir(cx)
+            .gap(gap::PEER)
+            .child(
+                div()
+                    .flex_1()
+                    .child(text_field(&self.clock, cx).id("calendar-clock")),
+            )
+            .child(
+                clock
+                    .segments()
+                    .tab("clock-12", "12 h", false)
+                    .tab("clock-24", "24 h", true),
+            );
+        v_flex()
+            .p(inset::CONTROL)
+            .gap(gap::PEER)
+            .child(head)
+            .child(
+                v_flex()
+                    .gap(gap::BOUND)
+                    .child(h_flex().flex_row_dir(cx).children(weekdays))
+                    .child(grid),
+            )
+            .child(time)
+            .when(self.can_clear, |el| {
+                el.child(
+                    Btn::new("calendar-clear", tr("app.clear", cx))
+                        .quiet()
+                        .on_click(self.act(|field, window, cx| field.choose(None, window, cx))),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+impl Render for DateTimeField {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let calendar = Calendar {
+            field: cx.weak_entity(),
+            month: month_page(self.shown.0, self.shown.1, &i18n(cx)),
+            shown: self.shown.1,
+            chosen: self.at.map(|at| {
+                let parts = parts_or_now(Some(at));
+                (parts.year, parts.month, parts.day)
+            }),
+            clock: self.clock.clone(),
+            is_24h: self.is_24h,
+            is_for_later: self.is_for_later,
+            can_clear: self.at.is_some() && !self.empty.is_empty(),
+        };
+        let trigger = Btn::new(self.id, self.label(cx)).with_icon(IconName::CalendarClock);
+        Popover::new(SharedString::from(format!("{}-calendar", self.id)))
+            .trigger(trigger)
+            .content(move |state, _, cx| {
+                if state.is_open() {
+                    calendar.view(cx)
+                } else {
+                    div().into_any_element()
+                }
+            })
+    }
+}

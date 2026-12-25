@@ -11,15 +11,6 @@ pub struct LocalDateTimeParts {
     pub minute: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CalendarCell {
-    pub year: i32,
-    pub month: u32,
-    pub day: u32,
-    pub in_month: bool,
-    pub is_past: bool,
-}
-
 pub fn format_local_datetime(epoch_secs: u64) -> String {
     let Some(utc) = DateTime::from_timestamp(epoch_secs as i64, 0) else {
         return String::new();
@@ -133,45 +124,6 @@ pub fn shift_month(year: i32, month: u32, delta: i32) -> (i32, u32) {
     let next_year = total.div_euclid(12);
     let next_month = (total.rem_euclid(12) + 1) as u32;
     (next_year, next_month)
-}
-
-pub fn format_month_year(year: i32, month: u32) -> String {
-    NaiveDate::from_ymd_opt(year, month, 1)
-        .map(|d| d.format("%B %Y").to_string())
-        .unwrap_or_else(|| format!("{year}-{month:02}"))
-}
-
-pub fn format_local_picker_label(epoch_secs: u64, hour24: bool) -> String {
-    let Some(utc) = DateTime::from_timestamp(epoch_secs as i64, 0) else {
-        return String::new();
-    };
-    let fmt = if hour24 {
-        "%b %-d, %Y, %H:%M"
-    } else {
-        "%b %-d, %Y, %I:%M %p"
-    };
-    utc.with_timezone(&Local).format(fmt).to_string()
-}
-
-pub fn month_calendar_grid(year: i32, month: u32, allow_past: bool) -> Vec<CalendarCell> {
-    let Some(first) = NaiveDate::from_ymd_opt(year, month, 1) else {
-        return Vec::new();
-    };
-    let offset = i64::from(first.weekday().num_days_from_sunday());
-    let start = first - Duration::days(offset);
-    let today = Local::now().date_naive();
-    (0..42)
-        .map(|i| {
-            let d = start + Duration::days(i);
-            CalendarCell {
-                year: d.year(),
-                month: d.month(),
-                day: d.day(),
-                in_month: d.month() == month && d.year() == year,
-                is_past: !allow_past && d < today,
-            }
-        })
-        .collect()
 }
 
 pub fn bytes_to_size(bytes: u64) -> String {

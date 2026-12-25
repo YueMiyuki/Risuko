@@ -16,6 +16,7 @@
 	"schedule-dialog-title": "计划下载",
 	"schedule-dialog-hint": "任务将保持暂停，并在所选时间自动开始。",
 	"schedule-pick-time": "选择开始时间",
+	"schedule-pick-later": "请选择未来的时间",
 	"schedule-confirm": "计划",
 	"schedule-start-at": "时间",
 	"schedule-start-at-placeholder": "未计划 — 立即开始",

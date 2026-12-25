@@ -16,6 +16,7 @@
 	"schedule-dialog-title": "排程下載",
 	"schedule-dialog-hint": "任務將保持暫停，並在所選時間自動開始。",
 	"schedule-pick-time": "選擇開始時間",
+	"schedule-pick-later": "請選擇未來的時間",
 	"schedule-confirm": "排程",
 	"schedule-start-at": "時間",
 	"schedule-start-at-placeholder": "未排程 — 立即開始",
