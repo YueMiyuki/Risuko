@@ -20,6 +20,7 @@
 	"cloud-sync-select-all": "Select All",
 	"cloud-sync-deselect-all": "Deselect All",
 	"cloud-sync-categories-selected": "{{count}} categories selected",
+	"cloud-sync-categories-selected_one": "{{count}} category selected",
 	"category-appearance": "Appearance",
 	"category-language": "Language",
 	"category-network": "Network & Proxy",

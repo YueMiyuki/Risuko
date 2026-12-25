@@ -12,8 +12,8 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-    Subscription, Window,
+    div, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Render,
+    Styled as _, Subscription, Window,
 };
 
 use checks::Checks;
@@ -108,6 +108,12 @@ impl Page for HealthPage {
         self.visibility = Visibility::Hidden;
         self.checks.update(cx, |checks, _| checks.stop());
         self.logs.update(cx, |logs, _| logs.stop());
+    }
+
+    fn search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick(Tab::Logs, window, cx);
+        let query = self.logs.read(cx).query.clone();
+        query.focus_handle(cx).focus(window, cx);
     }
 }
 

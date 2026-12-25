@@ -304,7 +304,10 @@ impl Workspace {
     }
 
     fn has_search(&self) -> bool {
-        matches!(self.place, Place::Settings | Place::Soulseek)
+        matches!(
+            self.place,
+            Place::Settings | Place::Soulseek | Place::Health
+        )
     }
 
     pub fn show_filter(&mut self, filter: TaskFilter, window: &mut Window, cx: &mut Context<Self>) {
@@ -357,6 +360,11 @@ impl Workspace {
         }
         self.stay_awake(window, cx);
         cx.notify();
+    }
+
+    pub fn close_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.go(Place::Tasks, window, cx);
+        self.pages.clear();
     }
 
     fn open_link(&mut self, link: String, window: &mut Window, cx: &mut Context<Self>) {

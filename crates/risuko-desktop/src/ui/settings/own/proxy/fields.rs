@@ -6,6 +6,7 @@ use gpui_kit::{
     Subscription, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::ltr_value;
+use risuko_http::NoProxy;
 
 use super::profile::{covered, is_address, P2p, Profile};
 use super::{shown_p2p, Proxy};
@@ -179,6 +180,13 @@ impl Fields {
         };
         let area = text_area(&self.bypass.state, cx).aria_label(tr(self.route.bypass_label(), cx));
         let area = div().id(self.route.bypass_id()).child(area).test_support();
+        let list = self.bypass.state.read(cx).value();
+        let is_typing = self.bypass.is_focused(window, cx);
+        let refused = NoProxy::refused(&list).filter(|_| !is_typing).map(|entry| {
+            let args = [("entry", entry)];
+            problem(locale.t_args("preferences.proxy-bypass-invalid", &args), cx)
+        });
+        let area = v_flex().gap(gap::BOUND).child(area).children(refused);
         let bypass = labelled(tr(self.route.bypass_label(), cx), area, cx);
         v_flex().gap(gap::PEER).child(server).child(bypass)
     }

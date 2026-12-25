@@ -23,7 +23,7 @@ use self::preview::{tile, window_of};
 use crate::shell::follow_prefs;
 use crate::ui::kit::{Group, Row};
 use crate::ui::settings::change;
-use crate::ui::shared::{forget_unsaved, prefs, show_unsaved, tr};
+use crate::ui::shared::{prefs, show_unsaved, tr};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::Palette;
 
@@ -78,7 +78,7 @@ impl Theme {
         let left = cx.on_release(|theme, cx| {
             let unsaved = std::mem::take(&mut theme.pending.patch);
             if !unsaved.is_empty() {
-                follow_prefs(|cx| forget_unsaved(&unsaved, cx), cx);
+                cx.defer(move |cx| change(unsaved, cx));
             }
         });
         Self {

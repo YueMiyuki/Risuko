@@ -309,7 +309,7 @@ impl Render for RuleForm {
             },
         );
         let p = Palette::current(cx);
-        let target = picker(&self.sink).id("rule-sink");
+        let target = picker(&self.sink, cx).id("rule-sink");
         let fields = v_flex()
             .id("rule-fields")
             .min_h_0()

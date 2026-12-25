@@ -28,13 +28,16 @@ impl NoProxy {
         Self::parse(value).normalized
     }
 
+    // The first entry that is left out because it is neither a name nor an address
+    pub fn refused(value: &str) -> Option<&str> {
+        raw_entries(value).find(|raw| parse_entry(raw).is_none())
+    }
+
     pub fn parse(value: impl AsRef<str>) -> Self {
         let mut entries: Vec<Entry> = Vec::new();
-        for raw in value.as_ref().split([',', '\r', '\n']) {
-            if let Some(entry) = parse_entry(raw.trim()) {
-                if !entries.contains(&entry) {
-                    entries.push(entry);
-                }
+        for entry in raw_entries(value.as_ref()).filter_map(parse_entry) {
+            if !entries.contains(&entry) {
+                entries.push(entry);
             }
         }
         let normalized = entries
@@ -125,6 +128,11 @@ impl std::fmt::Display for Entry {
     }
 }
 
+fn raw_entries(value: &str) -> impl Iterator<Item = &str> {
+    let parts = value.split([',', '\r', '\n']).map(str::trim);
+    parts.filter(|raw| !raw.is_empty())
+}
+
 pub(crate) fn normalize_host(host: &str) -> String {
     crate::dial::unbracket(host)
         .trim_matches('.')
@@ -160,7 +168,7 @@ fn parse_entry(raw: &str) -> Option<Entry> {
     if prefix.is_some() || raw.starts_with('[') {
         return None;
     }
-    let name = normalize_host(&host);
+    let name = normalize_host(host.strip_prefix("*.").unwrap_or(&host));
     is_host_name(&name).then_some(Entry {
         rule: Rule::Name(name),
         port,
@@ -263,7 +271,7 @@ mod tests {
     #[test]
     fn normalizes_hosts_ports_and_duplicates() {
         let bypass =
-            NoProxy::parse(" .Example.COM,example.com, EXAMPLE.com:443\n[2001:DB8::1]:8443 ");
+            NoProxy::parse(" *.Example.COM,example.com, EXAMPLE.com:443\n[2001:DB8::1]:8443 ");
         assert_eq!(
             bypass.normalized(),
             "example.com,example.com:443,[2001:db8::1]:8443"
@@ -273,9 +281,10 @@ mod tests {
     #[test]
     fn drops_invalid_entries() {
         let bypass = NoProxy::parse(
-            "bad host,*.example.com,[example.com],example.com:0,example.com:nope,10.0.0.0/33,2001:db8::/129,001.002.003.004",
+            "bad host,a.*.com,*.,[example.com],example.com:0,example.com:nope,10.0.0.0/33,2001:db8::/129,001.002.003.004",
         );
         assert!(bypass.is_empty());
+        assert_eq!(NoProxy::refused("a.com,\n, b c ,?"), Some("b c"));
     }
 
     #[test]

@@ -370,7 +370,7 @@ impl Render for SinkForm {
                 tabs.tab(id, name, protocol)
             });
         let label = text_field(&self.fields.label, cx).id("sink-label");
-        let after = picker(&self.after).id("sink-after");
+        let after = picker(&self.after, cx).id("sink-after");
         let after = labelled(tr("cloudSinks.postAction", cx), after, cx);
         let is_move = self.after.read(cx).selected_value() == Some(&PostUploadAction::Move);
         let move_to = is_move.then(|| {

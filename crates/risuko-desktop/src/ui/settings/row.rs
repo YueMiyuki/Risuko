@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{IndexPath, LogicalStyledExt as _};
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
-use gpui_kit::component::select::{SelectEvent, SelectState};
+use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::{
     div, px, AnyElement, App, AppContext as _, Context, ElementId, Entity, Focusable as _,
     IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window,
@@ -28,7 +28,8 @@ const NARROW: f32 = 128.;
 // Up to this many letters the choices stand next to each other
 const MAX_SEGMENT_LETTERS: usize = 34;
 
-type Choices = SelectState<Vec<Choice<String>>>;
+type Options = SearchableVec<Choice<String>>;
+type Choices = SelectState<Options>;
 
 enum Control {
     None,
@@ -253,7 +254,7 @@ impl SettingRow {
 
     fn choices(&self, _: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Control::Picker(state) = &self.control {
-            let picker = picker(state)
+            let picker = picker(state, cx)
                 .id(self.id(""))
                 .accessibility_label(tr(self.setting.label, cx));
             return Some(
@@ -381,12 +382,13 @@ fn control_for(
             let chosen = choices.iter().position(|choice| choice.1 == shown);
             let is_long = choices.len() > 10;
             let state = cx.new(|cx| {
-                Choices::new(choices, chosen.map(IndexPath::new), window, cx).searchable(is_long)
+                Choices::new(choices.into(), chosen.map(IndexPath::new), window, cx)
+                    .searchable(is_long)
             });
             let changed = cx.subscribe_in(
                 &state,
                 window,
-                |row, _, event: &SelectEvent<Vec<Choice<String>>>, window, cx| {
+                |row, _, event: &SelectEvent<Options>, window, cx| {
                     let SelectEvent::Confirm(Some(value)) = event else {
                         return;
                     };
@@ -462,20 +464,31 @@ mod tests {
     use gpui_kit::TestAppContext;
     use serde_json::json;
 
+    use crate::shell::windows;
     use crate::ui::stage::Stage;
 
     #[gpui_kit::test]
-    fn text_typed_before_switching_the_tab_is_saved(cx: &mut TestAppContext) {
+    fn typed_text_is_saved_when_its_field_goes(cx: &mut TestAppContext) {
         let mut stage = Stage::new(&json!({ "slsk-enable": true }), 1100., cx);
-        stage.click("nav-preferences");
-        stage.click("pref-tab-P2p");
-        stage.click("pref-search");
-        stage.input("slsk-username");
-        stage.click("pref-slsk-username");
-        stage.input("typed-and-left");
+        let type_name = |stage: &mut Stage, name: &str| {
+            stage.click("nav-preferences");
+            stage.click("pref-tab-P2p");
+            stage.click("pref-search");
+            stage.input("slsk-username");
+            stage.click("pref-slsk-username");
+            stage.input(name);
+        };
+        type_name(&mut stage, "left");
         stage.click("pref-tab-Downloads");
-        stage.until("saved name", |stage| {
-            stage.setting("slsk-username") == json!("typed-and-left")
+        stage.until("name saved by another tab", |stage| {
+            stage.setting("slsk-username") == json!("left")
+        });
+        stage.app(|cx| windows::on_workspace(cx, |view, window, cx| view.close_pages(window, cx)));
+        type_name(&mut stage, "quit");
+        stage.app(|cx| windows::on_workspace(cx, |view, window, cx| view.close_pages(window, cx)));
+        stage.until("name saved by quitting", |stage| {
+            let name = stage.setting("slsk-username");
+            name.as_str().is_some_and(|name| name.contains("quit"))
         });
     }
 }

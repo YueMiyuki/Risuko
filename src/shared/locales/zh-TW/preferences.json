@@ -220,6 +220,7 @@
 	"proxy-scope-update-trackers-desc": "透過代理擷取 BT Tracker 列表",
 	"proxy-tips": "查看 Proxy 配置手冊",
 	"proxy-address-invalid": "請輸入位址，例如 http://host:port 或 socks5://host:port",
+	"proxy-bypass-invalid": "不是主機名稱或位址：{{entry}}",
 	"proxy-p2p-tips": "DHT、UDP Tracker 與 uTP 需要 SOCKS5 或 SOCKS5H；HTTP Proxy 僅用於 TCP P2P 連線。",
 	"proxy-p2p-udp-tips": "UDP Proxy 留白會重用 TCP P2P 路由。UDP Proxy 必須使用 SOCKS5 或 SOCKS5H；HTTP Proxy 無法承載 UDP。",
 	"proxy-p2p-restart-title": "重新啟動 P2P 下載？",

@@ -16,7 +16,8 @@ data class Texts(
     }
 
     fun tArgs(key: String, fallback: String, vararg args: Pair<String, Any?>): String {
-        var out = t(key, fallback)
+        val one = "${key}_one".takeIf { it in strings && args.any { (_, value) -> value?.toString() == "1" } }
+        var out = t(one ?: key, fallback)
         for ((name, value) in args) {
             val v = isolate(value?.toString().orEmpty())
             out = out.replace("{{$name}}", v).replace("{{ $name }}", v)

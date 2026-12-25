@@ -124,7 +124,7 @@ impl Cloudflare {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(picker(state).id("cf-browser")),
+                                    .child(picker(state, cx).id("cf-browser")),
                             )
                             .child(preview),
                     )

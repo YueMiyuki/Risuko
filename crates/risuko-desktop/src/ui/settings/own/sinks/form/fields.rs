@@ -115,7 +115,7 @@ impl SinkForm {
 
     fn saved_login(&self, cx: &App) -> Option<AnyElement> {
         let (state, _) = self.login.as_ref()?;
-        let choice = picker(state).id("sink-login");
+        let choice = picker(state, cx).id("sink-login");
         let saved = labelled(tr("cloudSinks.savedLogin", cx), choice, cx);
         let used = self
             .login_id(cx)

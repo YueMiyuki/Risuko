@@ -263,7 +263,7 @@ impl CreateTorrent {
                     .child(
                         labelled(
                             tr("task.create-torrent-format", cx),
-                            picker(&self.form.format).id("ctor-format"),
+                            picker(&self.form.format, cx).id("ctor-format"),
                             cx,
                         )
                         .flex_1(),
@@ -271,7 +271,7 @@ impl CreateTorrent {
                     .child(
                         labelled(
                             tr("task.task-piece-length", cx),
-                            picker(&self.form.piece).id("ctor-piece"),
+                            picker(&self.form.piece, cx).id("ctor-piece"),
                             cx,
                         )
                         .flex_1(),

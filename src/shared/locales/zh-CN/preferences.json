@@ -220,6 +220,7 @@
 	"proxy-scope-update-trackers-desc": "通过代理获取 BT Tracker 列表",
 	"proxy-tips": "查看代理配置说明",
 	"proxy-address-invalid": "请输入地址，例如 http://host:port 或 socks5://host:port",
+	"proxy-bypass-invalid": "不是主机名或地址：{{entry}}",
 	"proxy-p2p-tips": "DHT、UDP Tracker 和 uTP 需要 SOCKS5 或 SOCKS5H；HTTP 代理仅用于 TCP P2P 连接。",
 	"proxy-p2p-udp-tips": "UDP 代理留空则复用 TCP P2P 路由。UDP 代理必须使用 SOCKS5 或 SOCKS5H；HTTP 代理无法承载 UDP。",
 	"proxy-p2p-restart-title": "重启 P2P 下载？",

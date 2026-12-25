@@ -155,12 +155,16 @@ impl Logs {
             .gap(gap::PEER)
             .child(
                 div().w(px(FILE_WIDTH)).child(
-                    picker(&self.file_picker)
+                    picker(&self.file_picker, cx)
                         .disabled(self.files.is_empty())
                         .placeholder(tr("health.logs-no-files", cx)),
                 ),
             )
-            .child(div().w(px(LEVEL_WIDTH)).child(picker(&self.level_picker)))
+            .child(
+                div()
+                    .w(px(LEVEL_WIDTH))
+                    .child(picker(&self.level_picker, cx)),
+            )
             .child(
                 div()
                     .flex_1()

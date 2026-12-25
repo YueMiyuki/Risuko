@@ -78,10 +78,12 @@ impl Proxy {
         let Some(fields) = self.fields.iter_mut().find(|fields| fields.route == route) else {
             return;
         };
-        // A wrong address stays in its field and must not hold back the list below it
+        // A wrong entry stays in its field and must not hold back the other one
         let server = fields.server.edited(cx).map(|text| text.trim().to_string());
         let server = server.filter(|server| is_address(server));
-        let bypass = fields.bypass.edited(cx).map(NoProxy::normalize);
+        let bypass = fields.bypass.edited(cx);
+        let bypass = bypass.filter(|list| NoProxy::refused(list).is_none());
+        let bypass = bypass.map(NoProxy::normalize);
         if server.is_none() && bypass.is_none() {
             return;
         }

@@ -117,7 +117,7 @@ impl Render for Font {
             });
         }
         let label = tr(self.setting.label, cx);
-        let select = picker(&self.select)
+        let select = picker(&self.select, cx)
             .id("pref-font-family")
             .accessibility_label(label.clone());
         Row::new(label).control(div().flex_shrink_0().w(px(WIDTH)).child(select))

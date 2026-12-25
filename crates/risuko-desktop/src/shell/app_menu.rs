@@ -1,5 +1,7 @@
+use std::rc::Rc;
+
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
-use gpui_kit::{App, KeyBinding, Menu, MenuItem, OsAction};
+use gpui_kit::{App, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem, OsAction};
 use risuko_core::i18n::I18n;
 
 use super::os_services::updates_via_package_manager;
@@ -54,6 +56,14 @@ pub fn install(cx: &mut App) {
         ]);
     } else {
         keys.push(key("f11", Command::Fullscreen, None));
+    }
+    // A field with several lines would put in a tab and never let the focus go
+    let typing = KeyBindingContextPredicate::parse("Input").ok().map(Rc::new);
+    for (pressed, action) in [("tab", "root::Tab"), ("shift-tab", "root::TabPrev")] {
+        let action = cx.build_action(action, None).ok();
+        keys.extend(action.and_then(|action| {
+            KeyBinding::load(pressed, action, typing.clone(), false, None, cx).ok()
+        }));
     }
     cx.bind_keys(keys);
     update(cx);

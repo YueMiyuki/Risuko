@@ -93,12 +93,18 @@ pub fn code_area(state: &Entity<TextareaState>, cx: &App) -> Textarea {
         .when(!arabic_hint, |field| field.font_family(mono_font_family()))
 }
 
-pub fn picker<D>(state: &Entity<SelectState<D>>) -> Select<D>
+pub fn picker<D>(state: &Entity<SelectState<D>>, cx: &App) -> Select<D>
 where
     D: SelectDelegate + 'static,
     <D::Item as SelectItem>::Value: PartialEq + Clone,
 {
-    Select::new(state).w_full().h(px(FIELD_HEIGHT)).py_0()
+    let p = Palette::current(cx);
+    Select::new(state)
+        .w_full()
+        .h(px(FIELD_HEIGHT))
+        .py_0()
+        .bg(field_color(&p))
+        .border_color(p.border)
 }
 
 pub fn check(

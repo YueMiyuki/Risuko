@@ -22,6 +22,8 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    use gpui_kit::component::input::AnyInputState;
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::TestAppContext;
     use risuko_core::i18n::I18n;
     use serde_json::json;
@@ -102,6 +104,22 @@ mod tests {
         stage.press("escape");
         stage.until("closed details", |stage| stage.find("detail-gid").is_none());
         assert!(stage.find(&format!("task-row-{}", gids[1])).is_some());
+    }
+
+    #[gpui_kit::test]
+    fn tab_leaves_a_field_with_several_lines(cx: &mut TestAppContext) {
+        let mut stage = Stage::new(&json!({}), 1100., cx);
+        stage.click("sidebar-add-task");
+        let is_in_links = |stage: &mut Stage| {
+            stage.draw(|window, cx| {
+                matches!(window.focused_input(cx), Some(AnyInputState::Textarea(_)))
+            })
+        };
+        stage.until("focused links", is_in_links);
+        stage.press("tab");
+        assert!(!is_in_links(&mut stage));
+        stage.press("shift-tab");
+        assert!(is_in_links(&mut stage));
     }
 
     #[gpui_kit::test]

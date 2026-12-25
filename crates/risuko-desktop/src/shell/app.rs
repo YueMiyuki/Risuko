@@ -67,9 +67,11 @@ pub fn quit(cx: &mut App) {
     if !start(Life::Quitting, cx) {
         return;
     }
-    let mut stopped = save_and_stop(cx);
-    let slow = cx.background_executor().timer(Duration::from_millis(400));
+    // A field gives up what was typed in it when its page goes
+    windows::on_workspace(cx, |view, window, cx| view.close_pages(window, cx));
     cx.spawn(async move |cx| {
+        let mut stopped = cx.update(save_and_stop);
+        let slow = cx.background_executor().timer(Duration::from_millis(400));
         tokio::select! {
             _ = &mut stopped => {}
             () = slow => {

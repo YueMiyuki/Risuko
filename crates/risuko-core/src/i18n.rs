@@ -283,8 +283,20 @@ impl I18n {
         self.raw(key).unwrap_or(key).to_string()
     }
 
+    // A text for one thing has its own key, in the languages that need one
+    fn counted(&self, key: &str, args: &[(&str, &str)]) -> Option<&str> {
+        let one = args.iter().any(|(_, value)| *value == "1");
+        let one = one.then(|| format!("{key}_one"));
+        let mut maps = [&self.primary, &self.fallback].into_iter();
+        let found = maps.find_map(|map| {
+            let text = one.as_ref().and_then(|one| map.get(one));
+            text.or_else(|| map.get(key))
+        });
+        found.map(String::as_str)
+    }
+
     pub fn t_args(&self, key: &str, args: &[(&str, &str)]) -> String {
-        let mut out = self.t(key);
+        let mut out = self.counted(key, args).unwrap_or(key).to_string();
         for (name, value) in args {
             // Right-to-left text turns "6.68 MB" around without the marks, and "3/5" with them
             let is_number = value.bytes().all(|b| b.is_ascii_digit());
@@ -297,6 +309,10 @@ impl I18n {
 
     pub fn export_bundle(&self) -> HashMap<String, String> {
         let mut out = (*self.fallback).clone();
+        out.retain(|key, _| {
+            let counted = key.strip_suffix("_one");
+            counted.is_none_or(|key| !self.primary.contains_key(key))
+        });
         out.extend(self.primary.iter().map(|(k, v)| (k.clone(), v.clone())));
         out
     }
@@ -383,5 +399,19 @@ mod tests {
         let counts = [("ok", "3"), ("total", "5")];
         let arabic = I18n::new("ar").t_args("task.batch-partial-success", &counts);
         assert!(arabic.contains("3/5"), "{arabic}");
+    }
+
+    #[test]
+    fn one_thing_is_not_spoken_of_as_many() {
+        let files =
+            |locale: &str, count| I18n::new(locale).t_args("share.n-files", &[("count", count)]);
+        assert_eq!(files("en-US", "1"), "1 file");
+        assert_eq!(files("en-US", "21"), "21 files");
+        assert!(files("de", "1").contains("Datei"), "{}", files("de", "1"));
+        let bundle = I18n::new("de").export_bundle();
+        assert!(!bundle.contains_key("share.n-files_one"));
+        assert!(I18n::new("en-US")
+            .export_bundle()
+            .contains_key("share.n-files_one"));
     }
 }

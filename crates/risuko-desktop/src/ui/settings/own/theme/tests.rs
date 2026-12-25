@@ -32,7 +32,7 @@ fn a_custom_scheme_copies_the_one_in_use_and_can_be_deleted(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn a_color_shows_at_once_and_is_saved_after_a_pause(cx: &mut TestAppContext) {
+fn a_color_shows_at_once_and_is_saved_after_a_pause_or_on_leaving(cx: &mut TestAppContext) {
     let mut stage = Stage::new(&json!({}), 1024., cx);
     let setting = Setting::find("theme").expect("setting");
     let shown = |stage: &mut Stage| -> Value {
@@ -48,11 +48,6 @@ fn a_color_shows_at_once_and_is_saved_after_a_pause(cx: &mut TestAppContext) {
         })
     };
 
-    // Leaving the page before the pause ends forgets the color
-    drop(paint(&mut stage, 0x11_22_33));
-    stage.app(|_| {});
-    assert_eq!(shown(&mut stage), Value::Null);
-
     let kept = paint(&mut stage, 0x44_55_66);
     assert_eq!(shown(&mut stage)["accent"], json!("#445566"));
     assert_eq!(stage.setting(CUSTOM), Value::Null);
@@ -64,4 +59,10 @@ fn a_color_shows_at_once_and_is_saved_after_a_pause(cx: &mut TestAppContext) {
         stage.setting(CUSTOM)["accent"] == json!("#445566")
     });
     drop(kept);
+
+    drop(paint(&mut stage, 0x11_22_33));
+    stage.until("the color left behind to be saved", |stage| {
+        stage.draw(|_, _| {});
+        stage.setting(CUSTOM)["accent"] == json!("#112233")
+    });
 }

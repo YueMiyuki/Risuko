@@ -146,7 +146,7 @@ impl AddTask {
                     dialog.fetch_formats(number, window, cx);
                 }));
             if let Lookup::Formats(formats) = &item.lookup {
-                let select = div().w_full().child(picker(formats));
+                let select = div().w_full().child(picker(formats, cx));
                 body = body.child(labelled(tr("task.media-format-picker", cx), select, cx));
             }
             body = body.child(h_flex().flex_row_dir(cx).child(fetch));

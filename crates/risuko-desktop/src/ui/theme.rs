@@ -319,7 +319,8 @@ fn paint_library(theme: &mut Theme, p: &Palette) {
     colors.primary_hover = p.primary_hover;
     colors.primary_active = p.primary_active;
     colors.primary_foreground = p.primary_fg;
-    colors.input = p.border;
+    // Also the edge of a check box, which has nothing else to be seen by
+    colors.input = p.text_1.opacity(0.3);
     colors.caret = p.text_1;
     colors.selection = p.primary.opacity(0.3);
     colors.switch = p.fill_press;

@@ -45,7 +45,8 @@ function difference(from, against) {
 	for (const [area, keys] of from) {
 		const other = against.get(area);
 		for (const key of keys) {
-			if (!other?.has(key)) {
+			const manyKey = key.replace(/_one$/, "");
+			if (!other?.has(key) && !(manyKey !== key && other?.has(manyKey))) {
 				result.push(`${area}:${key}`);
 			}
 		}

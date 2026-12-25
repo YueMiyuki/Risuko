@@ -30,6 +30,7 @@
 	"dismiss": "Dismiss",
 	"untitled": "Untitled",
 	"n-files": "{{count}} files",
+	"n-files_one": "{{count}} file",
 	"path-direct": "Direct P2P",
 	"path-relay": "Relayed",
 	"path-mixed": "Mixed (P2P + Relay)",
