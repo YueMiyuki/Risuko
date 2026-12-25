@@ -18,10 +18,9 @@ impl Runner for P2pRunner {
                 claim_legacy_part(&self.tasks, &job.gid, job.uri(), &job.dir, &job.cancel).await?;
             let ended = match self.kind {
                 TaskKind::Adc => crate::engine::adc::run_adc_download(&job).await,
-                TaskKind::Gnutella => crate::engine::gnutella::run_gnutella_download(&job).await,
-                TaskKind::G2 => crate::engine::g2::run_g2_download(&job)
-                    .await
-                    .map_err(|error| error.to_string()),
+                TaskKind::Gnutella | TaskKind::G2 => {
+                    crate::engine::gnutella::run_gnutella_download(&job).await
+                }
                 TaskKind::Slsk => self.slsk.download(&job).await,
                 TaskKind::Http
                 | TaskKind::Media

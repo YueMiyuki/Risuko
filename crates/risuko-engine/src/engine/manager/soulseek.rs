@@ -1,5 +1,7 @@
 use super::*;
 
+const MAX_SLSK_BATCH: usize = 5000;
+
 impl TaskManager {
     async fn check_slsk_target_dir(
         &self,
@@ -119,7 +121,6 @@ impl TaskManager {
         folder: Option<&str>,
         mut options: Map<String, Value>,
     ) -> Result<Vec<String>, String> {
-        const MAX_SLSK_BATCH: usize = 5000;
         if files.is_empty() {
             return Err("Select at least one file".to_string());
         }
@@ -145,7 +146,7 @@ impl TaskManager {
                 let base = self.slsk_base_dir(&options, hint).await;
                 let items = crate::engine::slsk::folder_download_plan(user, folder, &remote, &base)
                     .into_iter()
-                    .map(|(uri, dir, _)| (uri, Some(dir)))
+                    .map(|(uri, dir)| (uri, Some(dir)))
                     .collect();
                 (items, Some(base))
             }
@@ -170,24 +171,7 @@ impl TaskManager {
         if plan.len() > 1 || folder.is_some() {
             options.remove("out");
         }
-        for (uri, dir) in &plan {
-            crate::engine::slsk::parse_slsk_uri(uri).map_err(|error| error.to_string())?;
-            if let (Some(dir), Some(base)) = (dir.as_deref(), base.as_deref()) {
-                self.check_slsk_target_dir(dir, base, &options).await?;
-            }
-        }
-        let mut gids = Vec::with_capacity(plan.len());
-        for (uri, dir) in plan {
-            let mut per_file = options.clone();
-            if let Some(dir) = dir {
-                per_file.insert("dir".into(), Value::String(dir));
-            }
-            gids.push(
-                self.add_legacy_p2p_task(TaskKind::Slsk, &uri, per_file)
-                    .await?,
-            );
-        }
-        Ok(gids)
+        self.add_slsk_batch(plan, base.as_deref(), options).await
     }
 
     pub async fn slsk_cancel_upload(&self, user: &str, path: &str) -> bool {
@@ -200,7 +184,6 @@ impl TaskManager {
         folder: &str,
         mut options: Map<String, Value>,
     ) -> Result<Vec<String>, String> {
-        const MAX_SLSK_BATCH: usize = 5000;
         let files = self.slsk.folder_with_fallback(user, folder).await?;
         let hint = files
             .first()
@@ -217,14 +200,32 @@ impl TaskManager {
             ));
         }
         options.remove("out");
-        for (uri, dir, _) in &plan {
+        let plan = plan
+            .into_iter()
+            .map(|(uri, dir)| (uri, Some(dir)))
+            .collect();
+        self.add_slsk_batch(plan, Some(&base), options).await
+    }
+
+    async fn add_slsk_batch(
+        &self,
+        plan: Vec<(String, Option<String>)>,
+        base: Option<&str>,
+        options: Map<String, Value>,
+    ) -> Result<Vec<String>, String> {
+        // Every file is checked before the first task is added
+        for (uri, dir) in &plan {
             crate::engine::slsk::parse_slsk_uri(uri).map_err(|error| error.to_string())?;
-            self.check_slsk_target_dir(dir, &base, &options).await?;
+            if let (Some(dir), Some(base)) = (dir.as_deref(), base) {
+                self.check_slsk_target_dir(dir, base, &options).await?;
+            }
         }
         let mut gids = Vec::with_capacity(plan.len());
-        for (uri, dir, _) in plan {
+        for (uri, dir) in plan {
             let mut per_file = options.clone();
-            per_file.insert("dir".into(), Value::String(dir));
+            if let Some(dir) = dir {
+                per_file.insert("dir".into(), Value::String(dir));
+            }
             gids.push(
                 self.add_legacy_p2p_task(TaskKind::Slsk, &uri, per_file)
                     .await?,

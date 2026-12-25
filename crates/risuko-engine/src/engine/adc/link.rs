@@ -1,10 +1,4 @@
-#[derive(Debug, thiserror::Error)]
-pub enum AdcError {
-    #[error("invalid URI: {0}")]
-    InvalidUri(String),
-    #[error("no source has the requested file")]
-    NoSource,
-}
+use crate::engine::gnutella::link::url_decode;
 
 #[derive(Debug, Clone)]
 pub struct HubInfo {
@@ -28,6 +22,10 @@ pub struct FileEntry {
     pub tth: Option<String>,
 }
 
+fn invalid(reason: impl std::fmt::Display) -> String {
+    format!("invalid URI: {reason}")
+}
+
 pub fn is_adc_uri(uri: &str) -> bool {
     let lower = uri.trim().to_ascii_lowercase();
     lower.starts_with("adc://")
@@ -36,7 +34,7 @@ pub fn is_adc_uri(uri: &str) -> bool {
         || lower.starts_with("nmdc://")
 }
 
-pub fn parse_adc_hub_uri(uri: &str) -> Result<HubInfo, AdcError> {
+pub fn parse_adc_hub_uri(uri: &str) -> Result<HubInfo, String> {
     let trimmed = uri.trim();
     let scheme_end = trimmed.find("://").map(|i| i + 3).unwrap_or(0);
     let scheme_lower = trimmed[..scheme_end].to_ascii_lowercase();
@@ -49,7 +47,7 @@ pub fn parse_adc_hub_uri(uri: &str) -> Result<HubInfo, AdcError> {
     } else if let Some(len) = scheme_prefix_len(&scheme_lower, "nmdc://") {
         (HubDialect::Nmdc, false, &trimmed[len..])
     } else {
-        return Err(AdcError::InvalidUri(format!("unknown scheme: {uri}")));
+        return Err(invalid(format!("unknown scheme: {uri}")));
     };
 
     let default_port = match dialect {
@@ -65,7 +63,7 @@ pub fn parse_adc_hub_uri(uri: &str) -> Result<HubInfo, AdcError> {
 
     let host_port = rest.split(['/', '?']).next().unwrap_or("");
     if host_port.is_empty() {
-        return Err(AdcError::InvalidUri("missing host".into()));
+        return Err(invalid("missing host"));
     }
 
     let (host, port) = split_host_port(host_port, default_port)?;
@@ -79,8 +77,8 @@ pub fn parse_adc_hub_uri(uri: &str) -> Result<HubInfo, AdcError> {
     // a keyprint that cannot be read must not turn into a connection without one
     let keyprint = match named {
         Some((_, value)) => Some(
-            super::net::parse_keyprint(&crate::engine::gnutella::types::url_decode(value))
-                .ok_or_else(|| AdcError::InvalidUri("the keyprint (kp) is not valid".into()))?,
+            super::net::parse_keyprint(&url_decode(value))
+                .ok_or_else(|| invalid("the keyprint (kp) is not valid"))?,
         ),
         None => None,
     };
@@ -98,23 +96,22 @@ fn scheme_prefix_len(scheme: &str, full_scheme: &str) -> Option<usize> {
     scheme.starts_with(full_scheme).then_some(full_scheme.len())
 }
 
-fn split_host_port(host_port: &str, default_port: u16) -> Result<(String, u16), AdcError> {
+fn split_host_port(host_port: &str, default_port: u16) -> Result<(String, u16), String> {
     if let Some(rest) = host_port.strip_prefix('[') {
         let close = rest
             .find(']')
-            .ok_or_else(|| AdcError::InvalidUri("unterminated IPv6 host".into()))?;
+            .ok_or_else(|| invalid("unterminated IPv6 host"))?;
         let host = rest[..close].to_string();
         if host.is_empty() {
-            return Err(AdcError::InvalidUri("missing host".into()));
+            return Err(invalid("missing host"));
         }
         let after = &rest[close + 1..];
         let port = if let Some(p) = after.strip_prefix(':') {
-            p.parse()
-                .map_err(|e| AdcError::InvalidUri(format!("bad port: {e}")))?
+            p.parse().map_err(|e| invalid(format!("bad port: {e}")))?
         } else if after.is_empty() {
             default_port
         } else {
-            return Err(AdcError::InvalidUri(format!(
+            return Err(invalid(format!(
                 "unexpected characters after IPv6 host: {after}"
             )));
         };
@@ -125,11 +122,11 @@ fn split_host_port(host_port: &str, default_port: u16) -> Result<(String, u16), 
         Some(idx) => {
             let host = &host_port[..idx];
             if host.is_empty() {
-                return Err(AdcError::InvalidUri("missing host".into()));
+                return Err(invalid("missing host"));
             }
             let port: u16 = host_port[idx + 1..]
                 .parse()
-                .map_err(|e| AdcError::InvalidUri(format!("bad port: {e}")))?;
+                .map_err(|e| invalid(format!("bad port: {e}")))?;
             Ok((host.to_string(), port))
         }
         None => Ok((host_port.to_string(), default_port)),
@@ -162,7 +159,7 @@ pub fn parse_dchub_file_uri(uri: &str) -> Option<FileEntry> {
                 size = v.parse().unwrap_or(0);
             }
             "dn" | "name" => {
-                name = crate::engine::gnutella::types::url_decode(v);
+                name = url_decode(v);
             }
             _ => {}
         }
@@ -198,9 +195,16 @@ mod tests {
         assert!(!h.tls);
         assert_eq!(h.dialect, HubDialect::Adc);
 
-        let h = parse_adc_hub_uri("adcs://hub:9999").unwrap();
-        assert!(h.tls);
-        assert_eq!(h.port, 9999);
+        let h = parse_adc_hub_uri("adcs://hub.example.com:9999/path?ignored").unwrap();
+        assert_eq!(
+            (h.host.as_str(), h.port, h.tls),
+            ("hub.example.com", 9999, true)
+        );
+        assert_eq!(parse_adc_hub_uri("adcs://hub").unwrap().port, 412);
+        for uri in ["dchub://hub", "nmdc://hub"] {
+            let h = parse_adc_hub_uri(uri).unwrap();
+            assert_eq!((h.port, h.dialect), (411, HubDialect::Nmdc));
+        }
     }
 
     #[test]
@@ -232,13 +236,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_hub_host() {
+    fn rejects_an_unknown_scheme_a_missing_host_and_a_bad_port() {
         for uri in ["adc://", "adc://:411", "adc://[]:411"] {
-            assert!(matches!(
-                parse_adc_hub_uri(uri),
-                Err(AdcError::InvalidUri(message)) if message == "missing host"
-            ));
+            assert_eq!(
+                parse_adc_hub_uri(uri).unwrap_err(),
+                "invalid URI: missing host",
+                "{uri}"
+            );
         }
+        for uri in ["ftp://h", "adc://h:notaport"] {
+            assert!(parse_adc_hub_uri(uri).is_err(), "{uri}");
+        }
+        assert!(parse_dchub_file_uri("dchub://hub.example.com/").is_none());
+        let bare = parse_dchub_file_uri("dchub://hub/?dn=hello+world").unwrap();
+        assert_eq!(
+            (bare.file_name.as_str(), bare.file_size, bare.tth),
+            ("hello world", 0, None)
+        );
     }
 
     #[test]

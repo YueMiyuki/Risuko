@@ -1,10 +1,14 @@
-pub mod download;
+pub(crate) mod download;
 mod hub;
+pub(crate) mod link;
 mod net;
 mod peer;
-pub mod proto;
+pub(crate) mod proto;
+mod session;
+mod sources;
+mod swarm;
 mod tiger;
-pub mod types;
+mod worker;
 
-pub use download::run_adc_download;
-pub use types::{is_adc_uri, parse_dchub_file_uri};
+pub(crate) use download::run_adc_download;
+pub(crate) use link::{is_adc_uri, parse_dchub_file_uri};

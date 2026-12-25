@@ -1,202 +1,179 @@
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
-use tokio_util::sync::CancellationToken;
-
-use super::peer::{expected_sha1, expected_tree_root};
-use super::swarm;
-use super::types::{
-    is_gnutella_uri, link_sources, parse_gnutella_uri, wire_safe, GnutellaError, SourceAddr,
+use super::link::{
+    expected_sha1, expected_tree_root, is_gnutella_uri, parse_gnutella_uri, wire_safe, SourceAddr,
+    UrnLink,
 };
+use super::swarm::{self, SwarmFetch, Tuning};
+use crate::engine::g2::{is_g2_uri, parse_g2_uri};
 use crate::engine::job::Job;
+use crate::engine::segmented::{self, map_path_for, part_path_for, read_map};
 
-pub async fn run_gnutella_download(job: &Job) -> Result<PathBuf, String> {
-    let (uri, opts) = (job.uri(), &job.options);
-    let progress = job.progress.clone();
-    if !is_gnutella_uri(uri) {
+struct Wanted {
+    link: UrnLink,
+    default_name: &'static str,
+}
+
+fn wanted(uri: &str) -> Option<Wanted> {
+    let (link, default_name) = if is_g2_uri(uri) {
+        (parse_g2_uri(uri), "g2-download")
+    } else {
+        (parse_gnutella_uri(uri), "gnutella-download")
+    };
+    Some(Wanted {
+        link: link?,
+        default_name,
+    })
+}
+
+impl Wanted {
+    fn out_path(&self, dir: &str, chosen: Option<&str>, urn: &str) -> PathBuf {
+        let name = match chosen.unwrap_or(&self.link.file_name) {
+            "" => urn.trim_start_matches("urn:sha1:"),
+            name => name,
+        };
+        Path::new(dir).join(crate::engine::util::safe_filename(name, self.default_name))
+    }
+}
+
+fn read_link(uri: &str) -> Result<(Wanted, String), String> {
+    let is_g2 = is_g2_uri(uri);
+    let message = |gnutella: &str, g2: &str| {
+        if is_g2 {
+            format!("invalid URI: {g2}")
+        } else {
+            gnutella.to_string()
+        }
+    };
+    if !is_g2 && !is_gnutella_uri(uri) {
         return Err(format!("not a Gnutella URI: {uri}"));
     }
-    let proxy = opts.p2p_proxy_connector()?;
-    let link = parse_gnutella_uri(uri).ok_or_else(|| "invalid gnutella URI".to_string())?;
-    let urn = link
-        .urn
-        .as_deref()
-        .ok_or_else(|| "Gnutella URI missing urn:sha1: parameter".to_string())?;
-    if link.file_size == 0 {
-        return Err("Gnutella URI missing xl/size parameter".into());
-    }
-    progress.total.store(link.file_size, Ordering::Relaxed);
-
-    if job.cancel.is_cancelled() {
-        return Err("cancelled".into());
-    }
-
-    let n2r_path = if link.n2r_path.is_empty() {
-        "/uri-res/N2R"
-    } else {
-        &link.n2r_path
-    };
-    let primary = SourceAddr {
-        host: link.host.clone(),
-        port: link.port,
-        target: format!("{n2r_path}?{urn}"),
-    };
-    run_urn_fetch(
-        UrnFetch {
-            sources: link_sources(primary, &link.extra_sources, urn),
-            urn,
-            file_size: link.file_size,
-            file_name: &link.file_name,
-            default_name: "gnutella-download",
-            dir: &job.dir,
-            auto_rename: opts.get_bool("auto-file-renaming").unwrap_or(true),
-        },
-        progress.completed,
-        progress.speed,
-        progress.connections,
-        job.cancel.clone(),
-        proxy,
-    )
-    .await
-    .map_err(|e: GnutellaError| e.to_string())
-}
-
-fn urn_out_path(dir: &str, file_name: &str, urn: &str, default_name: &str) -> PathBuf {
-    let name = if file_name.is_empty() {
-        urn.trim_start_matches("urn:sha1:")
-    } else {
-        file_name
-    };
-    PathBuf::from(dir).join(crate::engine::util::safe_filename(name, default_name))
-}
-
-pub(crate) fn partial_path_for_uri(uri: &str, dir: &str) -> Option<PathBuf> {
-    let (file_name, urn, default_name) = if is_gnutella_uri(uri) {
-        let link = parse_gnutella_uri(uri)?;
-        (link.file_name, link.urn?, "gnutella-download")
-    } else {
-        let link = crate::engine::g2::parse_g2_uri(uri)?;
-        (link.file_name, link.urn?, "g2-download")
-    };
-    Some(super::peer::part_path_for(&urn_out_path(
-        dir,
-        &file_name,
-        &urn,
-        default_name,
-    )))
-}
-
-pub(crate) fn content_for_uri(uri: &str) -> Option<(u64, String)> {
-    if is_gnutella_uri(uri) {
-        let link = parse_gnutella_uri(uri)?;
-        Some((link.file_size, link.urn?))
-    } else {
-        let link = crate::engine::g2::parse_g2_uri(uri)?;
-        Some((link.file_size, link.urn?))
-    }
-}
-
-pub(crate) struct UrnFetch<'a> {
-    pub sources: Vec<SourceAddr>,
-    pub urn: &'a str,
-    pub file_size: u64,
-    pub file_name: &'a str,
-    pub default_name: &'a str,
-    pub dir: &'a str,
-    pub auto_rename: bool,
-}
-
-// a hash that cannot be read would leave the finished file unchecked
-fn check_link(urn: &str, sources: &[SourceAddr]) -> Result<(), GnutellaError> {
-    if !wire_safe(urn) || !sources.iter().all(SourceAddr::wire_safe) {
-        return Err(GnutellaError::InvalidUri(
-            "the link contains a space or a line break".into(),
+    let wanted = wanted(uri).ok_or_else(|| message("invalid gnutella URI", "invalid g2 URI"))?;
+    let urn = wanted.link.urn.clone().ok_or_else(|| {
+        message(
+            "Gnutella URI missing urn:sha1: parameter",
+            "G2 URI missing sha1/urn",
+        )
+    })?;
+    if wanted.link.file_size == 0 {
+        return Err(message(
+            "Gnutella URI missing xl/size parameter",
+            "G2 URI missing xl/size",
         ));
+    }
+    Ok((wanted, urn))
+}
+
+// A hash that cannot be read would leave the finished file unchecked
+fn check_link(urn: &str, sources: &[SourceAddr]) -> Result<(), String> {
+    if !wire_safe(urn) || !sources.iter().all(SourceAddr::wire_safe) {
+        return Err("invalid URI: the link contains a space or a line break".into());
     }
     let bitprint = urn.to_ascii_lowercase().starts_with("urn:bitprint:");
     if expected_sha1(urn).is_none() || (bitprint && expected_tree_root(urn).is_none()) {
-        return Err(GnutellaError::InvalidUri(
-            "the link needs a valid sha1 or bitprint hash".into(),
-        ));
+        return Err("invalid URI: the link needs a valid sha1 or bitprint hash".into());
     }
     Ok(())
 }
 
-pub(crate) async fn run_urn_fetch(
-    req: UrnFetch<'_>,
-    completed: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
-    connections: Arc<AtomicU32>,
-    cancel_token: CancellationToken,
-    proxy: risuko_http::ProxyConnector,
-) -> Result<PathBuf, GnutellaError> {
-    check_link(req.urn, &req.sources)?;
-    let fetch_path = urn_out_path(req.dir, req.file_name, req.urn, req.default_name);
-    let fetch = swarm::fetch(
-        swarm::SwarmFetch {
-            sources: req.sources,
-            urn: req.urn,
-            file_size: req.file_size,
-            out_path: &fetch_path,
-            auto_rename: req.auto_rename,
-            tuning: swarm::Tuning::default(),
-        },
-        completed.clone(),
-        connections.clone(),
-        cancel_token,
-        proxy,
-    );
-    tokio::pin!(fetch);
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut prev = completed.load(Ordering::Relaxed);
-    let result = loop {
-        tokio::select! {
-            res = &mut fetch => break res,
-            _ = interval.tick() => {
-                let current = completed.load(Ordering::Relaxed);
-                speed.store(current.saturating_sub(prev), Ordering::Relaxed);
-                prev = current;
-            }
-        }
+// 2.1.0 named every nameless N2R link "N2R", so its partial file moves to the hash name
+async fn adopt_n2r_part(dir: &str, named: &Path, size: u64, urn: &str) {
+    let old = part_path_for(&Path::new(dir).join("N2R"));
+    let new = part_path_for(named);
+    if tokio::fs::try_exists(&new).await.unwrap_or(true) {
+        return;
+    }
+    let Ok(map) = tokio::fs::read(map_path_for(&old)).await else {
+        return;
     };
-    connections.store(0, Ordering::Relaxed);
-    speed.store(0, Ordering::Relaxed);
-    result
+    if read_map(&map, size, urn).is_some() && tokio::fs::rename(&old, &new).await.is_ok() {
+        let _ = tokio::fs::rename(map_path_for(&old), map_path_for(&new)).await;
+    }
+}
+
+pub(crate) async fn run_gnutella_download(job: &Job) -> Result<PathBuf, String> {
+    let proxy = job.options.p2p_proxy_connector()?;
+    let (wanted, urn) = read_link(job.uri())?;
+    let size = wanted.link.file_size;
+    job.progress.total.store(size, Ordering::Relaxed);
+    if job.cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let sources = wanted.link.sources(&urn);
+    check_link(&urn, &sources)?;
+    // The partial file keeps the link's name, so a chosen name does not lose the resume data
+    let named = wanted.out_path(&job.dir, None, &urn);
+    if wanted.link.file_name.is_empty() {
+        adopt_n2r_part(&job.dir, &named, size, &urn).await;
+    }
+    let fetch = SwarmFetch {
+        sources,
+        urn: &urn,
+        file_size: size,
+        named_path: &named,
+        out_path: &wanted.out_path(&job.dir, segmented::chosen_name(job), &urn),
+        auto_rename: job.options.get_bool("auto-file-renaming").unwrap_or(true),
+        tuning: Tuning::default(),
+    };
+    segmented::with_speed(
+        swarm::fetch(job, fetch, proxy),
+        &job.progress.completed,
+        &job.progress.speed,
+    )
+    .await
+}
+
+pub(crate) fn partial_path_for_uri(uri: &str, dir: &str) -> Option<PathBuf> {
+    let wanted = wanted(uri)?;
+    let urn = wanted.link.urn.as_deref()?;
+    Some(part_path_for(&wanted.out_path(dir, None, urn)))
+}
+
+pub(crate) fn content_for_uri(uri: &str) -> Option<(u64, String)> {
+    let link = wanted(uri)?.link;
+    Some((link.file_size, link.urn?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::gnutella::link::urn_of;
+    use crate::engine::segmented::RangeSet;
 
     #[test]
     fn partial_path_matches_the_fetch_target() {
-        let gnutella = "gnutella://h:6346/?urn=urn:sha1:ABCDEF&dn=a%2Fb.bin&xl=10";
-        assert_eq!(
-            partial_path_for_uri(gnutella, "/d"),
-            Some(PathBuf::from("/d/a_b.bin.part"))
-        );
-        let g2 = "g2://h:6346/sha1/ABCDEF?xl=10&dn=foo.bin";
-        assert_eq!(
-            partial_path_for_uri(g2, "/d"),
-            Some(PathBuf::from("/d/foo.bin.part"))
-        );
-        assert_eq!(partial_path_for_uri("g2://h:6346/", "/d"), None);
+        for (uri, part) in [
+            (
+                "gnutella://h:6346/?urn=urn:sha1:ABCDEF&dn=a%2Fb.bin&xl=10",
+                Some("/d/a_b.bin.part"),
+            ),
+            (
+                "g2://h:6346/sha1/ABCDEF?xl=10&dn=foo.bin",
+                Some("/d/foo.bin.part"),
+            ),
+            (
+                "gnutella://h:6346/uri-res/N2R?urn:sha1:ABCDEF&xl=10",
+                Some("/d/ABCDEF.part"),
+            ),
+            ("g2://h:6346/", None),
+        ] {
+            assert_eq!(
+                partial_path_for_uri(uri, "/d"),
+                part.map(PathBuf::from),
+                "{uri}"
+            );
+        }
     }
 
     #[test]
     fn a_link_whose_hash_cannot_be_read_is_refused() {
-        use super::super::peer::testing::urn_of;
-
         let source = vec![SourceAddr::n2r("h".into(), 6346, "x")];
         let sha1 = urn_of(b"data");
         let digest = sha1.trim_start_matches("urn:sha1:");
         let tiger = crate::engine::adc::proto::base32(&[7u8; 24]);
         let bitprint = format!("urn:bitprint:{digest}.{tiger}");
-        let shouted = sha1.to_ascii_uppercase();
-        for good in [&sha1, &bitprint, &shouted] {
+        for good in [&sha1, &bitprint, &sha1.to_ascii_uppercase()] {
             assert!(check_link(good, &source).is_ok(), "{good}");
         }
         let half = format!("urn:bitprint:{digest}.SHORT");
@@ -209,10 +186,7 @@ mod tests {
             "urn:sha1:A B",
             "urn:sha1:A\r\nX: 1",
         ] {
-            assert!(
-                matches!(check_link(bad, &source), Err(GnutellaError::InvalidUri(_))),
-                "{bad}"
-            );
+            assert!(check_link(bad, &source).is_err(), "{bad}");
         }
         let injected = vec![SourceAddr {
             host: "h".into(),
@@ -220,5 +194,29 @@ mod tests {
             target: "/a\r\nX: 1".into(),
         }];
         assert!(check_link(&sha1, &injected).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_partial_the_last_release_named_n2r_is_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = dir.path().to_str().unwrap();
+        let old = part_path_for(&dir.path().join("N2R"));
+        let named = dir.path().join("HASH");
+        let mut done = RangeSet::default();
+        done.insert(0, 4);
+        std::fs::write(&old, [1u8; 8]).unwrap();
+        std::fs::write(
+            map_path_for(&old),
+            br#"{"size":8,"urn":"urn:sha1:HASH","done":[[0,4]]}"#,
+        )
+        .unwrap();
+
+        adopt_n2r_part(text, &named, 8, "urn:sha1:OTHER").await;
+        assert!(old.exists(), "another file's partial stays");
+        adopt_n2r_part(text, &named, 8, "urn:sha1:HASH").await;
+        let new = part_path_for(&named);
+        assert!(!old.exists() && !map_path_for(&old).exists());
+        let map = std::fs::read(map_path_for(&new)).unwrap();
+        assert_eq!(read_map(&map, 8, "urn:sha1:HASH"), Some(done));
     }
 }

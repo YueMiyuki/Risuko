@@ -177,7 +177,7 @@ impl TaskManager {
                 }
             }
             let _ =
-                tokio::fs::remove_file(crate::engine::gnutella::swarm::map_path_for(&path)).await;
+                tokio::fs::remove_file(crate::engine::segmented::map_path_for(&path)).await;
         }
     }
 }

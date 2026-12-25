@@ -38,13 +38,10 @@ pub mod usenet;
 pub(crate) mod util;
 
 pub(crate) mod adc;
-mod blockcheck;
 pub(crate) mod g2;
 pub(crate) mod gnutella;
+pub(crate) mod segmented;
 pub mod slsk;
-
-#[cfg(test)]
-mod p2p_tests;
 
 pub(crate) use maintenance::{spawn_maintenance_loops, spawn_task_list_notifier};
 pub use part_claim::{

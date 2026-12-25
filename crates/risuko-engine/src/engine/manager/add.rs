@@ -234,7 +234,7 @@ impl TaskManager {
         if kind == TaskKind::Slsk {
             crate::engine::slsk::parse_slsk_uri(uri).map_err(|error| error.to_string())?;
         }
-        let (name, size) = named_in_link(kind, uri, &options);
+        let (name, size) = name_and_size(kind, uri, &options);
         let slsk_dir = match kind {
             TaskKind::Slsk => self.slsk_single_file_dir(uri, &name, &options).await?,
             _ => None,
@@ -252,8 +252,9 @@ impl TaskManager {
     }
 }
 
-fn named_in_link(kind: TaskKind, uri: &str, options: &Map<String, Value>) -> (String, u64) {
-    let named = match kind {
+// A task is listed and routed under the name its download will be saved as
+fn name_and_size(kind: TaskKind, uri: &str, options: &Map<String, Value>) -> (String, u64) {
+    let in_link = match kind {
         TaskKind::Adc => {
             crate::engine::adc::parse_dchub_file_uri(uri).map(|p| (p.file_name, p.file_size))
         }
@@ -261,19 +262,19 @@ fn named_in_link(kind: TaskKind, uri: &str, options: &Map<String, Value>) -> (St
             crate::engine::gnutella::parse_gnutella_uri(uri).map(|p| (p.file_name, p.file_size))
         }
         TaskKind::G2 => crate::engine::g2::parse_g2_uri(uri).map(|p| (p.file_name, p.file_size)),
-        TaskKind::Slsk => {
-            let out = Some(text_option(options, "out").trim()).filter(|out| !out.is_empty());
-            let name = out
-                .map(risuko_slsk::sanitize_component)
-                .or_else(|| crate::engine::slsk::file_name_for_uri(uri));
-            Some((
-                name.unwrap_or_default(),
-                crate::engine::slsk::size_hint_for_uri(uri),
-            ))
-        }
+        TaskKind::Slsk => Some((
+            crate::engine::slsk::file_name_for_uri(uri).unwrap_or_default(),
+            crate::engine::slsk::size_hint_for_uri(uri),
+        )),
         _ => None,
     };
-    named.unwrap_or_default()
+    let (name, size) = in_link.unwrap_or_default();
+    let name = match text_option(options, "out").trim() {
+        "" => name,
+        chosen if kind == TaskKind::Slsk => risuko_slsk::sanitize_component(chosen),
+        chosen => crate::engine::util::safe_filename(chosen, &name),
+    };
+    (name, size)
 }
 
 #[cfg(test)]

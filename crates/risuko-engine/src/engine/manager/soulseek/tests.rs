@@ -187,6 +187,21 @@ async fn a_soulseek_partial_is_claimed_by_every_task_for_that_file() {
 }
 
 #[tokio::test]
+async fn a_link_download_is_listed_under_the_name_it_will_be_saved_as() {
+    let (mgr, _dir) = make_test_manager_with_engine().await;
+    let mut options = paused();
+    options.insert("out".into(), "my/own.iso".into());
+    mgr.add_legacy_p2p_task(
+        TaskKind::Gnutella,
+        "gnutella://h:6346/?urn=urn:sha1:ABC&dn=theirs.iso&xl=10",
+        options,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mgr.tasks.read().await[0].out, "my_own.iso");
+}
+
+#[tokio::test]
 async fn a_soulseek_task_takes_the_requested_name_and_only_soulseek_links() {
     let (mgr, _dir) = make_test_manager_with_engine().await;
     let mut options = paused();

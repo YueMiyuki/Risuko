@@ -78,13 +78,13 @@ pub(super) fn legacy_partial_path(uri: &str, dir: &str) -> Option<PathBuf> {
     }
 }
 
-fn recorded_ranges(map: &[u8], uri: &str) -> Option<crate::engine::gnutella::swarm::RangeSet> {
+fn recorded_ranges(map: &[u8], uri: &str) -> Option<crate::engine::segmented::RangeSet> {
     let (size, urn) = if crate::engine::adc::is_adc_uri(uri) {
         crate::engine::adc::download::content_for_uri(uri)?
     } else {
         crate::engine::gnutella::download::content_for_uri(uri)?
     };
-    crate::engine::gnutella::swarm::read_map(map, size, &urn)
+    crate::engine::segmented::read_map(map, size, &urn)
 }
 
 async fn foreign_partial(tasks: &Arc<RevLock>, gid: &str, uri: &str, dir: &str) -> Option<PathBuf> {
@@ -92,7 +92,7 @@ async fn foreign_partial(tasks: &Arc<RevLock>, gid: &str, uri: &str, dir: &str) 
     if !path.exists() {
         return None;
     }
-    let map = tokio::fs::read(crate::engine::gnutella::swarm::map_path_for(&path))
+    let map = tokio::fs::read(crate::engine::segmented::map_path_for(&path))
         .await
         .ok();
     let map = map.as_deref();
