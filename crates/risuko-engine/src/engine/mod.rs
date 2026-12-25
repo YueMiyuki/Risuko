@@ -238,53 +238,32 @@ pub(crate) fn spawn_maintenance_loops(
         }
     });
 
-    const EVENT_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
+    const SAVE_DELAY: Duration = Duration::from_millis(250);
+    const SAVE_GAP: Duration = Duration::from_secs(1);
+    const PROGRESS_SAVE_GAP: Duration = Duration::from_secs(30);
     let mgr_for_save = manager.clone();
     let mut events = mgr_for_save.subscribe_events();
     let auto_save_task = tokio::spawn(async move {
-        let mut events_open = true;
+        let mut next_save = tokio::time::Instant::now();
         loop {
             let notified = mgr_for_save.task_mutation_notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let idle =
-                !mgr_for_save.has_unsaved_session() && !mgr_for_save.has_progress_work().await;
-            if idle {
-                tokio::select! {
-                    _ = mgr_for_save.wait_for_save_request() => {
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
-                    }
-                    _ = notified => {
-                        continue;
-                    }
-                    received = events.recv(), if events_open => {
-                        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = received {
-                            events_open = false;
-                            continue;
-                        }
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
-                        while events.try_recv().is_ok() {}
-                    }
-                }
-            } else {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                    _ = mgr_for_save.wait_for_save_request() => {
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
-                    }
-                    received = events.recv(), if events_open => {
-                        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = received {
-                            events_open = false;
-                            continue;
-                        }
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
-                        while events.try_recv().is_ok() {}
-                    }
-                }
+            let has_work =
+                mgr_for_save.has_unsaved_session() || mgr_for_save.has_progress_work().await;
+            tokio::select! {
+                () = mgr_for_save.wait_for_save_request() => {}
+                _ = events.recv() => {}
+                () = tokio::time::sleep(PROGRESS_SAVE_GAP), if has_work => {}
+                () = notified, if !has_work => continue,
             }
+            tokio::time::sleep(SAVE_DELAY).await;
+            tokio::time::sleep_until(next_save).await;
+            while events.try_recv().is_ok() {}
             if !mgr_for_save.has_unsaved_session() {
                 continue;
             }
+            next_save = tokio::time::Instant::now() + SAVE_GAP;
             let mgr = mgr_for_save.clone();
             match tokio::spawn(async move { mgr.save_session().await }).await {
                 Ok(Err(e)) => tracing::warn!("Auto-save session failed: {}", e),

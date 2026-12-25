@@ -76,7 +76,7 @@ pub fn parse_seed_ratio(value: &Value) -> Option<f64> {
         .filter(|r| r.is_finite() && *r >= 0.0)
 }
 
-pub fn parse_seed_time(value: &Value) -> Option<u64> {
+pub fn json_u64(value: &Value) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| value.as_str()?.trim().parse().ok())
@@ -299,10 +299,7 @@ impl EngineOptions {
     }
 
     pub fn seed_time(&self) -> u64 {
-        self.global
-            .get("seed-time")
-            .and_then(parse_seed_time)
-            .unwrap_or(0)
+        self.global.get("seed-time").and_then(json_u64).unwrap_or(0)
     }
 
     pub fn seed_goal(&self) -> SeedGoal {

@@ -538,7 +538,7 @@ impl DownloadTask {
         self.bt_resume = None;
     }
 
-    pub(crate) fn has_initialized_bt_files(&self) -> bool {
+    pub fn has_initialized_bt_files(&self) -> bool {
         self.bt_files_initialized
             || !self.bt_initialized_files.is_empty()
             || self.completed_length > 0

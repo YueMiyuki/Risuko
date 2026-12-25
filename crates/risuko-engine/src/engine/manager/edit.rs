@@ -708,9 +708,7 @@ impl TaskManager {
             None => Ok(()),
         };
 
-        if let Err(e) = self.save_session().await {
-            tracing::warn!("[task:{}] save_session after update_task failed: {e}", gid);
-        }
+        self.signal_task_list_change();
         selected?;
 
         Ok(UpdateTaskOutcome {
@@ -790,6 +788,7 @@ impl TaskManager {
             let task_options = touches_limits.then(|| task.options.clone());
             drop(tasks);
             drop(paths);
+            self.signal_task_list_change();
             if let Some(task_options) = task_options {
                 self.apply_task_limits(gid, &task_options).await;
             }

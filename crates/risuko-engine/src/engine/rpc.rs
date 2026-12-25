@@ -1518,33 +1518,23 @@ fn dispatch_method<'a>(
                 let manager = &state.manager;
                 let gid = if uris.len() == 1 {
                     match uri_kind(&uris[0], &options) {
-                        UriKind::Http | UriKind::Magnet => {
-                            manager.add_http_task(uris, options).await?
-                        }
-                        UriKind::M3u8 => manager.add_m3u8_task(&uris[0], options).await?,
-                        UriKind::Ed2k => manager.add_ed2k_task(&uris[0], options).await?,
-                        UriKind::Ftp => manager.add_ftp_task(&uris[0], options).await?,
-                        UriKind::Media => {
-                            if !super::media::is_http_media_url(&uris[0]) {
-                                return Err(invalid_params(
-                                    "Media URL must use http or https".to_string(),
-                                ));
-                            }
-                            manager.add_media_task(&uris[0], options).await?
+                        UriKind::Media if !super::media::is_http_media_url(&uris[0]) => {
+                            return Err(invalid_params(
+                                "Media URL must use http or https".to_string(),
+                            ));
                         }
                         UriKind::LegacyP2p(TaskKind::Slsk) if !state.from_website => {
                             risuko_slsk::parse_slsk_uri(&uris[0])
                                 .map_err(|e| invalid_params(e.to_string()))?;
-                            manager
-                                .add_legacy_p2p_task(TaskKind::Slsk, &uris[0], options)
-                                .await?
                         }
                         UriKind::LegacyP2p(_) => {
                             return Err("This kind of link cannot be added over RPC"
                                 .to_string()
                                 .into());
                         }
+                        _ => {}
                     }
+                    manager.add_link(&uris[0], options).await?
                 } else if uris
                     .iter()
                     .all(|uri| uri_kind(uri, &options) == UriKind::Http)

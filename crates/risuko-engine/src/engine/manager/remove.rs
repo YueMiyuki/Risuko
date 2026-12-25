@@ -114,6 +114,19 @@ impl TaskManager {
         result
     }
 
+    pub async fn retry(&self, gid: &str) -> bool {
+        let status = self.read_task(gid, |task| task.status).await;
+        if status != Some(TaskStatus::Error) {
+            return false;
+        }
+        let resumed = self.unpause(gid).await;
+        match &resumed {
+            Ok(()) => tracing::info!("[auto-retry] resuming {gid}"),
+            Err(e) => tracing::warn!("[auto-retry] resuming {gid} failed: {e}"),
+        }
+        resumed.is_ok()
+    }
+
     pub async fn unpause(&self, gid: &str) -> Result<(), String> {
         tracing::info!("[task:{}] Resuming", gid);
         let resumable =
@@ -176,6 +189,7 @@ impl TaskManager {
                 task.resume_check();
             }
         }
+        self.signal_task_list_change();
 
         if is_torrent {
             if !has_torrent {
@@ -259,6 +273,7 @@ impl TaskManager {
                 resume_seed_clock(task, crate::engine::util::now_ms());
             }
         }
+        self.signal_task_list_change();
 
         if is_torrent {
             self.ensure_active_magnet_resolvers().await;
@@ -815,6 +830,7 @@ impl TaskManager {
         self.retry_pending_magnets(torrent_gids.iter().map(String::as_str))
             .await;
         self.pause_finished_torrents(&finished).await;
+        self.signal_task_list_change();
         self.try_start_next().await;
     }
 

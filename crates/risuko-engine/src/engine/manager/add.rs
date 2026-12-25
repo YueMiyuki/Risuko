@@ -265,7 +265,6 @@ impl TaskManager {
         }
 
         self.tasks.write().await.push(task);
-        self.request_save();
         self.signal_task_list_change();
 
         if scheduled.is_none() && !pause {
@@ -279,6 +278,22 @@ impl TaskManager {
         }
 
         Ok(gid)
+    }
+
+    pub async fn add_link(
+        &self,
+        link: &str,
+        options: Map<String, Value>,
+    ) -> Result<String, String> {
+        match uri_kind(link, &options) {
+            UriKind::Magnet => self.add_magnet_task(link, options).await,
+            UriKind::M3u8 => self.add_m3u8_task(link, options).await,
+            UriKind::Ed2k => self.add_ed2k_task(link, options).await,
+            UriKind::Ftp => self.add_ftp_task(link, options).await,
+            UriKind::Media => self.add_media_task(link, options).await,
+            UriKind::LegacyP2p(kind) => self.add_legacy_p2p_task(kind, link, options).await,
+            UriKind::Http => self.add_http_task(vec![link.to_string()], options).await,
+        }
     }
 
     pub async fn add_http_task(

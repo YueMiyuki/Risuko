@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,11 +8,10 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{is_permanent_error, RetryRules, ScriptRules, ScriptSubject};
+use super::{RetryQueue, RetryRules, ScriptRules, ScriptSubject};
 use crate::config::defaults;
 use crate::engine::events::{EngineEvent, EventBroadcaster};
 use crate::engine::manager::TaskManager;
-use crate::engine::task::TaskStatus;
 use crate::standalone::load_config;
 
 fn script_outcome(event: &EngineEvent, already_ran: bool) -> Option<&'static str> {
@@ -71,10 +70,8 @@ pub(crate) fn spawn(
         manager,
         retry,
         script,
-        attempts: HashMap::new(),
-        self_started: HashSet::new(),
+        retries: RetryQueue::default(),
         script_ran: HashSet::new(),
-        retries: HashMap::new(),
         scripts: JoinSet::new(),
     };
     let handle = tokio::spawn(policy.run(receiver, stop.clone()));
@@ -85,10 +82,8 @@ struct Policy {
     manager: Arc<TaskManager>,
     retry: RetryRules,
     script: ScriptRules,
-    attempts: HashMap<String, u32>,
-    self_started: HashSet<String>,
+    retries: RetryQueue,
     script_ran: HashSet<String>,
-    retries: HashMap<String, (Instant, u32)>,
     scripts: JoinSet<()>,
 }
 
@@ -102,7 +97,7 @@ async fn sleep_until_due(due: Option<Instant>) {
 impl Policy {
     async fn run(mut self, mut events: Receiver<EngineEvent>, stop: CancellationToken) {
         loop {
-            let next_retry = self.retries.values().map(|(due, _)| *due).min();
+            let next_retry = self.retries.next_due();
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
@@ -136,17 +131,13 @@ impl Policy {
             .filter(|_| self.script.is_configured());
         let is_error = matches!(event, EngineEvent::DownloadError { .. });
         match &event {
-            EngineEvent::DownloadStart { .. } => {
-                if !self.self_started.remove(gid) {
-                    self.attempts.remove(gid);
-                }
-            }
+            EngineEvent::DownloadStart { .. } => self.retries.started(gid),
             EngineEvent::DownloadStop { .. } | EngineEvent::DownloadComplete { .. } => {
-                self.forget(gid);
+                self.retries.forget(gid);
                 self.script_ran.remove(gid);
             }
             EngineEvent::BtDownloadComplete { seeding, .. } => {
-                self.forget(gid);
+                self.retries.forget(gid);
                 if *seeding && self.script.is_configured() {
                     self.script_ran.insert(gid.to_string());
                 }
@@ -157,7 +148,7 @@ impl Policy {
                 if *missing > 0 {
                     self.script_ran.remove(gid);
                     if !*paused {
-                        self.attempts.remove(gid);
+                        self.retries.forget(gid);
                     }
                 }
             }
@@ -180,49 +171,14 @@ impl Policy {
                 .spawn(async move { script.run(&subject).await.log(&subject.path) });
         }
         if is_error {
-            self.plan_retry(gid, error_code.as_deref());
-        }
-    }
-
-    fn forget(&mut self, gid: &str) {
-        self.attempts.remove(gid);
-        self.self_started.remove(gid);
-        self.retries.remove(gid);
-    }
-
-    fn plan_retry(&mut self, gid: &str, error_code: Option<&str>) {
-        let attempts = self.attempts.get(gid).copied().unwrap_or(0);
-        if self.retry.allows(error_code, attempts) {
-            let next = attempts.saturating_add(1);
-            self.attempts.insert(gid.to_string(), next);
-            let due = Instant::now() + self.retry.delay(next);
-            self.retries.insert(gid.to_string(), (due, next));
-        } else if self.retry.enabled && !is_permanent_error(error_code) {
-            tracing::info!("[auto-retry] gave up on {gid} after {attempts} attempts");
+            self.retries.plan(gid, &self.retry, error_code.as_deref());
         }
     }
 
     async fn fire_due_retries(&mut self) {
-        let now = Instant::now();
-        let due: Vec<(String, u32)> = self
-            .retries
-            .iter()
-            .filter(|(_, (at, _))| *at <= now)
-            .map(|(gid, (_, attempt))| (gid.clone(), *attempt))
-            .collect();
-        for (gid, attempt) in due {
-            self.retries.remove(&gid);
-            let status = self.manager.read_task(&gid, |task| task.status).await;
-            if status != Some(TaskStatus::Error) {
-                continue;
-            }
-            self.self_started.insert(gid.clone());
-            match self.manager.unpause(&gid).await {
-                Ok(()) => tracing::info!("[auto-retry] resuming {gid}, attempt {attempt}"),
-                Err(e) => {
-                    self.self_started.remove(&gid);
-                    tracing::warn!("[auto-retry] resuming {gid} failed: {e}");
-                }
+        for gid in self.retries.take_due() {
+            if !self.manager.retry(&gid).await {
+                self.retries.forget(&gid);
             }
         }
     }
@@ -233,6 +189,7 @@ mod tests {
     use super::*;
     use crate::engine::options::EngineOptions;
     use crate::engine::session::SessionManager;
+    use crate::engine::task::TaskStatus;
     use crate::engine::task::{DownloadTask, TaskKind};
     use serde_json::{json, Map, Value};
     use std::path::PathBuf;
@@ -491,17 +448,15 @@ mod tests {
         let manager = harness.manager.clone();
         let mut policy = Policy {
             manager,
-            retry: RetryRules::from_config(&Map::new()),
+            retry: RetryRules::from_config(&Map::from_iter([("auto-retry".into(), json!(true))])),
             script: ScriptRules {
                 enabled: true,
                 command: "/bin/sh".into(),
                 args: format!("{} {{path}}", harness.root.join("record.sh").display()),
                 ..Default::default()
             },
-            attempts: HashMap::new(),
-            self_started: HashSet::new(),
             script_ran: HashSet::new(),
-            retries: HashMap::new(),
+            retries: RetryQueue::default(),
             scripts: JoinSet::new(),
         };
 
@@ -513,7 +468,7 @@ mod tests {
             .await;
         assert!(policy.script_ran.contains("s"));
 
-        policy.attempts.insert("s".into(), 2);
+        assert!(policy.retries.plan("s", &policy.retry, None));
         policy
             .handle(EngineEvent::BtFilesChecked {
                 gid: "s".into(),
@@ -522,7 +477,7 @@ mod tests {
             })
             .await;
         assert!(policy.script_ran.contains("s"));
-        assert_eq!(policy.attempts.get("s"), Some(&2));
+        assert_eq!(policy.retries.pending(), 1);
 
         policy
             .handle(EngineEvent::BtFilesChecked {
@@ -532,7 +487,7 @@ mod tests {
             })
             .await;
         assert!(!policy.script_ran.contains("s"));
-        assert_eq!(policy.attempts.get("s"), Some(&2));
+        assert_eq!(policy.retries.pending(), 1);
 
         policy.script_ran.insert("s".into());
         policy
@@ -543,7 +498,7 @@ mod tests {
             })
             .await;
         assert!(!policy.script_ran.contains("s"));
-        assert!(!policy.attempts.contains_key("s"));
+        assert_eq!(policy.retries.pending(), 0);
 
         policy
             .handle(EngineEvent::BtDownloadComplete {

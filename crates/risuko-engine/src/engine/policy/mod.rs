@@ -5,7 +5,7 @@ mod retry;
 mod script;
 
 pub(crate) use headless::{spawn, PolicyTask};
-pub use retry::{is_permanent_error, RetryRules};
+pub use retry::{is_permanent_error, RetryQueue, RetryRules};
 pub use script::{ScriptOutcome, ScriptRules, ScriptSubject};
 
 fn number(settings: &Map<String, Value>, key: &str) -> Option<f64> {

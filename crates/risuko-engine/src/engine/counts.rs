@@ -76,6 +76,11 @@ impl GlobalStat {
         stat
     }
 
+    pub fn progress(&self) -> Option<f64> {
+        let is_known = self.counts.active > 0 && self.active_length > 0;
+        is_known.then(|| (self.active_completed as f64 / self.active_length as f64).min(1.0))
+    }
+
     pub fn to_rpc(&self) -> Value {
         let counts = &self.counts;
         let stopped = (counts.completed + counts.stopped).to_string();

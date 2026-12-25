@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
+use tokio::time::Instant;
 
 use super::{number, text};
 use crate::engine::options::json_bool;
@@ -49,6 +51,85 @@ impl RetryRules {
             0
         };
         Duration::from_secs(self.interval_secs << doublings).min(MAX_DELAY)
+    }
+}
+
+struct Retry {
+    attempts: u32,
+    stage: Stage,
+}
+
+#[derive(PartialEq, Eq)]
+enum Stage {
+    Planned(Instant),
+    Resumed,
+    Running,
+}
+
+impl Retry {
+    fn due(&self) -> Option<Instant> {
+        match self.stage {
+            Stage::Planned(due) => Some(due),
+            Stage::Resumed | Stage::Running => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct RetryQueue {
+    tasks: HashMap<String, Retry>,
+}
+
+impl RetryQueue {
+    pub fn plan(&mut self, gid: &str, rules: &RetryRules, error_code: Option<&str>) -> bool {
+        let attempts = self.tasks.get(gid).map_or(0, |retry| retry.attempts);
+        if !rules.allows(error_code, attempts) {
+            if rules.enabled && !is_permanent_error(error_code) {
+                tracing::info!("[auto-retry] gave up on {gid} after {attempts} attempts");
+            }
+            return false;
+        }
+        let attempts = attempts.saturating_add(1);
+        let stage = Stage::Planned(Instant::now() + rules.delay(attempts));
+        self.tasks
+            .insert(gid.to_string(), Retry { attempts, stage });
+        true
+    }
+
+    pub fn take_due(&mut self) -> Vec<String> {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (gid, retry) in &mut self.tasks {
+            if retry.due().is_some_and(|at| at <= now) {
+                retry.stage = Stage::Resumed;
+                due.push(gid.clone());
+            }
+        }
+        due
+    }
+
+    // A start that is not a retry begins to count anew
+    pub fn started(&mut self, gid: &str) {
+        match self.tasks.get_mut(gid) {
+            Some(retry) if retry.stage == Stage::Resumed => retry.stage = Stage::Running,
+            _ => self.forget(gid),
+        }
+    }
+
+    pub fn forget(&mut self, gid: &str) {
+        self.tasks.remove(gid);
+    }
+
+    pub fn clear(&mut self) {
+        self.tasks.clear();
+    }
+
+    pub fn next_due(&self) -> Option<Instant> {
+        self.tasks.values().filter_map(Retry::due).min()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.tasks.values().filter_map(Retry::due).count()
     }
 }
 
@@ -127,5 +208,24 @@ mod tests {
             [5, 10, 20, 900]
         );
         assert_eq!(secs("exponential", 300, &[1, 2, 3]), [300, 600, 900]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attempts_count_until_someone_else_starts_the_task() {
+        let rules = rules(json!({ "auto-retry": true, "auto-retry-max-attempts": 2 }));
+        let mut queue = RetryQueue::default();
+        assert!(queue.plan("g", &rules, Some("2")));
+        assert_eq!((queue.pending(), queue.take_due()), (1, Vec::new()));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(queue.take_due(), ["g"]);
+        assert_eq!((queue.pending(), queue.next_due()), (0, None));
+
+        queue.started("g");
+        assert!(queue.plan("g", &rules, Some("2")));
+        assert!(!queue.plan("g", &rules, Some("2")));
+        queue.started("g");
+        assert!(queue.plan("g", &rules, Some("2")));
+        queue.forget("g");
+        assert_eq!(queue.pending(), 0);
     }
 }

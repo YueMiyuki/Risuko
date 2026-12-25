@@ -14,7 +14,7 @@ pub(super) async fn owner_of_torrent(
     owner.map(|t| t.gid.clone())
 }
 
-pub(super) fn seeds_in_place(options: &Map<String, Value>) -> bool {
+pub fn seeds_in_place(options: &Map<String, Value>) -> bool {
     options.get(SEED_IN_PLACE_KEY).and_then(Value::as_bool) == Some(true)
 }
 
@@ -299,17 +299,15 @@ impl TaskManager {
     ) -> Result<String, String> {
         let _p2p_reload_guard = self.p2p_reload_lock.lock().await;
         let gid = generate_gid();
-        let out = options
-            .get("out")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let filename_hint = if out.is_empty() {
-            "download.torrent".to_string()
-        } else {
-            out.clone()
-        };
+        let given_name = options.get("out").and_then(Value::as_str);
+        let filename_hint = given_name
+            .filter(|name| !name.trim().is_empty())
+            .map(String::from)
+            .or_else(|| {
+                let content = torrent::read_torrent(&torrent_data).ok()?;
+                content.is_single_file.then_some(content.name)
+            })
+            .unwrap_or_else(|| "download.torrent".to_string());
 
         let (dir, tag) = self
             .resolve_routing_for_task(&options, &filename_hint)
@@ -403,7 +401,6 @@ impl TaskManager {
 
         let failed = task.status == TaskStatus::Error;
         self.tasks.write().await.push(task);
-        self.request_save();
         self.signal_task_list_change();
         if !failed {
             self.send_download_start(&gid);

@@ -34,7 +34,7 @@ pub enum EngineEvent {
 pub enum AppEvent {
     Task(EngineEvent),
     TaskListChanged,
-    UploadsChanged { ended: bool },
+    UploadsChanged,
 }
 
 impl EngineEvent {

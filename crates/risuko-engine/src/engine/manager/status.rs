@@ -14,7 +14,7 @@ impl TaskManager {
         self.tasks.find_task(&tasks, gid).map(read)
     }
 
-    pub async fn active_gids(&self) -> Vec<String> {
+    pub async fn active_gids(&self) -> HashSet<String> {
         self.read_tasks(|tasks| {
             let active = tasks.iter().filter(|t| t.status == TaskStatus::Active);
             active.map(|t| t.gid.clone()).collect()
@@ -74,10 +74,14 @@ impl TaskManager {
         .await
     }
 
-    pub async fn global_stat(&self) -> GlobalStat {
-        let mut stat = self.read_tasks(GlobalStat::of).await;
+    pub fn stat_of(&self, tasks: &[DownloadTask]) -> GlobalStat {
+        let mut stat = GlobalStat::of(tasks);
         stat.upload_speed = stat.upload_speed.saturating_add(self.slsk.upload_speed());
         stat
+    }
+
+    pub async fn global_stat(&self) -> GlobalStat {
+        self.read_tasks(|tasks| self.stat_of(tasks)).await
     }
 
     pub async fn get_global_stat(&self) -> Value {

@@ -259,6 +259,7 @@ impl TaskManager {
                 ad.cancel_token.cancel();
             }
         }
+        self.signal_task_list_change();
         self.reconcile_active_set().await;
         Ok(())
     }
@@ -281,6 +282,7 @@ impl TaskManager {
             task.start_at = None;
             task.schedule_missed = false;
         }
+        self.signal_task_list_change();
         self.reconcile_active_set().await;
         Ok(())
     }
@@ -344,6 +346,7 @@ impl TaskManager {
             result.extend(remaining);
             *guard = result;
         }
+        self.signal_task_list_change();
         self.reconcile_active_set().await;
         Ok(())
     }
@@ -395,11 +398,10 @@ impl TaskManager {
             };
 
             tasks.insert(insert_idx, task);
+            self.signal_task_list_change();
         }
 
-        Ok(Value::Number(serde_json::Number::from(
-            target_waiting_pos as u64,
-        )))
+        Ok(Value::from(target_waiting_pos))
     }
 }
 

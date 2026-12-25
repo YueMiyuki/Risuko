@@ -101,7 +101,7 @@ pub(super) fn should_seed(task: &DownloadTask, global: SeedGoal) -> bool {
 }
 
 pub(super) fn requests_stop_seeding(change: &Map<String, Value>, own: &Map<String, Value>) -> bool {
-    let seed_time = change.get("seed-time").and_then(parse_seed_time);
+    let seed_time = change.get("seed-time").and_then(json_u64);
     let keeps_seeding = change.get("keep-seeding").and_then(json_bool) == Some(true);
     let ratio = change
         .get("seed-ratio")
@@ -117,7 +117,7 @@ fn resolve_seed_goal(opts: &Map<String, Value>, global: SeedGoal) -> SeedGoal {
     if seeds_in_place(opts) {
         return SeedGoal::Forever;
     }
-    let minutes = opts.get("seed-time").and_then(parse_seed_time).unwrap_or(0);
+    let minutes = opts.get("seed-time").and_then(json_u64).unwrap_or(0);
     let ratio = opts
         .get("seed-ratio")
         .and_then(parse_seed_ratio)
@@ -169,7 +169,7 @@ pub(super) fn normalize_seed_limits(
         Some(_) => None,
         None => {
             let ratio = change.get("seed-ratio").and_then(parse_seed_ratio);
-            let minutes = change.get("seed-time").and_then(parse_seed_time);
+            let minutes = change.get("seed-time").and_then(json_u64);
             if ratio.is_none() && minutes.is_none() {
                 return;
             }

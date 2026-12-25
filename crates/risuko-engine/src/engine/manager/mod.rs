@@ -10,7 +10,7 @@ use super::error_code::classify_error;
 use super::events::{EngineEvent, EventBroadcaster};
 use super::http;
 use super::media;
-use super::options::{json_bool, parse_seed_ratio, parse_seed_time, EngineOptions, SeedGoal};
+use super::options::{json_bool, json_u64, parse_seed_ratio, EngineOptions, SeedGoal};
 use super::part_claim::{claim_part, DeletedTasks, PartClaim, UsedPaths, RESERVED_PARTS_OPTION};
 use super::routing::{resolve_routing, strip_part_suffix, TaskRoutingRule};
 use super::session::SessionManager;
@@ -67,6 +67,7 @@ mod workers;
 pub use add::{media_downloads_supported, uri_kind, UriKind};
 pub(super) use revlock::RevLock;
 pub(super) use torrents::saved_torrent_path_in;
+pub use torrents::seeds_in_place;
 
 use add::*;
 use ed2k_tasks::*;
@@ -1142,6 +1143,10 @@ impl TaskManager {
             .ok_or_else(|| format!("GID {} not found", gid))
     }
 
+    pub async fn effective_options(&self, options: &Map<String, Value>) -> Map<String, Value> {
+        self.options.read().await.merge_task_options(options)
+    }
+
     pub async fn get_global_option(&self) -> Value {
         Value::Object(self.options.read().await.global.clone())
     }
@@ -1167,6 +1172,7 @@ impl TaskManager {
     }
 
     fn signal_task_list_change(&self) {
+        self.request_save();
         self.task_list_changed.notify_one();
     }
 

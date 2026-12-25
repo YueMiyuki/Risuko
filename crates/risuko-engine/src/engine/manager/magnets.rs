@@ -192,7 +192,6 @@ impl TaskManager {
         let should_start_resolver = should_spawn_resolver && task.status == TaskStatus::Active;
         let failed = task.status == TaskStatus::Error;
         self.tasks.write().await.push(task);
-        self.request_save();
         self.signal_task_list_change();
         if should_start_resolver {
             self.spawn_magnet_metadata_resolver(gid.clone(), magnet_uri.to_string())
@@ -210,7 +209,7 @@ impl TaskManager {
         magnet_uri: &str,
         options: Map<String, Value>,
         timeout_secs: u64,
-    ) -> Result<Vec<torrent::TorrentFileInfo>, String> {
+    ) -> Result<torrent::TorrentContent, String> {
         let (engine, merged, generation) = {
             let _p2p_reload_guard = self.p2p_reload_lock.lock().await;
             let merged = self.options.read().await.merge_task_options(&options);

@@ -781,7 +781,7 @@ impl TorrentEngine {
         options: &Map<String, Value>,
         timeout_secs: u64,
         expected_generation: u64,
-    ) -> Result<Vec<TorrentFileInfo>, String> {
+    ) -> Result<TorrentContent, String> {
         let cancellation = self
             .magnet_cache
             .route_snapshot_for(expected_generation)
@@ -796,17 +796,17 @@ impl TorrentEngine {
         options: &Map<String, Value>,
         timeout_secs: u64,
         cancellation: CancellationToken,
-    ) -> Result<Vec<TorrentFileInfo>, String> {
+    ) -> Result<TorrentContent, String> {
         let session = self.get_session()?;
 
         if let Ok(magnet) = bt::Magnet::parse(magnet_uri) {
             if let Some(handle) = session.get(bt::TorrentIdOrHash::Hash(magnet.info_hash())) {
-                if let Ok(files) = handle.with_metadata(|meta| extract_file_details(&meta.info)) {
+                if let Ok(content) = handle.with_metadata(|meta| TorrentContent::of(&meta.info)) {
                     tracing::info!(
                         "Magnet already managed, resolved from session ({} files)",
-                        files.len()
+                        content.files.len()
                     );
-                    return Ok(files);
+                    return Ok(content);
                 }
             }
         }
@@ -829,13 +829,13 @@ impl TorrentEngine {
         }
         let meta = bt::parse_torrent(&torrent_bytes)
             .map_err(|e| format!("Failed to parse resolved metadata: {}", e))?;
-        let files = extract_file_details(&meta.info);
+        let content = TorrentContent::of(&meta.info);
         tracing::info!(
             "Magnet metadata resolved in {:?} ({} files)",
             start.elapsed(),
-            files.len()
+            content.files.len()
         );
-        Ok(files)
+        Ok(content)
     }
 
     async fn resolve_magnet_bytes_with_cancellation(
@@ -1200,6 +1200,10 @@ pub(crate) fn parse_torrent_file(data: &[u8]) -> Result<bt::TorrentMeta, String>
     bt::parse_torrent(data).map_err(|e| format!("Failed to add torrent: parse torrent: {e}"))
 }
 
+pub fn read_torrent(data: &[u8]) -> Result<TorrentContent, String> {
+    parse_torrent_file(data).map(|meta| TorrentContent::of(&meta.info))
+}
+
 fn extract_handle(response: bt::AddTorrentResponse) -> Result<TorrentHandle, String> {
     let already_managed = matches!(response, bt::AddTorrentResponse::AlreadyManaged(..));
     match response {
@@ -1515,6 +1519,22 @@ pub struct TorrentFileInfo {
     pub torrent_index: usize,
     pub path: String,
     pub length: u64,
+}
+
+pub struct TorrentContent {
+    pub name: String,
+    pub is_single_file: bool,
+    pub files: Vec<TorrentFileInfo>,
+}
+
+impl TorrentContent {
+    fn of(info: &bt::ValidatedTorrentMetaV1Info) -> Self {
+        Self {
+            name: info.name.clone(),
+            is_single_file: info.single_file_mode,
+            files: extract_file_details(info),
+        }
+    }
 }
 
 #[derive(Default)]

@@ -408,7 +408,7 @@ impl UploadSinkManager {
             .lock()
             .await
             .insert(job_id.clone(), cancel.clone());
-        self.announce(false);
+        self.announce();
 
         let this = self.clone();
         tokio::spawn(async move {
@@ -526,7 +526,7 @@ impl UploadSinkManager {
             job.status = JobStatus::Active;
             job.started_at = Some(now_secs());
         }
-        self.announce(false);
+        self.announce();
 
         let sink_runtime = match self.sink_runtime_for(&sink_record).await {
             Ok(r) => r,
@@ -627,7 +627,7 @@ impl UploadSinkManager {
             change(job);
             job.finished_at = Some(now_secs());
         }
-        self.announce(true);
+        self.announce();
     }
 
     async fn touch_sink_used(&self, sink_id: &str) {
@@ -647,8 +647,8 @@ impl UploadSinkManager {
         }
     }
 
-    fn announce(&self, ended: bool) {
-        self.event_sink.emit(AppEvent::UploadsChanged { ended });
+    fn announce(&self) {
+        self.event_sink.emit(AppEvent::UploadsChanged);
     }
 }
 
