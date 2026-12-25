@@ -140,10 +140,12 @@ impl Shared {
         }
         *final_url = Some(response.url().to_string());
 
+        let limit = work.end - work.start + 1;
         let sink = Sink::new(
             self.file.clone(),
             work.start,
             self.buffer,
+            Some(limit),
             Counters {
                 completed: self.completed.clone(),
                 piece: Some((self.plan.clone(), work.piece)),
@@ -154,7 +156,6 @@ impl Shared {
             throttle: &self.throttle,
             idle: self.idle,
         };
-        let limit = work.end - work.start + 1;
         match transfer(response.bytes_stream(), sink, Some(limit), flow).await {
             Ok(_) => Ok(()),
             Err(Broken::Cancelled) => Err(HttpError::Cancelled),

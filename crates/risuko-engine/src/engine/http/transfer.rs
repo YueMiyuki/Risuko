@@ -52,7 +52,16 @@ pub(super) struct Sink {
 }
 
 impl Sink {
-    pub(super) fn new(file: Arc<File>, offset: u64, capacity: usize, counters: Counters) -> Self {
+    pub(super) fn new(
+        file: Arc<File>,
+        offset: u64,
+        capacity: usize,
+        left: Option<u64>,
+        counters: Counters,
+    ) -> Self {
+        // Nothing needs a buffer larger than itself
+        let left = left.and_then(|left| usize::try_from(left).ok());
+        let capacity = left.map_or(capacity, |left| left.clamp(1, capacity));
         Self {
             file,
             counters: Arc::new(counters),

@@ -7,7 +7,10 @@ fn sink(file: File, capacity: usize) -> (Sink, Arc<AtomicU64>) {
         completed: completed.clone(),
         piece: None,
     };
-    (Sink::new(Arc::new(file), 0, capacity, counters), completed)
+    (
+        Sink::new(Arc::new(file), 0, capacity, None, counters),
+        completed,
+    )
 }
 
 #[tokio::test]

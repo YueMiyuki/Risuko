@@ -311,6 +311,7 @@ impl Single<'_> {
             file.clone(),
             offset,
             buffer_size(1),
+            length.checked_sub(offset).filter(|left| *left > 0),
             Counters {
                 completed: job.progress.completed.clone(),
                 piece: None,
