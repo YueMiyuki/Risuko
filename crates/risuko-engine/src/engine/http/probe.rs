@@ -55,8 +55,8 @@ pub(super) async fn probe_patiently(
     let mut attempt = 0;
     loop {
         let sent = Instant::now();
-        let error = match within(patience.idle, patience.cancel, probe(client, uri, headers)).await
-        {
+        let probing = probe(client, uri, headers, patience.cancel);
+        let error = match within(patience.idle, patience.cancel, probing).await {
             Ok(Ok(probe)) => return Ok(probe),
             Ok(Err(error)) => error,
             Err(Interrupted::Cancelled) => return Err(HttpError::Cancelled),
@@ -85,7 +85,12 @@ pub(super) async fn probe_patiently(
     }
 }
 
-async fn probe(client: &Client, uri: &str, headers: &HeaderMap) -> Result<Probe, HttpError> {
+async fn probe(
+    client: &Client,
+    uri: &str,
+    headers: &HeaderMap,
+    cancel: &CancellationToken,
+) -> Result<Probe, HttpError> {
     let response = client
         .get(uri)
         .headers(headers.clone())
@@ -94,11 +99,11 @@ async fn probe(client: &Client, uri: &str, headers: &HeaderMap) -> Result<Probe,
         .send()
         .await
         .map_err(|e| HttpError::Network(format!("Range probe request failed: {e}")))?;
-    let response = reply::refuse_cloudflare(response, uri).await?;
+    let response = reply::refuse_cloudflare(response, uri, cancel).await?;
 
     let status = response.status().as_u16();
     if status >= 400 {
-        reply::drain(response).await;
+        reply::drain(response, cancel).await;
         return Err(HttpError::ProbeStatus(status));
     }
     let answer = response.headers();

@@ -73,6 +73,15 @@ async fn change_option_retunes_the_running_task_limiter() {
     patch.insert("max-download-limit".into(), Value::from("0"));
     mgr.change_option("limited", patch).await.unwrap();
     assert_eq!(limiter.limit_bps(), 0);
+
+    limiter.set_limit(1);
+    let options = Map::from_iter([("max-upload-limit".to_string(), Value::from("5K"))]);
+    let patch = TaskPatch {
+        options: Some(options),
+        ..Default::default()
+    };
+    mgr.update_task("limited", patch).await.unwrap();
+    assert_eq!(limiter.limit_bps(), 0);
 }
 
 #[tokio::test]

@@ -45,7 +45,15 @@ pub fn profiles_from_options(
         .get("usenet-profiles")
         .or_else(|| options.get("usenetProfiles"))
         .ok_or("No Usenet provider profiles configured")?;
-    Vec::deserialize(value).map_err(|error| format!("Invalid Usenet provider profiles: {error}"))
+    let entries = value
+        .as_array()
+        .ok_or("Invalid Usenet provider profiles: not a list")?;
+    let read = |entry| {
+        UsenetProviderProfile::deserialize(entry)
+            .inspect_err(|error| tracing::warn!("Skipping an unreadable Usenet server: {error}"))
+            .ok()
+    };
+    Ok(entries.iter().filter_map(read).collect())
 }
 
 #[cfg(test)]

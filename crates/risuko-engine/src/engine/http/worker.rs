@@ -130,11 +130,11 @@ impl Shared {
             Err(Interrupted::Cancelled) => return Err(HttpError::Cancelled),
             Err(Interrupted::TimedOut) => return Err(network("read timeout".to_string())),
         };
-        let response = reply::refuse_cloudflare(response, uri).await?;
+        let response = reply::refuse_cloudflare(response, uri, &work.stop).await?;
         let status = response.status().as_u16();
         if let Err(error) = self.check(work, status, response.headers()) {
             if status >= 400 {
-                reply::drain(response).await;
+                reply::drain(response, &work.stop).await;
             }
             return Err(error);
         }

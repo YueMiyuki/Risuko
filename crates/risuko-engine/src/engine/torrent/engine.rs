@@ -148,7 +148,11 @@ impl TorrentEngine {
         self.magnet_cache.invalidate().await;
     }
 
-    pub async fn shutdown(self, wants_record: impl Fn(usize) -> bool) -> StoppedTorrents {
+    pub async fn release_ports(&self) {
+        self.session.release_ports().await;
+    }
+
+    pub async fn shutdown(&self, wants_record: impl Fn(usize) -> bool) -> StoppedTorrents {
         let handles: Vec<(usize, Arc<bt::ManagedTorrent>)> =
             self.session.with_torrents(|torrents| torrents.collect());
         let resume = self.session.shutdown_with_records(wants_record).await;

@@ -4,7 +4,10 @@ use risuko_http::header::{
 };
 use risuko_http::{RequestBuilder, Response};
 
+use tokio_util::sync::CancellationToken;
+
 use super::error::HttpError;
+use super::transfer::within;
 use crate::engine::util::redact_url;
 
 pub(super) fn text(headers: &HeaderMap, name: impl AsRef<str>) -> Option<&str> {
@@ -117,6 +120,7 @@ fn is_cloudflare_block(headers: &HeaderMap, status: u16) -> bool {
 pub(super) async fn refuse_cloudflare(
     response: Response,
     uri: &str,
+    cancel: &CancellationToken,
 ) -> Result<Response, HttpError> {
     let status = response.status().as_u16();
     if !is_cloudflare_block(response.headers(), status) {
@@ -133,13 +137,13 @@ pub(super) async fn refuse_cloudflare(
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
         .unwrap_or_else(|| "unknown".to_string());
-    drain(response).await;
+    drain(response, cancel).await;
     Err(HttpError::Cloudflare { host, status })
 }
 
-pub(super) async fn drain(response: Response) {
+pub(super) async fn drain(response: Response, cancel: &CancellationToken) {
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
-    let _ = tokio::time::timeout(LIMIT, response.bytes_limited(64 << 10)).await;
+    let _ = within(Some(LIMIT), cancel, response.bytes_limited(64 << 10)).await;
 }
 
 #[cfg(test)]

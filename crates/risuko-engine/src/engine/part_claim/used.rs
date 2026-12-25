@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::{lexically_normalize, normalized_path_key, strip_part, PART_SUFFIX};
 use crate::engine::task::{DownloadFile, DownloadTask, TaskKind, TaskStatus};
-use crate::engine::{slsk, usenet};
+use crate::engine::usenet;
 
 pub struct PathClaims {
     paths: HashSet<PathBuf>,
@@ -124,18 +124,11 @@ impl DeletedTasks {
         let mut used = UsedPaths::default();
         for task in tasks.iter().filter(|task| !self.gids.contains(&task.gid)) {
             let stopped = matches!(task.status, TaskStatus::Error | TaskStatus::Complete);
-            if task.kind == TaskKind::Slsk
-                && !matches!(task.status, TaskStatus::Complete | TaskStatus::Removed)
-            {
-                if let Some(part) = task
-                    .uris
-                    .first()
-                    .and_then(|uri| slsk::partial_path_for_uri(uri, &task.dir))
-                {
-                    let part_str = part.to_string_lossy().into_owned();
-                    if !stopped || shares_a_name(&final_name(&part_str)) {
-                        used.parts.push(part_str);
-                    }
+            let is_over = matches!(task.status, TaskStatus::Complete | TaskStatus::Removed);
+            if let Some(part) = task.swarm_partial().filter(|_| !is_over) {
+                let part = part.to_string_lossy().into_owned();
+                if !stopped || shares_a_name(&final_name(&part)) {
+                    used.parts.push(part);
                 }
                 continue;
             }

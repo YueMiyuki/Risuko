@@ -71,6 +71,7 @@ pub(crate) fn spawn(
         retry,
         script,
         retries: RetryQueue::default(),
+        resumes: JoinSet::new(),
         script_ran: HashSet::new(),
         scripts: JoinSet::new(),
     };
@@ -83,6 +84,8 @@ struct Policy {
     retry: RetryRules,
     script: ScriptRules,
     retries: RetryQueue,
+    // Each names the task it could not resume
+    resumes: JoinSet<Option<String>>,
     script_ran: HashSet<String>,
     scripts: JoinSet<()>,
 }
@@ -108,7 +111,12 @@ impl Policy {
                     }
                     Err(RecvError::Closed) => break,
                 },
-                _ = sleep_until_due(next_retry) => self.fire_due_retries().await,
+                _ = sleep_until_due(next_retry) => self.resume_failed(),
+                Some(resumed) = self.resumes.join_next(), if !self.resumes.is_empty() => {
+                    if let Ok(Some(gid)) = resumed {
+                        self.retries.forget(&gid);
+                    }
+                }
                 Some(_) = self.scripts.join_next(), if !self.scripts.is_empty() => {}
             }
         }
@@ -175,11 +183,11 @@ impl Policy {
         }
     }
 
-    async fn fire_due_retries(&mut self) {
+    fn resume_failed(&mut self) {
         for gid in self.retries.take_due() {
-            if !self.manager.retry(&gid).await {
-                self.retries.forget(&gid);
-            }
+            let manager = self.manager.clone();
+            self.resumes
+                .spawn(async move { (!manager.retry(&gid).await).then_some(gid) });
         }
     }
 }
@@ -457,6 +465,7 @@ mod tests {
             },
             script_ran: HashSet::new(),
             retries: RetryQueue::default(),
+            resumes: JoinSet::new(),
             scripts: JoinSet::new(),
         };
 

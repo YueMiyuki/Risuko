@@ -124,8 +124,8 @@ pub struct TaskManager {
     config_dir: PathBuf,
     p2p_reload_lock: tokio::sync::Mutex<()>,
     torrent_adds: Arc<tokio::sync::Mutex<()>>,
-    // Keeps the engine and the list in step while torrents are paused and resumed
-    torrent_switch: tokio::sync::Mutex<()>,
+    // Keeps the engine and the list in step while a torrent is paused or resumed
+    torrent_turns: TaskLocks,
     task_locks: TaskLocks,
     p2p_route_generation: Arc<AtomicU64>,
     torrent_resume_seq: AtomicU64,

@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) fn changes_limits(options: &Map<String, Value>) -> bool {
+    let limits = ["max-download-limit", "max-upload-limit"];
+    limits.iter().any(|key| options.contains_key(*key))
+}
+
 impl TaskManager {
     pub async fn change_option(
         &self,
@@ -29,9 +34,7 @@ impl TaskManager {
             }
             opts.insert("select-file".to_string(), Value::String(selection.clone()));
         }
-        let changes_limits = ["max-download-limit", "max-upload-limit"]
-            .iter()
-            .any(|key| opts.contains_key(*key));
+        let changes_limits = changes_limits(&opts);
 
         let mut tasks = self.tasks.write().await;
         let task = tasks
@@ -92,7 +95,7 @@ impl TaskManager {
         stop_seeding
     }
 
-    async fn apply_task_limits(&self, gid: &str, task_options: &Map<String, Value>) {
+    pub(super) async fn apply_task_limits(&self, gid: &str, task_options: &Map<String, Value>) {
         let merged = self.options.read().await.merge_task_options(task_options);
         let download = super::torrent::task_limit(&merged, "max-download-limit");
         let upload = super::torrent::task_limit(&merged, "max-upload-limit");

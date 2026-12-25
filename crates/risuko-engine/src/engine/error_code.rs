@@ -67,7 +67,7 @@ impl ErrorCode {
 
 impl ErrorCode {
     // Trying again cannot help with these
-    const PERMANENT: [Self; 24] = [
+    const PERMANENT: [Self; 25] = [
         Self::HTTP_UNAUTHORIZED,
         Self::HTTP_FORBIDDEN,
         Self::HTTP_NOT_FOUND,
@@ -86,6 +86,7 @@ impl ErrorCode {
         Self::MEDIA_FORMAT_UNAVAILABLE,
         Self::USENET_AUTH_FAILED,
         Self::USENET_ARTICLE_UNAVAILABLE,
+        Self::USENET_REPAIR_FAILED,
         Self::USENET_ARCHIVE_UNSAFE,
         Self::USENET_ARCHIVE_LIMIT,
         Self::P2P_HUB_STAY_AWAY,
@@ -366,22 +367,12 @@ const COUNTER_WORDS: [&str; 11] = [
     "worker", "retries",
 ];
 
-fn is_counter(haystack: &str, start: usize, end: usize) -> bool {
-    let before = &haystack[..start];
+fn is_counted(before: &str) -> bool {
     let word = before
         .trim_end()
         .rsplit(|c: char| !c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or_default();
-    if COUNTER_WORDS.contains(&word) {
-        return true;
-    }
-    let list_item = |c: char| c.is_ascii_digit() || c == ',' || c == ' ';
-    before.contains("unavailable segments:")
-        && before.trim_end_matches(list_item).ends_with(":[")
-        && haystack[end..]
-            .trim_start_matches(list_item)
-            .starts_with(']')
+        .next();
+    word.is_some_and(|word| COUNTER_WORDS.contains(&word))
 }
 
 fn contains_status(haystack: &str, code: &str) -> bool {
@@ -392,7 +383,7 @@ fn contains_status(haystack: &str, code: &str) -> bool {
         let before_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
         let after = i + code.len();
         let after_ok = after >= bytes.len() || !bytes[after].is_ascii_digit();
-        if before_ok && after_ok && !is_counter(haystack, i, after) {
+        if before_ok && after_ok && !is_counted(&haystack[..i]) {
             return true;
         }
         start = i + 1;
@@ -401,6 +392,8 @@ fn contains_status(haystack: &str, code: &str) -> bool {
 }
 
 fn keyword_text(msg: &str) -> String {
+    // The list at the end names files and counts articles
+    let (msg, _) = msg.split_once("unavailable segments:").unwrap_or((msg, ""));
     msg.split_whitespace()
         .filter(|token| !token.contains("://"))
         .collect::<Vec<_>>()
@@ -701,7 +694,7 @@ mod tests {
                 "torrent",
             ),
             (
-                "PAR2 recovery is insufficient: need 4 blocks, have 1; unavailable segments: archive.part1.rar:[503]",
+                "PAR2 recovery is insufficient: need 4 blocks, have 1; unavailable segments: connection refused.rar:[503]",
                 "PAR2 recovery is insufficient: need 4 blocks, have 1; unavailable segments: archive.part1.rar:[7]",
                 "usenet",
             ),

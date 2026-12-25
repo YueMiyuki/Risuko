@@ -143,7 +143,8 @@ impl Session<'_> {
             self.metadata.options.cleanup_mode.as_deref().or_else(|| {
                 (self.job.options().get("usenet-cleanup-mode")).and_then(Value::as_str)
             });
-        if CleanupMode::from_setting(configured) == CleanupMode::KeepAll {
+        let is_only_parity = self.files.keys().all(|&index| self.is_parity(index));
+        if is_only_parity || CleanupMode::from_setting(configured) == CleanupMode::KeepAll {
             return None;
         }
         let used_up = (self.files.iter())

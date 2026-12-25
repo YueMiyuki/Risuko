@@ -1,6 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{DownloadTask, TaskKind, TaskStatus};
+use crate::engine::part_claim::swarm_partial_path;
 use crate::engine::torrent::disk_component;
 
 const PART_SUFFIX: &str = ".part";
@@ -30,6 +31,11 @@ impl DownloadTask {
         let listed = || Some(self.files.first()?.uris.first()?.uri.as_str());
         let link = self.uris.first().map(String::as_str).or_else(listed);
         link.filter(|link| !link.trim().is_empty())
+    }
+
+    pub fn swarm_partial(&self) -> Option<PathBuf> {
+        let link = self.uris.first().filter(|_| self.kind.is_swarm())?;
+        swarm_partial_path(link, self.dir.trim())
     }
 
     pub fn name(&self) -> String {

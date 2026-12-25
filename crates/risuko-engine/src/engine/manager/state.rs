@@ -26,11 +26,11 @@ impl DownloadTask {
         self.usenet_warning = None;
     }
 
-    pub(super) fn can_pause(&self) -> bool {
+    pub fn can_pause(&self) -> bool {
         matches!(self.status, TaskStatus::Active | TaskStatus::Waiting)
     }
 
-    pub(super) fn can_resume(&self) -> bool {
+    pub fn can_resume(&self) -> bool {
         matches!(self.status, TaskStatus::Paused | TaskStatus::Error)
     }
 

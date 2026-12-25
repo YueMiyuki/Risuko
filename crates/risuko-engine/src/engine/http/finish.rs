@@ -1,50 +1,40 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::names::{part_path, sanitize_filename};
 use super::sidecar;
 use super::PART_SUFFIX;
 use crate::engine::resume_meta;
 use crate::engine::util::{is_cross_device_error, reserve_unique_path};
 
-pub fn relocate_partial(
-    old_dir: &str,
-    old_out: &str,
-    new_dir: &str,
-    new_out: &str,
+pub(in crate::engine) fn relocate_partial(from: &Path, to: &Path) -> Result<bool, String> {
+    let has_moved = move_part(from, to, sidecar::path)?;
+    if has_moved {
+        resume_meta::relocate(from, to);
+    }
+    Ok(has_moved)
+}
+
+// Moves a partial and the record beside it, unless one of them is already there
+pub(in crate::engine) fn move_part(
+    from: &Path,
+    to: &Path,
+    record_of: fn(&Path) -> PathBuf,
 ) -> Result<bool, String> {
-    if old_out.trim().is_empty() || new_out.trim().is_empty() {
-        return Err("Cannot relocate partial: output name is empty".to_string());
-    }
-    if old_dir == new_dir && old_out == new_out {
+    if !from.exists() {
         return Ok(false);
     }
-    let old_part = part_path(Path::new(old_dir), &sanitize_filename(old_out));
-    let new_part = part_path(Path::new(new_dir), &sanitize_filename(new_out));
-    if !old_part.exists() {
-        return Ok(false);
-    }
-    if old_part == new_part {
-        return Ok(true);
-    }
-    let old_meta = sidecar::path(&old_part);
-    let new_meta = sidecar::path(&new_part);
-    if new_part.exists() || new_meta.exists() {
-        let dest = if new_part.exists() {
-            new_part.display().to_string()
-        } else {
-            new_meta.display().to_string()
-        };
+    let (old_record, new_record) = (record_of(from), record_of(to));
+    if let Some(taken) = [to, &new_record].into_iter().find(|path| path.exists()) {
         return Err(format!(
-            "Cannot relocate partial: destination already exists ({dest})"
+            "Cannot relocate partial: destination already exists ({})",
+            taken.display()
         ));
     }
-    if let Some(parent) = new_part.parent() {
+    if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create destination dir {}: {e}", parent.display()))?;
     }
-    relocate_file_pair(&old_part, &new_part, &old_meta, &new_meta)?;
-    resume_meta::relocate(&old_part, &new_part);
+    relocate_file_pair(from, to, &old_record, &new_record)?;
     Ok(true)
 }
 

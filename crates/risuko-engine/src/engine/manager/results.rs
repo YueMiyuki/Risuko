@@ -143,10 +143,7 @@ impl TaskManager {
                 .filter(|t| {
                     gids.contains(&t.gid) && t.status != TaskStatus::Complete && t.kind.is_swarm()
                 })
-                .filter_map(|t| {
-                    let uri = t.uris.first()?;
-                    Some((t.gid.clone(), legacy_partial_path(uri, &t.dir)?))
-                })
+                .filter_map(|t| Some((t.gid.clone(), t.swarm_partial()?)))
                 .collect();
             if targets.is_empty() {
                 return;
@@ -157,7 +154,7 @@ impl TaskManager {
                     !gids.contains(&task.gid)
                         && !matches!(task.status, TaskStatus::Complete | TaskStatus::Removed)
                 })
-                .filter_map(partial_in_use)
+                .filter_map(partial_of)
                 .map(|part| crate::engine::part_claim::normalized_path_key(&part))
                 .collect();
             (targets, kept)
@@ -178,22 +175,5 @@ impl TaskManager {
             }
             let _ = tokio::fs::remove_file(crate::engine::segmented::map_path_for(&path)).await;
         }
-    }
-}
-
-fn partial_in_use(task: &DownloadTask) -> Option<PathBuf> {
-    let uri = task.uris.first()?;
-    match task.kind {
-        TaskKind::Http | TaskKind::Metalink if task.completed_length > 0 => {
-            Some(http::initial_part_path(&task.dir, &task.out, uri))
-        }
-        TaskKind::Ftp if task.completed_length > 0 => {
-            crate::engine::ftp::initial_part_path(&task.dir, &task.out, uri)
-        }
-        TaskKind::Ed2k => Some(crate::engine::ed2k::partial::part_path(
-            &ed2k_target(task)?.0,
-        )),
-        kind if kind.is_swarm() => legacy_partial_path(uri, &task.dir),
-        _ => None,
     }
 }

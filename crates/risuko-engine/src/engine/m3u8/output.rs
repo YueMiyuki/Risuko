@@ -49,11 +49,10 @@ pub(super) async fn assemble(
                 let _ = tokio::fs::remove_file(&output).await;
                 output = mp4;
             }
-            Err(e) if cancel.is_cancelled() => {
-                let _ = tokio::fs::remove_file(&output).await;
-                return Err(e);
+            Err(e) if !cancel.is_cancelled() => {
+                tracing::warn!("[m3u8] ffmpeg remux failed, keeping .ts output: {e}");
             }
-            Err(e) => tracing::warn!("[m3u8] ffmpeg remux failed, keeping .ts output: {e}"),
+            Err(_) => {}
         }
     }
     // the segments are still on disk, so a paused task keeps no output and joins again on resume

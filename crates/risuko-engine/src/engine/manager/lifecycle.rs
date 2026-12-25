@@ -61,7 +61,7 @@ impl TaskManager {
             config_dir: config_dir.to_path_buf(),
             p2p_reload_lock: tokio::sync::Mutex::new(()),
             torrent_adds: Arc::default(),
-            torrent_switch: tokio::sync::Mutex::new(()),
+            torrent_turns: TaskLocks::default(),
             task_locks: TaskLocks::default(),
             p2p_route_generation: Arc::default(),
             torrent_resume_seq: AtomicU64::new(0),
@@ -127,8 +127,12 @@ impl TaskManager {
         let stop_torrents = async {
             let te = self.torrent_engine.write().await.take();
             if let Some(te) = te {
-                let stopped = te.shutdown(|tid| recorded.contains(&tid)).await;
-                self.remember_stopped_torrents(stopped, &torrent_ids).await;
+                // The records do not wait for a router that answers late
+                let stop = async {
+                    let stopped = te.shutdown(|tid| recorded.contains(&tid)).await;
+                    self.remember_stopped_torrents(stopped, &torrent_ids).await;
+                };
+                tokio::join!(stop, te.release_ports());
             }
         };
         let stop_ed2k = async {

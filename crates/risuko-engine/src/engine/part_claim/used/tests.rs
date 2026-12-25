@@ -140,58 +140,56 @@ fn deleting_a_torrent_does_not_treat_a_non_torrent_file_as_replaced() {
 }
 
 #[test]
-fn soulseek_tasks_hold_their_hashed_part_file_by_status() {
-    let uri = "slsk://alice/Music/Album/01.flac?size=1024";
-    let part = slsk::partial_path_for_uri(uri, "/dl").unwrap();
-    let part_str = part.to_string_lossy().into_owned();
-    let make = |status| DownloadTask {
-        gid: "slsk-1".into(),
-        kind: TaskKind::Slsk,
-        status,
-        dir: "/dl".into(),
-        uris: vec![uri.into()],
-        files: vec![DownloadFile {
-            index: 1,
-            path: "/dl/custom-name.flac".into(),
-            length: 1024,
-            completed_length: 512,
-            selected: true,
-            uris: Vec::new(),
-        }],
-        ..Default::default()
-    };
-    let unrelated = DeletedTasks {
+fn swarm_tasks_hold_the_partial_named_after_their_link() {
+    let hash = "A".repeat(39);
+    let links = [
+        (
+            TaskKind::Slsk,
+            "slsk://alice/Music/Album/01.flac?size=1024".to_string(),
+        ),
+        (
+            TaskKind::Adc,
+            format!("adc://hub:1/?TTH={hash}&xl=1024&dn=01.flac"),
+        ),
+    ];
+    let deleted = |path: &str| DeletedTasks {
         gids: Vec::new(),
         downloads: vec![DeletedDownload {
             replaces_files: false,
             created_at: 1,
             info_hash: None,
-            paths: vec!["/dl/other.bin".into()],
+            paths: vec![path.to_string()],
         }],
     };
-    let matching = DeletedTasks {
-        gids: Vec::new(),
-        downloads: vec![DeletedDownload {
-            replaces_files: false,
-            created_at: 1,
-            info_hash: None,
-            paths: vec![part_str.clone()],
-        }],
-    };
-
-    for status in [TaskStatus::Active, TaskStatus::Waiting, TaskStatus::Paused] {
-        let claims = PathClaims::new(unrelated.paths_still_used(&[make(status)]));
-        assert!(claims.claims(&part), "{status:?}");
-    }
-
-    let err_unrelated = PathClaims::new(unrelated.paths_still_used(&[make(TaskStatus::Error)]));
-    assert!(!err_unrelated.claims(&part));
-    let err_matching = PathClaims::new(matching.paths_still_used(&[make(TaskStatus::Error)]));
-    assert!(err_matching.claims(&part));
-
-    for status in [TaskStatus::Complete, TaskStatus::Removed] {
-        let claims = PathClaims::new(matching.paths_still_used(&[make(status)]));
-        assert!(!claims.claims(&part), "{status:?}");
+    for (kind, uri) in links {
+        let part = super::super::swarm_partial_path(&uri, "/dl").unwrap();
+        let task = |status| DownloadTask {
+            kind,
+            status,
+            dir: "/dl".into(),
+            uris: vec![uri.clone()],
+            files: vec![DownloadFile {
+                path: "/dl/custom-name.flac".into(),
+                length: 1024,
+                completed_length: 512,
+                selected: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let holds = |status, deleted: DeletedTasks| {
+            let used = deleted.paths_still_used(&[task(status)]);
+            PathClaims::new(used).claims(&part)
+        };
+        let (own, other) = (part.to_str().unwrap(), "/dl/other.bin");
+        for status in [TaskStatus::Active, TaskStatus::Waiting, TaskStatus::Paused] {
+            assert!(holds(status, deleted(other)), "{kind:?} {status:?}");
+        }
+        assert!(holds(TaskStatus::Error, deleted(own)));
+        assert!(!holds(TaskStatus::Error, deleted(other)));
+        for status in [TaskStatus::Complete, TaskStatus::Removed] {
+            assert!(!holds(status, deleted(own)), "{kind:?} {status:?}");
+        }
     }
 }
 

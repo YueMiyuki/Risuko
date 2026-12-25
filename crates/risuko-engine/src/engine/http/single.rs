@@ -155,7 +155,7 @@ impl Single<'_> {
             Some(response) => response,
             None => self.request(existing, validator).await?,
         };
-        let response = reply::refuse_cloudflare(response, self.uri).await?;
+        let response = reply::refuse_cloudflare(response, self.uri, &self.job.cancel).await?;
 
         let status = response.status().as_u16();
         let range = (status == 206)
@@ -179,7 +179,7 @@ impl Single<'_> {
         let offset = match next {
             Next::Write(offset) => offset,
             Next::Finish => {
-                reply::drain(response).await;
+                reply::drain(response, &self.job.cancel).await;
                 progress.total.store(existing, Ordering::Relaxed);
                 return Ok(Finished {
                     path: self.complete(self.name).await?,
@@ -187,12 +187,12 @@ impl Single<'_> {
                 });
             }
             Next::Discard => {
-                reply::drain(response).await;
+                reply::drain(response, &self.job.cancel).await;
                 return Err(discard(part));
             }
             Next::Refuse(error) => {
                 tracing::warn!("Server refused {}: {error}", redact_url(self.uri));
-                reply::drain(response).await;
+                reply::drain(response, &self.job.cancel).await;
                 if status == 412 && validator.is_some() {
                     *skip_if_range = true;
                 }

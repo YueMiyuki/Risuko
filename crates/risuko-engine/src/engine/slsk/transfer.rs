@@ -20,12 +20,6 @@ pub fn partial_path_for_uri(uri: &str, dir: &str) -> Option<PathBuf> {
     Some(part_path(dir, &target))
 }
 
-pub(crate) fn partial_stem(uri: &str) -> String {
-    partial_path_for_uri(uri, "")
-        .and_then(|part| Some(part.file_stem()?.to_string_lossy().into_owned()))
-        .unwrap_or_default()
-}
-
 pub fn file_name_for_uri(uri: &str) -> Option<String> {
     parse_slsk_uri(uri)
         .ok()

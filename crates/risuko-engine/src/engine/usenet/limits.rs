@@ -67,10 +67,7 @@ pub fn validate_limits_override_value(
     };
     let free_space_reserve_bytes = match object.get("freeSpaceReserveBytes") {
         None => defaults.free_space_reserve_bytes,
-        Some(value) => value
-            .as_u64()
-            .filter(|reserve| *reserve <= defaults.free_space_reserve_bytes)
-            .ok_or(ArchiveSafetyError::HardCeiling)?,
+        Some(value) => value.as_u64().ok_or(ArchiveSafetyError::HardCeiling)?,
     };
     Ok(ArchiveLimits {
         max_entries: read("maxEntries", defaults.max_entries)?,
@@ -142,14 +139,16 @@ mod tests {
     fn limits_up_to_four_times_the_default_are_accepted() {
         let check = |value| validate_limits_override_value(small(), &value);
         assert_eq!(check(json!({ "maxEntries": 8 })).unwrap().max_entries, 8);
-        let reserve = check(json!({ "freeSpaceReserveBytes": 1 })).unwrap();
-        assert_eq!(reserve.free_space_reserve_bytes, 1);
+        for reserve in [1, 5000] {
+            let limits = check(json!({ "freeSpaceReserveBytes": reserve })).unwrap();
+            assert_eq!(limits.free_space_reserve_bytes, reserve);
+        }
         for refused in [
             json!({ "maxEntries": 9 }),
             json!({ "maxEntries": 0 }),
             json!({ "maxEntries": -1 }),
             json!({ "maxEntries": "many" }),
-            json!({ "freeSpaceReserveBytes": 21 }),
+            json!({ "freeSpaceReserveBytes": -1 }),
             json!([]),
         ] {
             assert_eq!(check(refused), Err(ArchiveSafetyError::HardCeiling));

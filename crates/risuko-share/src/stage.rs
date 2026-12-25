@@ -30,7 +30,9 @@ impl Stage {
     pub fn create(parent: &Path, records_dir: &Path) -> io::Result<Self> {
         let name = format!("{STAGE_PREFIX}{}", unique_name());
         let dir = parent.join(&name);
-        let canonical = std::fs::canonicalize(parent)?.join(&name);
+        // Some drives of a mapped network share have no canonical path on Windows
+        let canonical = std::fs::canonicalize(parent).or_else(|_| std::path::absolute(parent))?;
+        let canonical = canonical.join(&name);
         std::fs::create_dir_all(records_dir)?;
         let record = records_dir.join(format!("{RECORD_PREFIX}{}{RECORD_SUFFIX}", unique_name()));
         let mut file = File::create_new(&record)?;

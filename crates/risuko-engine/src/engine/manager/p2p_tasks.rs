@@ -15,7 +15,7 @@ impl Runner for P2pRunner {
     fn run(self: Arc<Self>, job: Job) -> BoxFuture<'static, Ended> {
         Box::pin(async move {
             let _claim =
-                claim_legacy_part(&self.tasks, &job.gid, job.uri(), &job.dir, &job.cancel).await?;
+                claim_swarm_part(&self.tasks, &job.gid, job.uri(), &job.dir, &job.cancel).await?;
             let ended = match self.kind {
                 TaskKind::Adc => crate::engine::adc::run_adc_download(&job).await,
                 TaskKind::Gnutella | TaskKind::G2 => {

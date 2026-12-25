@@ -88,7 +88,14 @@ impl Session {
     }
 
     pub async fn shutdown(&self) {
-        self.shutdown_with_records(|_| false).await;
+        tokio::join!(self.shutdown_with_records(|_| false), self.release_ports());
+    }
+
+    pub async fn release_ports(&self) {
+        let forwarding = self.port_forwarding.lock().take();
+        if let Some(forwarding) = forwarding {
+            forwarding.close().await;
+        }
     }
 
     pub async fn shutdown_with_records(
@@ -134,10 +141,6 @@ impl Session {
         let dht = self.dht.lock().clone();
         if let Some(dht) = dht {
             dht.persist_routing_state().await;
-        }
-        let forwarding = self.port_forwarding.lock().take();
-        if let Some(forwarding) = forwarding {
-            forwarding.close().await;
         }
         records.into_inner()
     }

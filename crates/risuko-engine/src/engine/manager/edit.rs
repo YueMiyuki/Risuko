@@ -5,6 +5,7 @@ mod patch;
 mod relocate;
 mod select;
 
+use options::changes_limits;
 #[cfg(test)]
 pub(super) use patch::apply_task_patch;
 pub(super) use patch::refresh_persisted_file_paths;
@@ -55,6 +56,7 @@ impl TaskManager {
             }
         }
 
+        let has_new_limits = changes.options.as_ref().is_some_and(changes_limits);
         let mut edit = self.stage_edit(gid, changes).await?;
         let trackers_added = self.announce_new_trackers(gid, &edit).await;
         let mut lingers = false;
@@ -81,6 +83,11 @@ impl TaskManager {
             }
         }
 
+        if has_new_limits {
+            let options = self.read_task(gid, |task| task.options.clone()).await;
+            self.apply_task_limits(gid, &options.unwrap_or_default())
+                .await;
+        }
         if edit.guard.take().is_some() {
             self.reconcile_active_set().await;
         }

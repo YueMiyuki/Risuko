@@ -1,133 +1,44 @@
 use super::*;
 use crate::engine::resume_meta::ResumeMeta;
-use crate::engine::CHUNK_META_SUFFIX;
 
-#[test]
-fn relocate_partial_moves_part_and_chunks_sidecar() {
-    let dir = tempfile::tempdir().unwrap();
-    let old_dir = dir.path().join("old");
-    let new_dir = dir.path().join("new");
-    std::fs::create_dir_all(&old_dir).unwrap();
-    std::fs::create_dir_all(&new_dir).unwrap();
-
-    let old_part = old_dir.join("file.bin.part");
-    let old_meta = {
-        let mut p = old_part.as_os_str().to_owned();
-        p.push(CHUNK_META_SUFFIX);
-        std::path::PathBuf::from(p)
-    };
-    std::fs::write(&old_part, b"partial-bytes").unwrap();
-    std::fs::write(&old_meta, b"{\"version\":2}").unwrap();
-
-    let moved = relocate_partial(
-        old_dir.to_str().unwrap(),
-        "file.bin",
-        new_dir.to_str().unwrap(),
-        "renamed.bin",
-    )
-    .expect("relocate");
-    assert!(moved);
-    assert!(!old_part.exists());
-    assert!(!old_meta.exists());
-    let new_part = new_dir.join("renamed.bin.part");
-    let new_meta = {
-        let mut p = new_part.as_os_str().to_owned();
-        p.push(CHUNK_META_SUFFIX);
-        std::path::PathBuf::from(p)
-    };
-    assert!(new_part.exists());
-    assert!(new_meta.exists());
-    assert_eq!(std::fs::read(&new_part).unwrap(), b"partial-bytes");
+fn old_and_new_part(root: &Path) -> (PathBuf, PathBuf) {
+    let part = root.join("old/file.bin.part");
+    std::fs::create_dir_all(root.join("old")).unwrap();
+    std::fs::write(&part, b"partial-bytes").unwrap();
+    (part, root.join("new/renamed.bin.part"))
 }
 
 #[test]
-fn relocate_partial_noop_when_unchanged() {
+fn a_partial_moves_with_its_records() {
     let dir = tempfile::tempdir().unwrap();
-    let moved = relocate_partial(
-        dir.path().to_str().unwrap(),
-        "a.bin",
-        dir.path().to_str().unwrap(),
-        "a.bin",
-    )
-    .unwrap();
-    assert!(!moved);
-}
-
-#[test]
-fn relocate_partial_strips_path_separators_from_output_names() {
-    let dir = tempfile::tempdir().unwrap();
-    let old_dir = dir.path().join("old");
-    let new_dir = dir.path().join("new");
-    std::fs::create_dir_all(&old_dir).unwrap();
-    std::fs::create_dir_all(&new_dir).unwrap();
-    std::fs::write(old_dir.join("safe.bin.part"), b"partial").unwrap();
-
-    let moved = relocate_partial(
-        old_dir.to_str().unwrap(),
-        "../safe.bin",
-        new_dir.to_str().unwrap(),
-        "subdir/renamed.bin",
-    )
-    .expect("relocate sanitized names");
-    assert!(moved);
-    assert!(new_dir.join("renamed.bin.part").exists());
-    assert!(!new_dir.join("subdir").exists());
-    assert!(!dir.path().join("safe.bin.part").exists());
-}
-
-#[test]
-fn relocate_partial_rejects_orphan_chunks_sidecar() {
-    let dir = tempfile::tempdir().unwrap();
-    let old_dir = dir.path().join("old");
-    let new_dir = dir.path().join("new");
-    std::fs::create_dir_all(&old_dir).unwrap();
-    std::fs::create_dir_all(&new_dir).unwrap();
-    std::fs::write(old_dir.join("file.bin.part"), b"partial").unwrap();
-    let dest_part = new_dir.join("file.bin.part");
-    let mut dest_meta = dest_part.as_os_str().to_owned();
-    dest_meta.push(CHUNK_META_SUFFIX);
-    std::fs::write(std::path::PathBuf::from(dest_meta), b"{}").unwrap();
-
-    let err = relocate_partial(
-        old_dir.to_str().unwrap(),
-        "file.bin",
-        new_dir.to_str().unwrap(),
-        "file.bin",
-    )
-    .expect_err("orphan sidecar");
-    assert!(err.contains("already exists"));
-    assert!(old_dir.join("file.bin.part").exists());
-}
-
-#[test]
-fn relocate_partial_moves_the_resume_record() {
-    let dir = tempfile::tempdir().unwrap();
-    let old_dir = dir.path().join("old");
-    let new_dir = dir.path().join("new");
-    std::fs::create_dir_all(&old_dir).unwrap();
-    std::fs::create_dir_all(&new_dir).unwrap();
-    let old_part = old_dir.join("file.bin.part");
-    std::fs::write(&old_part, b"partial-bytes").unwrap();
+    let (from, to) = old_and_new_part(dir.path());
+    std::fs::write(sidecar::path(&from), b"{\"version\":2}").unwrap();
     let record = ResumeMeta {
         etag: Some("\"v1\"".to_string()),
         ..Default::default()
     };
-    resume_meta::save(&old_part, &record);
+    resume_meta::save(&from, &record);
 
-    let moved = relocate_partial(
-        old_dir.to_str().unwrap(),
-        "file.bin",
-        new_dir.to_str().unwrap(),
-        "renamed.bin",
-    )
-    .expect("relocate");
+    assert_eq!(relocate_partial(&from, &to), Ok(true));
+    assert_eq!(std::fs::read(&to).unwrap(), b"partial-bytes");
+    assert!(sidecar::path(&to).exists());
+    assert_eq!(resume_meta::load(&to), Some(record));
+    assert!(!from.exists() && !sidecar::path(&from).exists());
+    assert!(!resume_meta::path(&from).exists());
 
-    assert!(moved);
-    assert!(!resume_meta::path(&old_part).exists());
-    assert_eq!(
-        resume_meta::load(&new_dir.join("renamed.bin.part")),
-        Some(record)
-    );
+    assert_eq!(relocate_partial(&from, &to), Ok(false));
+}
+
+#[test]
+fn a_partial_does_not_move_beside_the_record_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = old_and_new_part(dir.path());
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    std::fs::write(sidecar::path(&to), b"{}").unwrap();
+
+    let refused = relocate_partial(&from, &to).unwrap_err();
+    assert!(refused.contains("already exists"));
+    assert!(from.exists());
 }
 
 #[test]

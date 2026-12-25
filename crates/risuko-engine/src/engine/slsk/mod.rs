@@ -29,7 +29,6 @@ pub use folders::{folder_download_plan, single_file_dir};
 pub use risuko_slsk::{
     is_slsk_uri, parse_slsk_uri, BrowseStage, RemoteDir, RemoteFile, SlskTarget,
 };
-pub(crate) use transfer::partial_stem;
 pub use transfer::{file_name_for_uri, partial_path_for_uri, size_hint_for_uri};
 
 const SHARE_RETRY: Duration = Duration::from_secs(30);

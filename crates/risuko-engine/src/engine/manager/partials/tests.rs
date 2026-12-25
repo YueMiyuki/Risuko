@@ -209,7 +209,7 @@ async fn a_legacy_download_waits_for_the_writer_of_its_partial_and_then_refuses(
 
     let stopped = CancellationToken::new();
     stopped.cancel();
-    let claimed = claim_legacy_part(&mgr.tasks, "adc", &uri, &dl, &stopped).await;
+    let claimed = claim_swarm_part(&mgr.tasks, "adc", &uri, &dl, &stopped).await;
     assert_eq!(claimed.err().as_deref(), Some("cancelled"));
 }
 
@@ -224,12 +224,12 @@ async fn a_legacy_download_checks_the_owner_of_the_partial_once_it_holds_it() {
     std::fs::write(dir.path().join("a.bin.part"), b"theirs").unwrap();
     let go = CancellationToken::new();
 
-    let error = claim_legacy_part(&mgr.tasks, "me", &link("B"), &dl, &go).await;
+    let error = claim_swarm_part(&mgr.tasks, "me", &link("B"), &dl, &go).await;
     assert!(error
         .err()
         .unwrap()
         .contains("belongs to another unfinished download"));
-    let claim = claim_legacy_part(&mgr.tasks, "owner", &link("A"), &dl, &go).await;
+    let claim = claim_swarm_part(&mgr.tasks, "owner", &link("A"), &dl, &go).await;
     assert!(claim.unwrap().is_some());
 }
 

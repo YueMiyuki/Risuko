@@ -29,8 +29,7 @@ use settings::Settings;
 pub(crate) use client::load_cookie_jar;
 pub use client::{fetch_for_metalink_probe, fetch_for_nzb, ClientCache};
 pub use error::CLOUDFLARE_MARKER;
-pub use finish::relocate_partial;
-pub(super) use finish::{relocate_file_pair, sync_directory};
+pub(super) use finish::{move_part, relocate_file_pair, relocate_partial, sync_directory};
 pub(crate) use headers::{
     apply_netrc_auth, build_headers, static_headers_for_uri, COOKIE_HOST_OPTION,
     COOKIE_HTTP_OPTION, COOKIE_MIRRORS_OPTION,

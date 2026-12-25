@@ -126,7 +126,10 @@ impl RetryQueue {
     }
 
     pub fn pending(&self) -> usize {
-        self.tasks.values().filter_map(Retry::due).count()
+        let retries = self.tasks.values();
+        retries
+            .filter(|retry| retry.stage != Stage::Running)
+            .count()
     }
 }
 
@@ -215,9 +218,10 @@ mod tests {
         assert_eq!((queue.pending(), queue.take_due()), (1, Vec::new()));
         tokio::time::advance(Duration::from_secs(5)).await;
         assert_eq!(queue.take_due(), ["g"]);
-        assert_eq!((queue.pending(), queue.next_due()), (0, None));
+        assert_eq!((queue.pending(), queue.next_due()), (1, None));
 
         queue.started("g");
+        assert_eq!(queue.pending(), 0);
         assert!(queue.plan("g", &rules, Some("2")));
         assert!(!queue.plan("g", &rules, Some("2")));
         queue.started("g");

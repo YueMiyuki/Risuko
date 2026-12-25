@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::part_claim::swarm_partial_path;
 
 pub(super) fn resource_key(uri: &str) -> &str {
     uri.split('#').next().unwrap_or(uri)
@@ -49,7 +50,7 @@ async fn reserved_part_paths_where(
         .collect()
 }
 
-fn partial_of(task: &DownloadTask) -> Option<PathBuf> {
+pub(super) fn partial_of(task: &DownloadTask) -> Option<PathBuf> {
     let uri = task.uris.first()?;
     match task.kind {
         TaskKind::Http | TaskKind::Metalink if task.completed_length > 0 => {
@@ -61,20 +62,7 @@ fn partial_of(task: &DownloadTask) -> Option<PathBuf> {
         TaskKind::Ed2k => Some(crate::engine::ed2k::partial::part_path(
             &ed2k_target(task)?.0,
         )),
-        TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Slsk => {
-            legacy_partial_path(uri, &task.dir)
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn legacy_partial_path(uri: &str, dir: &str) -> Option<PathBuf> {
-    if crate::engine::adc::is_adc_uri(uri) {
-        crate::engine::adc::download::partial_path_for_uri(uri, dir)
-    } else if crate::engine::slsk::is_slsk_uri(uri) {
-        crate::engine::slsk::partial_path_for_uri(uri, dir)
-    } else {
-        crate::engine::gnutella::download::partial_path_for_uri(uri, dir)
+        _ => task.swarm_partial(),
     }
 }
 
@@ -88,7 +76,7 @@ fn recorded_ranges(map: &[u8], uri: &str) -> Option<crate::engine::segmented::Ra
 }
 
 async fn foreign_partial(tasks: &Arc<RevLock>, gid: &str, uri: &str, dir: &str) -> Option<PathBuf> {
-    let path = legacy_partial_path(uri, dir)?;
+    let path = swarm_partial_path(uri, dir)?;
     if !path.exists() {
         return None;
     }
@@ -117,14 +105,14 @@ async fn foreign_partial(tasks: &Arc<RevLock>, gid: &str, uri: &str, dir: &str) 
     crate::engine::part_claim::is_reserved(&reserved, &path).then_some(path)
 }
 
-pub(super) async fn claim_legacy_part(
+pub(super) async fn claim_swarm_part(
     tasks: &Arc<RevLock>,
     gid: &str,
     uri: &str,
     dir: &str,
     cancel_token: &CancellationToken,
 ) -> Result<Option<PartClaim>, String> {
-    let claim = match legacy_partial_path(uri, dir) {
+    let claim = match swarm_partial_path(uri, dir) {
         Some(path) => Some(claim_part(&path, cancel_token).await.map_err(|error| {
             if cancel_token.is_cancelled() {
                 "cancelled".to_string()

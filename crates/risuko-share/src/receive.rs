@@ -68,7 +68,9 @@ impl Job {
 
     async fn receive(&self, blobs_dir: &Path) -> Result<()> {
         self.check_cancelled()?;
-        tokio::fs::create_dir_all(&self.dest_dir).await.ok();
+        tokio::fs::create_dir_all(&self.dest_dir)
+            .await
+            .context("failed to create the destination folder")?;
         tokio::fs::create_dir_all(blobs_dir).await.ok();
         let ticket: BlobTicket = self.ticket.parse().context("invalid share ticket")?;
         self.check_destination().await?;

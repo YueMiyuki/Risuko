@@ -19,6 +19,17 @@ const MAX_NUMBERED_NAMES: u32 = 1000;
 
 pub(crate) struct PartClaim(PathBuf);
 
+// Adc, Gnutella, G2 and Soulseek name the partial after the link, whatever the file is called
+pub(crate) fn swarm_partial_path(uri: &str, dir: &str) -> Option<PathBuf> {
+    if super::adc::is_adc_uri(uri) {
+        super::adc::download::partial_path_for_uri(uri, dir)
+    } else if super::slsk::is_slsk_uri(uri) {
+        super::slsk::partial_path_for_uri(uri, dir)
+    } else {
+        super::gnutella::download::partial_path_for_uri(uri, dir)
+    }
+}
+
 fn strip_part(s: &str) -> Option<&str> {
     #[cfg(any(target_os = "macos", target_os = "android", windows))]
     let stem = {

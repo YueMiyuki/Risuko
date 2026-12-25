@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::future::join_all;
 
 enum RetryCookies {
     Given(Option<String>),
@@ -23,7 +24,7 @@ impl TaskManager {
         tracing::info!("[task:{gid}] Resuming");
         let not_paused = || format!("Task {gid} not found or not paused");
         let global_seed_goal = self.options.read().await.seed_goal();
-        let switch = self.torrent_switch.lock().await;
+        let turn = self.torrent_turns.lock(gid).await;
         let leaving = {
             let mut tasks = self.tasks.write().await;
             let task = tasks
@@ -37,14 +38,18 @@ impl TaskManager {
             }
             if task.kind == TaskKind::Torrent {
                 drop(tasks);
-                return self.unpause_torrent(gid, switch).await;
+                if !self.unpause_torrent(gid, turn).await? {
+                    self.retry_pending_magnets([gid]).await;
+                    self.ensure_active_magnet_resolvers().await;
+                }
+                return Ok(());
             }
             // Queued before the wait, so that a pause arriving meanwhile holds
             task.clear_failure();
             task.run_again();
             self.workers.stop(gid)
         };
-        drop(switch);
+        drop(turn);
         self.signal_task_list_change();
         // Its slot is taken until the worker of the pause has left
         if let Some(leaving) = leaving {
@@ -54,42 +59,35 @@ impl TaskManager {
         Ok(())
     }
 
-    async fn unpause_torrent(
-        &self,
-        gid: &str,
-        switch: tokio::sync::MutexGuard<'_, ()>,
-    ) -> Result<(), String> {
-        let mut has_torrent = false;
-        if let Some((engine, id)) = self.torrent_target(gid).await {
-            has_torrent = true;
-            engine.unpause(id).await.ok();
+    // Says whether the engine knows the torrent, a magnet still has to be looked up
+    async fn unpause_torrent(&self, gid: &str, turn: Turn) -> Result<bool, String> {
+        let target = self.torrent_target(gid).await;
+        if let Some((engine, id)) = &target {
+            engine.unpause(*id).await.ok();
         }
         self.torrent_resume_seq.fetch_add(1, Ordering::SeqCst);
 
-        {
+        let has_finished = {
             let mut tasks = self.tasks.write().await;
-            let Some(task) = tasks.iter_mut().find(|t| t.gid == gid && t.can_resume()) else {
-                let has_finished = tasks
-                    .iter()
-                    .any(|t| t.gid == gid && t.status == TaskStatus::Complete);
-                drop(tasks);
-                if has_torrent && has_finished {
-                    self.pause_torrents(&HashSet::from([gid.to_string()])).await;
+            match tasks.iter_mut().find(|t| t.gid == gid) {
+                Some(task) if task.can_resume() => {
+                    task.clear_failure();
+                    task.run_again();
+                    None
                 }
-                return Err(format!("Task {gid} not found or not paused"));
-            };
-            task.clear_failure();
-            task.run_again();
+                task => Some(task.is_some_and(|t| t.status == TaskStatus::Complete)),
+            }
+        };
+        if let Some(has_finished) = has_finished {
+            if let Some((engine, id)) = target.filter(|_| has_finished) {
+                engine.pause(id).await.ok();
+            }
+            return Err(format!("Task {gid} not found or not paused"));
         }
-        drop(switch);
+        drop(turn);
         self.signal_task_list_change();
-
-        if !has_torrent {
-            self.retry_pending_magnets([gid]).await;
-            self.ensure_active_magnet_resolvers().await;
-        }
         self.announce_running_torrent(gid).await;
-        Ok(())
+        Ok(target.is_some())
     }
 
     pub async fn unpause_all(&self) {
@@ -98,54 +96,40 @@ impl TaskManager {
 
     pub(crate) async fn unpause_all_but(&self, skipped: Option<TaskKind>) {
         let global_seed_goal = self.options.read().await.seed_goal();
-        let switch = self.torrent_switch.lock().await;
-        let mut torrents = HashSet::new();
-        {
-            let mut tasks = self.tasks.write().await;
-            for task in tasks.iter_mut().filter(|t| t.status == TaskStatus::Paused) {
-                if !finish_resumed_seeding_if_due(task, global_seed_goal, &self.events)
-                    && task.kind == TaskKind::Torrent
-                {
-                    torrents.insert(task.gid.clone());
-                }
-            }
-        }
-        self.unpause_torrents(&torrents).await;
-        self.torrent_resume_seq.fetch_add(1, Ordering::SeqCst);
-
-        let mut finished = HashSet::new();
+        let mut torrents = Vec::new();
         let mut leaving = Vec::new();
         {
             let mut tasks = self.tasks.write().await;
-            for task in tasks.iter_mut() {
-                let is_unpaused_torrent = torrents.contains(&task.gid);
-                if task.status == TaskStatus::Complete && is_unpaused_torrent {
-                    finished.insert(task.gid.clone());
-                }
-                let is_torrent = task.kind == TaskKind::Torrent;
-                if task.status != TaskStatus::Paused
+            for task in tasks.iter_mut().filter(|t| t.status == TaskStatus::Paused) {
+                if finish_resumed_seeding_if_due(task, global_seed_goal, &self.events)
                     || Some(task.kind) == skipped
-                    || is_torrent && !is_unpaused_torrent
                 {
+                    continue;
+                }
+                if task.kind == TaskKind::Torrent {
+                    torrents.push(task.gid.clone());
                     continue;
                 }
                 task.clear_failure();
                 task.run_again();
                 leaving.extend(self.workers.stop(&task.gid));
-                if task.rechecks_finished_files() {
-                    self.signal_task_list_change();
-                } else if is_torrent {
-                    self.send_download_start(&task.gid);
-                }
             }
         }
-        self.retry_pending_magnets(torrents.iter().map(String::as_str))
-            .await;
-        self.pause_torrents(&finished).await;
-        drop(switch);
         self.signal_task_list_change();
-        all_leave_within(&leaving, WORKER_EXIT_TIMEOUT).await;
-        self.try_start_next().await;
+        let resume_torrents = async {
+            let resume = async |gid: &String| {
+                let turn = self.torrent_turns.lock(gid).await;
+                let _ = self.unpause_torrent(gid, turn).await;
+            };
+            join_all(torrents.iter().map(resume)).await;
+            self.retry_pending_magnets(torrents.iter().map(String::as_str))
+                .await;
+        };
+        let start_others = async {
+            all_leave_within(&leaving, WORKER_EXIT_TIMEOUT).await;
+            self.try_start_next().await;
+        };
+        tokio::join!(resume_torrents, start_others);
     }
 
     pub async fn restart_task(&self, gid: &str) -> Result<(), String> {

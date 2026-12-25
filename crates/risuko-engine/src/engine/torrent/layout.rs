@@ -148,6 +148,7 @@ fn map_path_components(rel: &str, map: impl Fn(&str) -> String) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
     use super::super::test_torrents::v1_torrent;
     use super::*;
 
