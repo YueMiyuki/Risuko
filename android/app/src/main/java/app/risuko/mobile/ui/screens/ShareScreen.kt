@@ -305,7 +305,7 @@ private fun IncomingSheet(
             Text(texts.t("share.incoming-pending"), style = MaterialTheme.typography.bodyMedium)
         }
         if (session.files.isNotEmpty()) {
-            val count = texts.tArgs("share.n-files", "{{count}} files", "count" to session.files.size)
+            val count = texts.tArgs("share.n-files", "count" to session.files.size)
             val total = texts.size(session.files.sumOf { it.size })
             Text("$count · $total", style = MaterialTheme.typography.titleMedium)
             // Bounded, so that the folder and the button stay in reach however many files are offered

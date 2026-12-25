@@ -83,20 +83,20 @@ fun EditTaskSheet(
             val saved = tasks.edit(task, if (task.isTorrent) task.name else name, dir, changed, minutes)
             isSaving = false
             saved.onSuccess {
-                Repository.say(texts.t("task.edit-success", "Task updated"))
+                Repository.say(texts.t("task.edit-success"))
                 onSaved(it)
             }.onFailure { error = it.message }
         }
     }
 
     TaskSheet(
-        title = texts.t("task.edit-dialog-title", "Edit task"),
+        title = texts.t("task.edit-dialog-title"),
         onDismiss = onDismiss,
         error = (error ?: loadError.takeIf { detail == null })?.let(texts::isolate),
         actions = {
-            TextButton(onClick = onDismiss, enabled = !isSaving) { Text(texts.t("app.cancel", "Cancel")) }
+            TextButton(onClick = onDismiss, enabled = !isSaving) { Text(texts.t("app.cancel")) }
             BusyButton(
-                texts.t("task.edit-confirm", "Save"),
+                texts.t("task.edit-confirm"),
                 onClick = ::save,
                 isBusy = isSaving,
                 // Fields show the task's own values only once they are read
@@ -105,34 +105,34 @@ fun EditTaskSheet(
         },
     ) {
         if (!task.isTorrent) {
-            Field(name, { name = it }, texts.t("task.task-out", "File name"))
+            Field(name, { name = it }, texts.t("task.task-out"))
         }
         FolderField(dir, { dir = it }, texts, onPickDirectory)
         fun draft(key: String) = drafts[key] ?: shownOption(options, key)
-        val limitHint = texts.t("task.edit-speed-limit-placeholder", "0 or empty = unlimited (e.g. 500K)")
+        val limitHint = texts.t("task.edit-speed-limit-placeholder")
         Field(
             draft(DOWNLOAD_LIMIT),
             { drafts = drafts + (DOWNLOAD_LIMIT to it) },
-            texts.t("preferences.transfer-speed-download", "Download limit"),
+            texts.t("preferences.transfer-speed-download"),
             hint = limitHint,
         )
         Field(
             draft(UPLOAD_LIMIT),
             { drafts = drafts + (UPLOAD_LIMIT to it) },
-            texts.t("preferences.transfer-speed-upload", "Upload limit"),
+            texts.t("preferences.transfer-speed-upload"),
             hint = limitHint,
         )
         Field(
             draft(SPLIT),
             { drafts = drafts + (SPLIT to it) },
-            texts.t("task.task-split", "Splits"),
+            texts.t("task.task-split"),
             keyboard = KeyboardType.Number,
         )
         if (canDelay) {
             Field(
                 delay,
                 { delay = it },
-                texts.t("app.mobile.delay-start-minutes", "Delay start (minutes)"),
+                texts.t("app.mobile.delay-start-minutes"),
                 keyboard = KeyboardType.Number,
             )
         }

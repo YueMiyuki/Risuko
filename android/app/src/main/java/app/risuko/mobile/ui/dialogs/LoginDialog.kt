@@ -80,7 +80,7 @@ fun LoginDialog(
 
     Sheet(texts.t(if (signedIn.isLoggedIn) "sync.cloud-sync" else "sync.login-title"), onDismiss) {
         if (signedIn.isLoggedIn) {
-            Text(texts.tArgs("sync.login-logged-in-as", "sync.login-logged-in-as", "email" to signedIn.label.orEmpty()))
+            Text("${texts.t("sync.login-logged-in-as")} ${texts.isolate(signedIn.label.orEmpty())}")
             Problem(problem)
             BusyButton(
                 texts.t("sync.logout"),

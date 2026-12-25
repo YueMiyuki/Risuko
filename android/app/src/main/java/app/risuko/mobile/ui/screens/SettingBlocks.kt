@@ -235,7 +235,7 @@ private fun TrackersBlock(env: SettingsEnv, setting: Setting) {
     Column {
         RowItem(
             texts.t(setting.label),
-            value = texts.tArgs("app.mobile.server-count", "{{count}}", "count" to trackers.size),
+            value = texts.tArgs("app.mobile.server-count", "count" to trackers.size),
             onClick = { isOpen = true },
             trailing = {
                 BusyButton(

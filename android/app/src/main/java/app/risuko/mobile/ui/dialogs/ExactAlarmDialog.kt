@@ -15,7 +15,7 @@ fun ExactAlarmDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(texts.t("app.mobile.exact-alarm-title", "Start downloads on time?")) },
+        title = { Text(texts.t("app.mobile.exact-alarm-title")) },
         text = {
             Text(
                 texts.t(
@@ -26,12 +26,12 @@ fun ExactAlarmDialog(
         },
         confirmButton = {
             Button(onClick = onOpenSettings) {
-                Text(texts.t("app.mobile.exact-alarm-open", "Open settings"))
+                Text(texts.t("app.mobile.exact-alarm-open"))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text(texts.t("app.mobile.exact-alarm-later", "Not now"))
+                Text(texts.t("app.mobile.exact-alarm-later"))
             }
         },
     )

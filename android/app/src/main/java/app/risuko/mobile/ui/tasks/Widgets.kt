@@ -94,16 +94,16 @@ internal fun FolderField(
     Field(
         value = value,
         onValueChange = onValueChange,
-        label = texts.t("task.task-dir", "Save to"),
+        label = texts.t("task.task-dir"),
         // A folder that has no path on the device comes back as a content address
         hint = if (value.startsWith("content://")) {
-            texts.t("app.mobile.folder-unmapped", "This folder has no path on the device. Choose another one.")
+            texts.t("app.mobile.folder-unmapped")
         } else {
             null
         },
         trailing = {
             IconButton(onClick = { onPickDirectory { picked -> if (!picked.isNullOrBlank()) onValueChange(picked) } }) {
-                Icon(RisukoIcons.FolderOpen, contentDescription = texts.t("app.browse", "Browse"))
+                Icon(RisukoIcons.FolderOpen, contentDescription = texts.t("app.browse"))
             }
         },
     )

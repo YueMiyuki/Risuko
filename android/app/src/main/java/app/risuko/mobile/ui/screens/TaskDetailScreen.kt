@@ -70,11 +70,11 @@ import app.risuko.mobile.ui.tasks.summary
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
 
-private enum class DetailTab(val key: String, val fallback: String) {
-    General("task.detail-tab-general", "General"),
-    Files("task.detail-tab-files", "Files"),
-    Peers("task.detail-tab-peers", "Peers"),
-    Trackers("task.detail-tab-trackers", "Trackers"),
+private enum class DetailTab(val label: String) {
+    General("task.detail-tab-general"),
+    Files("task.detail-tab-files"),
+    Peers("task.detail-tab-peers"),
+    Trackers("task.detail-tab-trackers"),
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -124,7 +124,7 @@ fun TaskDetailScreen(
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(RisukoIcons.ArrowBack, contentDescription = texts.t("sync.login-back", "Back"))
+                        Icon(RisukoIcons.ArrowBack, contentDescription = texts.t("sync.login-back"))
                     }
                 },
                 actions = {
@@ -142,7 +142,7 @@ fun TaskDetailScreen(
         Column(modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
             if (task == null) {
                 Text(
-                    loadError?.let(texts::isolate) ?: texts.t("stats.loading", "Loading..."),
+                    loadError?.let(texts::isolate) ?: texts.t("stats.loading"),
                     modifier = Modifier.padding(Inset.Page),
                 )
                 return@Column
@@ -156,11 +156,7 @@ fun TaskDetailScreen(
                     divider = {},
                 ) {
                     for (entry in tabs) {
-                        Tab(
-                            selected = shown == entry,
-                            onClick = { tab = entry },
-                            text = { Text(texts.t(entry.key, entry.fallback)) },
-                        )
+                        Tab(selected = shown == entry, onClick = { tab = entry }, text = { Text(texts.t(entry.label)) })
                     }
                 }
             }
@@ -204,26 +200,26 @@ private fun DetailMenu(
 ) {
     var isOpen by remember { mutableStateOf(false) }
     val entries = listOfNotNull(
-        TaskAction(RisukoIcons.Edit, texts.t("task.edit-task", "Edit"), onEdit),
+        TaskAction(RisukoIcons.Edit, texts.t("task.edit-task"), onEdit),
         if (task.canCheckFiles && task.state != TaskState.Checking) {
-            TaskAction(RisukoIcons.Refresh, texts.t("task.check-files", "Check files again")) {
+            TaskAction(RisukoIcons.Refresh, texts.t("task.check-files")) {
                 viewModel.tasks.checkFiles(task.gid, task.name)
             }
         } else {
             null
         },
         if (task.state == TaskState.Complete) {
-            TaskAction(RisukoIcons.Refresh, texts.t("task.restart-task", "Restart")) {
+            TaskAction(RisukoIcons.Refresh, texts.t("task.restart-task")) {
                 viewModel.tasks.restart(task.gid)
             }
         } else {
             null
         },
-        TaskAction(RisukoIcons.Delete, texts.t("task.delete-task", "Delete"), onDelete),
+        TaskAction(RisukoIcons.Delete, texts.t("task.delete-task"), onDelete),
     )
     Box {
         IconButton(onClick = { isOpen = true }) {
-            Icon(RisukoIcons.MoreVert, contentDescription = texts.t("task.more-actions", "More actions"))
+            Icon(RisukoIcons.MoreVert, contentDescription = texts.t("task.more-actions"))
         }
         DropdownMenu(expanded = isOpen, onDismissRequest = { isOpen = false }) {
             for (entry in entries) {

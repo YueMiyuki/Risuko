@@ -150,13 +150,7 @@ class MainActivity : ComponentActivity() {
             val failed = uris.size - staged.size
             if (failed > 0) {
                 Repository.texts.first { it.strings.isNotEmpty() }.let { texts ->
-                    viewModel.showToast(
-                        texts.tArgs(
-                            "app.mobile.import-failed",
-                            "Couldn't open some of the files ({{count}})",
-                            "count" to failed,
-                        ),
-                    )
+                    viewModel.showToast(texts.tArgs("app.mobile.import-failed", "count" to failed))
                 }
             }
             onStaged(staged)
@@ -200,7 +194,7 @@ class MainActivity : ComponentActivity() {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         } catch (_: ActivityNotFoundException) {
             val texts = Repository.texts.value
-            viewModel.showToast(texts.t("app.mobile.no-app-handler", "No app available to open this item"))
+            viewModel.showToast(texts.t("app.mobile.no-app-handler"))
         }
     }
 

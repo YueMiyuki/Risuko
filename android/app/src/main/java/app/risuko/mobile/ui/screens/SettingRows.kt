@@ -162,7 +162,7 @@ internal fun shownValue(texts: Texts, setting: Setting): String {
 
 // Everything that is typed: the row shows the value, a dialog changes it
 private fun hintOf(texts: Texts, setting: Setting) =
-    if (setting.hint.isEmpty()) "" else texts.tArgs(setting.hint, setting.hint, "port" to setting.text)
+    if (setting.hint.isEmpty()) "" else texts.tArgs(setting.hint, "port" to setting.text)
 
 @Composable
 private fun TypedItem(env: SettingsEnv, setting: Setting) {

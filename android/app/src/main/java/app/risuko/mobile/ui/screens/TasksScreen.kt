@@ -117,10 +117,10 @@ fun TasksScreen(
             val single = selected.singleOrNull()
             SelectionActions(
                 listOfNotNull(
-                    TaskAction(RisukoIcons.PlayArrow, texts.t("task.resume-task", "Resume")) {
+                    TaskAction(RisukoIcons.PlayArrow, texts.t("task.resume-task")) {
                         viewModel.tasks.resumeSelected()
                     },
-                    TaskAction(RisukoIcons.Pause, texts.t("task.pause-task", "Pause")) {
+                    TaskAction(RisukoIcons.Pause, texts.t("task.pause-task")) {
                         viewModel.tasks.pauseSelected()
                     },
                     single?.takeIf { it.canOpen() }?.let { task ->
@@ -129,9 +129,9 @@ fun TasksScreen(
                         }
                     },
                     single?.let { task ->
-                        TaskAction(RisukoIcons.Edit, texts.t("task.edit-task", "Edit")) { onEditTask(task) }
+                        TaskAction(RisukoIcons.Edit, texts.t("task.edit-task")) { onEditTask(task) }
                     },
-                    TaskAction(RisukoIcons.Delete, texts.t("task.delete-task", "Delete")) { delete(selected) },
+                    TaskAction(RisukoIcons.Delete, texts.t("task.delete-task")) { delete(selected) },
                 ),
             )
         }
@@ -152,7 +152,7 @@ private fun NoTasks(texts: Texts, modifier: Modifier) {
             modifier = Modifier.size(48.dp),
         )
         Text(
-            texts.t("task.no-task", "There are no current tasks"),
+            texts.t("task.no-task"),
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,

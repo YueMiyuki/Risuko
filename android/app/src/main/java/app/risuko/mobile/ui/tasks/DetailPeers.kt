@@ -38,7 +38,7 @@ internal fun PeersTab(peers: List<Peer>, texts: Texts) {
         verticalArrangement = Arrangement.spacedBy(Gap.Group),
     ) {
         if (peers.isEmpty()) {
-            item { Quiet(texts.t("task.no-peers", "No peers connected")) }
+            item { Quiet(texts.t("task.no-peers")) }
         }
         // One address can be connected twice, so it is no key
         items(peers) { peer ->
@@ -84,12 +84,12 @@ internal fun TrackersTab(trackers: List<String>, state: DetailState, texts: Text
                 Field(
                     value = input,
                     onValueChange = { input = it },
-                    label = texts.t("app.mobile.add-tracker-placeholder", "Add tracker URL"),
+                    label = texts.t("app.mobile.add-tracker-placeholder"),
                     keyboard = KeyboardType.Uri,
                     modifier = Modifier.weight(1f),
                 )
                 BusyButton(
-                    texts.t("task.edit-mirror-add", "Add"),
+                    texts.t("task.edit-mirror-add"),
                     isBusy = isAdding,
                     enabled = input.isNotBlank(),
                     onClick = {
@@ -99,7 +99,7 @@ internal fun TrackersTab(trackers: List<String>, state: DetailState, texts: Text
                             isAdding = false
                             added.onSuccess {
                                 input = ""
-                                viewModel.showToast(texts.t("task.edit-success", "Task updated"))
+                                viewModel.showToast(texts.t("task.edit-success"))
                             }.onFailure { viewModel.showToast(it.message.orEmpty()) }
                         }
                     },

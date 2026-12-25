@@ -162,7 +162,7 @@ private fun SwipeHint(direction: SwipeToDismissBoxValue, action: TaskAction, tex
     ) {
         Icon(
             if (isDelete) RisukoIcons.Delete else action.icon,
-            contentDescription = if (isDelete) texts.t("task.delete-task", "Delete task") else action.label,
+            contentDescription = if (isDelete) texts.t("task.delete-task") else action.label,
             tint = if (isDelete) {
                 MaterialTheme.colorScheme.onErrorContainer
             } else {

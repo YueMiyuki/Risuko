@@ -15,7 +15,7 @@ data class Texts(
         return if (isUntranslated) mark(text, '\u2066') else text
     }
 
-    fun tArgs(key: String, fallback: String, vararg args: Pair<String, Any?>): String {
+    fun tArgs(key: String, vararg args: Pair<String, Any?>, fallback: String = key): String {
         val one = "${key}_one".takeIf { it in strings && args.any { (_, value) -> value?.toString() == "1" } }
         var out = t(one ?: key, fallback)
         for ((name, value) in args) {
@@ -41,20 +41,28 @@ data class Texts(
     fun sizeOf(done: Long, total: Long): String = isolate("${formatBytes(done)} / ${formatBytes(total)}")
 }
 
+// Three digits, as on the desktop
 fun formatBytes(bytes: Long): String {
-    if (bytes < 1024L) return "$bytes B"
-    val kb = bytes / 1024.0
-    if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
-    val mb = kb / 1024.0
-    if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
-    return String.format(Locale.US, "%.2f GB", mb / 1024.0)
+    val units = listOf("B", "KB", "MB", "GB", "TB", "PB")
+    var value = bytes.toDouble()
+    var unit = 0
+    while (value >= 1024 && unit < units.lastIndex) {
+        value /= 1024
+        unit++
+    }
+    val digits = when {
+        unit == 0 || value >= 100 -> 0
+        value >= 10 -> 1
+        else -> 2
+    }
+    return String.format(Locale.US, "%.${digits}f ${units[unit]}", value)
 }
 
 fun checkedFilesText(texts: Texts, event: CoreEvent.FilesChecked): String {
-    val (key, fallback) = when {
-        event.missing <= 0L -> "task.check-files-complete" to "The files of {{taskName}} are complete"
-        event.isPaused -> "task.check-files-missing" to "{{taskName}}: {{size}} missing or damaged"
-        else -> "task.check-files-damaged" to "{{taskName}}: {{size}} missing or damaged, downloading it again"
+    val key = when {
+        event.missing <= 0L -> "task.check-files-complete"
+        event.isPaused -> "task.check-files-missing"
+        else -> "task.check-files-damaged"
     }
-    return texts.tArgs(key, fallback, "taskName" to event.name, "size" to formatBytes(event.missing))
+    return texts.tArgs(key, "taskName" to event.name, "size" to formatBytes(event.missing))
 }

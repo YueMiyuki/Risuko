@@ -128,19 +128,19 @@ object RisukoNotifications {
         when (event) {
             is CoreEvent.DownloadComplete -> {
                 val title = if (event.isSeeding) {
-                    texts.t("task.bt-download-complete-notify", "BT Download Completed, seeding...")
+                    texts.t("task.bt-download-complete-notify", "Download finished, now seeding")
                 } else {
-                    texts.t("task.download-complete-notify", "Download Completed")
+                    texts.t("task.download-complete-notify", "Download finished")
                 }
-                val tip = texts.t("task.bt-download-complete-tips", "Tips: You can stop a task to end its seeding")
+                val tip = texts.t("task.bt-download-complete-tips", "Stop the task to end seeding")
                 val body = if (event.isSeeding) "${event.name}\n$tip" else event.name
                 RisukoForegroundService.postTaskEvent(context, event.gid, title, body)
             }
             is CoreEvent.DownloadFailed -> if (!event.willRetry) {
                 val title = texts.tArgs(
                     "task.download-error-message",
-                    "Error occurred when downloading {{taskName}}",
                     "taskName" to event.name,
+                    fallback = "Couldn't download {{taskName}}",
                 )
                 RisukoForegroundService.postTaskEvent(context, event.gid, title, event.message.ifBlank { event.name })
             }

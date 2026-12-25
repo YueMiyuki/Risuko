@@ -81,7 +81,7 @@ internal fun ListBar(
                 Text(config.engineMode)
             }
             IconButton(onClick = onSearch) {
-                Icon(RisukoIcons.Search, contentDescription = texts.t("task.filter-placeholder", "Filter by name"))
+                Icon(RisukoIcons.Search, contentDescription = texts.t("task.filter-placeholder"))
             }
             ListMenu(texts, viewModel, query)
         },
@@ -99,22 +99,22 @@ private fun ListMenu(texts: Texts, viewModel: RisukoViewModel, query: TaskQuery)
         action()
     }
     IconButton(onClick = { isOpen = true }) {
-        Icon(RisukoIcons.MoreVert, contentDescription = texts.t("task.more-actions", "More actions"))
+        Icon(RisukoIcons.MoreVert, contentDescription = texts.t("task.more-actions"))
     }
     DropdownMenu(expanded = isOpen, onDismissRequest = { isOpen = false }) {
         DropdownMenuItem(
-            text = { Text(texts.t("task.resume-all-task", "Resume all")) },
+            text = { Text(texts.t("task.resume-all-task")) },
             leadingIcon = { Icon(RisukoIcons.PlayArrow, contentDescription = null) },
             onClick = { close { viewModel.tasks.resumeAll() } },
         )
         DropdownMenuItem(
-            text = { Text(texts.t("task.pause-all-task", "Pause all")) },
+            text = { Text(texts.t("task.pause-all-task")) },
             leadingIcon = { Icon(RisukoIcons.Pause, contentDescription = null) },
             onClick = { close { viewModel.tasks.pauseAll() } },
         )
         HorizontalDivider()
         Text(
-            texts.t("task.sort", "Sort by"),
+            texts.t("task.sort"),
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = Inset.Well, vertical = Gap.Peer),
@@ -127,7 +127,7 @@ private fun ListMenu(texts: Texts, viewModel: RisukoViewModel, query: TaskQuery)
             )
         }
         DropdownMenuItem(
-            text = { Text(texts.t("task.sort-descending", "Descending")) },
+            text = { Text(texts.t("task.sort-descending")) },
             leadingIcon = { Checkbox(checked = query.isDescending, onCheckedChange = null) },
             onClick = { close { viewModel.tasks.setSort(query.sort, !query.isDescending) } },
         )
@@ -135,10 +135,10 @@ private fun ListMenu(texts: Texts, viewModel: RisukoViewModel, query: TaskQuery)
 }
 
 private fun sortLabel(sort: TaskSort, texts: Texts) = when (sort) {
-    TaskSort.Default -> texts.t("task.sort-default", "Default order")
-    TaskSort.Name -> texts.t("task.sort-by-name", "Sort by name")
-    TaskSort.Size -> texts.t("task.sort-by-size", "Sort by size")
-    TaskSort.Time -> texts.t("task.sort-by-time", "Sort by time")
+    TaskSort.Default -> texts.t("task.sort-default")
+    TaskSort.Name -> texts.t("task.sort-by-name")
+    TaskSort.Size -> texts.t("task.sort-by-size")
+    TaskSort.Time -> texts.t("task.sort-by-time")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -149,14 +149,14 @@ internal fun SearchBar(texts: Texts, text: String, onChange: (String) -> Unit, o
     TopAppBar(
         navigationIcon = {
             IconButton(onClick = onClose) {
-                Icon(RisukoIcons.ArrowBack, contentDescription = texts.t("sync.login-back", "Back"))
+                Icon(RisukoIcons.ArrowBack, contentDescription = texts.t("sync.login-back"))
             }
         },
         title = {
             Field(
                 value = text,
                 onValueChange = onChange,
-                label = texts.t("task.filter-placeholder", "Filter by name"),
+                label = texts.t("task.filter-placeholder"),
                 modifier = Modifier.fillMaxWidth().padding(end = Gap.Peer).focusRequester(focus),
             )
         },
@@ -168,15 +168,15 @@ internal fun SearchBar(texts: Texts, text: String, onChange: (String) -> Unit, o
 @Composable
 internal fun SelectionBar(texts: Texts, count: Int, onSelectAll: () -> Unit, onClose: () -> Unit) {
     TopAppBar(
-        title = { Text(texts.tArgs("share.selected-count", "{{count}} selected", "count" to count)) },
+        title = { Text(texts.tArgs("share.selected-count", "count" to count)) },
         navigationIcon = {
             IconButton(onClick = onClose) {
-                Icon(RisukoIcons.Close, contentDescription = texts.t("app.cancel", "Cancel"))
+                Icon(RisukoIcons.Close, contentDescription = texts.t("app.cancel"))
             }
         },
         actions = {
             IconButton(onClick = onSelectAll) {
-                Icon(RisukoIcons.SelectAll, contentDescription = texts.t("task.select-all-task", "Select all"))
+                Icon(RisukoIcons.SelectAll, contentDescription = texts.t("task.select-all-task"))
             }
         },
     )
@@ -201,12 +201,12 @@ internal fun SelectionActions(actions: List<TaskAction>) {
 internal fun FilterRow(texts: Texts, viewModel: RisukoViewModel, list: TaskList, query: TaskQuery) {
     val counts = list.stat.counts
     val filters = listOf(
-        Triple(TaskFilter.All, texts.t("task.all", "All"), counts.all),
-        Triple(TaskFilter.Active, texts.t("task.active", "Downloading"), counts.active),
-        Triple(TaskFilter.Waiting, texts.t("task.waiting", "Waiting"), counts.waiting),
-        Triple(TaskFilter.Scheduled, texts.t("task.scheduled", "Scheduled"), counts.scheduled),
-        Triple(TaskFilter.Completed, texts.t("task.completed", "Completed"), counts.completed),
-        Triple(TaskFilter.Stopped, texts.t("task.stopped", "Stopped"), counts.stopped),
+        Triple(TaskFilter.All, texts.t("task.all"), counts.all),
+        Triple(TaskFilter.Active, texts.t("task.active"), counts.active),
+        Triple(TaskFilter.Waiting, texts.t("task.waiting"), counts.waiting),
+        Triple(TaskFilter.Scheduled, texts.t("task.scheduled"), counts.scheduled),
+        Triple(TaskFilter.Completed, texts.t("task.completed"), counts.completed),
+        Triple(TaskFilter.Stopped, texts.t("task.stopped"), counts.stopped),
     )
     // A tag whose last task is gone stays listed, so it can be switched off
     val tags = (list.tags + query.tag).filter { it.isNotBlank() }.distinct()

@@ -92,7 +92,7 @@ fun AddTaskSheet(
             val read = viewModel.add.parseCurlCommand(text).getOrNull()
             if (links != text) return@launch
             if (read == null) {
-                error = texts.t("app.mobile.parse-curl-failed", "Could not parse cURL command")
+                error = texts.t("app.mobile.parse-curl-failed")
                 return@launch
             }
             command = read
@@ -106,7 +106,7 @@ fun AddTaskSheet(
                 proxy = read.proxy,
             )
             isAdvancedOpen = true
-            status = texts.t("app.mobile.parse-curl-ok", "Parsed cURL command")
+            status = texts.t("app.mobile.parse-curl-ok")
         }
     }
 
@@ -134,7 +134,7 @@ fun AddTaskSheet(
     fun resolve(magnet: String) {
         isResolving = true
         error = null
-        status = texts.t("task.loading-resolve-magnet", "Resolving magnet metadata...")
+        status = texts.t("task.loading-resolve-magnet")
         scope.launch {
             val result = viewModel.add.resolveMagnet(magnet)
             isResolving = false
@@ -149,7 +149,7 @@ fun AddTaskSheet(
 
     fun submit() {
         if (links.isBlank() && files.isEmpty()) {
-            error = texts.t("task.new-task-uris-required", "Please enter at least one valid resource url")
+            error = texts.t("task.new-task-uris-required")
             return
         }
         val chosen = preview?.takeIf { it.picked.size < it.content.files.size }
@@ -187,13 +187,13 @@ fun AddTaskSheet(
     }
 
     TaskSheet(
-        title = texts.t("task.new-task", "New Task"),
+        title = texts.t("task.new-task"),
         onDismiss = onDismiss,
         error = error?.let(texts::isolate),
         actions = {
-            TextButton(onClick = onDismiss, enabled = !isAdding) { Text(texts.t("app.cancel", "Cancel")) }
+            TextButton(onClick = onDismiss, enabled = !isAdding) { Text(texts.t("app.cancel")) }
             BusyButton(
-                texts.t("task.clipboard-download-accept", "Download"),
+                texts.t("task.clipboard-download-accept"),
                 onClick = ::submit,
                 isBusy = isAdding,
                 enabled = !options.dir.startsWith("content://") && preview?.picked?.isEmpty() != true,
@@ -203,7 +203,7 @@ fun AddTaskSheet(
         Field(
             value = links,
             onValueChange = ::edit,
-            label = texts.t("app.mobile.url-input-label", "HTTP(S), Magnet, eD2K, FTP, HLS URLs"),
+            label = texts.t("app.mobile.url-input-label"),
             lines = 3..6,
             keyboard = KeyboardType.Uri,
         )
@@ -213,22 +213,22 @@ fun AddTaskSheet(
                     val text = context.clipboardText().trim()
                     if (text.isNotEmpty()) edit(links.appendLine(text))
                 },
-                label = { Text(texts.t("edit.paste", "Paste")) },
+                label = { Text(texts.t("edit.paste")) },
             )
             AssistChip(
                 onClick = { isScanning = true },
-                label = { Text(texts.t("share.scan-qr", "Scan QR code")) },
+                label = { Text(texts.t("share.scan-qr")) },
                 leadingIcon = { Icon(RisukoIcons.QrCodeScanner, contentDescription = null) },
             )
             AssistChip(
                 onClick = { onPickMetadataFiles { picked -> files = (files + picked).distinct() } },
-                label = { Text(texts.t("app.mobile.tab-files", "Torrent / NZB")) },
+                label = { Text(texts.t("app.mobile.tab-files")) },
                 leadingIcon = { Icon(RisukoIcons.FolderOpen, contentDescription = null) },
             )
         }
         ChosenFiles(files, texts) { files = files - it }
         if (links.lineList().size > 1) {
-            CheckRow(texts.t("app.mobile.mirrors-one-file", "Mirrors of one file"), isMirrors, { isMirrors = it })
+            CheckRow(texts.t("app.mobile.mirrors-one-file"), isMirrors, { isMirrors = it })
         }
         val magnet = singleMagnet(links)
         val shown = preview
@@ -238,7 +238,7 @@ fun AddTaskSheet(
             }
         } else if (magnet != null) {
             BusyButton(
-                texts.t("app.mobile.preview-magnet", "Preview magnet"),
+                texts.t("app.mobile.preview-magnet"),
                 onClick = { resolve(magnet) },
                 isBusy = isResolving,
                 isSecondary = true,

@@ -43,10 +43,7 @@ internal fun ChosenFiles(paths: List<String>, texts: Texts, onRemove: (String) -
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(onClick = { onRemove(path) }) {
-                    Icon(
-                        RisukoIcons.Close,
-                        contentDescription = texts.t("task.batch-remove-item", "Remove") + " " + name,
-                    )
+                    Icon(RisukoIcons.Close, contentDescription = texts.t("task.batch-remove-item") + " " + name)
                 }
             }
         }
@@ -62,12 +59,7 @@ internal fun MagnetFiles(
 ) {
     Column {
         CheckRow(
-            texts.tArgs(
-                "task.torrent-preview-selected-count",
-                "Selected files: {{count}} / {{total}}",
-                "count" to picked.size,
-                "total" to files.size,
-            ),
+            texts.tArgs("task.torrent-preview-selected-count", "count" to picked.size, "total" to files.size),
             isChecked = picked.size == files.size,
             isMixed = picked.isNotEmpty() && picked.size < files.size,
             onChange = { all -> onPick(if (all) files.map { it.index }.toSet() else emptySet()) },
@@ -81,10 +73,7 @@ internal fun MagnetFiles(
         }
         // The rest stays as the first box says; the task's own page lists them all
         if (files.size > MAGNET_FILES_SHOWN) {
-            Text(
-                texts.tArgs("task.bt-files-count", "{{count}} files", "count" to files.size),
-                style = MaterialTheme.typography.bodySmall,
-            )
+            Text(texts.tArgs("task.bt-files-count", "count" to files.size), style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -102,7 +91,7 @@ internal fun AdvancedOptions(
     texts: Texts,
 ) {
     TextButton(onClick = onToggle, modifier = Modifier.heightIn(min = 48.dp)) {
-        Text(texts.t("task.show-advanced-options", "Advanced Options"))
+        Text(texts.t("task.show-advanced-options"))
         Icon(
             RisukoIcons.KeyboardArrowDown,
             contentDescription = null,
@@ -111,34 +100,34 @@ internal fun AdvancedOptions(
     }
     AnimatedVisibility(visible = isOpen) {
         Column(verticalArrangement = Arrangement.spacedBy(Gap.Group)) {
-            Field(options.out, { onChange(options.copy(out = it)) }, texts.t("task.task-out", "File name"))
+            Field(options.out, { onChange(options.copy(out = it)) }, texts.t("task.task-out"))
             Field(
                 renamePattern,
                 onRenamePattern,
-                texts.t("app.mobile.rename-pattern", "Batch rename pattern (e.g. ep_(01+1).mp4)"),
+                texts.t("app.mobile.rename-pattern"),
             )
             Field(
                 options.split,
                 { onChange(options.copy(split = it)) },
-                texts.t("task.task-split", "Splits"),
+                texts.t("task.task-split"),
                 keyboard = KeyboardType.Number,
             )
             Field(
                 options.userAgent,
                 { onChange(options.copy(userAgent = it)) },
-                texts.t("task.task-user-agent", "User-Agent"),
+                texts.t("task.task-user-agent"),
             )
-            Field(options.referer, { onChange(options.copy(referer = it)) }, texts.t("task.task-referer", "Referer"))
-            Field(options.cookie, { onChange(options.copy(cookie = it)) }, texts.t("task.task-cookie", "Cookie"))
+            Field(options.referer, { onChange(options.copy(referer = it)) }, texts.t("task.task-referer"))
+            Field(options.cookie, { onChange(options.copy(cookie = it)) }, texts.t("task.task-cookie"))
             Field(
                 options.authorization,
                 { onChange(options.copy(authorization = it)) },
-                texts.t("task.task-authorization", "Authorization"),
+                texts.t("task.task-authorization"),
             )
             Field(
                 options.proxy,
                 { onChange(options.copy(proxy = it)) },
-                texts.t("task.task-proxy", "Proxy"),
+                texts.t("task.task-proxy"),
                 keyboard = KeyboardType.Uri,
             )
         }

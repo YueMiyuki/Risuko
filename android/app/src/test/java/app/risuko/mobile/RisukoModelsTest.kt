@@ -100,7 +100,7 @@ class RisukoModelsTest {
         fun shown(work: Work) = renderOngoing(zh, work)
         val active = shown(Work(StatUpdate(TaskCounts(active = 2), downloadSpeed = 1024, progress = 0.4)))
         assertEquals("下载中 (2)", active.title)
-        assertEquals("↓ 1.0 KB/s  ↑ 0 B/s", active.text)
+        assertEquals("↓ 1.00 KB/s  ↑ 0 B/s", active.text)
         assertEquals(40, active.progress)
         assertEquals("已排程 (3)", shown(Work(StatUpdate(TaskCounts(scheduled = 3)))).title)
         assertNull(shown(Work(StatUpdate(TaskCounts(scheduled = 3)))).progress)
@@ -111,14 +111,14 @@ class RisukoModelsTest {
     fun theOngoingNotificationSaysWhatTheWorkIs() {
         fun shown(counts: TaskCounts) = renderOngoing(Texts(), Work(StatUpdate(counts, downloadSpeed = 1024)))
         assertEquals("Checking files", shown(TaskCounts(active = 2, checking = 2)).text)
-        assertEquals("↓ 1.0 KB/s  ↑ 0 B/s", shown(TaskCounts(active = 2, checking = 1)).text)
+        assertEquals("↓ 1.00 KB/s  ↑ 0 B/s", shown(TaskCounts(active = 2, checking = 1)).text)
         assertEquals("Waiting", shown(TaskCounts(waiting = 1)).text)
 
         val share = ShareTransfer("s", isSend = true, ShareStatus.Transferring, transferred = 1, total = 4, speed = 2048)
         val later = StatUpdate(TaskCounts(scheduled = 2))
         val sharing = renderOngoing(Texts(), Work(later, shares = listOf(share)))
         assertEquals("Share (1)", sharing.title)
-        assertEquals("2.0 KB/s", sharing.text)
+        assertEquals("2.00 KB/s", sharing.text)
         assertEquals(25, sharing.progress)
         assertEquals("Uploading", renderOngoing(Texts(), Work(isAwake = true)).title)
     }
@@ -147,8 +147,8 @@ class RisukoModelsTest {
             checkedFilesText(texts, CoreEvent.FilesChecked("g", "a.bin", missing, isPaused))
         assertEquals("a.bin ok", told(0L, isPaused = false))
         assertEquals("a.bin ok", told(0L, isPaused = true))
-        assertEquals("a.bin lacks 2.0 KB", told(2048L, isPaused = true))
-        assertEquals("a.bin loads 2.0 KB", told(2048L, isPaused = false))
+        assertEquals("a.bin lacks 2.00 KB", told(2048L, isPaused = true))
+        assertEquals("a.bin loads 2.00 KB", told(2048L, isPaused = false))
     }
 
     @Test
@@ -165,15 +165,15 @@ class RisukoModelsTest {
                 renderOngoing(texts, Work(StatUpdate(TaskCounts(active = 1), downloadSpeed = 1024))).text,
                 texts.sizeOf(1024L, 2048L),
                 texts.t("app.hint"),
-                texts.tArgs("share.copies", "", "done" to 3, "total" to 5),
+                texts.tArgs("share.copies", "done" to 3, "total" to 5),
                 texts.isolate("a.bin\n\nb.bin"),
             )
         }
         assertEquals(
             listOf(
-                "نقص 01 a.bin: 2.0 KB",
-                "↓ 1.0 KB/s  ↑ 0 B/s",
-                "1.0 KB / 2.0 KB",
+                "نقص 01 a.bin: 2.00 KB",
+                "↓ 1.00 KB/s  ↑ 0 B/s",
+                "1.00 KB / 2.00 KB",
                 "Opens it.\nTwice.",
                 "3/5 نسخة",
                 "a.bin\n\nb.bin",
@@ -182,9 +182,9 @@ class RisukoModelsTest {
         )
         assertEquals(
             listOf(
-                "نقص \u206801 a.bin\u2069: \u20682.0 KB\u2069",
-                "↓ \u20681.0 KB/s\u2069  ↑ \u20680 B/s\u2069",
-                "\u20681.0 KB / 2.0 KB\u2069",
+                "نقص \u206801 a.bin\u2069: \u20682.00 KB\u2069",
+                "↓ \u20681.00 KB/s\u2069  ↑ \u20680 B/s\u2069",
+                "\u20681.00 KB / 2.00 KB\u2069",
                 "\u2066Opens it.\u2069\n\u2066Twice.\u2069",
                 "3/5 نسخة",
                 "\u2068a.bin\u2069\n\n\u2068b.bin\u2069",
@@ -235,9 +235,10 @@ class RisukoModelsTest {
         try {
             Locale.setDefault(Locale.FRANCE)
             assertEquals("512 B", formatBytes(512L))
-            assertEquals("2.0 KB", formatBytes(2048L))
-            assertEquals("1.5 MB", formatBytes((1.5 * 1024 * 1024).toLong()))
-            assertEquals("2.00 GB", formatBytes(2L * 1024L * 1024L * 1024L))
+            assertEquals("2.00 KB", formatBytes(2048L))
+            assertEquals("15.5 MB", formatBytes((15.5 * 1024 * 1024).toLong()))
+            assertEquals("150 GB", formatBytes(150L * 1024L * 1024L * 1024L))
+            assertEquals("2.00 TB", formatBytes(2L * 1024L * 1024L * 1024L * 1024L))
         } finally {
             Locale.setDefault(prev)
         }

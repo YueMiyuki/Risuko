@@ -11,6 +11,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -169,7 +170,9 @@ object Repository {
                 RisukoNotifications.update(app)
             }
             is CoreEvent.DownloadComplete, is CoreEvent.DownloadFailed -> RisukoNotifications.tell(app, event)
-            is CoreEvent.FilesChecked -> say(checkedFilesText(texts.value, event))
+            is CoreEvent.FilesChecked -> scope.launch {
+                say(checkedFilesText(texts.first { it.strings.isNotEmpty() }, event))
+            }
             is CoreEvent.CloudflareChallenge -> {
                 challenge.value = event
                 changed()

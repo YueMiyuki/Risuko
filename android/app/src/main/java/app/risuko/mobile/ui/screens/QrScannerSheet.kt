@@ -85,16 +85,16 @@ fun QrScannerSheet(
             verticalArrangement = Arrangement.spacedBy(Gap.Group),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(texts.t("share.scan-qr", "Scan QR code"), style = MaterialTheme.typography.titleLarge)
+            Text(texts.t("share.scan-qr"), style = MaterialTheme.typography.titleLarge)
             if (isAllowed) {
                 CameraPreview(texts, onScanned)
             } else {
                 Text(
-                    texts.t("app.mobile.camera-permission-required", "Camera permission is required to scan a QR code."),
+                    texts.t("app.mobile.camera-permission-required"),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 BusyButton(
-                    texts.t("app.mobile.grant-camera-permission", "Grant camera permission"),
+                    texts.t("app.mobile.grant-camera-permission"),
                     onClick = { permission.launch(Manifest.permission.CAMERA) },
                 )
                 // After a second refusal the system no longer asks
@@ -105,7 +105,7 @@ fun QrScannerSheet(
                             context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, page))
                         } catch (_: ActivityNotFoundException) {
                         }
-                    }) { Text(texts.t("app.mobile.exact-alarm-open", "Open settings")) }
+                    }) { Text(texts.t("app.mobile.exact-alarm-open")) }
                 }
             }
         }

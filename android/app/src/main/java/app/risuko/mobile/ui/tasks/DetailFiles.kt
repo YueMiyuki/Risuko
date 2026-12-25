@@ -76,7 +76,6 @@ internal fun FilesTab(
                 CheckRow(
                     texts.tArgs(
                         "task.selected-files-sum",
-                        "{{selectedFilesCount}} files selected · {{selectedFilesTotalSize}}",
                         "selectedFilesCount" to picked.size,
                         "selectedFilesTotalSize" to formatBytes(size),
                     ),
@@ -94,7 +93,7 @@ internal fun FilesTab(
                     isPicked = file.index in picked,
                     onPick = { draft = if (it) picked + file.index else picked - file.index },
                     onOpen = if (isDone) {
-                        { report(openFile(context, file.path, texts.t("task.open", "Open")), viewModel, texts) }
+                        { report(openFile(context, file.path, texts.t("task.open")), viewModel, texts) }
                     } else {
                         null
                     },
@@ -110,22 +109,22 @@ internal fun FilesTab(
                 ) {
                     if (picked.isEmpty()) {
                         Text(
-                            texts.t("task.select-at-least-one", "Please select at least one file"),
+                            texts.t("task.select-at-least-one"),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                             modifier = Modifier.weight(1f),
                         )
                     }
-                    TextButton(onClick = { draft = null }) { Text(texts.t("app.reset", "Discard")) }
+                    TextButton(onClick = { draft = null }) { Text(texts.t("app.reset")) }
                     BusyButton(
-                        texts.t("app.save", "Save"),
+                        texts.t("app.save"),
                         enabled = picked.isNotEmpty(),
                         onClick = {
                             scope.launch {
                                 val saved = state.selectFiles(picked)
                                 viewModel.showToast(
                                     saved.fold(
-                                        onSuccess = { texts.t("task.edit-success", "Task updated") },
+                                        onSuccess = { texts.t("task.edit-success") },
                                         onFailure = { it.message.orEmpty() },
                                     ),
                                 )
@@ -175,7 +174,7 @@ private fun FileRow(
         }
         if (onOpen != null) {
             IconButton(onClick = onOpen) {
-                Icon(RisukoIcons.FolderOpen, contentDescription = texts.t("task.open", "Open"))
+                Icon(RisukoIcons.FolderOpen, contentDescription = texts.t("task.open"))
             }
         }
     }

@@ -37,13 +37,13 @@ fun CloudflareChallengeSheet(
     var error by remember(challenge.gid) { mutableStateOf<String?>(null) }
 
     TaskSheet(
-        title = texts.t("task.task-cloudflare-title", "Cloudflare protection blocked the download"),
+        title = texts.t("task.task-cloudflare-title"),
         onDismiss = onDismiss,
         error = error?.let(texts::isolate),
         actions = {
-            TextButton(onClick = onDismiss) { Text(texts.t("app.cancel", "Cancel")) }
+            TextButton(onClick = onDismiss) { Text(texts.t("app.cancel")) }
             BusyButton(
-                texts.t("task.task-cloudflare-retry", "I've solved it, retry"),
+                texts.t("task.task-cloudflare-retry"),
                 isBusy = isSubmitting,
                 enabled = cookie.isNotBlank(),
                 onClick = {
@@ -64,28 +64,22 @@ fun CloudflareChallengeSheet(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         if (challenge.wasRetried) {
-            Text(
-                texts.t(
-                    "task.task-cloudflare-rejected",
-                    "Cloudflare refused these cookies. Solve the check again and paste the new ones.",
-                ),
-                color = MaterialTheme.colorScheme.error,
-            )
+            Text(texts.t("task.task-cloudflare-rejected"), color = MaterialTheme.colorScheme.error)
         }
         if (challenge.url.isNotBlank()) {
             OutlinedButton(
                 onClick = { onOpenUrl(challenge.url) },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            ) { Text(texts.t("task.task-cloudflare-open-browser", "Open in browser")) }
+            ) { Text(texts.t("task.task-cloudflare-open-browser")) }
         }
-        Field(cookie, { cookie = it }, texts.t("task.task-cookie", "Cookie"), lines = 2..4)
-        Field(userAgent, { userAgent = it }, texts.t("task.task-user-agent", "User-Agent"))
-        CheckRow(texts.t("task.task-cloudflare-persist", "Save cookies for this domain"), isPersisted, {
+        Field(cookie, { cookie = it }, texts.t("task.task-cookie"), lines = 2..4)
+        Field(userAgent, { userAgent = it }, texts.t("task.task-user-agent"))
+        CheckRow(texts.t("task.task-cloudflare-persist"), isPersisted, {
             isPersisted = it
         })
         if (challenge.host.isNotBlank()) {
             TextButton(onClick = onSkipHost) {
-                Text(texts.t("task.task-cloudflare-skip", "Don't ask again for this domain"))
+                Text(texts.t("task.task-cloudflare-skip"))
             }
         }
     }

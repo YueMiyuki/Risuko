@@ -29,21 +29,17 @@ import java.io.File
 internal class TaskAction(val icon: ImageVector, val label: String, val run: () -> Unit)
 
 internal fun openLabel(task: TaskView, texts: Texts): String = if (task.state == TaskState.Complete) {
-    texts.t("task.open", "Open")
+    texts.t("task.open")
 } else {
-    texts.t("task.show-in-folder", "Show in folder")
+    texts.t("task.show-in-folder")
 }
 
 internal fun TaskView.canOpen() = path.isNotBlank() || dir.isNotBlank()
 
 internal fun report(outcome: OpenOutcome, viewModel: RisukoViewModel, texts: Texts) = when (outcome) {
     OpenOutcome.Opened -> Unit
-    OpenOutcome.NoHandler -> viewModel.showToast(
-        texts.t("app.mobile.no-app-handler", "No app available to open this item"),
-    )
-    OpenOutcome.BadPath -> viewModel.showToast(
-        texts.t("app.mobile.invalid-path", "File or folder path is unavailable"),
-    )
+    OpenOutcome.NoHandler -> viewModel.showToast(texts.t("app.mobile.no-app-handler"))
+    OpenOutcome.BadPath -> viewModel.showToast(texts.t("app.mobile.invalid-path"))
     is OpenOutcome.Failed -> viewModel.showToast(outcome.message)
 }
 
@@ -59,19 +55,19 @@ internal fun open(context: Context, task: TaskView, viewModel: RisukoViewModel, 
 }
 
 internal fun showFolder(context: Context, path: String, viewModel: RisukoViewModel, texts: Texts) =
-    report(revealFolder(context, path, texts.t("task.show-in-folder", "Show in folder")), viewModel, texts)
+    report(revealFolder(context, path, texts.t("task.show-in-folder")), viewModel, texts)
 
 // The one thing a task most likely needs next
 internal fun mainAction(context: Context, task: TaskView, viewModel: RisukoViewModel, texts: Texts): TaskAction {
     val toggle = { viewModel.tasks.toggle(task); Unit }
     return when (task.state) {
         TaskState.Active, TaskState.Checking, TaskState.Waiting ->
-            TaskAction(RisukoIcons.Pause, texts.t("task.pause-task", "Pause"), toggle)
-        TaskState.Seeding -> TaskAction(RisukoIcons.Pause, texts.t("task.stop-seeding", "Stop seeding"), toggle)
-        TaskState.Paused -> TaskAction(RisukoIcons.PlayArrow, texts.t("task.resume-task", "Resume"), toggle)
-        TaskState.Scheduled -> TaskAction(RisukoIcons.PlayArrow, texts.t("task.start-now", "Start now"), toggle)
+            TaskAction(RisukoIcons.Pause, texts.t("task.pause-task"), toggle)
+        TaskState.Seeding -> TaskAction(RisukoIcons.Pause, texts.t("task.stop-seeding"), toggle)
+        TaskState.Paused -> TaskAction(RisukoIcons.PlayArrow, texts.t("task.resume-task"), toggle)
+        TaskState.Scheduled -> TaskAction(RisukoIcons.PlayArrow, texts.t("task.start-now"), toggle)
         TaskState.Error, TaskState.Removed ->
-            TaskAction(RisukoIcons.Refresh, texts.t("task.restart-task", "Restart"), toggle)
+            TaskAction(RisukoIcons.Refresh, texts.t("task.restart-task"), toggle)
         TaskState.Complete -> TaskAction(RisukoIcons.FolderOpen, openLabel(task, texts)) {
             open(context, task, viewModel, texts)
         }
@@ -110,9 +106,9 @@ private fun DeleteDialog(texts: Texts, tasks: List<TaskView>, onConfirm: (Boolea
         title = {
             Text(
                 if (single != null) {
-                    texts.t("task.delete-task", "Delete Task")
+                    texts.t("task.delete-task")
                 } else {
-                    texts.t("task.delete-selected-tasks", "Delete Selected Tasks")
+                    texts.t("task.delete-selected-tasks")
                 },
             )
         },
@@ -120,27 +116,19 @@ private fun DeleteDialog(texts: Texts, tasks: List<TaskView>, onConfirm: (Boolea
             Column(verticalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                 Text(
                     if (single != null) {
-                        texts.tArgs(
-                            "task.delete-task-confirm",
-                            "Are you sure you want to remove download task \"{{taskName}}\"?",
-                            "taskName" to single.name,
-                        )
+                        texts.tArgs("task.delete-task-confirm", "taskName" to single.name)
                     } else {
-                        texts.tArgs(
-                            "task.batch-delete-task-confirm",
-                            "Are you sure you want to remove {{count}} download tasks in batch?",
-                            "count" to tasks.size,
-                        )
+                        texts.tArgs("task.batch-delete-task-confirm", "count" to tasks.size)
                     },
                 )
-                CheckRow(texts.t("task.delete-task-label", "Delete with Files"), deleteFiles, { deleteFiles = it })
+                CheckRow(texts.t("task.delete-task-label"), deleteFiles, { deleteFiles = it })
             }
         },
         confirmButton = {
             TextButton(onClick = { onConfirm(deleteFiles) }) {
-                Text(texts.t("app.yes", "Yes"), color = MaterialTheme.colorScheme.error)
+                Text(texts.t("app.yes"), color = MaterialTheme.colorScheme.error)
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(texts.t("app.cancel", "Cancel")) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(texts.t("app.cancel")) } },
     )
 }

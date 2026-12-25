@@ -23,11 +23,11 @@ fun MissedSchedulesSheet(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     TaskSheet(
-        title = texts.t("task.missed-schedule-title", "Missed scheduled downloads"),
+        title = texts.t("task.missed-schedule-title"),
         onDismiss = onDismiss,
         actions = {
-            TextButton(onClick = onDismiss) { Text(texts.t("task.missed-schedule-dismiss", "Dismiss")) }
-            BusyButton(texts.t("task.missed-schedule-start-all", "Start all"), onClick = {
+            TextButton(onClick = onDismiss) { Text(texts.t("task.missed-schedule-dismiss")) }
+            BusyButton(texts.t("task.missed-schedule-start-all"), onClick = {
                 haptics.performHapticFeedback(HapticFeedbackType.Confirm)
                 onStartAll()
             })

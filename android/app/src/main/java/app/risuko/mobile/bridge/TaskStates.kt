@@ -91,14 +91,10 @@ class TasksState(private val scope: CoroutineScope) {
     fun checkFiles(gid: String, name: String) {
         val texts = Repository.texts.value
         // Told first, since a small torrent is checked before the call returns
-        Repository.say(texts.tArgs("task.check-files-message", "Checking the files of {{taskName}}", "taskName" to name))
+        Repository.say(texts.tArgs("task.check-files-message", "taskName" to name))
         scope.launch {
             Api.checkTaskFiles(gid).onFailure {
-                val failed = texts.tArgs(
-                    "task.check-files-fail",
-                    "Couldn't check the files of \"{{taskName}}\"",
-                    "taskName" to name,
-                )
+                val failed = texts.tArgs("task.check-files-fail", "taskName" to name)
                 Repository.say("$failed: ${it.message.orEmpty()}")
             }.onSuccess { Repository.sync() }
             Repository.changed()
@@ -201,7 +197,7 @@ class AddState(private val scope: CoroutineScope) {
         runCatching<Unit> {
             val links = Api.parseLinks(raw).getOrThrow()
             check(links.isNotEmpty()) {
-                Repository.texts.value.t("task.new-task-uris-required", "Please enter at least one valid resource url")
+                Repository.texts.value.t("task.new-task-uris-required")
             }
             val uris = links.map { it.uri }
             if (isMirrors) {

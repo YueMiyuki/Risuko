@@ -101,12 +101,16 @@ class StatsState {
 
     private val reloads = MutableStateFlow(0)
 
-    private val timeline_ = MutableStateFlow<StatsTimeline?>(null)
+    private val timeline_ = MutableStateFlow<Result<StatsTimeline>?>(null)
     val timeline = timeline_.asStateFlow()
 
+    // A failure leaves the figures already on the page
     suspend fun watch() {
-        combine(preset_, reloads) { preset, _ -> preset }
-            .collectLatest { preset -> Api.statsTimeline(preset).onSuccess { timeline_.value = it }.orSay() }
+        combine(preset_, reloads) { preset, _ -> preset }.collectLatest { preset ->
+            val answer = Api.statsTimeline(preset)
+            answer.orSay()
+            timeline_.update { shown -> if (answer.isFailure && shown?.isSuccess == true) shown else answer }
+        }
     }
 
     fun show(preset: String) {
@@ -181,10 +185,10 @@ class AccountState(private val scope: CoroutineScope) {
             val texts = Repository.texts.value
             if (outcome == "signed-in") {
                 signedIn()
-                Repository.say(texts.t("sync.login-verify-success", "Logged in successfully"))
+                Repository.say(texts.t("sync.login-verify-success"))
             } else {
                 Repository.readAccount()
-                Repository.say(texts.t("sync.login-link-fail", "Sign-in link expired or invalid"))
+                Repository.say(texts.t("sync.login-link-fail"))
             }
         }
     }
@@ -201,7 +205,7 @@ class AccountState(private val scope: CoroutineScope) {
             // Other categories may have synced before one failed
             Repository.reload()
             result.onSuccess {
-                Repository.say(Repository.texts.value.t("sync.cloud-sync-success", "Settings synced successfully"))
+                Repository.say(Repository.texts.value.t("sync.cloud-sync-success"))
             }.orSay()
         }
     }

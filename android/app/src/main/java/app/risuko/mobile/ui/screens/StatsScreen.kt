@@ -105,9 +105,14 @@ fun StatsScreen(texts: Texts, viewModel: RisukoViewModel) {
         Modifier.padding(horizontal = Inset.Page, vertical = Gap.Peer),
     ) { viewModel.stats.show(it) }
 
-    val shown = timeline
-    if (shown == null) {
+    val answer = timeline
+    if (answer == null) {
         LinearProgressIndicator(Modifier.fillMaxWidth().padding(Inset.Page))
+        return
+    }
+    val shown = answer.getOrNull()
+    if (shown == null) {
+        EmptyState(RisukoIcons.BarChart, texts.t("stats.load-failed"))
         return
     }
     val protocols = shown.protocols.map { it.protocol }.filter { it.isNotBlank() }

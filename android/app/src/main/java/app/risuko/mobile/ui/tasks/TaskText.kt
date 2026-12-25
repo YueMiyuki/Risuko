@@ -22,11 +22,11 @@ internal fun secondsLeft(task: TaskView): Long? {
 }
 
 internal fun duration(seconds: Long, texts: Texts): String {
-    if (seconds >= 86_400) return texts.t("app.gt1d", "> 1 day")
-    val second = texts.t("app.second", "s")
+    if (seconds >= 86_400) return texts.t("app.gt1d")
+    val second = texts.t("app.second")
     val parts = listOfNotNull(
-        (seconds / 3600).takeIf { it > 0 }?.let { "$it${texts.t("app.hour", "h")}" },
-        (seconds % 3600 / 60).takeIf { it > 0 }?.let { "$it${texts.t("app.minute", "m")}" },
+        (seconds / 3600).takeIf { it > 0 }?.let { "$it${texts.t("app.hour")}" },
+        (seconds % 3600 / 60).takeIf { it > 0 }?.let { "$it${texts.t("app.minute")}" },
         (seconds % 60).takeIf { it > 0 || seconds == 0L }?.let { "$it$second" },
     )
     return parts.joinToString(if (second.startsWith(' ')) " " else "")
@@ -47,11 +47,11 @@ private fun amount(task: TaskView, texts: Texts): String? = when {
 }
 
 private fun stateLabel(task: TaskView, texts: Texts, context: Context): String? = when (task.state) {
-    TaskState.Checking -> texts.t("task.checking-files", "Checking files")
-    TaskState.Waiting -> texts.t("task.waiting", "Waiting")
-    TaskState.Paused -> texts.t("task.paused", "Paused")
-    TaskState.Seeding -> texts.t("task.seeding", "Seeding")
-    TaskState.Scheduled -> texts.t("task.scheduled", "Scheduled") +
+    TaskState.Checking -> texts.t("task.checking-files")
+    TaskState.Waiting -> texts.t("task.waiting")
+    TaskState.Paused -> texts.t("task.paused")
+    TaskState.Seeding -> texts.t("task.seeding")
+    TaskState.Scheduled -> texts.t("task.scheduled") +
         task.startAt?.let { " " + texts.isolate(startTime(context, texts.locale, it)) }.orEmpty()
     TaskState.Active, TaskState.Complete, TaskState.Error, TaskState.Removed -> null
 }

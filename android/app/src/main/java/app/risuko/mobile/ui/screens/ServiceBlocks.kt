@@ -71,10 +71,10 @@ private fun UsenetTestSheet(env: SettingsEnv, onDismiss: () -> Unit) {
         )
         outcome?.let { result ->
             result.onSuccess {
-                Text(texts.tArgs("preferences.usenet-test-success", "{{name}}", "name" to host.trim()))
+                Text(texts.tArgs("preferences.usenet-test-success", "name" to host.trim()))
             }
             result.onFailure {
-                Problem(texts.tArgs("preferences.usenet-test-failed", "{{message}}", "message" to it.message))
+                Problem(texts.tArgs("preferences.usenet-test-failed", "message" to it.message))
             }
         }
         BusyButton(

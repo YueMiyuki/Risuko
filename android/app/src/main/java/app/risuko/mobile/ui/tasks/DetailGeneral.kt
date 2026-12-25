@@ -39,44 +39,43 @@ private fun TorrentInfo.pieceCount() = if (pieces > 0) "$pieces × ${formatBytes
 
 private fun facts(detail: TaskDetail, texts: Texts, copy: (String) -> Unit, openFolder: () -> Unit): List<Fact> {
     val task = detail.task
-    fun fact(key: String, fallback: String, value: String) = Fact(texts.t(key, fallback), texts.isolate(value))
-    fun copyable(key: String, fallback: String, value: String) =
-        Fact(texts.t(key, fallback), texts.isolate(value)) { copy(value) }
+    fun fact(key: String, value: String) = Fact(texts.t(key), texts.isolate(value))
+    fun copyable(key: String, value: String) = Fact(texts.t(key), texts.isolate(value)) { copy(value) }
 
     val torrent = detail.torrent
     val ratio = task.uploaded.toDouble() / task.completed.coerceAtLeast(1)
     return listOfNotNull(
         task.dir.takeIf { it.isNotBlank() }?.let {
-            Fact(texts.t("task.task-dir", "Save to"), texts.isolate(it), openFolder)
+            Fact(texts.t("task.task-dir"), texts.isolate(it), openFolder)
         },
         task.connections.takeIf { task.state.isRunning }?.let {
-            fact("task.task-connections", "Connections", it.toString())
+            fact("task.task-connections", it.toString())
         },
         task.seeders.takeIf { task.canShare && task.state.isRunning }?.let {
-            fact("task.task-num-seeders", "Seeders", it.toString())
+            fact("task.task-num-seeders", it.toString())
         },
         if (task.canShare) {
             Fact(
-                "${texts.t("task.task-upload-length", "Uploaded")} · ${texts.t("task.task-ratio", "Ratio")}",
+                "${texts.t("task.task-upload-length")} · ${texts.t("task.task-ratio")}",
                 "${texts.size(task.uploaded)} · ${texts.isolate(String.format(Locale.US, "%.2f", ratio))}",
             )
         } else {
             null
         },
-        torrent?.hash?.let { copyable("task.task-info-hash", "Hash", it) },
-        torrent?.hashV2?.let { copyable("task.task-info-hash-v2", "Hash v2", it) },
-        torrent?.version?.let { fact("task.task-meta-version", "Meta version", it) },
+        torrent?.hash?.let { copyable("task.task-info-hash", it) },
+        torrent?.hashV2?.let { copyable("task.task-info-hash-v2", it) },
+        torrent?.version?.let { fact("task.task-meta-version", it) },
         // The piece map says it above itself
         torrent?.pieceCount()?.takeIf { detail.pieces.isEmpty() }?.let {
-            fact("task.task-num-pieces", "Pieces", it)
+            fact("task.task-num-pieces", it)
         },
         torrent?.createdAt?.let {
             val locale = Locale.forLanguageTag(texts.locale)
             val date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, locale)
-            fact("task.task-bittorrent-creation-date", "Creation date", date.format(Date(it * 1000)))
+            fact("task.task-bittorrent-creation-date", date.format(Date(it * 1000)))
         },
-        torrent?.comment?.let { copyable("task.task-bittorrent-comment", "Comment", it) },
-        copyable("task.task-gid", "GID", task.gid),
+        torrent?.comment?.let { copyable("task.task-bittorrent-comment", it) },
+        copyable("task.task-gid", task.gid),
     )
 }
 
@@ -89,7 +88,7 @@ internal fun GeneralTab(task: TaskView, detail: TaskDetail?, texts: Texts, viewM
             texts,
             copy = { value ->
                 context.copyText(value)
-                viewModel.showToast(texts.t("share.copied", "Copied"))
+                viewModel.showToast(texts.t("share.copied"))
             },
             openFolder = { showFolder(context, task.dir, viewModel, texts) },
         )
@@ -104,7 +103,7 @@ internal fun GeneralTab(task: TaskView, detail: TaskDetail?, texts: Texts, viewM
         if (detail != null && (detail.downloadHistory + detail.uploadHistory).any { it > 0 }) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(Gap.Peer)) {
-                    val label = texts.t("app.mobile.speed-history-60s", "60s speed history")
+                    val label = texts.t("app.mobile.speed-history-60s")
                     Text(label, style = MaterialTheme.typography.labelLarge)
                     SpeedChart(detail.downloadHistory, if (task.canShare) detail.uploadHistory else emptyList(), label)
                 }
@@ -113,7 +112,7 @@ internal fun GeneralTab(task: TaskView, detail: TaskDetail?, texts: Texts, viewM
         if (detail != null && detail.pieces.isNotEmpty()) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(Gap.Peer)) {
-                    val label = texts.t("app.mobile.piece-grid", "Pieces")
+                    val label = texts.t("app.mobile.piece-grid")
                     val count = detail.torrent?.pieceCount()
                     Text(
                         listOfNotNull(label, count?.let(texts::isolate)).joinToString(" · "),
@@ -124,11 +123,11 @@ internal fun GeneralTab(task: TaskView, detail: TaskDetail?, texts: Texts, viewM
             }
         }
         if (detail != null && detail.mirrors.size > 1) {
-            item { Text(texts.t("task.edit-mirrors", "Mirrors"), style = MaterialTheme.typography.labelLarge) }
+            item { Text(texts.t("task.edit-mirrors"), style = MaterialTheme.typography.labelLarge) }
             items(detail.mirrors) { mirror ->
                 MirrorRow(mirror, texts) {
                     context.copyText(mirror.uri)
-                    viewModel.showToast(texts.t("task.copy-link-success", "Successfully copied link"))
+                    viewModel.showToast(texts.t("task.copy-link-success"))
                 }
             }
         }
@@ -165,8 +164,8 @@ private fun Problem(text: String) {
 private fun MirrorRow(mirror: Mirror, texts: Texts, onCopy: () -> Unit) {
     val state = when (mirror.state) {
         "active" -> texts.speed(mirror.speed)
-        "failing" -> texts.t("task.mirror-failing", "Failing")
-        else -> texts.t("task.mirror-idle", "Not in use")
+        "failing" -> texts.t("task.mirror-failing")
+        else -> texts.t("task.mirror-idle")
     }
     Row(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onCopy).heightIn(min = 48.dp),
