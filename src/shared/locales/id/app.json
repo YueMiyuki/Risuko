@@ -11,12 +11,10 @@
 	"preferences": "Preferensi...",
 	"check-for-updates": "Periksa Pembaruan...",
 	"check-updates-now": "Periksa Sekarang",
-	"check-for-updates-title": "Periksa Pembaruan",
 	"update-checking": "Memeriksa pembaruan...",
 	"update-unavailable": "Tidak ada pembaruan",
 	"update-available": "Pembaruan tersedia",
 	"update-download": "Unduh pembaruan",
-	"update-cancelled": "Pembaruan dibatalkan",
 	"update-install": "Pasang pembaruan",
 	"update-relaunch": "Mulai ulang untuk menyelesaikan pembaruan",
 	"update-relaunching": "Memulai ulang Risuko…",
@@ -51,5 +49,8 @@
 	"legal-privacy": "Kebijakan Privasi",
 	"legal-agree": "Saya Setuju & Lanjutkan",
 	"legal-agree-note": "Dengan melanjutkan, Anda menyetujui keduanya.",
-	"legal-save-failed": "Pilihan Anda tidak dapat disimpan. Silakan coba lagi."
+	"legal-save-failed": "Pilihan Anda tidak dapat disimpan. Silakan coba lagi.",
+	"mobile": {
+		"save-to": "Simpan Ke"
+	}
 }

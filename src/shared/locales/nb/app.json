@@ -11,12 +11,10 @@
 	"preferences": "Preferanser...",
 	"check-for-updates": "Se etter oppdateringer...",
 	"check-updates-now": "Sjekk nå",
-	"check-for-updates-title": "Se etter oppdateringer",
 	"update-checking": "Ser etter oppdateringer...",
 	"update-unavailable": "Ingen oppdatering tilgjengelig",
 	"update-available": "Oppdatering tilgjengelig",
 	"update-download": "Last ned oppdatering",
-	"update-cancelled": "Oppdatering avbrutt",
 	"update-install": "Installer oppdatering",
 	"update-relaunch": "Start på nytt for å fullføre oppdateringen",
 	"update-relaunching": "Starter Risuko på nytt…",
@@ -51,5 +49,8 @@
 	"legal-privacy": "Personvernerklæring",
 	"legal-agree": "Jeg godtar og fortsetter",
 	"legal-agree-note": "Ved å fortsette godtar du begge.",
-	"legal-save-failed": "Kunne ikke lagre valget ditt. Prøv igjen."
+	"legal-save-failed": "Kunne ikke lagre valget ditt. Prøv igjen.",
+	"mobile": {
+		"save-to": "Lagre til"
+	}
 }

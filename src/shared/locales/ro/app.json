@@ -11,12 +11,10 @@
 	"preferences": "Setări...",
 	"check-for-updates": "Verifică actualizări...",
 	"check-updates-now": "Verifică acum",
-	"check-for-updates-title": "Verifică actualizări",
 	"update-checking": "Se verifică actualizările...",
 	"update-unavailable": "Nu există actualizări disponibile",
 	"update-available": "Actualizare disponibilă",
 	"update-download": "Descarcă actualizarea",
-	"update-cancelled": "Actualizare anulată",
 	"update-install": "Instalează actualizarea",
 	"update-relaunch": "Repornește pentru a finaliza actualizarea",
 	"update-relaunching": "Se repornește Risuko…",
@@ -51,5 +49,8 @@
 	"legal-privacy": "Politica de confidențialitate",
 	"legal-agree": "Sunt de acord și continui",
 	"legal-agree-note": "Dacă continuați, sunteți de acord cu ambele.",
-	"legal-save-failed": "Alegerea nu a putut fi salvată. Vă rugăm să încercați din nou."
+	"legal-save-failed": "Alegerea nu a putut fi salvată. Vă rugăm să încercați din nou.",
+	"mobile": {
+		"save-to": "Salvează în"
+	}
 }

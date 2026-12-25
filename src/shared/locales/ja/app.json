@@ -11,12 +11,10 @@
 	"preferences": "環境設定...",
 	"check-for-updates": "更新を確認...",
 	"check-updates-now": "今すぐチェック",
-	"check-for-updates-title": "アップデートをチェック",
 	"update-checking": "更新を確認中...",
 	"update-unavailable": "利用可能な更新はありません",
 	"update-available": "更新があります",
 	"update-download": "更新をダウンロード",
-	"update-cancelled": "更新をキャンセルしました",
 	"update-install": "更新をインストール",
 	"update-relaunch": "更新を完了するには再起動してください",
 	"update-relaunching": "Risuko を再起動しています…",
@@ -51,5 +49,8 @@
 	"legal-privacy": "プライバシーポリシー",
 	"legal-agree": "同意して続ける",
 	"legal-agree-note": "続けると、両方に同意したものとみなされます。",
-	"legal-save-failed": "選択を保存できませんでした。もう一度お試しください。"
+	"legal-save-failed": "選択を保存できませんでした。もう一度お試しください。",
+	"mobile": {
+		"save-to": "タスク保存先"
+	}
 }

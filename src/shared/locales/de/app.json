@@ -11,12 +11,10 @@
 	"preferences": "Einstellungen...",
 	"check-for-updates": "Nach Updates suchen...",
 	"check-updates-now": "Jetzt prüfen",
-	"check-for-updates-title": "Nach Updates suchen",
 	"update-checking": "Nach Updates suchen...",
 	"update-unavailable": "Kein Update verfügbar",
 	"update-available": "Update verfügbar",
 	"update-download": "Update herunterladen",
-	"update-cancelled": "Update abgebrochen",
 	"update-install": "Update installieren",
 	"update-relaunch": "Zum Abschließen des Updates neu starten",
 	"update-relaunching": "Risuko wird neu gestartet…",
@@ -51,5 +49,8 @@
 	"legal-privacy": "Datenschutzerklärung",
 	"legal-agree": "Zustimmen und fortfahren",
 	"legal-agree-note": "Wenn Sie fortfahren, stimmen Sie beiden zu.",
-	"legal-save-failed": "Ihre Auswahl konnte nicht gespeichert werden. Bitte versuchen Sie es erneut."
+	"legal-save-failed": "Ihre Auswahl konnte nicht gespeichert werden. Bitte versuchen Sie es erneut.",
+	"mobile": {
+		"save-to": "Ordner"
+	}
 }

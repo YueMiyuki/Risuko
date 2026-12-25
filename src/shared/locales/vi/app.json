@@ -11,12 +11,10 @@
 	"preferences": "Cài đặt...",
 	"check-for-updates": "Kiểm tra cập nhật...",
 	"check-updates-now": "Kiểm tra ngay",
-	"check-for-updates-title": "Kiểm tra Cập nhật",
 	"update-checking": "Đang kiểm tra bản cập nhật...",
 	"update-unavailable": "Không có bản cập nhật",
 	"update-available": "Có bản cập nhật",
 	"update-download": "Tải bản cập nhật",
-	"update-cancelled": "Đã hủy cập nhật",
 	"update-install": "Cài đặt bản cập nhật",
 	"update-relaunch": "Khởi động lại để hoàn tất cập nhật",
 	"update-relaunching": "Đang khởi động lại Risuko…",
@@ -51,5 +49,8 @@
 	"legal-privacy": "Chính sách quyền riêng tư",
 	"legal-agree": "Tôi đồng ý và tiếp tục",
 	"legal-agree-note": "Khi tiếp tục, bạn đồng ý với cả hai.",
-	"legal-save-failed": "Không thể lưu lựa chọn của bạn. Vui lòng thử lại."
+	"legal-save-failed": "Không thể lưu lựa chọn của bạn. Vui lòng thử lại.",
+	"mobile": {
+		"save-to": "Lưu đến"
+	}
 }

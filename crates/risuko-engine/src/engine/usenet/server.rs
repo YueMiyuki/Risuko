@@ -178,8 +178,8 @@ impl Server {
         }
     }
 
-    // Only a provider's only worker waits for capacity, the others leave the queue to it.
-    // None ends the worker, which has then left the queue
+    // Only a provider's only worker waits for capacity, the others leave the queue to it
+    // and get None, which ends them
     async fn capacity(&self) -> Option<ProviderConnectionLease> {
         if let Ok(Some(lease)) = self.wire.capacity.try_acquire(&self.profile) {
             return Some(lease);

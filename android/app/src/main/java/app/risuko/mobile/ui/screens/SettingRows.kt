@@ -72,11 +72,7 @@ internal fun SettingEntry(env: SettingsEnv, setting: Setting) {
     when (setting.kind) {
         "switch", "either" -> {
             val isSleep = setting.key == "prevent-sleep-while-downloading"
-            val hint = when {
-                isSleep -> texts.t("app.mobile.prevent-sleep-hint")
-                setting.hint.isEmpty() -> ""
-                else -> texts.t(setting.hint)
-            }
+            val hint = if (isSleep) texts.t("app.mobile.prevent-sleep-hint") else hintOf(texts, setting)
             ToggleItem(texts.t(setting.label), setting.text == "true", hint = hint) { change(it.toString()) }
             if (isSleep) ExactAlarmItem(env)
         }
@@ -124,7 +120,7 @@ private fun ChoiceItem(
     RowItem(
         title = env.texts.t(setting.label),
         value = selected?.second ?: setting.text,
-        hint = if (setting.hint.isEmpty()) "" else env.texts.t(setting.hint),
+        hint = hintOf(env.texts, setting),
         onClick = { isOpen = true },
     )
     if (!isOpen) return
@@ -165,6 +161,9 @@ internal fun shownValue(texts: Texts, setting: Setting): String {
 }
 
 // Everything that is typed: the row shows the value, a dialog changes it
+private fun hintOf(texts: Texts, setting: Setting) =
+    if (setting.hint.isEmpty()) "" else texts.tArgs(setting.hint, setting.hint, "port" to setting.text)
+
 @Composable
 private fun TypedItem(env: SettingsEnv, setting: Setting) {
     val texts = env.texts
@@ -172,7 +171,7 @@ private fun TypedItem(env: SettingsEnv, setting: Setting) {
     RowItem(
         title = texts.t(setting.label),
         value = shownValue(texts, setting),
-        hint = if (setting.hint.isEmpty()) "" else texts.t(setting.hint),
+        hint = hintOf(texts, setting),
         onClick = { isOpen = true },
     )
     if (isOpen) {

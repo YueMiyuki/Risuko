@@ -11,12 +11,10 @@
 	"preferences": "Voorkeuren...",
 	"check-for-updates": "Naar updates zoeken...",
 	"check-updates-now": "Nu controleren",
-	"check-for-updates-title": "Naar updates zoeken...",
 	"update-checking": "Controleren op updates...",
 	"update-unavailable": "Geen update beschikbaar",
 	"update-available": "Update beschikbaar",
 	"update-download": "Update downloaden",
-	"update-cancelled": "Update geannuleerd",
 	"update-install": "Update installeren",
 	"update-relaunch": "Herstart om de update te voltooien",
 	"update-relaunching": "Risuko wordt herstart…",
@@ -51,5 +49,8 @@
 	"legal-privacy": "Privacybeleid",
 	"legal-agree": "Akkoord en doorgaan",
 	"legal-agree-note": "Door door te gaan, gaat u met beide akkoord.",
-	"legal-save-failed": "Uw keuze kon niet worden opgeslagen. Probeer het opnieuw."
+	"legal-save-failed": "Uw keuze kon niet worden opgeslagen. Probeer het opnieuw.",
+	"mobile": {
+		"save-to": "Map"
+	}
 }

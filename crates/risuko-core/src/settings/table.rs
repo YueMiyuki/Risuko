@@ -981,6 +981,7 @@ pub const SECTIONS: &[Section] = &[
                     problem: "preferences.usenet-validation-port",
                 },
             )
+            .hint("preferences.pbh-endpoint-hint")
             .when(&[("pbh-enable", "true")]),
             set(
                 "pbh-rpc-secret",

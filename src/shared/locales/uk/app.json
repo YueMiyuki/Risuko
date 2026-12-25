@@ -11,12 +11,10 @@
 	"preferences": "Налаштування...",
 	"check-for-updates": "Перевірити оновлення...",
 	"check-updates-now": "Перевірити зараз",
-	"check-for-updates-title": "Перевірити оновлення",
 	"update-checking": "Перевірка оновлень...",
 	"update-unavailable": "Доступних оновлень немає",
 	"update-available": "Доступне оновлення",
 	"update-download": "Завантажити оновлення",
-	"update-cancelled": "Оновлення скасовано",
 	"update-install": "Встановити оновлення",
 	"update-relaunch": "Перезапустіть, щоб завершити оновлення",
 	"update-relaunching": "Перезапуск Risuko…",
@@ -51,5 +49,8 @@
 	"legal-privacy": "Політика конфіденційності",
 	"legal-agree": "Погоджуюсь і продовжити",
 	"legal-agree-note": "Продовжуючи, ви погоджуєтеся з обома документами.",
-	"legal-save-failed": "Не вдалося зберегти ваш вибір. Спробуйте ще раз."
+	"legal-save-failed": "Не вдалося зберегти ваш вибір. Спробуйте ще раз.",
+	"mobile": {
+		"save-to": "Зберегти в"
+	}
 }

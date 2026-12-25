@@ -11,12 +11,10 @@
 	"preferences": "ترجیحات...",
 	"check-for-updates": "بررسی برای به‌روز رسانی...",
 	"check-updates-now": "اکنون بررسی کن",
-	"check-for-updates-title": "بررسی برای به‌روز رسانی",
 	"update-checking": "در حال بررسی به‌روزرسانی‌ها...",
 	"update-unavailable": "به‌روزرسانی موجود نیست",
 	"update-available": "به‌روزرسانی موجود است",
 	"update-download": "دریافت به‌روزرسانی",
-	"update-cancelled": "به‌روزرسانی لغو شد",
 	"update-install": "نصب به‌روزرسانی",
 	"update-relaunch": "برای تکمیل به‌روزرسانی دوباره اجرا کنید",
 	"update-relaunching": "در حال راه‌اندازی دوباره Risuko…",
@@ -27,7 +25,7 @@
 	"previous-month": "ماه قبل",
 	"next-month": "ماه بعد",
 	"clear": "پاک کردن",
-	"show": "\u200fRisuko را نشان بده",
+	"show": "‏Risuko را نشان بده",
 	"quick-panel": "پنل سریع",
 	"flyout-empty": "وظیفه‌ای اینجا نیست",
 	"flyout-no-match": "وظیفهٔ مطابقی پیدا نشد",
@@ -51,5 +49,8 @@
 	"legal-privacy": "سیاست حریم خصوصی",
 	"legal-agree": "موافقم و ادامه می‌دهم",
 	"legal-agree-note": "با ادامه دادن، با هر دو موافقت می‌کنید.",
-	"legal-save-failed": "انتخاب شما ذخیره نشد. لطفاً دوباره تلاش کنید."
+	"legal-save-failed": "انتخاب شما ذخیره نشد. لطفاً دوباره تلاش کنید.",
+	"mobile": {
+		"save-to": "ذخیره در"
+	}
 }

@@ -126,8 +126,8 @@ impl Source {
         })
     }
 
-    // What was sent is not the file any more, so it must not be deleted or counted as sent.
-    // A file that was moved away meanwhile has nothing newer to send
+    // What was sent is not the file any more, so it must not be deleted or counted as sent,
+    // but a file that was moved away meanwhile has nothing newer to send
     pub(super) async fn check_unchanged(&self) -> Result<(), UploadError> {
         let path = self.path.display();
         match tokio::fs::metadata(&self.path).await {

@@ -18,7 +18,7 @@ use super::save::change;
 use crate::ui::kit::{
     code_area, picker, problem, switch, text_field, Btn, Choice, Row, Tabs, TextStyle as _,
 };
-use crate::ui::shared::{prefs, tr};
+use crate::ui::shared::{i18n, prefs, tr};
 use crate::ui::spacing::gap;
 use crate::ui::system::{pick, Pick};
 use crate::ui::theme::Palette;
@@ -441,7 +441,8 @@ impl Render for SettingRow {
         self.follow(window, cx);
         let mut row = Row::new(tr(self.setting.label, cx));
         if !self.setting.hint.is_empty() {
-            row = row.hint(tr(self.setting.hint, cx));
+            let port = [("port", self.known.as_str())];
+            row = row.hint(i18n(cx).t_args(self.setting.hint, &port));
         }
         if let Some(control) = self.side_control(window, cx) {
             row = row.control(control);

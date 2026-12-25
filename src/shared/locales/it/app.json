@@ -11,12 +11,10 @@
 	"preferences": "Preferenze...",
 	"check-for-updates": "Verifica la disponibilità di aggiornamenti...",
 	"check-updates-now": "Verifica ora",
-	"check-for-updates-title": "Verifica la disponibilità di aggiornamenti",
 	"update-checking": "Controllo aggiornamenti...",
 	"update-unavailable": "Nessun aggiornamento disponibile",
 	"update-available": "Aggiornamento disponibile",
 	"update-download": "Scarica aggiornamento",
-	"update-cancelled": "Aggiornamento annullato",
 	"update-install": "Installa aggiornamento",
 	"update-relaunch": "Riavvia per completare l’aggiornamento",
 	"update-relaunching": "Riavvio di Risuko…",
@@ -51,5 +49,8 @@
 	"legal-privacy": "Informativa sulla privacy",
 	"legal-agree": "Accetto e continuo",
 	"legal-agree-note": "Continuando, accetti entrambi.",
-	"legal-save-failed": "Impossibile salvare la tua scelta. Riprova."
+	"legal-save-failed": "Impossibile salvare la tua scelta. Riprova.",
+	"mobile": {
+		"save-to": "Posizione file"
+	}
 }

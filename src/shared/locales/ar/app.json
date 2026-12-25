@@ -11,12 +11,10 @@
 	"preferences": "التفضيلات...",
 	"check-for-updates": "التحقق من وجود تحديثات ...",
 	"check-updates-now": "تحقق الآن",
-	"check-for-updates-title": "التحقق من وجود تحديثات",
 	"update-checking": "جارٍ التحقق من التحديثات...",
 	"update-unavailable": "لا يوجد تحديث متاح",
 	"update-available": "يتوفر تحديث",
 	"update-download": "تنزيل التحديث",
-	"update-cancelled": "تم إلغاء التحديث",
 	"update-install": "تثبيت التحديث",
 	"update-relaunch": "أعد التشغيل لإكمال التحديث",
 	"update-relaunching": "جارٍ إعادة تشغيل Risuko…",
@@ -51,5 +49,8 @@
 	"legal-privacy": "سياسة الخصوصية",
 	"legal-agree": "أوافق وأتابع",
 	"legal-agree-note": "بالمتابعة، فإنك توافق على كليهما.",
-	"legal-save-failed": "تعذّر حفظ اختيارك. يرجى المحاولة مرة أخرى."
+	"legal-save-failed": "تعذّر حفظ اختيارك. يرجى المحاولة مرة أخرى.",
+	"mobile": {
+		"save-to": "حفظ إلى"
+	}
 }

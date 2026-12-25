@@ -11,12 +11,10 @@
 	"preferences": "Preferències...",
 	"check-for-updates": "Comprovar actualitzacions...",
 	"check-updates-now": "Comprovar ara",
-	"check-for-updates-title": "Comprovar actualitzacions",
 	"update-checking": "Comprovant actualitzacions...",
 	"update-unavailable": "No hi ha actualitzacions disponibles",
 	"update-available": "Hi ha una actualització disponible",
 	"update-download": "Baixa l'actualització",
-	"update-cancelled": "Actualització cancel·lada",
 	"update-install": "Instal·la l'actualització",
 	"update-relaunch": "Reinicia per completar l'actualització",
 	"update-relaunching": "S'està reiniciant Risuko…",
@@ -51,5 +49,8 @@
 	"legal-privacy": "Política de privadesa",
 	"legal-agree": "Accepto i continuo",
 	"legal-agree-note": "En continuar, acceptes tots dos.",
-	"legal-save-failed": "No s'ha pogut desar la teva elecció. Torna-ho a provar."
+	"legal-save-failed": "No s'ha pogut desar la teva elecció. Torna-ho a provar.",
+	"mobile": {
+		"save-to": "Guardar a"
+	}
 }
