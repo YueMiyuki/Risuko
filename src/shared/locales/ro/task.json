@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Eroare",
 	"new-task-uris-required": "Introduceți cel puțin o adresă URL validă",
 	"new-task-file-required": "Vă rugăm să selectați un fișier torrent sau metalink",
-	"download-file-detected": "Fișier de descărcare detectat",
-	"download-file-detected-multi": "Fișiere de descărcare detectate: {{count}}",
 	"selected-files-sum": "Selectate: {{selectedFilesCount}} fișiere, dimensiune totală {{selectedFilesTotalSize}}",
 	"filter-video": "Selectează fișiere video",
 	"filter-audio": "Selectează fișiere audio",

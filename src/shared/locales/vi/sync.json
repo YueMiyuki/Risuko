@@ -2,7 +2,6 @@
 	"cloud-sync": "Đồng bộ đám mây",
 	"cloud-sync-server-url": "URL máy chủ",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"server-connected": "Đã kết nối tới máy chủ đồng bộ",
 	"server-unreachable": "Không thể kết nối tới máy chủ đồng bộ",
 	"cloud-sync-categories": "Danh mục đồng bộ",
 	"cloud-sync-auto": "Tự động đồng bộ",

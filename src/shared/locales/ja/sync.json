@@ -2,7 +2,6 @@
 	"cloud-sync": "クラウド同期",
 	"cloud-sync-server-url": "サーバー URL",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"server-connected": "同期サーバーに接続しました",
 	"server-unreachable": "同期サーバーに接続できません",
 	"cloud-sync-categories": "同期するカテゴリ",
 	"cloud-sync-auto": "自動同期",

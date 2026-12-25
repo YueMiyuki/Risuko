@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Ошибка",
 	"new-task-uris-required": "Введите хотя бы один действительный URL-адрес ресурса",
 	"new-task-file-required": "Пожалуйста, выберите файл torrent или metalink",
-	"download-file-detected": "Обнаружен файл загрузки",
-	"download-file-detected-multi": "Обнаружено файлов загрузки: {{count}}",
 	"selected-files-sum": "Выбрано: {{selectedFilesCount}} файлов, общий размер {{selectedFilesTotalSize}}",
 	"filter-video": "Выбрать видеофайлы",
 	"filter-audio": "Выбрать аудиофайлы",

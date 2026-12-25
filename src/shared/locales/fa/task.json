@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "خطا",
 	"new-task-uris-required": "لطفاً حداقل یک آدرس معتبر وارد کنید",
 	"new-task-file-required": "لطفاً یک پروندهٔ تورنت یا متالینک انتخاب کنید",
-	"download-file-detected": "پروندهٔ بارگیری شناسایی شد",
-	"download-file-detected-multi": "{{count}} پروندهٔ بارگیری شناسایی شد",
 	"selected-files-sum": "گزیده: {{selectedFilesCount}} پرونده، اندازه کل {{selectedFilesTotalSize}}",
 	"filter-video": "انتخاب فایل ویدئو",
 	"filter-audio": "انتخاب فایل صوتی",

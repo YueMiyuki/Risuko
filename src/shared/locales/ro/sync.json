@@ -2,7 +2,6 @@
 	"cloud-sync": "Sincronizare în cloud",
 	"cloud-sync-server-url": "URL server",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"server-connected": "Conectat la serverul de sincronizare",
 	"server-unreachable": "Serverul de sincronizare nu poate fi contactat",
 	"cloud-sync-categories": "Categorii de sincronizat",
 	"cloud-sync-auto": "Sincronizare automată",

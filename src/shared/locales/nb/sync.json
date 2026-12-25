@@ -2,7 +2,6 @@
 	"cloud-sync": "Skysynkronisering",
 	"cloud-sync-server-url": "Server-URL",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"server-connected": "Koblet til synkroniseringsserveren",
 	"server-unreachable": "Får ikke kontakt med synkroniseringsserveren",
 	"cloud-sync-categories": "Synkroniseringskategorier",
 	"cloud-sync-auto": "Autosynkronisering",

@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Błąd",
 	"new-task-uris-required": "Proszę wprowadzić przynajmniej jeden poprawny URL",
 	"new-task-file-required": "Wybierz plik torrent lub metalink",
-	"download-file-detected": "Wykryto plik do pobrania",
-	"download-file-detected-multi": "Wykryte pliki do pobrania: {{count}}",
 	"selected-files-sum": "Wybrano: {{selectedFilesCount}} plików, Wspólny rozmiar {{selectedFilesTotalSize}}",
 	"filter-video": "Wybierz pliki wideo",
 	"filter-audio": "Wybierz pliki audio",

@@ -1,6 +1,5 @@
 {
 	"task-list": "任务列表",
-	"add-task": "新建任务",
 	"nav-tasks": "任务",
 	"nav-health": "健康",
 	"nav-settings": "设置",
@@ -18,6 +17,7 @@
 	"soulseek-need-text": "请输入要搜索的内容",
 	"soulseek-need-user": "请输入要浏览的用户名",
 	"soulseek-disabled": "Soulseek 已关闭",
+	"soulseek-set-up": "设置 Soulseek",
 	"soulseek-online": "已以 {{user}} 登录",
 	"soulseek-connecting": "尚未连接。首次搜索或下载时会自动登录",
 	"soulseek-uploads": "上传",

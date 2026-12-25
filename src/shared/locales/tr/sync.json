@@ -2,7 +2,6 @@
 	"cloud-sync": "Bulut senkronizasyonu",
 	"cloud-sync-server-url": "Sunucu URL'si",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"server-connected": "Senkronizasyon sunucusuna bağlanıldı",
 	"server-unreachable": "Senkronizasyon sunucusuna ulaşılamıyor",
 	"cloud-sync-categories": "Senkronize edilecek kategoriler",
 	"cloud-sync-auto": "Otomatik senkronizasyon",

@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "ข้อผิดพลาด",
 	"new-task-uris-required": "โปรดป้อน URL ทรัพยากรที่ถูกต้องอย่างน้อยหนึ่งรายการ",
 	"new-task-file-required": "โปรดเลือกไฟล์ทอร์เรนต์หรือ metalink",
-	"download-file-detected": "ตรวจพบไฟล์ดาวน์โหลด",
-	"download-file-detected-multi": "ตรวจพบไฟล์ดาวน์โหลด {{count}} ไฟล์",
 	"selected-files-sum": "เลือกแล้ว: {{selectedFilesCount}} ไฟล์, ขนาดรวม {{selectedFilesTotalSize}}",
 	"filter-video": "เลือก ไฟล์วิดีโอ",
 	"filter-audio": "เลือก ไฟล์เสียง",

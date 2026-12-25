@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Σφάλμα",
 	"new-task-uris-required": "Παρακαλώ εισάγετε τουλάχιστον ένα έγκυρο url",
 	"new-task-file-required": "Παρακαλώ επιλέξτε ένα αρχείο torrent ή metalink",
-	"download-file-detected": "Εντοπίστηκε αρχείο λήψης",
-	"download-file-detected-multi": "Εντοπίστηκαν {{count}} αρχεία λήψης",
 	"selected-files-sum": "Επιλεγμένα: {{selectedFilesCount}} αρχεία, συνολικό μέγεθος {{selectedFilesTotalSize}}",
 	"filter-video": "Επιλογή αρχείων βίντεο",
 	"filter-audio": "Επιλογή αρχείων ήχου",

@@ -2,7 +2,6 @@
 	"cloud-sync": "Felhőszinkronizálás",
 	"cloud-sync-server-url": "Kiszolgáló URL-je",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"server-connected": "Csatlakozva a szinkronizációs kiszolgálóhoz",
 	"server-unreachable": "A szinkronizációs kiszolgáló nem érhető el",
 	"cloud-sync-categories": "Szinkronizált kategóriák",
 	"cloud-sync-auto": "Automatikus szinkronizálás",

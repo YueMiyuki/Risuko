@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "خطأ",
 	"new-task-uris-required": "الرجاء إدخال رابط تحميل صالح واحد على الأقل",
 	"new-task-file-required": "الرجاء اختيار ملف تورنت أو Metalink",
-	"download-file-detected": "تم اكتشاف ملف تنزيل",
-	"download-file-detected-multi": "تم اكتشاف {{count}} من ملفات التنزيل",
 	"selected-files-sum": "الملفات المختارة: {{selectedFilesCount}}، الحجم الكلي: {{selectedFilesTotalSize}}",
 	"filter-video": "تحديد ملفات فيديو",
 	"filter-audio": "تحديد ملفات صوتية",

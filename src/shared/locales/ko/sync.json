@@ -2,7 +2,6 @@
 	"cloud-sync": "클라우드 동기화",
 	"cloud-sync-server-url": "서버 URL",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"server-connected": "동기화 서버에 연결됨",
 	"server-unreachable": "동기화 서버에 연결할 수 없습니다",
 	"cloud-sync-categories": "동기화 항목",
 	"cloud-sync-auto": "자동 동기화",

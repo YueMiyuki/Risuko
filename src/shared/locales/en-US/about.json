@@ -1,8 +1,8 @@
 {
 	"tagline": "A full-featured download manager",
-	"engine-version": "Engine Version",
+	"engine-version": "Engine version",
 	"check-updates": "Check for updates",
-	"copy-info": "Copy version info",
+	"copy-info": "Copy version details",
 	"copied": "Copied",
 	"license": "License",
 	"release": "Releases",

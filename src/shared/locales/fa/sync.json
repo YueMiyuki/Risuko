@@ -2,7 +2,6 @@
 	"cloud-sync": "همگام‌سازی ابری",
 	"cloud-sync-server-url": "‏URL سرور",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"server-connected": "به سرور همگام‌سازی متصل شد",
 	"server-unreachable": "اتصال به سرور همگام‌سازی ممکن نیست",
 	"cloud-sync-categories": "دسته‌های همگام‌سازی",
 	"cloud-sync-auto": "همگام‌سازی خودکار",

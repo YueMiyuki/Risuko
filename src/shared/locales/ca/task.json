@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Error",
 	"new-task-uris-required": "Per favor, introdueix al menys una URL de recurs vàlida",
 	"new-task-file-required": "Selecciona un fitxer torrent o metalink",
-	"download-file-detected": "Fitxer de descàrrega detectat",
-	"download-file-detected-multi": "{{count}} fitxers de descàrrega detectats",
 	"selected-files-sum": "Seleccionat: {{selectedFilesCount}} arxius, mida total: {{selectedFilesTotalSize}}",
 	"filter-video": "Selecciona fitxers de vídeo",
 	"filter-audio": "Selecciona fitxers d'àudio",

@@ -2,7 +2,6 @@
 	"cloud-sync": "Συγχρονισμός στο cloud",
 	"cloud-sync-server-url": "URL διακομιστή",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"server-connected": "Συνδέθηκε στον διακομιστή συγχρονισμού",
 	"server-unreachable": "Δεν είναι δυνατή η πρόσβαση στον διακομιστή συγχρονισμού",
 	"cloud-sync-categories": "Κατηγορίες συγχρονισμού",
 	"cloud-sync-auto": "Αυτόματος συγχρονισμός",

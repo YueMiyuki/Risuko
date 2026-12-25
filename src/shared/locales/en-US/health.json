@@ -1,21 +1,21 @@
 {
-	"title": "Health Checks",
+	"title": "Health",
 	"checks": "Checks",
 	"copy-report": "Copy report",
 	"run-all": "Run all checks",
-	"inspect-logs": "Inspect logs",
+	"inspect-logs": "Show logs",
 	"run-group": "Run",
 	"last-run": "Last checked",
-	"error": "Failed to run checks: {{error}}",
-	"logs-title": "Application logs",
+	"error": "Could not run the checks: {{error}}",
+	"logs-title": "Logs",
 	"logs-all-levels": "All levels",
-	"logs-search-placeholder": "Filter messages...",
-	"logs-refresh": "Refresh logs",
+	"logs-search-placeholder": "Filter messages",
+	"logs-refresh": "Reload logs",
 	"logs-newest": "Jump to newest",
-	"logs-no-files": "No log files found",
-	"logs-empty": "No log entries match the current filters",
+	"logs-no-files": "No log files",
+	"logs-empty": "No messages match the filter",
 	"logs-error": "Could not read logs: {{error}}",
-	"logs-truncated": "Only the newest bounded portion of this file is shown.",
+	"logs-truncated": "Only the newest part of this file is shown.",
 	"log-levels": {
 		"trace": "Trace",
 		"debug": "Debug",
@@ -41,7 +41,7 @@
 		"tools": "Tools"
 	},
 	"fixes": {
-		"open-preference": "Open preference",
+		"open-preference": "Open setting",
 		"restart-engine": "Restart engine",
 		"open-log-dir": "Open log folder"
 	}

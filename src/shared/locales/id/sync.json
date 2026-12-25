@@ -2,7 +2,6 @@
 	"cloud-sync": "Sinkronisasi Cloud",
 	"cloud-sync-server-url": "URL Server",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"server-connected": "Terhubung ke server sinkronisasi",
 	"server-unreachable": "Tidak dapat menjangkau server sinkronisasi",
 	"cloud-sync-categories": "Kategori Sinkronisasi",
 	"cloud-sync-auto": "Sinkronisasi otomatis",

@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Hata",
 	"new-task-uris-required": "Lütfen en az bir geçerli kaynak URL adresi girin",
 	"new-task-file-required": "Lütfen bir torrent veya metalink dosyası seçin",
-	"download-file-detected": "İndirme dosyası algılandı",
-	"download-file-detected-multi": "{{count}} indirme dosyası algılandı",
 	"selected-files-sum": "Seçildi: {{selectedFilesCount}} dosya, toplam boyut {{selectedFilesTotalSize}}",
 	"filter-video": "Seç video dosyaları",
 	"filter-audio": "Seç ses dosyaları",

@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Fout",
 	"new-task-uris-required": "Geef a.u.b. tenminste een geldige URL",
 	"new-task-file-required": "Kies een torrent- of metalinkbestand",
-	"download-file-detected": "Downloadbestand gedetecteerd",
-	"download-file-detected-multi": "{{count}} downloadbestanden gedetecteerd",
 	"selected-files-sum": "Geselecteerd: {{selectedFilesCount}} bestanden, totale grootte {{selectedFilesTotalSize}}",
 	"filter-video": "Selecteren videobestanden",
 	"filter-audio": "Selecteren audiobestanden",

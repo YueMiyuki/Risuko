@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Kesalahan",
 	"new-task-uris-required": "Silakan masukkan setidaknya satu url yang valid",
 	"new-task-file-required": "Silakan pilih berkas torrent atau metalink",
-	"download-file-detected": "Berkas unduhan terdeteksi",
-	"download-file-detected-multi": "{{count}} berkas unduhan terdeteksi",
 	"selected-files-sum": "Terpilih: {{selectedFilesCount}} berkas, total ukuran {{selectedFilesTotalSize}}",
 	"filter-video": "Pilih berkas video",
 	"filter-audio": "Pilih berkas audio",

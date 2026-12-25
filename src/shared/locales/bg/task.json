@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Грешка",
 	"new-task-uris-required": "въведете валиден URL адрес на ресурс",
 	"new-task-file-required": "Моля, изберете торент или metalink файл",
-	"download-file-detected": "Открит файл за изтегляне",
-	"download-file-detected-multi": "Открити файлове за изтегляне: {{count}}",
 	"selected-files-sum": "избрано: {{selectedFilesCount}} файлове, общ размер {{selectedFilesTotalSize}}",
 	"filter-video": "Избери видео файлове",
 	"filter-audio": "Избери аудио файлове",

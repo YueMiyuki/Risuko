@@ -2,7 +2,6 @@
 	"cloud-sync": "المزامنة السحابية",
 	"cloud-sync-server-url": "رابط الخادم",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"server-connected": "تم الاتصال بخادم المزامنة",
 	"server-unreachable": "تعذّر الوصول إلى خادم المزامنة",
 	"cloud-sync-categories": "فئات المزامنة",
 	"cloud-sync-auto": "مزامنة تلقائية",

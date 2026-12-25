@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Erreur",
 	"new-task-uris-required": "Veuillez entrer au moins une URL de ressource valide",
 	"new-task-file-required": "Veuillez sélectionner un fichier torrent ou metalink",
-	"download-file-detected": "Fichier de téléchargement détecté",
-	"download-file-detected-multi": "{{count}} fichiers de téléchargement détectés",
 	"selected-files-sum": "Sélectionné: {{selectedFilesCount}} fichiers, total {{selectedFilesTotalSize}}",
 	"filter-video": "Sélectionner fichiers vidéo",
 	"filter-audio": "Sélectionner fichiers audio",

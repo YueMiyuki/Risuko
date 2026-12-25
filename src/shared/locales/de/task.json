@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Fehler",
 	"new-task-uris-required": "Bitte geben Sie mindestens eine gültige URL ein",
 	"new-task-file-required": "Bitte wählen Sie eine Torrent- oder Metalink-Datei aus",
-	"download-file-detected": "Download-Datei erkannt",
-	"download-file-detected-multi": "{{count}} Download-Dateien erkannt",
 	"selected-files-sum": "Ausgewählt: {{selectedFilesCount}} Dateien, insgesamt {{selectedFilesTotalSize}}",
 	"filter-video": "Videodateien auswählen",
 	"filter-audio": "Audiodateien auswählen",

@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Feil",
 	"new-task-uris-required": "Angi minst én gyldig ressurs-URL",
 	"new-task-file-required": "Velg en torrent- eller metalink-fil",
-	"download-file-detected": "Nedlastingsfil oppdaget",
-	"download-file-detected-multi": "{{count}} nedlastingsfiler oppdaget",
 	"selected-files-sum": "Valgt: {{selectedFilesCount}} filer, total størrelse {{selectedFilesTotalSize}}",
 	"filter-video": "Velg videofiler",
 	"filter-audio": "Velg lydfiler",

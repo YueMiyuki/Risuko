@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Hiba",
 	"new-task-uris-required": "Kérjük adjon meg egy valós erőforrás linket",
 	"new-task-file-required": "Válasszon egy torrent- vagy metalink-fájlt",
-	"download-file-detected": "Letöltési fájl észlelve",
-	"download-file-detected-multi": "{{count}} letöltési fájl észlelve",
 	"selected-files-sum": "Kijelölve: {{selectedFilesCount}} fájl, teljes méret {{selectedFilesTotalSize}}",
 	"filter-video": "Kijelölés videófájlok",
 	"filter-audio": "Kijelölés hangfájlok",

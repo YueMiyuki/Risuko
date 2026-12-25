@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "エラー",
 	"new-task-uris-required": "少なくとも1つの有効なリソースURLを入力してください",
 	"new-task-file-required": "torrent ファイルまたは metalink ファイルを選択してください",
-	"download-file-detected": "ダウンロードファイルを検出しました",
-	"download-file-detected-multi": "ダウンロードファイルを {{count}} 件検出しました",
 	"selected-files-sum": "選択済み：{{selectedFilesCount}}ファイル、合計{{selectedFilesTotalSize}}",
 	"filter-video": "動画ファイルを選択",
 	"filter-audio": "音声ファイルを選択",

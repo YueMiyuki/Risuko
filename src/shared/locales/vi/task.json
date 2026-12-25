@@ -34,8 +34,6 @@
 	"ed2k-kad-state-error": "Lỗi",
 	"new-task-uris-required": "Vui lòng nhập ít nhất một url tài nguyên hợp lệ",
 	"new-task-file-required": "Vui lòng chọn tệp torrent hoặc metalink",
-	"download-file-detected": "Phát hiện tệp tải xuống",
-	"download-file-detected-multi": "Phát hiện {{count}} tệp tải xuống",
 	"selected-files-sum": "Đã chọn: {{selectedFilesCount}} tập tin, tổng kích thước {{selectedFilesTotalSize}}",
 	"filter-video": "Chọn tệp video",
 	"filter-audio": "Chọn tệp âm thanh",

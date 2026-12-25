@@ -2,7 +2,6 @@
 	"cloud-sync": "ซิงค์ผ่านคลาวด์",
 	"cloud-sync-server-url": "URL เซิร์ฟเวอร์",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"server-connected": "เชื่อมต่อกับเซิร์ฟเวอร์ซิงค์แล้ว",
 	"server-unreachable": "ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ซิงค์ได้",
 	"cloud-sync-categories": "หมวดหมู่ที่ซิงค์",
 	"cloud-sync-auto": "ซิงค์อัตโนมัติ",
