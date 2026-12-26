@@ -1,5 +1,7 @@
 {
 	"title": "Comprovacions de salut",
+	"checks": "Comprovacions",
+	"copy-report": "Copia l'informe",
 	"run-all": "Executa totes les comprovacions",
 	"run-group": "Executa",
 	"last-run": "Última comprovació",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "Tots els nivells",
 	"logs-search-placeholder": "Filtra els missatges...",
 	"logs-refresh": "Actualitza els registres",
+	"logs-newest": "Ves al més recent",
 	"logs-no-files": "No s'han trobat fitxers de registre",
 	"logs-empty": "No hi ha entrades que coincideixin amb els filtres",
 	"logs-error": "No s'han pogut llegir els registres: {{error}}",

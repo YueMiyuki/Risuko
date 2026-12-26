@@ -31,8 +31,10 @@
 	"n-files": "{{count}} 個のファイル",
 	"path-direct": "直接 P2P",
 	"path-relay": "リレー経由",
+	"path-mixed": "混在（P2P とリレー）",
 	"path-direct-short": "P2P",
 	"path-relay-short": "リレー",
+	"path-mixed-short": "混在",
 	"status-preparing": "準備中",
 	"status-waiting": "ピアを待機中",
 	"status-connecting": "接続中",
@@ -40,5 +42,6 @@
 	"status-completed": "完了",
 	"status-terminated": "中断",
 	"status-error": "失敗",
-	"status-cancelled": "キャンセル済み"
+	"status-cancelled": "キャンセル済み",
+	"folder-not-full": "フォルダーはフルパスで指定してください"
 }

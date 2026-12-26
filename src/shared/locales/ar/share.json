@@ -31,8 +31,10 @@
 	"n-files": "{{count}} ملف",
 	"path-direct": "‏P2P مباشر",
 	"path-relay": "عبر مرحِّل",
+	"path-mixed": "مختلط (P2P ومرحِّل)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "مرحِّل",
+	"path-mixed-short": "مختلط",
 	"status-preparing": "قيد التجهيز",
 	"status-waiting": "في انتظار القرين",
 	"status-connecting": "جارٍ الاتصال",
@@ -40,5 +42,6 @@
 	"status-completed": "مكتمل",
 	"status-terminated": "تم الإنهاء",
 	"status-error": "فشل",
-	"status-cancelled": "ملغى"
+	"status-cancelled": "ملغى",
+	"folder-not-full": "اختر المجلد بمساره الكامل"
 }

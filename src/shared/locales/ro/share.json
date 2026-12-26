@@ -31,8 +31,10 @@
 	"n-files": "Fișiere: {{count}}",
 	"path-direct": "P2P direct",
 	"path-relay": "Prin releu",
+	"path-mixed": "Mixt (P2P și releu)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Releu",
+	"path-mixed-short": "Mixt",
 	"status-preparing": "Se pregătește",
 	"status-waiting": "Se așteaptă peerul",
 	"status-connecting": "Se conectează",
@@ -40,5 +42,6 @@
 	"status-completed": "Finalizat",
 	"status-terminated": "Întrerupt",
 	"status-error": "Eșuat",
-	"status-cancelled": "Anulat"
+	"status-cancelled": "Anulat",
+	"folder-not-full": "Alegeți folderul indicând calea completă"
 }

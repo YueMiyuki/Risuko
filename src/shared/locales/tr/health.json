@@ -1,5 +1,7 @@
 {
 	"title": "Sağlık Kontrolleri",
+	"checks": "Kontroller",
+	"copy-report": "Raporu kopyala",
 	"run-all": "Tüm kontrolleri çalıştır",
 	"run-group": "Çalıştır",
 	"last-run": "Son kontrol",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "Tüm düzeyler",
 	"logs-search-placeholder": "Mesajları filtrele...",
 	"logs-refresh": "Günlükleri yenile",
+	"logs-newest": "En yeniye git",
 	"logs-no-files": "Günlük dosyası bulunamadı",
 	"logs-empty": "Filtrelerle eşleşen günlük girdisi yok",
 	"logs-error": "Günlükler okunamadı: {{error}}",

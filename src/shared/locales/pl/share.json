@@ -31,8 +31,10 @@
 	"n-files": "Pliki: {{count}}",
 	"path-direct": "Bezpośrednie P2P",
 	"path-relay": "Przez przekaźnik",
+	"path-mixed": "Mieszane (P2P i przekaźnik)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Przekaźnik",
+	"path-mixed-short": "Mieszane",
 	"status-preparing": "Przygotowywanie",
 	"status-waiting": "Oczekiwanie na peera",
 	"status-connecting": "Łączenie",
@@ -40,5 +42,6 @@
 	"status-completed": "Ukończono",
 	"status-terminated": "Przerwano",
 	"status-error": "Niepowodzenie",
-	"status-cancelled": "Anulowano"
+	"status-cancelled": "Anulowano",
+	"folder-not-full": "Wybierz folder, podając pełną ścieżkę"
 }

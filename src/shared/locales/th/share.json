@@ -31,8 +31,10 @@
 	"n-files": "{{count}} ไฟล์",
 	"path-direct": "P2P โดยตรง",
 	"path-relay": "ผ่านรีเลย์",
+	"path-mixed": "ผสม (P2P และรีเลย์)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "รีเลย์",
+	"path-mixed-short": "ผสม",
 	"status-preparing": "กำลังเตรียม",
 	"status-waiting": "กำลังรอเพียร์",
 	"status-connecting": "กำลังเชื่อมต่อ",
@@ -40,5 +42,6 @@
 	"status-completed": "เสร็จสมบูรณ์",
 	"status-terminated": "สิ้นสุดแล้ว",
 	"status-error": "ล้มเหลว",
-	"status-cancelled": "ยกเลิกแล้ว"
+	"status-cancelled": "ยกเลิกแล้ว",
+	"folder-not-full": "เลือกโฟลเดอร์โดยระบุเส้นทางแบบเต็ม"
 }

@@ -1,6 +1,7 @@
 {
 	"tagline": "Un gestor de descargas completo",
 	"engine-version": "Versión del motor",
+	"protocols": "Protocolos",
 	"check-updates": "Buscar actualizaciones",
 	"copy-info": "Copiar información de versión",
 	"copied": "Copiado",

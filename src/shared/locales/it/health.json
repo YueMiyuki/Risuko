@@ -1,5 +1,7 @@
 {
 	"title": "Controlli di stato",
+	"checks": "Controlli",
+	"copy-report": "Copia rapporto",
 	"run-all": "Esegui tutti i controlli",
 	"run-group": "Esegui",
 	"last-run": "Ultimo controllo",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "Tutti i livelli",
 	"logs-search-placeholder": "Filtra messaggi...",
 	"logs-refresh": "Aggiorna log",
+	"logs-newest": "Vai ai più recenti",
 	"logs-no-files": "Nessun file di log trovato",
 	"logs-empty": "Nessuna voce corrisponde ai filtri",
 	"logs-error": "Impossibile leggere i log: {{error}}",

@@ -3,5 +3,6 @@
 	"close": "Tancar",
 	"minimize": "Minimitzar",
 	"zoom": "Zoom",
+	"toggle-fullscreen": "Activa/desactiva la pantalla completa",
 	"front": "Posar Tot Al Front"
 }

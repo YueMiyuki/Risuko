@@ -1,5 +1,7 @@
 {
 	"title": "Verificações de saúde",
+	"checks": "Verificações",
+	"copy-report": "Copiar relatório",
 	"run-all": "Executar todas as verificações",
 	"run-group": "Executar",
 	"last-run": "Última verificação",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "Todos os níveis",
 	"logs-search-placeholder": "Filtrar mensagens...",
 	"logs-refresh": "Atualizar logs",
+	"logs-newest": "Ir para o mais recente",
 	"logs-no-files": "Nenhum arquivo de log encontrado",
 	"logs-empty": "Nenhuma entrada corresponde aos filtros",
 	"logs-error": "Não foi possível ler os logs: {{error}}",

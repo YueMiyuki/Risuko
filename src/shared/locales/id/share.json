@@ -31,8 +31,10 @@
 	"n-files": "{{count}} berkas",
 	"path-direct": "P2P langsung",
 	"path-relay": "Melalui relay",
+	"path-mixed": "Campuran (P2P dan relay)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Relay",
+	"path-mixed-short": "Campuran",
 	"status-preparing": "Menyiapkan",
 	"status-waiting": "Menunggu peer",
 	"status-connecting": "Menghubungkan",
@@ -40,5 +42,6 @@
 	"status-completed": "Selesai",
 	"status-terminated": "Dihentikan",
 	"status-error": "Gagal",
-	"status-cancelled": "Dibatalkan"
+	"status-cancelled": "Dibatalkan",
+	"folder-not-full": "Pilih folder dengan jalur lengkapnya"
 }

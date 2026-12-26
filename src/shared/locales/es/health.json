@@ -1,5 +1,7 @@
 {
 	"title": "Comprobaciones de estado",
+	"checks": "Comprobaciones",
+	"copy-report": "Copiar informe",
 	"run-all": "Ejecutar todas las comprobaciones",
 	"run-group": "Ejecutar",
 	"last-run": "Última comprobación",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "Todos los niveles",
 	"logs-search-placeholder": "Filtrar mensajes...",
 	"logs-refresh": "Actualizar registros",
+	"logs-newest": "Ir a lo más reciente",
 	"logs-no-files": "No se encontraron archivos de registro",
 	"logs-empty": "No hay entradas que coincidan con los filtros",
 	"logs-error": "No se pudieron leer los registros: {{error}}",

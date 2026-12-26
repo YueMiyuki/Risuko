@@ -29,10 +29,13 @@
 	"dismiss": "Avvis",
 	"untitled": "Uten navn",
 	"n-files": "{{count}} filer",
+	"n-files_one": "{{count}} fil",
 	"path-direct": "Direkte P2P",
 	"path-relay": "Via relé",
+	"path-mixed": "Blandet (P2P og relé)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Relé",
+	"path-mixed-short": "Blandet",
 	"status-preparing": "Forbereder",
 	"status-waiting": "Venter på peer",
 	"status-connecting": "Kobler til",
@@ -40,5 +43,6 @@
 	"status-completed": "Fullført",
 	"status-terminated": "Avsluttet",
 	"status-error": "Mislyktes",
-	"status-cancelled": "Avbrutt"
+	"status-cancelled": "Avbrutt",
+	"folder-not-full": "Velg mappen med full bane"
 }

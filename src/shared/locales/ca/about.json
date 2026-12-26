@@ -1,6 +1,7 @@
 {
 	"tagline": "Un gestor de baixades complet",
 	"engine-version": "Versió del motor",
+	"protocols": "Protocols",
 	"check-updates": "Cerca actualitzacions",
 	"copy-info": "Copia la informació de versió",
 	"copied": "Copiat",

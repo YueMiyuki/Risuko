@@ -1,5 +1,7 @@
 {
 	"title": "상태 점검",
+	"checks": "점검",
+	"copy-report": "보고서 복사",
 	"run-all": "모든 점검 실행",
 	"run-group": "실행",
 	"last-run": "마지막 점검",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "모든 수준",
 	"logs-search-placeholder": "메시지 필터...",
 	"logs-refresh": "로그 새로 고침",
+	"logs-newest": "최신 로그로 이동",
 	"logs-no-files": "로그 파일을 찾을 수 없습니다",
 	"logs-empty": "필터와 일치하는 로그 항목이 없습니다",
 	"logs-error": "로그를 읽을 수 없습니다: {{error}}",

@@ -1,5 +1,7 @@
 {
 	"title": "Vérifications de santé",
+	"checks": "Vérifications",
+	"copy-report": "Copier le rapport",
 	"run-all": "Exécuter toutes les vérifications",
 	"run-group": "Exécuter",
 	"last-run": "Dernière vérification",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "Tous les niveaux",
 	"logs-search-placeholder": "Filtrer les messages...",
 	"logs-refresh": "Actualiser les journaux",
+	"logs-newest": "Aller à la fin",
 	"logs-no-files": "Aucun fichier journal trouvé",
 	"logs-empty": "Aucune entrée ne correspond aux filtres",
 	"logs-error": "Impossible de lire les journaux : {{error}}",

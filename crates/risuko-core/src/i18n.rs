@@ -429,8 +429,14 @@ mod tests {
             |locale: &str, count| I18n::new(locale).t_args("share.n-files", &[("count", count)]);
         assert_eq!(files("en-US", "1"), "1 file");
         assert_eq!(files("en-US", "21"), "21 files");
-        assert!(files("de", "1").contains("Datei"), "{}", files("de", "1"));
-        let bundle = I18n::new("de").export_bundle();
+        assert_eq!(files("de", "1"), "1 Datei");
+        // Japanese has one form, and the English one must not take its place
+        assert!(
+            files("ja", "1").contains("ファイル"),
+            "{}",
+            files("ja", "1")
+        );
+        let bundle = I18n::new("ja").export_bundle();
         assert!(!bundle.contains_key("share.n-files_one"));
         assert!(I18n::new("en-US")
             .export_bundle()

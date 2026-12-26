@@ -1,5 +1,7 @@
 {
 	"title": "Kiểm tra tình trạng",
+	"checks": "Kiểm tra",
+	"copy-report": "Sao chép báo cáo",
 	"run-all": "Chạy tất cả kiểm tra",
 	"run-group": "Chạy",
 	"last-run": "Lần kiểm tra gần nhất",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "Tất cả mức",
 	"logs-search-placeholder": "Lọc thông báo...",
 	"logs-refresh": "Làm mới nhật ký",
+	"logs-newest": "Đến mục mới nhất",
 	"logs-no-files": "Không tìm thấy tệp nhật ký",
 	"logs-empty": "Không có mục nhật ký khớp bộ lọc",
 	"logs-error": "Không thể đọc nhật ký: {{error}}",

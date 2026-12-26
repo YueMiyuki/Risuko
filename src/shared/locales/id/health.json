@@ -1,5 +1,7 @@
 {
 	"title": "Pemeriksaan Kesehatan",
+	"checks": "Pemeriksaan",
+	"copy-report": "Salin laporan",
 	"run-all": "Jalankan semua pemeriksaan",
 	"run-group": "Jalankan",
 	"last-run": "Pemeriksaan terakhir",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "Semua tingkat",
 	"logs-search-placeholder": "Saring pesan...",
 	"logs-refresh": "Segarkan log",
+	"logs-newest": "Ke log terbaru",
 	"logs-no-files": "Tidak ada berkas log",
 	"logs-empty": "Tidak ada entri yang cocok dengan filter",
 	"logs-error": "Log tidak dapat dibaca: {{error}}",

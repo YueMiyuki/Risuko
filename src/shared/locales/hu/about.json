@@ -1,6 +1,7 @@
 {
 	"tagline": "Teljes körű letöltéskezelő",
 	"engine-version": "Motor verziója",
+	"protocols": "Protokollok",
 	"check-updates": "Frissítések keresése",
 	"copy-info": "Verzióadatok másolása",
 	"copied": "Másolva",

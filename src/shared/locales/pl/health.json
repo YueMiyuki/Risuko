@@ -1,5 +1,7 @@
 {
 	"title": "Kontrole stanu",
+	"checks": "Kontrole",
+	"copy-report": "Kopiuj raport",
 	"run-all": "Uruchom wszystkie kontrole",
 	"run-group": "Uruchom",
 	"last-run": "Ostatnia kontrola",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "Wszystkie poziomy",
 	"logs-search-placeholder": "Filtruj wiadomości...",
 	"logs-refresh": "Odśwież dzienniki",
+	"logs-newest": "Przejdź do najnowszych",
 	"logs-no-files": "Nie znaleziono plików dziennika",
 	"logs-empty": "Brak wpisów pasujących do filtrów",
 	"logs-error": "Nie można odczytać dzienników: {{error}}",

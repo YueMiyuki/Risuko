@@ -31,8 +31,10 @@
 	"n-files": "{{count}} tệp",
 	"path-direct": "P2P trực tiếp",
 	"path-relay": "Qua chuyển tiếp",
+	"path-mixed": "Hỗn hợp (P2P và chuyển tiếp)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Chuyển tiếp",
+	"path-mixed-short": "Hỗn hợp",
 	"status-preparing": "Đang chuẩn bị",
 	"status-waiting": "Đang chờ peer",
 	"status-connecting": "Đang kết nối",
@@ -40,5 +42,6 @@
 	"status-completed": "Đã hoàn tất",
 	"status-terminated": "Đã kết thúc",
 	"status-error": "Thất bại",
-	"status-cancelled": "Đã hủy"
+	"status-cancelled": "Đã hủy",
+	"folder-not-full": "Chọn thư mục bằng đường dẫn đầy đủ"
 }

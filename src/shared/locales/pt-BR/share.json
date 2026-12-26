@@ -29,10 +29,13 @@
 	"dismiss": "Dispensar",
 	"untitled": "Sem título",
 	"n-files": "{{count}} arquivos",
+	"n-files_one": "{{count}} arquivo",
 	"path-direct": "P2P direto",
 	"path-relay": "Via retransmissão",
+	"path-mixed": "Misto (P2P e retransmissão)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Retransmissão",
+	"path-mixed-short": "Misto",
 	"status-preparing": "Preparando",
 	"status-waiting": "Aguardando o par",
 	"status-connecting": "Conectando",
@@ -40,5 +43,6 @@
 	"status-completed": "Concluída",
 	"status-terminated": "Encerrada",
 	"status-error": "Falhou",
-	"status-cancelled": "Cancelada"
+	"status-cancelled": "Cancelada",
+	"folder-not-full": "Escolha a pasta pelo caminho completo"
 }

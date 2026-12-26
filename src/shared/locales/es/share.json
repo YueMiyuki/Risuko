@@ -29,10 +29,13 @@
 	"dismiss": "Descartar",
 	"untitled": "Sin título",
 	"n-files": "{{count}} archivos",
+	"n-files_one": "{{count}} archivo",
 	"path-direct": "P2P directo",
 	"path-relay": "Mediante relé",
+	"path-mixed": "Mixta (P2P y relé)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Relé",
+	"path-mixed-short": "Mixta",
 	"status-preparing": "Preparando",
 	"status-waiting": "Esperando al par",
 	"status-connecting": "Conectando",
@@ -40,5 +43,6 @@
 	"status-completed": "Completada",
 	"status-terminated": "Interrumpida",
 	"status-error": "Fallida",
-	"status-cancelled": "Cancelada"
+	"status-cancelled": "Cancelada",
+	"folder-not-full": "Elige la carpeta con su ruta completa"
 }

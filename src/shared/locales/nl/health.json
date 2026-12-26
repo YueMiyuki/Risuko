@@ -1,5 +1,7 @@
 {
 	"title": "Statuscontroles",
+	"checks": "Controles",
+	"copy-report": "Rapport kopiëren",
 	"run-all": "Alle controles uitvoeren",
 	"run-group": "Uitvoeren",
 	"last-run": "Laatst gecontroleerd",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "Alle niveaus",
 	"logs-search-placeholder": "Berichten filteren...",
 	"logs-refresh": "Logboeken vernieuwen",
+	"logs-newest": "Naar de nieuwste",
 	"logs-no-files": "Geen logbestanden gevonden",
 	"logs-empty": "Geen logregels komen overeen met de filters",
 	"logs-error": "Logboeken konden niet worden gelezen: {{error}}",

@@ -1,5 +1,7 @@
 {
 	"title": "การตรวจสอบระบบ",
+	"checks": "รายการตรวจสอบ",
+	"copy-report": "คัดลอกรายงาน",
 	"run-all": "รันการตรวจสอบทั้งหมด",
 	"run-group": "รัน",
 	"last-run": "ตรวจสอบล่าสุด",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "ทุกระดับ",
 	"logs-search-placeholder": "กรองข้อความ...",
 	"logs-refresh": "รีเฟรชบันทึก",
+	"logs-newest": "ไปที่ล่าสุด",
 	"logs-no-files": "ไม่พบไฟล์บันทึก",
 	"logs-empty": "ไม่มีรายการที่ตรงกับตัวกรอง",
 	"logs-error": "อ่านบันทึกไม่ได้: {{error}}",

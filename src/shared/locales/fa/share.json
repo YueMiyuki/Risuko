@@ -31,8 +31,10 @@
 	"n-files": "{{count}} پرونده",
 	"path-direct": "‏P2P مستقیم",
 	"path-relay": "از طریق رله",
+	"path-mixed": "ترکیبی (P2P و رله)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "رله",
+	"path-mixed-short": "ترکیبی",
 	"status-preparing": "در حال آماده‌سازی",
 	"status-waiting": "در انتظار همتا",
 	"status-connecting": "در حال اتصال",
@@ -40,5 +42,6 @@
 	"status-completed": "تکمیل‌شده",
 	"status-terminated": "خاتمه یافت",
 	"status-error": "ناموفق",
-	"status-cancelled": "لغو شد"
+	"status-cancelled": "لغو شد",
+	"folder-not-full": "پوشه را با مسیر کامل آن انتخاب کنید"
 }

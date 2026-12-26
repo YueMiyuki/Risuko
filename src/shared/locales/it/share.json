@@ -31,8 +31,10 @@
 	"n-files": "{{count}} file",
 	"path-direct": "P2P diretto",
 	"path-relay": "Tramite relay",
+	"path-mixed": "Misto (P2P e relay)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Relay",
+	"path-mixed-short": "Misto",
 	"status-preparing": "Preparazione",
 	"status-waiting": "In attesa del peer",
 	"status-connecting": "Connessione",
@@ -40,5 +42,6 @@
 	"status-completed": "Completato",
 	"status-terminated": "Terminato",
 	"status-error": "Fallito",
-	"status-cancelled": "Annullato"
+	"status-cancelled": "Annullato",
+	"folder-not-full": "Scegli la cartella con il percorso completo"
 }

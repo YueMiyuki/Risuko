@@ -31,8 +31,10 @@
 	"n-files": "{{count}} fájl",
 	"path-direct": "Közvetlen P2P",
 	"path-relay": "Közvetítőn keresztül",
+	"path-mixed": "Vegyes (P2P és relé)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Relé",
+	"path-mixed-short": "Vegyes",
 	"status-preparing": "Előkészítés",
 	"status-waiting": "Várakozás a partnerre",
 	"status-connecting": "Csatlakozás",
@@ -40,5 +42,6 @@
 	"status-completed": "Befejezve",
 	"status-terminated": "Lezárult",
 	"status-error": "Sikertelen",
-	"status-cancelled": "Megszakítva"
+	"status-cancelled": "Megszakítva",
+	"folder-not-full": "Válassza ki a mappát a teljes útvonalával"
 }

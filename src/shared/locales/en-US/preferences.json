@@ -283,7 +283,7 @@
 	"slsk-password": "Password",
 	"slsk-password-tips": "Kept in the system keychain. Leave empty to keep the saved one.",
 	"slsk-password-save": "Save password",
-	"slsk-password-forget": "Forget password",
+	"slsk-password-forget": "Remove password",
 	"slsk-password-saved": "Password saved",
 	"slsk-password-saved-file": "There is no system keychain, so the password was saved in a file in the settings folder",
 	"slsk-password-forgotten": "Password removed",

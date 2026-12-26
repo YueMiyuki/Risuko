@@ -1,6 +1,7 @@
 {
 	"tagline": "多機能ダウンロードマネージャー",
 	"engine-version": "エンジンバージョン",
+	"protocols": "対応プロトコル",
 	"check-updates": "アップデートを確認",
 	"copy-info": "バージョン情報をコピー",
 	"copied": "コピーしました",

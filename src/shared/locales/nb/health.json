@@ -1,5 +1,7 @@
 {
 	"title": "Helsesjekker",
+	"checks": "Sjekker",
+	"copy-report": "Kopier rapport",
 	"run-all": "Kjør alle sjekker",
 	"run-group": "Kjør",
 	"last-run": "Sist sjekket",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "Alle nivåer",
 	"logs-search-placeholder": "Filtrer meldinger...",
 	"logs-refresh": "Oppdater logger",
+	"logs-newest": "Gå til nyeste",
 	"logs-no-files": "Ingen loggfiler funnet",
 	"logs-empty": "Ingen loggoppføringer samsvarer med filtrene",
 	"logs-error": "Kunne ikke lese logger: {{error}}",

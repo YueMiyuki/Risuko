@@ -1,5 +1,7 @@
 {
 	"title": "ヘルスチェック",
+	"checks": "チェック",
+	"copy-report": "レポートをコピー",
 	"run-all": "すべて実行",
 	"run-group": "実行",
 	"last-run": "前回の確認",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "すべてのレベル",
 	"logs-search-placeholder": "メッセージを絞り込む...",
 	"logs-refresh": "ログを更新",
+	"logs-newest": "最新へ移動",
 	"logs-no-files": "ログファイルが見つかりません",
 	"logs-empty": "フィルターに一致するログはありません",
 	"logs-error": "ログを読み込めません: {{error}}",

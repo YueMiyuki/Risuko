@@ -1,3 +1,8 @@
 {
-	"copy": "Salin"
+	"undo": "Urung",
+	"redo": "Ulangi",
+	"cut": "Potong",
+	"copy": "Salin",
+	"paste": "Tempel",
+	"select-all": "Pilih Semua"
 }

@@ -1,5 +1,7 @@
 {
 	"title": "Verificări de stare",
+	"checks": "Verificări",
+	"copy-report": "Copiază raportul",
 	"run-all": "Rulează toate verificările",
 	"run-group": "Rulează",
 	"last-run": "Ultima verificare",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "Toate nivelurile",
 	"logs-search-placeholder": "Filtrează mesajele...",
 	"logs-refresh": "Reîmprospătează jurnalele",
+	"logs-newest": "Salt la cele mai noi",
 	"logs-no-files": "Nu s-au găsit fișiere jurnal",
 	"logs-empty": "Nicio intrare nu corespunde filtrelor",
 	"logs-error": "Jurnalele nu pot fi citite: {{error}}",

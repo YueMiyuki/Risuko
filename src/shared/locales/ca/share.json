@@ -29,10 +29,13 @@
 	"dismiss": "Descarta",
 	"untitled": "Sense títol",
 	"n-files": "{{count}} fitxers",
+	"n-files_one": "{{count}} fitxer",
 	"path-direct": "P2P directe",
 	"path-relay": "Via relé",
+	"path-mixed": "Mixta (P2P i relé)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Relé",
+	"path-mixed-short": "Mixta",
 	"status-preparing": "Preparant",
 	"status-waiting": "Esperant un parell",
 	"status-connecting": "Connectant",
@@ -40,5 +43,6 @@
 	"status-completed": "Completada",
 	"status-terminated": "Interrompuda",
 	"status-error": "Fallida",
-	"status-cancelled": "Cancel·lada"
+	"status-cancelled": "Cancel·lada",
+	"folder-not-full": "Tria la carpeta amb la ruta completa"
 }

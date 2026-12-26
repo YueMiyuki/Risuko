@@ -1,5 +1,7 @@
 {
 	"title": "بررسی سلامت",
+	"checks": "بررسی‌ها",
+	"copy-report": "رونوشت از گزارش",
 	"run-all": "اجرای همه بررسی‌ها",
 	"run-group": "اجرا",
 	"last-run": "آخرین بررسی",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "همه سطوح",
 	"logs-search-placeholder": "فیلتر پیام‌ها...",
 	"logs-refresh": "تازه‌سازی گزارش‌ها",
+	"logs-newest": "رفتن به تازه‌ترین",
 	"logs-no-files": "فایل گزارشی پیدا نشد",
 	"logs-empty": "ورودی مطابق فیلترها نیست",
 	"logs-error": "خواندن گزارش‌ها ممکن نیست: {{error}}",

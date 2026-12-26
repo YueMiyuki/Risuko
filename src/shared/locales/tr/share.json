@@ -31,8 +31,10 @@
 	"n-files": "{{count}} dosya",
 	"path-direct": "Doğrudan P2P",
 	"path-relay": "Röle üzerinden",
+	"path-mixed": "Karma (P2P ve röle)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Röle",
+	"path-mixed-short": "Karma",
 	"status-preparing": "Hazırlanıyor",
 	"status-waiting": "Eş bekleniyor",
 	"status-connecting": "Bağlanıyor",
@@ -40,5 +42,6 @@
 	"status-completed": "Tamamlandı",
 	"status-terminated": "Sonlandırıldı",
 	"status-error": "Başarısız",
-	"status-cancelled": "İptal edildi"
+	"status-cancelled": "İptal edildi",
+	"folder-not-full": "Klasörü tam yoluyla seçin"
 }

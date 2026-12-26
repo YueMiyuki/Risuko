@@ -31,8 +31,10 @@
 	"n-files": "Файлів: {{count}}",
 	"path-direct": "Пряме P2P",
 	"path-relay": "Через ретранслятор",
+	"path-mixed": "Змішане (P2P і ретранслятор)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Ретранслятор",
+	"path-mixed-short": "Змішане",
 	"status-preparing": "Підготовка",
 	"status-waiting": "Очікування піра",
 	"status-connecting": "Підключення",
@@ -40,5 +42,6 @@
 	"status-completed": "Завершено",
 	"status-terminated": "Перервано",
 	"status-error": "Помилка",
-	"status-cancelled": "Скасовано"
+	"status-cancelled": "Скасовано",
+	"folder-not-full": "Виберіть теку з повним шляхом до неї"
 }

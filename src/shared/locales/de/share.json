@@ -29,10 +29,13 @@
 	"dismiss": "Ausblenden",
 	"untitled": "Unbenannt",
 	"n-files": "{{count}} Dateien",
+	"n-files_one": "{{count}} Datei",
 	"path-direct": "Direktes P2P",
 	"path-relay": "Über Relay",
+	"path-mixed": "Gemischt (P2P und Relay)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Relay",
+	"path-mixed-short": "Gemischt",
 	"status-preparing": "Wird vorbereitet",
 	"status-waiting": "Warten auf Peer",
 	"status-connecting": "Verbindung wird hergestellt",
@@ -40,5 +43,6 @@
 	"status-completed": "Abgeschlossen",
 	"status-terminated": "Beendet",
 	"status-error": "Fehlgeschlagen",
-	"status-cancelled": "Abgebrochen"
+	"status-cancelled": "Abgebrochen",
+	"folder-not-full": "Wählen Sie den Ordner mit seinem vollständigen Pfad"
 }

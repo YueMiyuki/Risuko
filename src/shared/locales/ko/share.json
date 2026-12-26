@@ -31,8 +31,10 @@
 	"n-files": "파일 {{count}}개",
 	"path-direct": "직접 P2P",
 	"path-relay": "릴레이 경유",
+	"path-mixed": "혼합 (P2P 및 릴레이)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "릴레이",
+	"path-mixed-short": "혼합",
 	"status-preparing": "준비 중",
 	"status-waiting": "상대방 대기 중",
 	"status-connecting": "연결 중",
@@ -40,5 +42,6 @@
 	"status-completed": "완료됨",
 	"status-terminated": "종료됨",
 	"status-error": "실패",
-	"status-cancelled": "취소됨"
+	"status-cancelled": "취소됨",
+	"folder-not-full": "전체 경로로 폴더를 선택하세요"
 }

@@ -1,5 +1,7 @@
 {
 	"title": "Statusprüfung",
+	"checks": "Prüfungen",
+	"copy-report": "Bericht kopieren",
 	"run-all": "Alle Prüfungen ausführen",
 	"run-group": "Ausführen",
 	"last-run": "Zuletzt geprüft",
@@ -8,6 +10,7 @@
 	"logs-all-levels": "Alle Stufen",
 	"logs-search-placeholder": "Nachrichten filtern...",
 	"logs-refresh": "Protokolle aktualisieren",
+	"logs-newest": "Zum Neuesten springen",
 	"logs-no-files": "Keine Protokolldateien gefunden",
 	"logs-empty": "Keine Einträge entsprechen den Filtern",
 	"logs-error": "Protokolle konnten nicht gelesen werden: {{error}}",

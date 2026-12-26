@@ -31,8 +31,10 @@
 	"n-files": "Файлове: {{count}}",
 	"path-direct": "Директно P2P",
 	"path-relay": "Чрез релей",
+	"path-mixed": "Смесено (P2P и релей)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Релей",
+	"path-mixed-short": "Смесено",
 	"status-preparing": "Подготвяне",
 	"status-waiting": "Изчакване на пиър",
 	"status-connecting": "Свързване",
@@ -40,5 +42,6 @@
 	"status-completed": "Завършено",
 	"status-terminated": "Прекъснато",
 	"status-error": "Неуспешно",
-	"status-cancelled": "Отменено"
+	"status-cancelled": "Отменено",
+	"folder-not-full": "Изберете папката с пълния ѝ път"
 }

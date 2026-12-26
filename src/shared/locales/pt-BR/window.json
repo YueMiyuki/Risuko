@@ -3,5 +3,6 @@
 	"close": "Fechar",
 	"minimize": "Minimizar",
 	"zoom": "Zoom",
+	"toggle-fullscreen": "Alternar Tela Cheia",
 	"front": "Trazer Tudo Para a Frente"
 }

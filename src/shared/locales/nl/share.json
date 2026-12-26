@@ -29,10 +29,13 @@
 	"dismiss": "Sluiten",
 	"untitled": "Naamloos",
 	"n-files": "{{count}} bestanden",
+	"n-files_one": "{{count}} bestand",
 	"path-direct": "Directe P2P",
 	"path-relay": "Via relay",
+	"path-mixed": "Gemengd (P2P en relay)",
 	"path-direct-short": "P2P",
 	"path-relay-short": "Relay",
+	"path-mixed-short": "Gemengd",
 	"status-preparing": "Voorbereiden",
 	"status-waiting": "Wachten op peer",
 	"status-connecting": "Verbinden",
@@ -40,5 +43,6 @@
 	"status-completed": "Voltooid",
 	"status-terminated": "Beëindigd",
 	"status-error": "Mislukt",
-	"status-cancelled": "Geannuleerd"
+	"status-cancelled": "Geannuleerd",
+	"folder-not-full": "Kies de map met het volledige pad"
 }
