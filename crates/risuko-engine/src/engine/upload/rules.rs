@@ -100,129 +100,49 @@ pub fn select_rule_sink<'a>(rules: &'a [UploadRule], input: &RuleInput<'_>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
-    fn rule(id: &str, sink: &str, m: RuleMatch) -> UploadRule {
+    fn rule(sink: &str, m: RuleMatch) -> UploadRule {
         UploadRule {
-            id: id.into(),
-            label: id.into(),
+            id: sink.into(),
+            label: sink.into(),
             sink_id: sink.into(),
             r#match: m,
             enabled: true,
         }
     }
 
-    #[test]
-    fn empty_match_matches_anything() {
-        let r = rule("r1", "s1", RuleMatch::default());
-        let path = PathBuf::from("foo.mp4");
-        let inp = RuleInput {
-            file_path: &path,
-            size: 100,
+    fn input(path: &str, size: u64) -> RuleInput<'_> {
+        RuleInput {
+            file_path: Path::new(path),
+            size,
             category: None,
             task_kind: "Http",
-        };
-        assert!(r.matches(&inp));
+        }
     }
 
     #[test]
-    fn extension_filter() {
-        let r = rule(
-            "r1",
-            "s1",
-            RuleMatch {
-                extensions: vec!["mp4".into()],
-                ..Default::default()
-            },
-        );
-        let mp4 = PathBuf::from("a.mp4");
-        let mkv = PathBuf::from("a.mkv");
-        let inp_mp4 = RuleInput {
-            file_path: &mp4,
-            size: 1,
-            category: None,
-            task_kind: "Http",
+    fn the_first_enabled_rule_that_matches_wins() {
+        let mp4 = RuleMatch {
+            extensions: vec!["mp4".into()],
+            ..Default::default()
         };
-        let inp_mkv = RuleInput {
-            file_path: &mkv,
-            size: 1,
-            category: None,
-            task_kind: "Http",
-        };
-        assert!(r.matches(&inp_mp4));
-        assert!(!r.matches(&inp_mkv));
+        let mut off = rule("off", RuleMatch::default());
+        off.enabled = false;
+        let rules = [off, rule("video", mp4), rule("rest", RuleMatch::default())];
+        assert_eq!(select_rule_sink(&rules, &input("a.MP4", 1)), Some("video"));
+        assert_eq!(select_rule_sink(&rules, &input("a.mkv", 1)), Some("rest"));
     }
 
     #[test]
-    fn first_match_wins() {
-        let rules = vec![
-            rule(
-                "video",
-                "s_video",
-                RuleMatch {
-                    extensions: vec!["mp4".into()],
-                    ..Default::default()
-                },
-            ),
-            rule("default", "s_default", RuleMatch::default()),
-        ];
-        let path = PathBuf::from("clip.mp4");
-        let inp = RuleInput {
-            file_path: &path,
-            size: 100,
-            category: None,
-            task_kind: "Http",
+    fn size_bounds_are_inclusive() {
+        let bounds = RuleMatch {
+            min_size: Some(10),
+            max_size: Some(20),
+            ..Default::default()
         };
-        assert_eq!(select_rule_sink(&rules, &inp), Some("s_video"));
-    }
-
-    #[test]
-    fn disabled_rule_skipped() {
-        let mut r = rule(
-            "r1",
-            "s1",
-            RuleMatch {
-                extensions: vec!["mp4".into()],
-                ..Default::default()
-            },
-        );
-        r.enabled = false;
-        let path = PathBuf::from("a.mp4");
-        let inp = RuleInput {
-            file_path: &path,
-            size: 1,
-            category: None,
-            task_kind: "Http",
-        };
-        assert!(!r.matches(&inp));
-    }
-
-    #[test]
-    fn size_bounds() {
-        let r = rule(
-            "r1",
-            "s1",
-            RuleMatch {
-                min_size: Some(10),
-                max_size: Some(20),
-                ..Default::default()
-            },
-        );
-        let p = PathBuf::from("x");
-        for (size, expected) in [
-            (5u64, false),
-            (10, true),
-            (15, true),
-            (20, true),
-            (21, false),
-        ] {
-            let inp = RuleInput {
-                file_path: &p,
-                size,
-                category: None,
-                task_kind: "Http",
-            };
-            assert_eq!(r.matches(&inp), expected, "size {size}");
+        let rule = rule("s", bounds);
+        for (size, expected) in [(9, false), (10, true), (20, true), (21, false)] {
+            assert_eq!(rule.matches(&input("x", size)), expected, "size {size}");
         }
     }
 }

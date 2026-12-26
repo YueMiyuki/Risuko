@@ -1,7 +1,7 @@
 {
 	"tagline": "Een complete downloadmanager",
 	"engine-version": "Engine Versie",
-	"features": "Functies",
+	"protocols": "Protocollen",
 	"check-updates": "Controleren op updates",
 	"copy-info": "Versie-info kopiëren",
 	"copied": "Gekopieerd",

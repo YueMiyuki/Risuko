@@ -3,74 +3,137 @@ package app.risuko.mobile.ui.theme
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import app.risuko.mobile.bridge.Palette
+import app.risuko.mobile.bridge.Repository
 
-val RisukoLightColors = lightColorScheme(
-    primary = Color(0xFF5B5BD6),
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFE3E0FF),
-    onPrimaryContainer = Color(0xFF151268),
-    secondary = Color(0xFF5E5C71),
-    onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFE4E0F9),
-    onSecondaryContainer = Color(0xFF1B192C),
-    background = Color(0xFFFDF8FF),
-    onBackground = Color(0xFF1C1B20),
-    surface = Color(0xFFFDF8FF),
-    onSurface = Color(0xFF1C1B20),
-    surfaceContainerLow = Color(0xFFF7F2FA),
-    surfaceContainer = Color(0xFFF1ECF4),
-    surfaceContainerHigh = Color(0xFFEBE6EE),
-    outline = Color(0xFF787680),
-    outlineVariant = Color(0xFFC8C5D0),
-    error = Color(0xFFBA1A1A),
+// What Material has no role for
+data class Accents(val success: Color, val warning: Color, val download: Color, val upload: Color)
+
+val LocalAccents = staticCompositionLocalOf {
+    Accents(Color(0xFF09AC45), Color(0xFFD78000), Color(0xFF619EFF), Color(0xFF5C5F66))
+}
+
+// Shown only until the core has answered with the chosen scheme
+private val StartLight = Palette(
+    bg = 0xFFFFFF, surface1 = 0xF8F8F9, surface2 = 0xF0F0F2, line = 0x00000024,
+    text1 = 0x17181A, text2 = 0x5C5F66, text3 = 0x6E727B, accent = 0x3774D5, onAccent = 0xFFFFFF,
+    danger = 0xDE3333, onDanger = 0xFFFFFF, success = 0x09AC45, warning = 0xD78000,
+    download = 0x619EFF, upload = 0x5C5F66,
 )
-
-val RisukoDarkColors = darkColorScheme(
-    primary = Color(0xFFC3C0FF),
-    onPrimary = Color(0xFF28269A),
-    primaryContainer = Color(0xFF413FB4),
-    onPrimaryContainer = Color(0xFFE3E0FF),
-    secondary = Color(0xFFC7C4DC),
-    onSecondary = Color(0xFF302E41),
-    secondaryContainer = Color(0xFF464459),
-    onSecondaryContainer = Color(0xFFE4E0F9),
-    background = Color(0xFF16161D),
-    onBackground = Color(0xFFECECF3),
-    surface = Color(0xFF16161D),
-    onSurface = Color(0xFFECECF3),
-    surfaceContainerLowest = Color(0xFF111117),
-    surfaceContainerLow = Color(0xFF1C1C25),
-    surfaceContainer = Color(0xFF20202A),
-    surfaceContainerHigh = Color(0xFF262631),
-    surfaceContainerHighest = Color(0xFF31313D),
-    outline = Color(0xFF928F99),
-    outlineVariant = Color(0xFF47464F),
-    error = Color(0xFFFFB4AB),
+private val StartDark = StartLight.copy(
+    bg = 0x16161D, surface1 = 0x1C1C25, surface2 = 0x262631, line = 0xFFFFFF29.toInt(),
+    text1 = 0xECECF3, text2 = 0xA6A6B5, text3 = 0x8C8C9E, accent = 0x619EFF, onAccent = 0x111111,
+    danger = 0xEF4444, onDanger = 0x111111, success = 0x22C55E, warning = 0xF59E0B, upload = 0xA6A6B5,
 )
 
 val CardRadius = 20.dp
 
-val RisukoShapes = Shapes(
+private val RisukoShapes = Shapes(
     small = RoundedCornerShape(12.dp),
     medium = RoundedCornerShape(16.dp),
     large = RoundedCornerShape(CardRadius),
     extraLarge = RoundedCornerShape(28.dp),
 )
+
+fun opaque(rgb: Int) = Color(0xFF000000.toInt() or rgb)
+
+private fun schemeOf(palette: Palette, isDark: Boolean): ColorScheme {
+    val bg = opaque(palette.bg)
+    val surface1 = opaque(palette.surface1)
+    val surface2 = opaque(palette.surface2)
+    val text = opaque(palette.text1)
+    val muted = opaque(palette.text2)
+    val accent = opaque(palette.accent)
+    val danger = opaque(palette.danger)
+    val line = Color((palette.line ushr 8) or (palette.line shl 24)).compositeOver(bg)
+    val soft = accent.copy(alpha = if (isDark) 0.24f else 0.14f).compositeOver(bg)
+    val base = if (isDark) darkColorScheme() else lightColorScheme()
+    return base.copy(
+        primary = accent,
+        onPrimary = opaque(palette.onAccent),
+        primaryContainer = soft,
+        onPrimaryContainer = lerp(accent, text, 0.45f),
+        secondary = muted,
+        onSecondary = bg,
+        secondaryContainer = soft,
+        onSecondaryContainer = lerp(accent, text, 0.45f),
+        tertiary = opaque(palette.upload),
+        background = bg,
+        onBackground = text,
+        surface = bg,
+        onSurface = text,
+        surfaceVariant = surface2,
+        onSurfaceVariant = muted,
+        surfaceTint = accent,
+        surfaceContainerLowest = bg,
+        surfaceContainerLow = surface1,
+        surfaceContainer = surface1,
+        surfaceContainerHigh = surface2,
+        surfaceContainerHighest = lerp(surface2, text, 0.05f),
+        outline = opaque(palette.text3),
+        outlineVariant = line,
+        error = danger,
+        onError = opaque(palette.onDanger),
+        errorContainer = danger.copy(alpha = 0.14f).compositeOver(bg),
+        onErrorContainer = lerp(danger, text, 0.3f),
+        inverseSurface = text,
+        inverseOnSurface = bg,
+        inversePrimary = accent,
+    )
+}
+
+private fun Typography.withTabularNumbers(): Typography {
+    fun TextStyle.tabular() = copy(fontFeatureSettings = "tnum")
+    return copy(
+        displayLarge = displayLarge.tabular(),
+        displayMedium = displayMedium.tabular(),
+        displaySmall = displaySmall.tabular(),
+        headlineLarge = headlineLarge.tabular(),
+        headlineMedium = headlineMedium.tabular(),
+        headlineSmall = headlineSmall.tabular(),
+        titleLarge = titleLarge.tabular(),
+        titleMedium = titleMedium.tabular(),
+        titleSmall = titleSmall.tabular(),
+        bodyLarge = bodyLarge.tabular(),
+        bodyMedium = bodyMedium.tabular(),
+        bodySmall = bodySmall.tabular(),
+        labelLarge = labelLarge.tabular(),
+        labelMedium = labelMedium.tabular(),
+        labelSmall = labelSmall.tabular(),
+    )
+}
+
+private fun fontScaleOf(size: String) = when (size) {
+    "small" -> 13f / 14f
+    "large" -> 15f / 14f
+    "extra-large" -> 16f / 14f
+    else -> 1f
+}
 
 @Composable
 fun isDarkTheme(themePref: String): Boolean = when (themePref.lowercase()) {
@@ -86,23 +149,39 @@ fun RisukoTheme(
     isRtl: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val darkTheme = isDarkTheme(themePref)
+    val isDark = isDarkTheme(themePref)
     val context = LocalContext.current
+    val palettes by Repository.palettes.collectAsState()
+    val config by Repository.config.collectAsState()
+    val palette = palettes?.let { if (isDark) it.dark.colors else it.light.colors }
+        ?: if (isDark) StartDark else StartLight
+    val isDynamic = dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     val scheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-        darkTheme -> RisukoDarkColors
-        else -> RisukoLightColors
+        !isDynamic -> schemeOf(palette, isDark)
+        isDark -> dynamicDarkColorScheme(context)
+        else -> dynamicLightColorScheme(context)
     }
+    val accents = Accents(
+        success = opaque(palette.success),
+        warning = opaque(palette.warning),
+        download = if (isDynamic) scheme.primary else opaque(palette.download),
+        upload = if (isDynamic) scheme.onSurfaceVariant else opaque(palette.upload),
+    )
+    val density = LocalDensity.current
+    val scale = fontScaleOf(config.json.optString("font-size"))
     val direction = if (isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
-    val typography = MaterialTheme.typography
-    val fieldStyle = typography.bodyLarge.copy(textDirection = TextDirection.Content, textAlign = TextAlign.Right)
-    CompositionLocalProvider(LocalLayoutDirection provides direction) {
+    val typography = MaterialTheme.typography.withTabularNumbers()
+    // Fields align right whatever is typed into them
+    val rtlBody = typography.bodyLarge.copy(textDirection = TextDirection.Content, textAlign = TextAlign.Right)
+    CompositionLocalProvider(
+        LocalLayoutDirection provides direction,
+        LocalDensity provides Density(density.density, density.fontScale * scale),
+        LocalAccents provides accents,
+    ) {
         MaterialTheme(
             colorScheme = scheme,
             shapes = RisukoShapes,
-            typography = if (isRtl) typography.copy(bodyLarge = fieldStyle) else typography,
+            typography = if (isRtl) typography.copy(bodyLarge = rtlBody) else typography,
             content = content,
         )
     }

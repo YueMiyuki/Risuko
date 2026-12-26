@@ -8,9 +8,6 @@ on:
   schedule:
     - cron: '23 8 * * 5'
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 jobs:
   gate:
     name: Check if already run on PR
@@ -23,38 +20,15 @@ jobs:
     outputs:
       run: ${{ steps.check.outputs.run }}
     steps:
-      - name: Check PR workflow runs
-        id: check
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" != "push" ]]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
-          workflow_file=$(basename "${GITHUB_WORKFLOW_REF%@*}")
-          shas="$GITHUB_SHA"
-          if pr_shas=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
-            --jq '.[] | select(.merged_at != null and .base.ref == env.GITHUB_REF_NAME) | .head.sha' 2>/dev/null); then
-            if [[ -n "$pr_shas" ]]; then
-              shas=$(printf '%s\n%s\n' "$shas" "$pr_shas" | sort -u)
-            fi
-          fi
-
-          while IFS= read -r sha; do
-            [[ -z "$sha" ]] && continue
-            ran=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file/runs?head_sha=$sha&event=pull_request&per_page=20" \
-              --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or (.status == "completed" and .conclusion == "success"))] | length' 2>/dev/null || echo 0)
-            if [[ "$ran" -gt 0 ]]; then
-              echo "Skipping: $workflow_file already ran on PR head $sha"
-              echo "run=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done <<< "$shas"
-
-          echo "run=true" >> "$GITHUB_OUTPUT"
+      - id: check
+        uses: ./.github/actions/gate
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
   analyze:
     name: Analyze

@@ -1,3 +1,8 @@
 {
-	"copy": "Kopiëren"
+	"undo": "Herstel",
+	"redo": "Opnieuw",
+	"cut": "Knip",
+	"copy": "Kopiëren",
+	"paste": "Plak",
+	"select-all": "Selecteer alles"
 }

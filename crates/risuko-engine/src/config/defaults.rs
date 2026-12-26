@@ -1,6 +1,17 @@
 use serde_json::{json, Map, Value};
 
 pub const DEFAULT_SEED_RATIO: f64 = 1.0;
+pub const DEFAULT_CONCURRENT_DOWNLOADS: u16 = 5;
+pub const DEFAULT_RPC_PORT: u16 = 16800;
+pub const DEFAULT_RPC_HOST: &str = "127.0.0.1";
+pub const DEFAULT_PBH_LISTEN_PORT: u16 = 16801;
+pub const DEFAULT_ED2K_PORT: u16 = 4662;
+pub const DEFAULT_ED2K_KAD_PORT: u16 = 4672;
+pub const DEFAULT_SLSK_SERVER: &str = "server.slsknet.org:2242";
+pub const DEFAULT_SLSK_PORT: u16 = 2234;
+pub const DEFAULT_SLSK_SLOTS: u16 = 2;
+pub const DEFAULT_SLSK_QUEUE_PER_USER: u16 = 50;
+pub const DEFAULT_BT_CONNECTIONS: u16 = 400;
 
 pub fn system_defaults() -> Map<String, Value> {
     let downloads_dir = default_download_dir().to_string_lossy().to_string();
@@ -22,7 +33,7 @@ pub fn system_defaults() -> Map<String, Value> {
     m.insert("bt-tracker".into(), json!(""));
     m.insert("bt-max-peers-per-torrent".into(), json!(100));
     m.insert("bt-max-outstanding-per-peer".into(), json!(0));
-    m.insert("bt-max-connections".into(), json!(400));
+    m.insert("bt-max-connections".into(), json!(DEFAULT_BT_CONNECTIONS));
     m.insert("bt-ban-corrupt-peers".into(), json!(true));
     m.insert("bt-ban-corrupt-strikes".into(), json!(3));
     m.insert("bt-upload-rate-limit".into(), json!(0));
@@ -39,32 +50,38 @@ pub fn system_defaults() -> Map<String, Value> {
     m.insert("doh-fallback".into(), json!(true));
     m.insert("ed2k-enable-kad".into(), json!(true));
     m.insert("ed2k-enable-upload".into(), json!(true));
-    m.insert("ed2k-kad-port".into(), json!(4672));
+    m.insert("ed2k-kad-port".into(), json!(DEFAULT_ED2K_KAD_PORT));
     m.insert("ed2k-server".into(), json!("176.123.5.89:4725,45.82.80.155:5687,85.239.33.123:4232,91.208.162.87:4232,145.239.2.134:4661"));
     m.insert("slsk-enable".into(), json!(false));
     m.insert("slsk-username".into(), json!(""));
-    m.insert("slsk-server".into(), json!("server.slsknet.org:2242"));
-    m.insert("slsk-listen-port".into(), json!(2234));
+    m.insert("slsk-server".into(), json!(DEFAULT_SLSK_SERVER));
+    m.insert("slsk-listen-port".into(), json!(DEFAULT_SLSK_PORT));
     m.insert("slsk-download-dir".into(), json!(""));
     m.insert("slsk-file-in-parent-folder".into(), json!(false));
     m.insert("slsk-share-enable".into(), json!(false));
     m.insert("slsk-share-dirs".into(), json!([]));
-    m.insert("slsk-upload-slots".into(), json!(2));
-    m.insert("slsk-max-queued-per-user".into(), json!(50));
+    m.insert("slsk-upload-slots".into(), json!(DEFAULT_SLSK_SLOTS));
+    m.insert(
+        "slsk-max-queued-per-user".into(),
+        json!(DEFAULT_SLSK_QUEUE_PER_USER),
+    );
     m.insert("file-allocation".into(), json!(file_allocation));
     m.insert("listen-port".into(), json!(21301));
-    m.insert("max-concurrent-downloads".into(), json!(5));
+    m.insert(
+        "max-concurrent-downloads".into(),
+        json!(DEFAULT_CONCURRENT_DOWNLOADS),
+    );
     m.insert("max-download-limit".into(), json!(0));
     m.insert("max-overall-download-limit".into(), json!(0));
     m.insert("max-overall-upload-limit".into(), json!(0));
     m.insert("no-proxy".into(), json!(""));
     m.insert("p2p-no-proxy".into(), json!(""));
     m.insert("p2p-udp-no-proxy".into(), json!(""));
-    m.insert("rpc-listen-port".into(), json!(16800));
+    m.insert("rpc-listen-port".into(), json!(DEFAULT_RPC_PORT));
     m.insert("rpc-secret".into(), json!(""));
     m.insert("rpc-secret-initialized".into(), json!(false));
     m.insert("pbh-enable".into(), json!(false));
-    m.insert("pbh-listen-port".into(), json!(16801));
+    m.insert("pbh-listen-port".into(), json!(DEFAULT_PBH_LISTEN_PORT));
     m.insert("pbh-rpc-secret".into(), json!(""));
     m.insert("remote-time".into(), json!(false));
     m.insert("rpc-allow-any-dir".into(), json!(false));
@@ -178,7 +195,7 @@ pub fn user_defaults() -> Map<String, Value> {
             }
         }),
     );
-    m.insert("rpc-host".into(), json!("127.0.0.1"));
+    m.insert("rpc-host".into(), json!(DEFAULT_RPC_HOST));
     m.insert("purge-record-on-start".into(), json!(false));
     m.insert("refresh-in-background".into(), json!(false));
     m.insert("resume-all-when-app-launched".into(), json!(false));
@@ -214,146 +231,4 @@ pub fn user_defaults() -> Map<String, Value> {
     m.insert("tray-speedometer".into(), json!(is_macos));
     m.insert("m3u8-output-format".into(), json!("ts"));
     m
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn system_defaults_required_keys() {
-        let sys = system_defaults();
-        let required = [
-            "dir",
-            "max-concurrent-downloads",
-            "rpc-listen-port",
-            "rpc-secret",
-            "pbh-enable",
-            "pbh-listen-port",
-            "pbh-rpc-secret",
-            "seed-ratio",
-            "seed-time",
-            "split",
-            "user-agent",
-            "listen-port",
-            "doh-enable",
-            "doh-url",
-            "doh-bootstrap",
-            "doh-fallback",
-            "ed2k-enable-kad",
-            "ed2k-enable-upload",
-            "ed2k-kad-port",
-            "slsk-enable",
-            "slsk-share-enable",
-            "slsk-file-in-parent-folder",
-        ];
-        for key in required {
-            assert!(sys.contains_key(key), "missing system key: {key}");
-        }
-    }
-
-    #[test]
-    fn system_defaults_drop_unread_aria2_keys() {
-        let sys = system_defaults();
-        for key in [
-            "allow-overwrite",
-            "bt-exclude-tracker",
-            "bt-enable-lpd",
-            "enable-dht",
-            "enable-dht6",
-            "enable-peer-exchange",
-            "continue",
-            "follow-torrent",
-        ] {
-            assert!(!sys.contains_key(key), "unread key still defaulted: {key}");
-        }
-    }
-
-    #[test]
-    fn system_defaults_sensible_values() {
-        let sys = system_defaults();
-        assert_eq!(sys.get("max-concurrent-downloads").unwrap(), 5);
-        assert_eq!(sys.get("rpc-listen-port").unwrap(), 16800);
-        assert_eq!(sys.get("split").unwrap(), 16);
-        assert_eq!(sys.get("rpc-secret").unwrap(), "");
-        assert_eq!(sys.get("pbh-enable").unwrap(), false);
-        assert_eq!(sys.get("pbh-listen-port").unwrap(), 16801);
-        assert_eq!(sys.get("bt-enable-upnp").unwrap(), true);
-        assert_eq!(sys.get("bt-max-connections").unwrap(), 400);
-        assert_eq!(sys.get("bt-ban-corrupt-peers").unwrap(), true);
-        assert_eq!(sys.get("bt-ban-corrupt-strikes").unwrap(), 3);
-        assert!(sys.contains_key("bt-upnp-lease"), "missing bt-upnp-lease");
-        assert_eq!(sys.get("bt-upnp-lease").unwrap(), 300);
-        assert_eq!(sys.get("bt-enable-lsd").unwrap(), true);
-        assert_eq!(sys.get("bt-encryption-policy").unwrap(), "prefer");
-        assert_eq!(sys.get("bt-listen-v6").unwrap(), false);
-        assert_eq!(sys.get("doh-enable").unwrap(), false);
-        assert_eq!(sys.get("doh-url").unwrap(), "");
-        assert_eq!(sys.get("doh-bootstrap").unwrap(), "");
-        assert_eq!(sys.get("doh-fallback").unwrap(), true);
-        assert_eq!(sys.get("ed2k-enable-kad").unwrap(), true);
-        assert_eq!(sys.get("ed2k-enable-upload").unwrap(), true);
-        assert_eq!(sys.get("ed2k-kad-port").unwrap(), 4672);
-    }
-
-    #[test]
-    fn system_defaults_dir_is_valid_path() {
-        let sys = system_defaults();
-        let dir = sys.get("dir").unwrap().as_str().unwrap();
-        let path = std::path::Path::new(dir);
-        assert!(!dir.is_empty(), "dir should not be empty");
-        assert!(path.is_absolute(), "dir should be absolute, got: {dir}");
-    }
-
-    #[test]
-    fn user_defaults_required_keys() {
-        let user = user_defaults();
-        let required = [
-            "theme",
-            "color-scheme-light",
-            "color-scheme-dark",
-            "font-family",
-            "font-size",
-            "locale",
-            "keep-seeding",
-            "auto-check-update",
-            "rpc-host",
-            "m3u8-output-format",
-            "log-level",
-            "doh-provider",
-        ];
-        for key in required {
-            assert!(user.contains_key(key), "missing user key: {key}");
-        }
-    }
-
-    #[test]
-    fn user_defaults_sensible_values() {
-        let user = user_defaults();
-        assert_eq!(user.get("theme").unwrap(), "auto");
-        assert_eq!(user.get("color-scheme-light").unwrap(), "default");
-        assert_eq!(user.get("color-scheme-dark").unwrap(), "default");
-        assert_eq!(user.get("font-family").unwrap(), "system");
-        assert_eq!(user.get("font-size").unwrap(), "default");
-        assert_eq!(user.get("locale").unwrap(), "auto");
-        assert_eq!(user.get("keep-seeding").unwrap(), false);
-        assert_eq!(user.get("rpc-host").unwrap(), "127.0.0.1");
-        assert_eq!(user.get("m3u8-output-format").unwrap(), "ts");
-        assert_eq!(user.get("purge-record-on-start").unwrap(), false);
-        assert_eq!(user.get("refresh-in-background").unwrap(), false);
-        assert_eq!(user.get("doh-provider").unwrap(), "cloudflare");
-    }
-
-    #[test]
-    fn user_defaults_platform_specific() {
-        let user = user_defaults();
-        assert_eq!(user.get("auto-check-update").unwrap(), false);
-        if cfg!(target_os = "macos") {
-            assert_eq!(user.get("hide-app-menu").unwrap(), false);
-            assert_eq!(user.get("tray-speedometer").unwrap(), true);
-        } else {
-            assert_eq!(user.get("hide-app-menu").unwrap(), true);
-            assert_eq!(user.get("tray-speedometer").unwrap(), false);
-        }
-    }
 }

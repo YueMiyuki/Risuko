@@ -1,336 +1,234 @@
 package app.risuko.mobile.ui.screens
 
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import app.risuko.mobile.ui.RisukoIcons
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
-import androidx.compose.material3.ElevatedCard
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDirection
-import androidx.compose.ui.unit.dp
-import app.risuko.mobile.bridge.RisukoUiState
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import app.risuko.mobile.bridge.HealthCategory
+import app.risuko.mobile.bridge.HealthCheck
+import app.risuko.mobile.bridge.HealthReport
 import app.risuko.mobile.bridge.RisukoViewModel
-import app.risuko.mobile.bridge.optCleanString
+import app.risuko.mobile.bridge.Texts
+import app.risuko.mobile.ui.RisukoIcons
+import app.risuko.mobile.ui.tasks.copyText
+import app.risuko.mobile.ui.theme.BackPage
+import app.risuko.mobile.ui.theme.BusyButton
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
-import org.json.JSONArray
+import app.risuko.mobile.ui.theme.LocalAccents
+import app.risuko.mobile.ui.theme.Panel
+import app.risuko.mobile.ui.theme.ScreenBar
+import app.risuko.mobile.ui.theme.Segmented
+import app.risuko.mobile.ui.theme.pageSlot
+import app.risuko.mobile.ui.theme.rememberTick
+import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
+private enum class HealthPage { Checks, Logs }
+
+private const val RESTART = "restart-engine"
+private const val LOGS = "open-log-dir"
+
+// The row of the settings that a fix points at, by the check where the core names only a tab
+internal fun settingFor(target: String?, check: String): String? = when {
+    target != null && target != "basic" && target != "advanced" -> target
+    check == "rpc-secret" -> "rpc-secret"
+    check == "ed2k-kad" -> "ed2k-enable-kad"
+    check == "listen-port" || check == "dht-listen-port" -> check
+    check.endsWith("proxy") -> "proxy"
+    check == "download-dir" || check.startsWith("recent-dir-") -> "dir"
+    else -> null
+}
+
 @Composable
-fun HealthScreen(
-    state: RisukoUiState,
-    viewModel: RisukoViewModel,
-    onBack: () -> Unit,
-) {
-    val clipboard = LocalClipboardManager.current
-    var section by remember { mutableStateOf(0) }
-    var selectedLogFile by remember { mutableStateOf<String?>(null) }
-    var logLevel by remember { mutableStateOf<String?>(null) }
-    var logSearch by remember { mutableStateOf("") }
+fun HealthScreen(texts: Texts, viewModel: RisukoViewModel, onBack: () -> Unit, onOpenSetting: (String) -> Unit) {
+    var page by rememberSaveable { mutableStateOf(HealthPage.Checks) }
+    val report by viewModel.health.report.collectAsState()
+    val context = LocalContext.current
+    val tick = rememberTick()
 
-    LaunchedEffect(section, selectedLogFile, logLevel, logSearch) {
-        if (section == 1) {
-            viewModel.loadLogs(selectedLogFile, logLevel, logSearch.takeIf { it.isNotBlank() })
-        }
-    }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        TopAppBar(
-            title = { Text(state.t("app.mobile.diagnostics-logs", "Diagnostics & logs")) },
-            navigationIcon = {
-                IconButton(onClick = onBack) {
-                    Icon(
-                        RisukoIcons.ArrowBack,
-                        contentDescription = state.t("sync.login-back", "Back"),
-                    )
-                }
-            },
-            actions = {
-                if (section == 0 && state.healthReport != null) {
-                    IconButton(onClick = {
-                        clipboard.setText(AnnotatedString(state.healthReport.toString(2)))
-                        viewModel.showToast(state.t("about.copied", "Copied"))
-                    }) {
-                        Icon(RisukoIcons.ContentCopy, contentDescription = state.t("app.mobile.copy-json", "Copy JSON"))
-                    }
-                }
-            },
-        )
-
-        SingleChoiceSegmentedButtonRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Inset.Page, vertical = Gap.Bound),
-        ) {
-            SegmentedButton(
-                selected = section == 0,
-                onClick = { section = 0 },
-                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                label = { Text(state.t("health.title", "Health Checks")) },
-            )
-            SegmentedButton(
-                selected = section == 1,
-                onClick = { section = 1 },
-                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                label = { Text(state.t("health.inspect-logs", "Inspect logs")) },
-            )
-        }
-
-        if (section == 0) {
-            val report = state.healthReport
-            val categories = report?.optJSONArray("categories") ?: JSONArray()
-
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(Inset.Page),
-                verticalArrangement = Arrangement.spacedBy(Gap.Group),
-            ) {
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
-                    ) {
-                        Button(
-                            onClick = { viewModel.runHealthChecks(false) },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Icon(RisukoIcons.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(Gap.Peer))
-                            Text(state.t("app.mobile.quick-check", "Quick check"))
-                        }
-                        OutlinedButton(
-                            onClick = { viewModel.runHealthChecks(true) },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(state.t("health.run-all", "Run all checks"))
-                        }
-                    }
-                }
-
-                if (report != null) {
-                    val overall = report.optString("overallStatus", "ok").lowercase()
-                    val overallLabel = state.t("health.statuses.$overall", overall.uppercase())
-                    val engineRunningText = if (report.optBoolean("engineRunning")) {
-                        state.t("app.yes", "Yes")
-                    } else {
-                        state.t("app.no", "No")
-                    }
-                    item {
-                        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(Inset.Card),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column {
-                                    Text(
-                                        text = "${state.t("stats.overall", "Overall")}: $overallLabel",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = "${state.t("app.mobile.engine-running", "Engine running")}: $engineRunningText",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                AssistChip(
-                                    onClick = {
-                                        clipboard.setText(AnnotatedString(report.toString(2)))
-                                        viewModel.showToast(state.t("about.copied", "Copied"))
-                                    },
-                                    label = { Text(state.t("app.mobile.copy-json", "Copy JSON")) },
-                                )
-                            }
-                        }
-                    }
-
-                    items(categories.length()) { idx ->
-                        val cat = categories.optJSONObject(idx) ?: return@items
-                        val checks = cat.optJSONArray("checks") ?: JSONArray()
-                        val catId = cat.optString("id")
-                        val catStatus = cat.optString("status").lowercase()
-                        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                            Column(
-                                modifier = Modifier.padding(Inset.Card),
-                                verticalArrangement = Arrangement.spacedBy(Gap.Peer),
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(
-                                        text = state.t(
-                                            "health.categories.$catId",
-                                            catId.replace('-', ' ').replaceFirstChar { it.uppercase() },
-                                        ),
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = state.t("health.statuses.$catStatus", catStatus.uppercase()),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = statusColor(catStatus),
-                                    )
-                                }
-                                for (cIdx in 0 until checks.length()) {
-                                    val c = checks.optJSONObject(cIdx) ?: continue
-                                    val st = c.optString("status").lowercase()
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
-                                    ) {
-                                        Text(
-                                            text = "[${state.t("health.statuses.$st", st.uppercase())}]",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = statusColor(st),
-                                        )
-                                        Text(
-                                            text = state.isolate("${c.optString("id")}: ${c.optString("message")}"),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
+    BackPage(onBack) {
+        ScreenBar(texts.t("app.mobile.diagnostics-logs"), texts.t("sync.login-back"), onBack) {
+            val shown = report
+            if (page == HealthPage.Checks && shown != null) {
+                IconButton(
+                    onClick = {
+                        context.copyText(shown.json)
+                        tick()
+                        viewModel.showToast(texts.t("about.copied"))
+                    },
+                ) {
+                    Icon(RisukoIcons.ContentCopy, contentDescription = texts.t("app.mobile.copy-json"))
                 }
             }
-        } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = Inset.Page, vertical = Gap.Peer),
-                verticalArrangement = Arrangement.spacedBy(Gap.Peer),
-            ) {
-                if (state.logFiles.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
-                    ) {
-                        for (file in state.logFiles) {
-                            val name = file.optString("name")
-                            FilterChip(
-                                selected = (selectedLogFile ?: state.logFiles.first().optString("name")) == name,
-                                onClick = { selectedLogFile = name },
-                                label = { Text(name) },
-                            )
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
-                ) {
-                    for (lvl in listOf(null, "error", "warn", "info", "debug")) {
-                        FilterChip(
-                            selected = logLevel == lvl,
-                            onClick = { logLevel = lvl },
-                            label = {
-                                Text(
-                                    if (lvl == null) {
-                                        state.t("health.logs-all-levels", "All levels")
-                                    } else {
-                                        state.t("health.log-levels.$lvl", lvl.uppercase())
-                                    },
-                                )
-                            },
-                        )
-                    }
-                }
-
-                OutlinedTextField(
-                    value = logSearch,
-                    onValueChange = { logSearch = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    label = { Text(state.t("health.logs-search-placeholder", "Filter messages...")) },
-                )
-
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(Gap.Bound),
-                ) {
-                    if (state.logEntries.isEmpty()) {
-                        item {
-                            Text(
-                                state.t("health.logs-empty", "No log entries match the current filters"),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    items(state.logEntries) { entry ->
-                        val lvl = entry.optCleanString("level", "info")
-                        val ts = entry.optCleanString("timestamp", "")
-                        val msg = entry.optCleanString("message", "")
-                        Text(
-                            text = "${if (ts.isNotBlank()) "$ts " else ""}[${lvl.uppercase()}] $msg",
-                            modifier = Modifier.fillMaxWidth(),
-                            style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
-                            fontFamily = FontFamily.Monospace,
-                            color = when (lvl.lowercase()) {
-                                "error" -> MaterialTheme.colorScheme.error
-                                "warn" -> MaterialTheme.colorScheme.tertiary
-                                else -> MaterialTheme.colorScheme.onSurface
-                            },
-                        )
-                    }
-                }
+        }
+        Segmented(
+            listOf(HealthPage.Checks to texts.t("health.title"), HealthPage.Logs to texts.t("health.categories.logs")),
+            page,
+            Modifier.padding(horizontal = Inset.Page, vertical = Gap.Peer),
+        ) { page = it }
+        Column(Modifier.fillMaxSize().pageSlot(page.ordinal)) {
+            when (page) {
+                HealthPage.Checks -> Checks(texts, viewModel, report, onOpenSetting) { page = HealthPage.Logs }
+                HealthPage.Logs -> Logs(texts, viewModel)
             }
         }
     }
 }
 
 @Composable
-private fun statusColor(status: String) = when (status.lowercase()) {
+private fun Checks(
+    texts: Texts,
+    viewModel: RisukoViewModel,
+    report: HealthReport?,
+    onOpenSetting: (String) -> Unit,
+    onOpenLogs: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val isChecking by viewModel.health.isChecking.collectAsState()
+
+    fun fix(check: HealthCheck) {
+        when (check.fix) {
+            RESTART -> scope.launch {
+                val failure = viewModel.settings.restartEngine().exceptionOrNull()?.message
+                viewModel.showToast(failure ?: texts.t("app.mobile.engine-restarted"))
+                viewModel.health.run(false)
+            }
+            LOGS -> onOpenLogs()
+            else -> settingFor(check.fixTarget, check.id)?.let(onOpenSetting)
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        if (isChecking) LinearProgressIndicator(Modifier.fillMaxWidth())
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = Inset.Page, vertical = Gap.Peer),
+            verticalArrangement = Arrangement.spacedBy(Gap.Group),
+        ) {
+            if (report != null) {
+                item(key = "overall") {
+                    Status(
+                        texts,
+                        report.status,
+                        MaterialTheme.typography.headlineSmall,
+                        Modifier.padding(horizontal = Inset.Card),
+                    )
+                }
+                items(report.categories, key = { it.id }, contentType = { "category" }) { category ->
+                    Category(texts, category, ::fix)
+                }
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = Inset.Page, vertical = Gap.Group),
+            horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
+        ) {
+            BusyButton(
+                texts.t("health.run-all"),
+                onClick = { viewModel.health.run(true) },
+                modifier = Modifier.weight(1f),
+                enabled = !isChecking,
+                isTonal = true,
+            )
+            BusyButton(
+                texts.t("app.mobile.quick-check"),
+                onClick = { viewModel.health.run(false) },
+                modifier = Modifier.weight(1f),
+                enabled = !isChecking,
+                icon = RisukoIcons.Refresh,
+            )
+        }
+    }
+}
+
+@Composable
+private fun statusColor(status: String): Color = when (status) {
+    "ok" -> LocalAccents.current.success
+    "warn" -> LocalAccents.current.warning
     "fail" -> MaterialTheme.colorScheme.error
-    "warn" -> MaterialTheme.colorScheme.tertiary
-    "ok" -> MaterialTheme.colorScheme.primary
-    else -> MaterialTheme.colorScheme.onSurfaceVariant
+    else -> MaterialTheme.colorScheme.outline
+}
+
+@Composable
+private fun Status(texts: Texts, status: String, style: TextStyle, modifier: Modifier = Modifier) {
+    Row(
+        modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
+    ) {
+        Box(Modifier.size(Gap.Group).background(statusColor(status), CircleShape))
+        Text(texts.t("health.statuses.$status"), style = style)
+    }
+}
+
+@Composable
+private fun Category(texts: Texts, category: HealthCategory, onFix: (HealthCheck) -> Unit) {
+    Panel {
+        Column(Modifier.padding(Inset.Card), verticalArrangement = Arrangement.spacedBy(Gap.Group)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(
+                    texts.t("health.categories.${category.id}"),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Status(texts, category.status, MaterialTheme.typography.labelLarge)
+            }
+            for (check in category.checks) {
+                Column {
+                    Row(horizontalArrangement = Arrangement.spacedBy(Gap.Group)) {
+                        val color = statusColor(check.status)
+                        val status = texts.t("health.statuses.${check.status}")
+                        Box(
+                            Modifier
+                                .padding(top = Gap.Peer)
+                                .size(Gap.Peer)
+                                .background(color, CircleShape)
+                                .semantics { contentDescription = status },
+                        )
+                        Text(
+                            texts.isolate(check.message),
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                    val canFix = check.fix == RESTART || check.fix == LOGS ||
+                        (check.fix != null && settingFor(check.fixTarget, check.id) != null)
+                    if (canFix) {
+                        TextButton(onClick = { onFix(check) }, modifier = Modifier.align(Alignment.End)) {
+                            Text(texts.t("health.fixes.${check.fix}"))
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

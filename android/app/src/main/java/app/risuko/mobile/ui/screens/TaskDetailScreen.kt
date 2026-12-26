@@ -1,29 +1,26 @@
 package app.risuko.mobile.ui.screens
 
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.SnackbarHost
@@ -32,116 +29,83 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.risuko.mobile.bridge.RisukoBridge
-import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.bridge.DetailState
 import app.risuko.mobile.bridge.RisukoViewModel
-import app.risuko.mobile.bridge.TaskItemModel
-import app.risuko.mobile.bridge.hasFilesToCheck
-import app.risuko.mobile.bridge.optCleanString
-import app.risuko.mobile.bridge.verifiedLength
+import app.risuko.mobile.bridge.TaskState
+import app.risuko.mobile.bridge.TaskView
+import app.risuko.mobile.bridge.Texts
+import app.risuko.mobile.ui.ProgressBar
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.TaskFlight
 import app.risuko.mobile.ui.TaskFlightEnd
+import app.risuko.mobile.ui.WhileVisible
 import app.risuko.mobile.ui.taskSurface
 import app.risuko.mobile.ui.taskTitle
+import app.risuko.mobile.ui.tasks.FilesTab
+import app.risuko.mobile.ui.tasks.GeneralTab
+import app.risuko.mobile.ui.tasks.PeersTab
+import app.risuko.mobile.ui.tasks.TaskAction
+import app.risuko.mobile.ui.tasks.TrackersTab
+import app.risuko.mobile.ui.tasks.barHeight
+import app.risuko.mobile.ui.tasks.canOpen
+import app.risuko.mobile.ui.tasks.deleteRequest
+import app.risuko.mobile.ui.tasks.isTorrent
+import app.risuko.mobile.ui.tasks.mainAction
+import app.risuko.mobile.ui.tasks.open
+import app.risuko.mobile.ui.tasks.showsProgress
+import app.risuko.mobile.ui.tasks.openLabel
+import app.risuko.mobile.ui.tasks.speedText
+import app.risuko.mobile.ui.tasks.summary
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
-import kotlinx.coroutines.flow.conflate
-import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.File
+import app.risuko.mobile.ui.theme.pageSlot
+
+private enum class DetailTab(val label: String) {
+    General("task.detail-tab-general"),
+    Files("task.detail-tab-files"),
+    Peers("task.detail-tab-peers"),
+    Trackers("task.detail-tab-trackers"),
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TaskDetailScreen(
     gid: String,
-    item: TaskItemModel?,
-    state: RisukoUiState,
+    item: TaskView?,
+    texts: Texts,
+    viewModel: RisukoViewModel,
     flight: TaskFlight,
     snackbarHostState: SnackbarHostState,
+    onEditTask: (TaskView) -> Unit,
     onBack: () -> Unit,
-    onChanged: () -> Unit,
-    onCheckFiles: (String) -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
-    var detail by remember { mutableStateOf<JSONObject?>(null) }
-    var tabIndex by remember { mutableIntStateOf(0) }
-    var selectedFiles by remember { mutableStateOf<Set<Int>>(emptySet()) }
-    var filesRead by remember { mutableIntStateOf(0) }
-    var optionsRead by remember { mutableStateOf(false) }
-    var menuOpen by remember { mutableStateOf(false) }
-    var trackerInput by remember { mutableStateOf("") }
-    var dlLimit by remember { mutableStateOf("") }
-    var ulLimit by remember { mutableStateOf("") }
-    var split by remember { mutableStateOf("") }
-    var notice by remember { mutableStateOf<String?>(null) }
-    var noticeIsError by remember { mutableStateOf(false) }
+    // Read anew on every visit, so that nothing old is shown or saved back
+    val state = remember(gid) { DetailState(gid) }
+    val detail by state.detail.collectAsState()
+    val loadError by state.error.collectAsState()
+    var tab by remember { mutableStateOf(DetailTab.General) }
+    val delete = deleteRequest(viewModel, texts, onDeleted = onBack)
+    WhileVisible(gid) { state.watch() }
 
-    suspend fun load() {
-        val callRes = RisukoBridge.call("task_detail", JSONObject().put("gid", gid))
-        if (callRes.isFailure) {
-            if (detail == null) {
-                notice = callRes.exceptionOrNull()?.message ?: "Failed to load task details"
-                noticeIsError = true
-            }
-            return
-        }
-        val res = callRes.getOrNull() as? JSONObject ?: return
-        if (detail == null) notice = null
-        detail = res
-        val files = res.optJSONObject("task")?.optJSONArray("files")
-        // A magnet lists one placeholder until its files are known
-        if (files != null && files.length() != filesRead) {
-            filesRead = files.length()
-            selectedFiles = buildSet {
-                for (i in 0 until files.length()) {
-                    val f = files.optJSONObject(i) ?: continue
-                    if (f.optCleanString("selected", "true") == "true") add(i + 1)
-                }
-            }
-        }
-        val opts = res.optJSONObject("options")
-        if (opts != null && !optionsRead) {
-            optionsRead = true
-            dlLimit = opts.optCleanString("max-download-limit")
-            ulLimit = opts.optCleanString("max-upload-limit")
-            split = opts.optCleanString("split")
-        }
-    }
-
-    val listReads by rememberUpdatedState(state.listReads)
-    LaunchedEffect(gid) {
-        snapshotFlow { listReads }.conflate().collect { load() }
-    }
-
-    var name by remember { mutableStateOf(item?.name.orEmpty()) }
-    if (item != null && item.name != name) name = item.name
-
-    val tabs = listOf(
-        state.t("task.detail-tab-general", "General"),
-        state.t("task.detail-tab-files", "Files"),
-        state.t("task.detail-tab-peers", "Peers"),
-        state.t("task.detail-tab-trackers", "Trackers"),
-        state.t("task.show-advanced-options", "Options"),
+    val task = detail?.task ?: item
+    val tabs = listOfNotNull(
+        DetailTab.General,
+        DetailTab.Files.takeIf { (detail?.files?.size ?: 0) > 1 },
+        DetailTab.Peers.takeIf { task?.isTorrent == true },
+        DetailTab.Trackers.takeIf { task?.isTorrent == true },
     )
+    val shown = tab.takeIf { it in tabs } ?: DetailTab.General
 
     Scaffold(
         modifier = Modifier
@@ -149,328 +113,155 @@ fun TaskDetailScreen(
             .fillMaxSize(),
         topBar = {
             TopAppBar(
+                expandedHeight = barHeight(),
                 title = {
                     Text(
-                        state.isolate(name),
-                        maxLines = 1,
+                        texts.isolate(task?.name.orEmpty()),
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.fillMaxWidth().taskTitle(gid, flight),
                     )
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(
-                            RisukoIcons.ArrowBack,
-                            contentDescription = state.t("sync.login-back", "Back"),
-                        )
+                        Icon(RisukoIcons.ArrowBack, contentDescription = texts.t("sync.login-back"))
                     }
                 },
                 actions = {
-                    val live = detail?.optJSONObject("task")
-                    if (live != null && live.hasFilesToCheck()) {
-                        Box {
-                            IconButton(onClick = { menuOpen = true }) {
-                                Icon(
-                                    RisukoIcons.MoreVert,
-                                    contentDescription = state.t("task.more-actions", "More actions"),
-                                )
-                            }
-                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                                DropdownMenuItem(
-                                    text = { Text(state.t("task.check-files", "Check files again")) },
-                                    enabled = live.verifiedLength == null,
-                                    onClick = {
-                                        menuOpen = false
-                                        onCheckFiles(name)
-                                    },
-                                )
-                            }
-                        }
+                    if (task != null) {
+                        DetailMenu(task, texts, viewModel, onEdit = { onEditTask(task) }, onDelete = {
+                            delete(listOf(task))
+                        })
                     }
                 },
             )
         },
+        bottomBar = { if (task != null) DetailActions(task, texts, viewModel) },
         snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .consumeWindowInsets(padding)
-                .imePadding(),
-        ) {
-            ScrollableTabRow(selectedTabIndex = tabIndex, edgePadding = Inset.Page) {
-                tabs.forEachIndexed { index, title ->
-                    Tab(
-                        selected = tabIndex == index,
-                        onClick = { tabIndex = index },
-                        text = { Text(title) },
-                    )
-                }
+        Column(modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
+            if (task == null) {
+                Text(
+                    loadError?.let(texts::isolate) ?: texts.t("stats.loading"),
+                    modifier = Modifier.padding(Inset.Page),
+                )
+                return@Column
             }
-
-            val noticeText: @Composable () -> Unit = {
-                notice?.let {
-                    Text(
-                        state.isolate(it),
-                        color = if (noticeIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
-            }
-
-            val snap = detail
-            val task = snap?.optJSONObject("task") ?: item?.raw
-            if (task == null || (snap == null && tabIndex != 0)) {
-                notice?.takeIf { noticeIsError }?.let {
-                    Text(state.isolate(it), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(Inset.Page))
-                } ?: Text(state.t("stats.loading", "Loading..."), modifier = Modifier.padding(Inset.Page))
-            } else if (tabIndex == 1) {
-                val files = snap?.optJSONObject("task")?.optJSONArray("files")
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(Inset.Page),
-                    verticalArrangement = Arrangement.spacedBy(Gap.Group),
+            Summary(task, texts)
+            if (tabs.size > 1) {
+                ScrollableTabRow(
+                    selectedTabIndex = tabs.indexOf(shown),
+                    edgePadding = Inset.Page,
+                    // It would only run as far as the tabs do
+                    divider = {},
                 ) {
-                    items(files?.length() ?: 0) { i ->
-                        val f = files?.optJSONObject(i) ?: return@items
-                        val idx = i + 1
-                        val path = f.optString("path")
-                        val len = f.optString("length", "0").toLongOrNull() ?: 0L
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Checkbox(
-                                checked = selectedFiles.contains(idx),
-                                onCheckedChange = { checked ->
-                                    selectedFiles = if (checked) selectedFiles + idx else selectedFiles - idx
-                                },
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(state.isolate(File(path).name.ifBlank { path }), style = MaterialTheme.typography.bodySmall)
-                                Text(state.size(len), style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
+                    for (entry in tabs) {
+                        Tab(selected = shown == entry, onClick = { tab = entry }, text = { Text(texts.t(entry.label)) })
                     }
-                    item {
-                        Button(onClick = {
-                            if (selectedFiles.isNotEmpty()) {
-                                scope.launch {
-                                    val spec = selectedFiles.sorted().joinToString(",")
-                                    val res = RisukoBridge.call(
-                                        "change_task_option",
-                                        JSONObject().put("gid", gid).put("options", JSONObject().put("select-file", spec)),
-                                    )
-                                    if (res.isFailure) {
-                                        notice = res.exceptionOrNull()?.message ?: "Failed to update selection"
-                                        noticeIsError = true
-                                    } else {
-                                        notice = state.t("task.edit-success", "Task updated")
-                                        noticeIsError = false
-                                        onChanged()
-                                    }
-                                }
-                            }
-                        }) { Text(state.t("app.save", "Save")) }
-                    }
-                    if (notice != null) {
-                        item { noticeText() }
-                    }
-                }
-            } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(Inset.Page),
-                    verticalArrangement = Arrangement.spacedBy(Gap.Group),
-                ) {
-                    when (tabIndex) {
-                        0 -> {
-                            val total = task.optString("totalLength", "0").toLongOrNull() ?: 0L
-                            val done = task.optString("completedLength", "0").toLongOrNull() ?: 0L
-                            val dl = task.optString("downloadSpeed", "0").toLongOrNull() ?: 0L
-                            val ul = task.optString("uploadSpeed", "0").toLongOrNull() ?: 0L
-                            val checked = task.verifiedLength
-                            val activity = if (checked == null) {
-                                "↓ ${state.speed(dl)} ↑ ${state.speed(ul)}"
-                            } else {
-                                state.t("task.checking-files", "Checking files")
-                            }
-                            Text("${state.t("task.task-gid", "GID")}: $gid", style = MaterialTheme.typography.bodySmall)
-                            Text("${state.t("task.task-dir", "Save to")}: ${state.isolate(task.optString("dir"))}", style = MaterialTheme.typography.bodySmall)
-                            Text(
-                                "${state.sizeOf(checked ?: done, total)} • $activity",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-
-                            val hist = snap?.optJSONArray("downloadHistory")
-                            val samples = buildList {
-                                if (hist != null) {
-                                    for (i in 0 until hist.length()) add(hist.optLong(i, 0L))
-                                }
-                            }
-                            if (samples.isNotEmpty()) {
-                                val primary = MaterialTheme.colorScheme.primary
-                                val track = MaterialTheme.colorScheme.surfaceContainerHighest
-                                Text(state.t("app.mobile.speed-history-60s", "60s speed history"), style = MaterialTheme.typography.labelMedium)
-                                Canvas(modifier = Modifier.fillMaxWidth().height(84.dp)) {
-                                    drawRoundRect(track, cornerRadius = CornerRadius(12f, 12f))
-                                    val maxVal = samples.maxOrNull()?.coerceAtLeast(1L) ?: 1L
-                                    val bw = size.width / samples.size.coerceAtLeast(1)
-                                    samples.forEachIndexed { idx, v ->
-                                        val h = (v.toFloat() / maxVal.toFloat()).coerceIn(0.05f, 1f) * size.height
-                                        drawRect(
-                                            color = primary,
-                                            topLeft = Offset(idx * bw + 1f, size.height - h),
-                                            size = Size((bw - 2f).coerceAtLeast(1f), h),
-                                        )
-                                    }
-                                }
-                            }
-
-                            val numPieces = task.optCleanString("numPieces", "0").toIntOrNull()
-                                ?: task.optInt("numPieces", 0)
-                            val grid = snap?.optJSONArray("pieceGrid")
-                            if (numPieces > 0 && grid != null && grid.length() > 0) {
-                                val heatColors = listOf(
-                                    Color(0xFF2B292F),
-                                    Color(0xFF3E3B8A),
-                                    Color(0xFF5B5BD6),
-                                    Color(0xFF8C89F5),
-                                    Color(0xFFC3C0FF),
-                                )
-                                Text(state.t("app.mobile.piece-grid", "Pieces"), style = MaterialTheme.typography.labelMedium)
-                                Canvas(modifier = Modifier.fillMaxWidth().height(64.dp)) {
-                                    val cols = 32
-                                    val rows = ((grid.length() + cols - 1) / cols).coerceAtLeast(1)
-                                    val cw = size.width / cols
-                                    val ch = size.height / rows
-                                    for (i in 0 until grid.length()) {
-                                        val lvl = grid.optInt(i, 0).coerceIn(0, 4)
-                                        val r = i / cols
-                                        val c = i % cols
-                                        drawRoundRect(
-                                            color = heatColors[lvl],
-                                            topLeft = Offset(c * cw + 1f, r * ch + 1f),
-                                            size = Size((cw - 2f).coerceAtLeast(1f), (ch - 2f).coerceAtLeast(1f)),
-                                            cornerRadius = CornerRadius(3f, 3f),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        2 -> {
-                            val peers = snap?.optJSONArray("peers")
-                            if (peers == null || peers.length() == 0) {
-                                Text(state.t("task.no-peers", "No peers connected"), style = MaterialTheme.typography.bodySmall)
-                            } else {
-                                for (i in 0 until peers.length()) {
-                                    val p = peers.optJSONObject(i) ?: continue
-                                    val dl = p.optString("downloadSpeed", "0").toLongOrNull() ?: 0L
-                                    val ul = p.optString("uploadSpeed", "0").toLongOrNull() ?: 0L
-                                    Text(
-                                        "${state.isolate("${p.optString("ip")}:${p.optString("port")}")}  ↓ ${state.speed(dl)}  ↑ ${state.speed(ul)}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                }
-                            }
-                        }
-                        3 -> {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                OutlinedTextField(
-                                    value = trackerInput,
-                                    onValueChange = { trackerInput = it },
-                                    placeholder = { Text(state.t("app.mobile.add-tracker-placeholder", "Add tracker URL")) },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Button(onClick = {
-                                    val u = trackerInput.trim()
-                                    if (u.isNotEmpty()) {
-                                        scope.launch {
-                                            val res = RisukoBridge.call(
-                                                "update_task",
-                                                JSONObject()
-                                                    .put("gid", gid)
-                                                    .put("patch", JSONObject().put("trackers", JSONArray(listOf(u)))),
-                                            )
-                                            if (res.isFailure) {
-                                                notice = res.exceptionOrNull()?.message ?: "Failed to add tracker"
-                                                noticeIsError = true
-                                            } else {
-                                                trackerInput = ""
-                                                notice = state.t("task.edit-success", "Task updated")
-                                                noticeIsError = false
-                                                load()
-                                                onChanged()
-                                            }
-                                        }
-                                    }
-                                }) { Text(state.t("task.edit-mirror-add", "Add")) }
-                            }
-                            val tiers = task.optJSONObject("bittorrent")?.optJSONArray("announceList")
-                            if (tiers != null) {
-                                for (i in 0 until tiers.length()) {
-                                    val tier = tiers.optJSONArray(i) ?: continue
-                                    for (j in 0 until tier.length()) {
-                                        Text(state.isolate(tier.optString(j)), style = MaterialTheme.typography.bodySmall)
-                                    }
-                                }
-                            }
-                        }
-                        4 -> {
-                            OutlinedTextField(
-                                value = dlLimit,
-                                onValueChange = { dlLimit = it },
-                                label = { Text(state.t("preferences.transfer-speed-download", "Download limit")) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            OutlinedTextField(
-                                value = ulLimit,
-                                onValueChange = { ulLimit = it },
-                                label = { Text(state.t("preferences.transfer-speed-upload", "Upload limit")) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            OutlinedTextField(
-                                value = split,
-                                onValueChange = { split = it },
-                                label = { Text(state.t("task.task-split", "Splits")) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Button(onClick = {
-                                scope.launch {
-                                    val opts = JSONObject()
-                                    if (dlLimit.isNotBlank()) opts.put("max-download-limit", dlLimit.trim())
-                                    if (ulLimit.isNotBlank()) opts.put("max-upload-limit", ulLimit.trim())
-                                    if (split.isNotBlank()) opts.put("split", split.trim())
-                                    val res = RisukoBridge.call(
-                                        "change_task_option",
-                                        JSONObject().put("gid", gid).put("options", opts),
-                                    )
-                                    if (res.isFailure) {
-                                        notice = res.exceptionOrNull()?.message ?: "Failed to update options"
-                                        noticeIsError = true
-                                    } else {
-                                        notice = state.t("task.edit-success", "Task updated")
-                                        noticeIsError = false
-                                        onChanged()
-                                    }
-                                }
-                            }) { Text(state.t("app.save", "Save")) }
-                        }
-                    }
-                    noticeText()
                 }
             }
+            Box(Modifier.fillMaxSize().pageSlot(shown.ordinal)) {
+                when (shown) {
+                    DetailTab.General -> GeneralTab(task, detail, texts, viewModel)
+                    DetailTab.Files -> FilesTab(detail?.files.orEmpty(), task.dir, state, texts, viewModel)
+                    DetailTab.Peers -> PeersTab(detail?.peers.orEmpty(), texts)
+                    DetailTab.Trackers ->
+                        TrackersTab(detail?.torrent?.trackers.orEmpty(), state, texts, viewModel)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Summary(task: TaskView, texts: Texts) {
+    val context = LocalContext.current
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = Inset.Page, vertical = Gap.Peer),
+        verticalArrangement = Arrangement.spacedBy(Gap.Peer),
+    ) {
+        if (task.showsProgress) {
+            ProgressBar(progress = { task.progress }, modifier = Modifier.fillMaxWidth().height(6.dp))
+        }
+        val style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum")
+        val speeds = speedText(task, texts)
+        if (speeds.isNotEmpty()) Text(speeds, style = style, color = MaterialTheme.colorScheme.primary)
+        Text(summary(task, texts, context), style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun DetailMenu(
+    task: TaskView,
+    texts: Texts,
+    viewModel: RisukoViewModel,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var isOpen by remember { mutableStateOf(false) }
+    val entries = listOfNotNull(
+        TaskAction(RisukoIcons.Edit, texts.t("task.edit-task"), onEdit),
+        if (task.canCheckFiles && task.state != TaskState.Checking) {
+            TaskAction(RisukoIcons.Refresh, texts.t("task.check-files")) {
+                viewModel.tasks.checkFiles(task.gid, task.name)
+            }
+        } else {
+            null
+        },
+        if (task.state == TaskState.Complete) {
+            TaskAction(RisukoIcons.Refresh, texts.t("task.restart-task")) {
+                viewModel.tasks.restart(task.gid)
+            }
+        } else {
+            null
+        },
+        TaskAction(RisukoIcons.Delete, texts.t("task.delete-task"), onDelete),
+    )
+    Box {
+        IconButton(onClick = { isOpen = true }) {
+            Icon(RisukoIcons.MoreVert, contentDescription = texts.t("task.more-actions"))
+        }
+        DropdownMenu(expanded = isOpen, onDismissRequest = { isOpen = false }) {
+            for (entry in entries) {
+                DropdownMenuItem(
+                    text = { Text(entry.label) },
+                    leadingIcon = { Icon(entry.icon, contentDescription = null) },
+                    onClick = {
+                        isOpen = false
+                        entry.run()
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailActions(task: TaskView, texts: Texts, viewModel: RisukoViewModel) {
+    val context = LocalContext.current
+    val main = mainAction(context, task, viewModel, texts)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = Inset.Page, vertical = Gap.Peer),
+        horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // A finished task's main action already opens it
+        if (task.canOpen() && task.state != TaskState.Complete) {
+            IconButton(
+                onClick = { open(context, task, viewModel, texts) },
+                modifier = Modifier.size(56.dp).background(
+                    MaterialTheme.colorScheme.surfaceContainerHigh,
+                    MaterialTheme.shapes.large,
+                ),
+            ) { Icon(RisukoIcons.FolderOpen, contentDescription = openLabel(task, texts)) }
+        }
+        Button(onClick = main.run, modifier = Modifier.weight(1f).heightIn(min = 56.dp)) {
+            Icon(main.icon, contentDescription = null, modifier = Modifier.padding(end = Gap.Peer))
+            Text(main.label, textAlign = TextAlign.Center)
         }
     }
 }

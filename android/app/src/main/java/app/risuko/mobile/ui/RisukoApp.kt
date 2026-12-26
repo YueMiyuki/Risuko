@@ -4,29 +4,33 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -34,32 +38,75 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.lifecycle.compose.LifecycleResumeEffect
-import app.risuko.mobile.ScheduleAlarm
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoViewModel
-import app.risuko.mobile.bridge.TaskItemModel
-import app.risuko.mobile.ui.dialogs.AboutSheet
-import app.risuko.mobile.ui.dialogs.CloudflareChallengeSheet
-import app.risuko.mobile.ui.dialogs.ExactAlarmDialog
-import app.risuko.mobile.ui.dialogs.LegalGateDialog
-import app.risuko.mobile.ui.dialogs.LoginDialog
-import app.risuko.mobile.ui.dialogs.MissedSchedulesSheet
-import app.risuko.mobile.ui.screens.AddTaskSheet
-import app.risuko.mobile.ui.screens.EditTaskSheet
+import app.risuko.mobile.bridge.TaskView
+import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.ui.screens.HealthScreen
-import app.risuko.mobile.ui.screens.QrScannerSheet
+import app.risuko.mobile.ui.screens.SettingsEnv
 import app.risuko.mobile.ui.screens.SettingsScreen
 import app.risuko.mobile.ui.screens.ShareScreen
 import app.risuko.mobile.ui.screens.StatsScreen
 import app.risuko.mobile.ui.screens.TaskDetailScreen
 import app.risuko.mobile.ui.screens.TasksScreen
+import app.risuko.mobile.ui.theme.pageSlot
+import kotlinx.coroutines.flow.update
 
-private enum class MobileTab { Tasks, Share, Stats, Settings }
+internal enum class Tab(val label: String, val icon: ImageVector) {
+    Tasks("app.nav-tasks", RisukoIcons.Download),
+    Share("app.nav-share", RisukoIcons.Share),
+    Stats("app.nav-stats", RisukoIcons.BarChart),
+    Settings("app.nav-settings", RisukoIcons.Settings),
+}
 
-@OptIn(ExperimentalSharedTransitionApi::class)
+// What lies over the tabs, one at a time
+internal enum class Popup { None, Add, Login, About, QrScanner }
+
+// Where the user is, kept apart from what the engine reports
+internal class Navigation(
+    private val viewModel: RisukoViewModel,
+    tab: MutableState<Tab>,
+) {
+    var tab by tab
+        private set
+    var popup by mutableStateOf(Popup.None)
+    var detailGid by mutableStateOf<String?>(null)
+    var editTask by mutableStateOf<TaskView?>(null)
+    var isHealthOpen by mutableStateOf(false)
+    var shareCode by mutableStateOf<String?>(null)
+    var settingTarget by mutableStateOf<String?>(null)
+
+    fun select(next: Tab) {
+        if (next == Tab.Share) viewModel.share.refresh()
+        // Switching in is loaded by the screen itself
+        if (next == Tab.Stats && tab == Tab.Stats) viewModel.stats.refresh()
+        isHealthOpen = false
+        tab = next
+    }
+
+    fun openHealth() {
+        viewModel.health.run(false)
+        isHealthOpen = true
+    }
+
+    fun openSetting(key: String) {
+        select(Tab.Settings)
+        settingTarget = key
+    }
+}
+
+// The system's own pickers and pages
+internal class Platform(
+    val onPickDirectory: ((String?) -> Unit) -> Unit,
+    val onPickFiles: (List<String>, (List<String>) -> Unit) -> Unit,
+    val onOpenExternalUrl: (String) -> Unit,
+    val onRequestStorageAccess: () -> Boolean,
+    val onFinishApp: () -> Unit,
+)
+
 @Composable
 fun RisukoApp(
     viewModel: RisukoViewModel,
@@ -69,194 +116,183 @@ fun RisukoApp(
     onRequestStorageAccess: () -> Boolean,
     onFinishApp: () -> Unit,
 ) {
-    val state by viewModel.state.collectAsState()
-    // These screens read no task or speed data, so this keeps them out of the once-a-second updates
-    val chrome by remember { derivedStateOf(structuralEqualityPolicy()) { state.withoutLiveTaskData() } }
-    var currentTab by rememberSaveable { mutableStateOf(MobileTab.Tasks) }
-    var storagePrompted by rememberSaveable { mutableStateOf(false) }
-    var showAddSheet by remember { mutableStateOf(false) }
-    var detailGid by remember { mutableStateOf<String?>(null) }
-    var editTask by remember { mutableStateOf<TaskItemModel?>(null) }
-    var askExactAlarm by rememberSaveable { mutableStateOf(false) }
-    var inAlarmSettings by rememberSaveable { mutableStateOf(false) }
-    val context = LocalContext.current
-    var showHealth by remember { mutableStateOf(false) }
-    var showLogin by remember { mutableStateOf(false) }
-    var showAbout by remember { mutableStateOf(false) }
-    var showQrScanner by remember { mutableStateOf(false) }
-    var scannedShareCode by remember { mutableStateOf<String?>(null) }
-    var lastBackPressMs by remember { mutableLongStateOf(0L) }
-    val snackbarHostState = remember { SnackbarHostState() }
+    val platform = remember {
+        Platform(onPickDirectory, onPickFiles, onOpenExternalUrl, onRequestStorageAccess, onFinishApp)
+    }
+    val texts by viewModel.texts.collectAsState()
+    val snackbar = remember { SnackbarHostState() }
+    SayMessages(viewModel, texts, snackbar)
 
-    LaunchedEffect(state.toastMessage) {
-        val msg = state.toastMessage
-        if (!msg.isNullOrBlank()) {
-            snackbarHostState.showSnackbar(state.isolate(msg))
-            viewModel.clearToast()
-        }
+    // Without its texts the app would show their keys
+    if (texts.strings.isEmpty()) {
+        Surface(Modifier.fillMaxSize()) { Box { SnackbarHost(snackbar) } }
+        return
     }
 
-    LaunchedEffect(state.pendingAddUri, state.pendingAddFiles, state.pendingShareCode) {
-        if (state.pendingAddUri != null || state.pendingAddFiles.isNotEmpty()) {
-            currentTab = MobileTab.Tasks
-            showAddSheet = true
-        } else if (state.pendingShareCode != null) {
-            scannedShareCode = state.pendingShareCode
-            detailGid = null
-            currentTab = MobileTab.Share
-            viewModel.consumePendingIntents()
+    val tab = rememberSaveable { mutableStateOf(Tab.Tasks) }
+    val nav = remember { Navigation(viewModel, tab) }
+    IncomingLinks(viewModel, nav)
+    QuitOnSecondBack(viewModel, texts, nav, platform)
+    Pages(viewModel, texts, nav, platform, snackbar)
+    Popups(viewModel, texts, nav, platform)
+    TaskPopups(viewModel, texts, nav, platform)
+}
+
+@Composable
+private fun SayMessages(viewModel: RisukoViewModel, texts: Texts, snackbar: SnackbarHostState) {
+    val message by viewModel.message.collectAsState()
+    LaunchedEffect(message) {
+        val shown = message
+        if (!shown.isNullOrBlank()) {
+            snackbar.showSnackbar(texts.isolate(shown))
+            viewModel.message.update { if (it == shown) null else it }
         }
     }
+}
 
+@Composable
+private fun IncomingLinks(viewModel: RisukoViewModel, nav: Navigation) {
+    val incoming by viewModel.incoming.collectAsState()
+    LaunchedEffect(incoming) {
+        if (incoming.link != null || incoming.files.isNotEmpty()) {
+            nav.select(Tab.Tasks)
+            nav.popup = Popup.Add
+        } else if (incoming.shareLink != null) {
+            nav.shareCode = incoming.shareLink
+            nav.detailGid = null
+            nav.select(Tab.Share)
+            viewModel.consumeIncoming()
+        }
+    }
+}
+
+// Screens over the tabs handle back themselves, being composed later
+@Composable
+private fun QuitOnSecondBack(viewModel: RisukoViewModel, texts: Texts, nav: Navigation, platform: Platform) {
+    val selection by viewModel.tasks.selection.collectAsState()
+    var lastPress by remember { mutableLongStateOf(0L) }
     BackHandler {
+        val now = System.currentTimeMillis()
         when {
-            showHealth -> showHealth = false
-            state.selectedGids.isNotEmpty() -> viewModel.clearSelection()
-            currentTab != MobileTab.Tasks -> currentTab = MobileTab.Tasks
+            selection.isNotEmpty() -> viewModel.tasks.clearSelection()
+            nav.tab != Tab.Tasks -> nav.select(Tab.Tasks)
+            now - lastPress < 2000L -> platform.onFinishApp()
             else -> {
-                val now = System.currentTimeMillis()
-                if (now - lastBackPressMs < 2000L) {
-                    onFinishApp()
-                } else {
-                    lastBackPressMs = now
-                    viewModel.showToast(state.t("app.android-back-again-to-quit", "Swipe back again to quit Risuko"))
-                }
+                lastPress = now
+                viewModel.showToast(texts.t("app.android-back-again-to-quit"))
             }
         }
     }
+}
 
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+private fun Pages(
+    viewModel: RisukoViewModel,
+    texts: Texts,
+    nav: Navigation,
+    platform: Platform,
+    snackbar: SnackbarHostState,
+) {
     val home = rememberSaveableStateHolder()
-    SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
+    SharedTransitionLayout(Modifier.fillMaxSize()) {
         AnimatedContent(
-            targetState = detailGid,
+            targetState = nav.detailGid,
             transitionSpec = { taskFlightTransform() },
             label = "task-detail",
             modifier = Modifier.fillMaxSize(),
         ) { openGid ->
             val flight = TaskFlight(this@SharedTransitionLayout, this@AnimatedContent)
             if (openGid != null) {
-                BackHandler(enabled = detailGid == openGid) { detailGid = null }
+                BackHandler(enabled = nav.detailGid == openGid) { nav.detailGid = null }
+                val list by viewModel.tasks.list.collectAsState()
                 TaskDetailScreen(
                     gid = openGid,
-                    item = state.tasks.find { it.gid == openGid },
-                    state = state,
+                    item = list.tasks.find { it.gid == openGid },
+                    texts = texts,
+                    viewModel = viewModel,
                     flight = flight,
-                    snackbarHostState = snackbarHostState,
-                    onBack = { detailGid = null },
-                    onChanged = { viewModel.refreshTasks() },
-                    onCheckFiles = { name -> viewModel.checkTaskFiles(openGid, name) },
+                    snackbarHostState = snackbar,
+                    onEditTask = { nav.editTask = it },
+                    onBack = { nav.detailGid = null },
                 )
             } else {
                 home.SaveableStateProvider("home") {
-                    Scaffold(
-                        contentWindowInsets = ScaffoldDefaults.contentWindowInsets.only(
-                            WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom,
-                        ),
-                        snackbarHost = { SnackbarHost(snackbarHostState) },
-                        bottomBar = {
-                            if (!showHealth) {
-                                NavigationBar {
-                                    NavigationBarItem(
-                                        selected = currentTab == MobileTab.Tasks,
-                                        onClick = { currentTab = MobileTab.Tasks },
-                                        icon = { Icon(RisukoIcons.Download, contentDescription = null) },
-                                        label = { Text(state.t("app.nav-tasks", "Tasks")) },
-                                    )
-                                    NavigationBarItem(
-                                        selected = currentTab == MobileTab.Share,
-                                        onClick = {
-                                            currentTab = MobileTab.Share
-                                            viewModel.refreshShares()
-                                        },
-                                        icon = { Icon(RisukoIcons.Share, contentDescription = null) },
-                                        label = { Text(state.t("app.nav-share", "Share")) },
-                                    )
-                                    NavigationBarItem(
-                                        selected = currentTab == MobileTab.Stats,
-                                        onClick = {
-                                            // Switching in is loaded by StatsScreen itself
-                                            if (currentTab == MobileTab.Stats) viewModel.refreshStats()
-                                            currentTab = MobileTab.Stats
-                                        },
-                                        icon = { Icon(RisukoIcons.BarChart, contentDescription = null) },
-                                        label = { Text(state.t("app.nav-stats", "Stats")) },
-                                    )
-                                    NavigationBarItem(
-                                        selected = currentTab == MobileTab.Settings,
-                                        onClick = { currentTab = MobileTab.Settings },
-                                        icon = { Icon(RisukoIcons.Settings, contentDescription = null) },
-                                        label = { Text(state.t("app.nav-settings", "Settings")) },
-                                    )
-                                }
-                            }
-                        },
-                        floatingActionButton = {
-                            if (!showHealth && currentTab == MobileTab.Tasks && state.selectedGids.isEmpty()) {
-                                ExtendedFloatingActionButton(
-                                    onClick = {
-                                        if (!storagePrompted) {
-                                            storagePrompted = true
-                                            onRequestStorageAccess()
-                                        }
-                                        showAddSheet = true
-                                    },
-                                    icon = { Icon(RisukoIcons.Add, contentDescription = null) },
-                                    text = { Text(state.t("task.new-task", "Add")) },
+                    Home(viewModel, texts, nav, platform, snackbar) {
+                        TasksScreen(
+                            texts = texts,
+                            viewModel = viewModel,
+                            flight = flight,
+                            onOpenDetail = { nav.detailGid = it },
+                            onEditTask = { nav.editTask = it },
+                            onSetLimit = { nav.openSetting("engine-mode") },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Home(
+    viewModel: RisukoViewModel,
+    texts: Texts,
+    nav: Navigation,
+    platform: Platform,
+    snackbar: SnackbarHostState,
+    tasks: @Composable () -> Unit,
+) {
+    val tabs = rememberSaveableStateHolder()
+    BoxWithConstraints {
+        val isWide = maxWidth >= 600.dp
+        Row {
+            if (isWide) {
+                NavigationRail {
+                    for (tab in Tab.entries) {
+                        NavigationRailItem(
+                            selected = nav.tab == tab,
+                            onClick = { nav.select(tab) },
+                            icon = { Icon(tab.icon, contentDescription = null) },
+                            label = { TabLabel(texts.t(tab.label)) },
+                        )
+                    }
+                }
+            }
+            val sides = WindowInsetsSides.Bottom + if (isWide) WindowInsetsSides.End else WindowInsetsSides.Horizontal
+            Scaffold(
+                contentWindowInsets = WindowInsets.safeDrawing.only(sides),
+                snackbarHost = { SnackbarHost(snackbar) },
+                bottomBar = {
+                    if (!isWide && !nav.isHealthOpen) {
+                        NavigationBar {
+                            for (tab in Tab.entries) {
+                                NavigationBarItem(
+                                    selected = nav.tab == tab,
+                                    onClick = { nav.select(tab) },
+                                    icon = { Icon(tab.icon, contentDescription = null) },
+                                    label = { TabLabel(texts.t(tab.label)) },
                                 )
                             }
-                        },
-                    ) { padding ->
-                        Box(
-                            modifier = Modifier
-                                .padding(padding)
-                                .consumeWindowInsets(padding),
-                        ) {
-                            if (showHealth) {
-                                HealthScreen(
-                                    state = chrome,
-                                    viewModel = viewModel,
-                                    onBack = { showHealth = false },
-                                )
-                            } else {
-                                AnimatedContent(
-                                    targetState = currentTab,
-                                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
-                                    label = "mobile-tab-transition",
-                                ) { tab ->
-                                    when (tab) {
-                                        MobileTab.Tasks -> TasksScreen(
-                                            state = state,
-                                            viewModel = viewModel,
-                                            flight = flight,
-                                            onOpenDetail = { detailGid = it },
-                                            onEditTask = { editTask = it },
-                                        )
-                                        MobileTab.Share -> ShareScreen(
-                                            state = chrome,
-                                            viewModel = viewModel,
-                                            initialCode = scannedShareCode,
-                                            onConsumeCode = { scannedShareCode = null },
-                                            onPickFiles = { cb -> onPickFiles(listOf("*/*"), cb) },
-                                            onPickDirectory = onPickDirectory,
-                                            onRequestStorageAccess = onRequestStorageAccess,
-                                            onOpenQrScanner = { showQrScanner = true },
-                                            onOpenLogin = { showLogin = true },
-                                        )
-                                        MobileTab.Stats -> StatsScreen(state = chrome, viewModel = viewModel)
-                                        MobileTab.Settings -> SettingsScreen(
-                                            state = chrome,
-                                            viewModel = viewModel,
-                                            onPickDirectory = onPickDirectory,
-                                            onOpenLogin = { showLogin = true },
-                                            onOpenHealth = {
-                                                viewModel.runHealthChecks(false)
-                                                showHealth = true
-                                            },
-                                            onOpenAbout = { showAbout = true },
-                                            onRequestStorageAccess = onRequestStorageAccess,
-                                        )
-                                    }
-                                }
+                        }
+                    }
+                },
+                floatingActionButton = { AddButton(viewModel, texts, nav, platform) },
+            ) { padding ->
+                val place = if (nav.isHealthOpen) Tab.entries.size else nav.tab.ordinal
+                Box(
+                    Modifier
+                        .padding(padding)
+                        .consumeWindowInsets(padding)
+                        .imePadding()
+                        .pageSlot(place, isVertical = isWide),
+                ) {
+                    if (nav.isHealthOpen) {
+                        HealthScreen(texts, viewModel, { nav.isHealthOpen = false }, nav::openSetting)
+                    } else {
+                        tabs.SaveableStateProvider(nav.tab) {
+                            Column(Modifier.fillMaxSize()) {
+                                TabPage(nav.tab, viewModel, texts, nav, platform, tasks)
                             }
                         }
                     }
@@ -264,126 +300,65 @@ fun RisukoApp(
             }
         }
     }
+}
 
-    if (showAddSheet) {
-        AddTaskSheet(
-            state = state,
-            viewModel = viewModel,
-            initialUri = state.pendingAddUri,
-            initialFiles = state.pendingAddFiles,
-            onPickDirectory = onPickDirectory,
-            onPickMetadataFiles = { cb ->
-                onPickFiles(
-                    listOf("application/x-bittorrent", "application/x-nzb", "application/metalink4+xml", "*/*"),
-                    cb,
-                )
-            },
-            onDismiss = {
-                showAddSheet = false
-                viewModel.consumePendingIntents()
-            },
-        )
-    }
+// At a large font size a word would break in two
+@Composable
+private fun TabLabel(text: String) = Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis)
 
-    editTask?.let { task ->
-        EditTaskSheet(
-            task = task,
-            state = state,
-            onDismiss = { editTask = null },
-            onSaved = { scheduled ->
-                editTask = null
-                viewModel.refreshTasks()
-                if (scheduled && ScheduleAlarm.takeAsk(context)) askExactAlarm = true
-            },
-        )
-    }
-
-    fun warnOfLateStarts() = viewModel.showToast(
-        state.t(
-            "app.mobile.exact-alarm-off",
-            "Scheduled downloads may start late or be missed. You can change this in Settings.",
-        ),
+@Composable
+private fun AddButton(viewModel: RisukoViewModel, texts: Texts, nav: Navigation, platform: Platform) {
+    val selection by viewModel.tasks.selection.collectAsState()
+    var isStorageAsked by rememberSaveable { mutableStateOf(false) }
+    if (nav.isHealthOpen || nav.tab != Tab.Tasks || selection.isNotEmpty()) return
+    ExtendedFloatingActionButton(
+        onClick = {
+            if (!isStorageAsked) {
+                isStorageAsked = true
+                val _ = platform.onRequestStorageAccess()
+            }
+            nav.popup = Popup.Add
+        },
+        icon = { Icon(RisukoIcons.Add, contentDescription = null) },
+        text = { Text(texts.t("task.new-task")) },
     )
-    if (askExactAlarm) {
-        ExactAlarmDialog(
-            state = state,
-            onOpenSettings = {
-                askExactAlarm = false
-                inAlarmSettings = ScheduleAlarm.openSettings(context)
-                if (!inAlarmSettings) {
-                    viewModel.showToast(state.t("app.mobile.exact-alarm-open-failed", "Couldn't open the settings"))
-                }
-            },
-            onDismiss = {
-                askExactAlarm = false
-                warnOfLateStarts()
-            },
-        )
-    }
-    LifecycleResumeEffect(Unit) {
-        if (inAlarmSettings) {
-            inAlarmSettings = false
-            if (!ScheduleAlarm.canSchedule(context)) warnOfLateStarts()
-        }
-        onPauseOrDispose {}
-    }
+}
 
-    if (showQrScanner) {
-        QrScannerSheet(
-            state = state,
-            onScanned = { code ->
-                showQrScanner = false
-                scannedShareCode = code
-            },
-            onDismiss = { showQrScanner = false },
+@Composable
+private fun TabPage(
+    tab: Tab,
+    viewModel: RisukoViewModel,
+    texts: Texts,
+    nav: Navigation,
+    platform: Platform,
+    tasks: @Composable () -> Unit,
+) {
+    when (tab) {
+        Tab.Tasks -> tasks()
+        Tab.Share -> ShareScreen(
+            texts = texts,
+            viewModel = viewModel,
+            initialCode = nav.shareCode,
+            onConsumeCode = { nav.shareCode = null },
+            onPickFiles = { onPicked -> platform.onPickFiles(listOf("*/*"), onPicked) },
+            onPickDirectory = platform.onPickDirectory,
+            onRequestStorageAccess = platform.onRequestStorageAccess,
+            onOpenQrScanner = { nav.popup = Popup.QrScanner },
+            onOpenLogin = { nav.popup = Popup.Login },
         )
-    }
-
-    if (showLogin) {
-        LoginDialog(
-            state = state,
-            onOpenExternalUrl = onOpenExternalUrl,
-            onChanged = { viewModel.refreshAuth() },
-            onDismiss = { showLogin = false },
-        )
-    }
-
-    if (showAbout) {
-        AboutSheet(
-            state = state,
-            onOpenUrl = onOpenExternalUrl,
-            onDismiss = { showAbout = false },
-        )
-    }
-
-    if (state.missedScheduleGids.isNotEmpty()) {
-        MissedSchedulesSheet(
-            state = state,
-            gids = state.missedScheduleGids,
-            onStartAll = { viewModel.startMissedSchedules(state.missedScheduleGids) },
-            onDismiss = { viewModel.dismissMissedSchedules() },
-        )
-    }
-
-    state.cloudflareChallenge?.let { challenge ->
-        CloudflareChallengeSheet(
-            state = state,
-            challenge = challenge,
-            onOpenUrl = onOpenExternalUrl,
-            onRetry = { cookie, ua, persist, onDone ->
-                viewModel.retryCloudflareWithCookies(challenge.gid, cookie, ua, persist, onDone)
-            },
-            onSkipHost = { viewModel.dismissCloudflareChallenge(skipHost = true) },
-            onDismiss = { viewModel.dismissCloudflareChallenge(skipHost = false) },
-        )
-    }
-
-    if (state.initialized && !state.legalAccepted) {
-        LegalGateDialog(
-            state = state,
-            onOpenExternalUrl = onOpenExternalUrl,
-            onAccept = { viewModel.acceptLegal() },
-            onDecline = { viewModel.stopEngine { onFinishApp() } },
+        Tab.Stats -> StatsScreen(texts, viewModel)
+        Tab.Settings -> SettingsScreen(
+            env = SettingsEnv(
+                texts = texts,
+                viewModel = viewModel,
+                onPickDirectory = platform.onPickDirectory,
+                onRequestStorageAccess = platform.onRequestStorageAccess,
+                onOpenLogin = { nav.popup = Popup.Login },
+                onOpenHealth = nav::openHealth,
+                onOpenAbout = { nav.popup = Popup.About },
+            ),
+            target = nav.settingTarget,
+            onTargetShown = { nav.settingTarget = null },
         )
     }
 }

@@ -1,5 +1,6 @@
 pub(crate) mod boot_id;
 pub mod cookie_store;
+pub mod counts;
 pub(crate) mod dns;
 pub use risuko_ed2k as ed2k;
 pub(crate) mod error_code;
@@ -7,15 +8,19 @@ pub mod events;
 pub(crate) mod falloc;
 pub(crate) mod ftp;
 pub(crate) mod hasher;
-pub(crate) mod headless_policy;
 pub mod http;
+pub mod job;
 pub(crate) mod m3u8;
+pub use m3u8::is_m3u8_uri;
+mod maintenance;
 pub mod manager;
 pub mod media;
 pub(crate) mod metalink;
 pub(crate) mod netrc;
 pub mod options;
 pub(crate) mod part_claim;
+pub(crate) mod part_file;
+pub mod policy;
 pub(crate) mod resume_meta;
 pub mod routing;
 pub mod rpc;
@@ -23,6 +28,7 @@ pub(crate) mod rpc_paths;
 pub mod saved_login;
 pub(crate) mod session;
 pub mod speed_limiter;
+pub(crate) mod speed_meter;
 pub(crate) mod ssh_auth;
 pub(crate) mod ssh_known_hosts;
 pub mod stats;
@@ -30,33 +36,25 @@ pub mod task;
 pub mod torrent;
 pub(crate) mod torrent_paths;
 pub mod upload;
-pub(crate) mod uri_selector;
 pub mod usenet;
-pub(crate) mod usenet_par2;
-pub(crate) mod usenet_pipeline;
-pub mod usenet_transport;
-pub mod usenet_worker;
 pub(crate) mod util;
-pub(crate) mod ws;
 
 pub(crate) mod adc;
-pub(crate) mod archive_pipeline;
-pub(crate) mod archive_safety;
-mod blockcheck;
 pub(crate) mod g2;
 pub(crate) mod gnutella;
+pub(crate) mod segmented;
 pub mod slsk;
 
-#[cfg(test)]
-mod p2p_tests;
-
-pub use headless_policy::{is_permanent_error, task_path_from_status};
+pub(crate) use maintenance::{spawn_maintenance_loops, spawn_task_list_notifier};
 pub use part_claim::{
     is_part_claimed, is_part_claimed_within, DeletedDownload, DeletedTasks, PathClaims, UsedPaths,
 };
 pub use session::SESSION_FILENAME;
-pub use usenet_pipeline::{
+pub(crate) use usenet::set_file_usenet_credential_resolver;
+pub use usenet::{
     partial_path as usenet_partial_path, resume_sidecar_path as usenet_resume_path,
+    set_usenet_credential_resolver, usenet_credential_fallback_path, usenet_credential_resolver,
+    FileUsenetCredentialResolver,
 };
 
 pub const USER_AGENT: &str = concat!("Risuko/", env!("CARGO_PKG_VERSION"));
@@ -64,112 +62,21 @@ pub const USER_AGENT: &str = concat!("Risuko/", env!("CARGO_PKG_VERSION"));
 pub const CHUNK_META_SUFFIX: &str = ".chunks";
 pub const RESUME_META_SUFFIX: &str = ".resume";
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use tokio::sync::RwLock;
 
 use crate::config::ConfigManager;
 use crate::traits::EventSink;
 
-use self::events::EventBroadcaster;
+use self::events::{AppEvent, EventBroadcaster};
 use self::manager::TaskManager;
 use self::options::EngineOptions;
-use self::rpc::{RpcCompatMode, RpcServer};
+use self::rpc::{RpcEndpoints, RpcListeners};
 use self::upload::UploadSinkManager;
 
 static ENGINE_INSTANCE: std::sync::LazyLock<Mutex<Option<EngineInstance>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
-
-static USENET_CREDENTIAL_RESOLVER: std::sync::LazyLock<
-    RwLock<Option<std::sync::Arc<dyn usenet::UsenetCredentialResolver>>>,
-> = std::sync::LazyLock::new(|| RwLock::new(None));
-
-pub async fn set_usenet_credential_resolver(
-    resolver: std::sync::Arc<dyn usenet::UsenetCredentialResolver>,
-) {
-    *USENET_CREDENTIAL_RESOLVER.write().await = Some(resolver);
-}
-
-pub(crate) async fn set_file_usenet_credential_resolver(config_dir: impl Into<PathBuf>) {
-    set_usenet_credential_resolver(Arc::new(FileUsenetCredentialResolver::new(config_dir))).await;
-}
-
-async fn ensure_file_usenet_credential_resolver(config_dir: impl Into<PathBuf>) {
-    let mut guard = USENET_CREDENTIAL_RESOLVER.write().await;
-    if guard.is_none() {
-        *guard = Some(Arc::new(FileUsenetCredentialResolver::new(config_dir)));
-    }
-}
-
-pub fn usenet_credential_fallback_path(config_dir: &Path) -> PathBuf {
-    config_dir.join("usenet-credentials.json")
-}
-
-pub struct FileUsenetCredentialResolver {
-    path: PathBuf,
-}
-
-impl FileUsenetCredentialResolver {
-    pub fn new(config_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            path: usenet_credential_fallback_path(&config_dir.into()),
-        }
-    }
-}
-
-impl usenet::UsenetCredentialResolver for FileUsenetCredentialResolver {
-    fn resolve<'a>(&'a self, profile_id: &'a str) -> usenet::ResolveFuture<'a> {
-        Box::pin(async move {
-            let path = self.path.clone();
-            let text = match tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
-                .await
-                .map_err(|error| format!("Failed to read Usenet credentials: {error}"))?
-            {
-                Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(format!("Failed to read Usenet credentials: {error}")),
-            };
-            let root: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|error| format!("Failed to parse Usenet credentials: {error}"))?;
-            let Some(entry) = root.get(profile_id).and_then(serde_json::Value::as_object) else {
-                return Ok(None);
-            };
-            let username = entry
-                .get("username")
-                .and_then(serde_json::Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string);
-            let password = entry
-                .get("password")
-                .and_then(serde_json::Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string);
-            if username.is_none() && password.is_none() {
-                Ok(None)
-            } else {
-                Ok(Some(usenet::UsenetCredentials { username, password }))
-            }
-        })
-    }
-}
-
-pub(crate) struct EmptyUsenetCredentialResolver;
-
-impl usenet::UsenetCredentialResolver for EmptyUsenetCredentialResolver {
-    fn resolve<'a>(&'a self, _profile_id: &'a str) -> usenet::ResolveFuture<'a> {
-        Box::pin(async { Ok(None) })
-    }
-}
-
-pub async fn usenet_credential_resolver() -> std::sync::Arc<dyn usenet::UsenetCredentialResolver> {
-    USENET_CREDENTIAL_RESOLVER
-        .read()
-        .await
-        .clone()
-        .unwrap_or_else(|| std::sync::Arc::new(EmptyUsenetCredentialResolver))
-}
 
 static ENGINE_STARTED_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
@@ -190,126 +97,11 @@ pub fn startup_snapshot() -> Option<std::collections::HashMap<String, serde_json
 
 struct EngineInstance {
     manager: Arc<TaskManager>,
-    rpc_server: RpcServer,
-    pbh_rpc_server: Option<RpcServer>,
+    rpc: RpcListeners,
     progress_task: tokio::task::JoinHandle<()>,
     auto_save_task: tokio::task::JoinHandle<()>,
     event_bridge_task: tokio::task::JoinHandle<()>,
     task_list_task: tokio::task::JoinHandle<()>,
-}
-
-pub(crate) fn spawn_maintenance_loops(
-    manager: &Arc<TaskManager>,
-) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
-    let mgr_for_progress = manager.clone();
-    let progress_task = tokio::spawn(async move {
-        let mut next_tick = None;
-        loop {
-            let notified = mgr_for_progress.task_mutation_notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if !mgr_for_progress.has_progress_work().await {
-                next_tick = None;
-                notified.await;
-                continue;
-            }
-            let tick = *next_tick
-                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(1));
-            let full_update = tokio::select! {
-                biased;
-                _ = tokio::time::sleep_until(tick) => true,
-                _ = mgr_for_progress.torrent_finished() => true,
-                _ = mgr_for_progress.slot_freed() => false,
-            };
-            if full_update {
-                next_tick = None;
-            }
-            let mgr = mgr_for_progress.clone();
-            let step = tokio::spawn(async move {
-                if full_update {
-                    mgr.update_progress().await
-                } else {
-                    mgr.try_start_next().await
-                }
-            });
-            if let Err(e) = step.await {
-                tracing::error!("Progress update panicked: {}", e);
-            }
-        }
-    });
-
-    const EVENT_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
-    let mgr_for_save = manager.clone();
-    let mut events = mgr_for_save.subscribe_events();
-    let auto_save_task = tokio::spawn(async move {
-        let mut events_open = true;
-        loop {
-            let notified = mgr_for_save.task_mutation_notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let idle =
-                !mgr_for_save.has_unsaved_session() && !mgr_for_save.has_progress_work().await;
-            if idle {
-                tokio::select! {
-                    _ = mgr_for_save.wait_for_save_request() => {
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
-                    }
-                    _ = notified => {
-                        continue;
-                    }
-                    received = events.recv(), if events_open => {
-                        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = received {
-                            events_open = false;
-                            continue;
-                        }
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
-                        while events.try_recv().is_ok() {}
-                    }
-                }
-            } else {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                    _ = mgr_for_save.wait_for_save_request() => {
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
-                    }
-                    received = events.recv(), if events_open => {
-                        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = received {
-                            events_open = false;
-                            continue;
-                        }
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
-                        while events.try_recv().is_ok() {}
-                    }
-                }
-            }
-            if !mgr_for_save.has_unsaved_session() {
-                continue;
-            }
-            let mgr = mgr_for_save.clone();
-            match tokio::spawn(async move { mgr.save_session().await }).await {
-                Ok(Err(e)) => tracing::warn!("Auto-save session failed: {}", e),
-                Err(e) => tracing::error!("Auto-save session panicked: {}", e),
-                Ok(Ok(_)) => {}
-            }
-        }
-    });
-
-    (progress_task, auto_save_task)
-}
-
-pub(crate) fn spawn_task_list_notifier(
-    manager: &Arc<TaskManager>,
-    sink: Arc<dyn EventSink>,
-) -> tokio::task::JoinHandle<()> {
-    const TASK_LIST_EVENT_GAP: Duration = Duration::from_secs(1);
-    let manager = manager.clone();
-    tokio::spawn(async move {
-        loop {
-            manager.wait_for_task_list_change().await;
-            sink.emit("engine:task-list-changed", serde_json::json!({}));
-            tokio::time::sleep(TASK_LIST_EVENT_GAP).await;
-        }
-    })
 }
 
 fn upload_trigger(event: &events::EngineEvent) -> Option<bool> {
@@ -335,7 +127,7 @@ pub async fn start_engine(
 
     let config_dir = config.config_dir().to_path_buf();
     slsk::ensure_file_credential_resolver(&config_dir);
-    ensure_file_usenet_credential_resolver(config_dir.clone()).await;
+    usenet::ensure_file_usenet_credential_resolver(config_dir.clone()).await;
     saved_login::set_sinks(upload_sinks.clone());
     let system = config.get_system_config();
     let user = config.get_user_config();
@@ -349,10 +141,8 @@ pub async fn start_engine(
     }
 
     let events = EventBroadcaster::default();
-    let rpc_host = options.rpc_host();
     let rpc_port = options.rpc_listen_port();
-    let rpc_secret = options.rpc_secret();
-    let pbh_config = options.pbh_rpc_config(rpc_port)?;
+    let endpoints = RpcEndpoints::from_options(&options)?;
 
     tracing::info!("Starting Risuko engine (in-process)");
 
@@ -362,45 +152,13 @@ pub async fn start_engine(
             .map_err(|e| format!("Failed to create task manager: {}", e))?,
     );
 
-    let (rpc_shutdown_tx, mut rpc_shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
-
-    let mut rpc_server = RpcServer::new(
-        rpc_host.clone(),
-        rpc_port,
-        rpc_secret,
-        manager.clone(),
-        events.clone(),
-        rpc_shutdown_tx.clone(),
-    );
-    if let Err(e) = rpc_server.start().await {
-        manager.shutdown().await;
-        return Err(format!("Failed to start RPC server: {e}").into());
-    }
-
-    let pbh_rpc_server = if let Some(pbh) = pbh_config {
-        let pbh_listen_port = pbh.port;
-        let mut server = RpcServer::new_with_compat(
-            rpc_host,
-            pbh.port,
-            pbh.secret,
-            manager.clone(),
-            events.clone(),
-            rpc_shutdown_tx,
-            RpcCompatMode::Aria2Next,
-        );
-        if let Err(e) = server.start().await {
-            rpc_server.stop();
+    let (rpc, mut shutdown_requests) = match RpcListeners::start(endpoints, &manager, &events).await
+    {
+        Ok(started) => started,
+        Err(e) => {
             manager.shutdown().await;
-            return Err(format!("Failed to start PeerBanHelper RPC server: {e}").into());
+            return Err(e.into());
         }
-        tracing::info!(
-            "PeerBanHelper Aria2Next RPC listening on port {}",
-            pbh_listen_port
-        );
-        Some(server)
-    } else {
-        drop(rpc_shutdown_tx);
-        None
     };
 
     let (progress_task, auto_save_task) = spawn_maintenance_loops(&manager);
@@ -412,40 +170,17 @@ pub async fn start_engine(
     let mgr_for_uploads = manager.clone();
     let upload_mgr = upload_sinks.clone();
     let event_bridge_task = tokio::spawn(async move {
-        use events::EngineEvent;
         loop {
             match event_rx.recv().await {
                 Ok(event) => {
-                    let (name, gid) = match &event {
-                        EngineEvent::DownloadStart { gid } => {
-                            ("engine:download-start", gid.as_str())
-                        }
-                        EngineEvent::DownloadPause { gid } => {
-                            ("engine:download-pause", gid.as_str())
-                        }
-                        EngineEvent::DownloadStop { gid } => ("engine:download-stop", gid.as_str()),
-                        EngineEvent::DownloadComplete { gid, .. } => {
-                            ("engine:download-complete", gid.as_str())
-                        }
-                        EngineEvent::DownloadError { gid } => {
-                            ("engine:download-error", gid.as_str())
-                        }
-                        EngineEvent::BtDownloadComplete { gid, .. } => {
-                            ("engine:bt-download-complete", gid.as_str())
-                        }
-                        EngineEvent::BtFilesChecked { gid, .. } => {
-                            ("engine:bt-files-checked", gid.as_str())
-                        }
-                    };
-                    sink.emit(name, event.params());
+                    sink.emit(AppEvent::Task(event.clone()));
 
                     if let Some(seeding) = upload_trigger(&event) {
                         if let Some(uploads) = upload_mgr.clone() {
                             let mgr = mgr_for_uploads.clone();
-                            let gid_owned = gid.to_string();
+                            let gid_owned = event.gid().to_string();
                             tokio::spawn(async move {
-                                let Some((files, kind, override_id)) =
-                                    mgr.files_for_upload(&gid_owned).await
+                                let Some((files, kind)) = mgr.files_for_upload(&gid_owned).await
                                 else {
                                     return;
                                 };
@@ -455,9 +190,7 @@ pub async fn start_engine(
                                             &gid_owned,
                                             f.local_path,
                                             f.remote_relative,
-                                            f.category,
                                             &kind,
-                                            override_id.clone(),
                                             seeding,
                                         )
                                         .await;
@@ -479,8 +212,7 @@ pub async fn start_engine(
     let own_manager = Arc::downgrade(&manager);
     let instance = EngineInstance {
         manager,
-        rpc_server,
-        pbh_rpc_server,
+        rpc,
         progress_task,
         auto_save_task,
         event_bridge_task,
@@ -506,7 +238,7 @@ pub async fn start_engine(
     }
 
     tokio::spawn(async move {
-        if rpc_shutdown_rx.recv().await.is_some() {
+        if shutdown_requests.recv().await.is_some() {
             tracing::info!("Shutdown requested via RPC");
             stop_engine_if(|manager| own_manager.as_ptr() == Arc::as_ptr(manager)).await;
         }
@@ -530,16 +262,13 @@ async fn stop_engine_if(is_target: impl Fn(&Arc<TaskManager>) -> bool) {
     if let Ok(mut g) = ENGINE_STARTED_AT.lock() {
         *g = None;
     }
-    if let Some(mut instance) = instance {
+    if let Some(instance) = instance {
         instance.progress_task.abort();
         instance.auto_save_task.abort();
         instance.event_bridge_task.abort();
         instance.task_list_task.abort();
 
-        instance.rpc_server.stop();
-        if let Some(mut pbh) = instance.pbh_rpc_server {
-            pbh.stop();
-        }
+        instance.rpc.stop().await;
 
         instance.manager.shutdown().await;
     }
@@ -563,34 +292,6 @@ pub async fn reload_p2p_profile(config: &ConfigManager) -> Result<(), Box<dyn st
 pub async fn get_manager() -> Option<Arc<TaskManager>> {
     let guard = ENGINE_INSTANCE.lock().await;
     guard.as_ref().map(|i| i.manager.clone())
-}
-
-#[cfg(test)]
-mod credential_tests {
-    use super::*;
-    use crate::engine::usenet::UsenetCredentialResolver;
-    use serde_json::json;
-    use tempfile::TempDir;
-
-    #[tokio::test]
-    async fn file_resolver_reads_durable_credentials() {
-        let dir = TempDir::new().unwrap();
-        let path = usenet_credential_fallback_path(dir.path());
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&json!({
-                "primary": { "username": "alice", "password": "secret" }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let resolver = FileUsenetCredentialResolver::new(dir.path());
-        let credentials = resolver.resolve("primary").await.unwrap().unwrap();
-        assert_eq!(credentials.username.as_deref(), Some("alice"));
-        assert_eq!(credentials.password.as_deref(), Some("secret"));
-        assert!(resolver.resolve("missing").await.unwrap().is_none());
-    }
 }
 
 #[cfg(test)]

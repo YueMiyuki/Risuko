@@ -155,11 +155,14 @@ impl SessionManager {
             version: u32,
             tasks: Persisted<'a>,
         }
-        serde_json::to_vec(&Out {
+        // Large enough to never grow and one of few sizes, macOS keeps freed ones for the next save
+        let mut data = Vec::with_capacity((tasks.len() * 2048).next_power_of_two());
+        let session = Out {
             version: 1,
             tasks: Persisted(tasks),
-        })
-        .map_err(|e| e.to_string())
+        };
+        serde_json::to_writer(&mut data, &session).map_err(|e| e.to_string())?;
+        Ok(data)
     }
 
     pub fn write(&self, data: &[u8]) -> Result<(), String> {
@@ -403,36 +406,12 @@ mod tests {
     }
 
     #[test]
-    fn encode_skips_removed_tasks_and_runtime_peers() {
-        let mut live = make_http_task("live", TaskStatus::Active);
-        live.peers.push(crate::engine::task::PeerInfo {
-            ip: "1.2.3.4".into(),
-            port: "1".into(),
-            percent: 0,
-            am_choking: "true".into(),
-            peer_choking: "true".into(),
-            seeder: "false".into(),
-            peer_id: String::new(),
-            peer_client_name: String::new(),
-            am_interested: String::new(),
-            peer_interested: String::new(),
-            download_speed: 0,
-            upload_speed: 0,
-            downloaded: 0,
-            uploaded: 0,
-            progress: 0.0,
-            incoming: false,
-            snubbed: false,
-            handshaking: false,
-            optimistic_unchoke: false,
-            bitfield: String::new(),
-            raw_bitfield: std::sync::Arc::from([0xffu8].as_slice()),
-        });
+    fn encode_skips_removed_tasks() {
+        let live = make_http_task("live", TaskStatus::Active);
         let tasks = vec![live, make_http_task("gone", TaskStatus::Removed)];
         let bytes = SessionManager::encode(&tasks).unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(!text.contains("gone"));
-        assert!(!text.contains("1.2.3.4"));
         let parsed: SessionData = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed.tasks.len(), 1);
     }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::io::Read;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -271,62 +272,67 @@ impl I18n {
     }
 
     pub fn raw(&self, key: &str) -> Option<&str> {
-        if let Some(v) = self.primary.get(key).or_else(|| self.fallback.get(key)) {
-            return Some(v.as_str());
-        }
-        if let Some((area, rest)) = key.split_once(':') {
-            let normalized = format!("{area}.{rest}");
-            return self
-                .primary
-                .get(&normalized)
-                .or_else(|| self.fallback.get(&normalized))
-                .map(String::as_str);
-        }
-        None
+        let found = self.primary.get(key).or_else(|| self.fallback.get(key));
+        found.map(String::as_str)
     }
 
     pub fn fallback_raw(&self, key: &str) -> Option<&str> {
-        if let Some(v) = self.fallback.get(key) {
-            return Some(v.as_str());
-        }
-        if let Some((area, rest)) = key.split_once(':') {
-            let normalized = format!("{area}.{rest}");
-            return self.fallback.get(&normalized).map(String::as_str);
-        }
-        None
+        self.fallback.get(key).map(String::as_str)
     }
 
     pub fn t(&self, key: &str) -> String {
         self.raw(key).unwrap_or(key).to_string()
     }
 
+    // A text for one thing has its own key, in the languages that need one
+    fn counted(&self, key: &str, args: &[(&str, &str)]) -> Option<&str> {
+        let one = args.iter().any(|(_, value)| *value == "1");
+        let one = one.then(|| format!("{key}_one"));
+        let mut maps = [&self.primary, &self.fallback].into_iter();
+        let found = maps.find_map(|map| {
+            let text = one.as_ref().and_then(|one| map.get(one));
+            text.or_else(|| map.get(key))
+        });
+        found.map(String::as_str)
+    }
+
     pub fn t_args(&self, key: &str, args: &[(&str, &str)]) -> String {
-        let mut out = self.t(key);
+        let mut out = self.counted(key, args).unwrap_or(key).to_string();
         for (name, value) in args {
             // Right-to-left text turns "6.68 MB" around without the marks, and "3/5" with them
             let is_number = value.bytes().all(|b| b.is_ascii_digit());
             let marked = (self.is_rtl() && !is_number).then(|| format!("\u{2068}{value}\u{2069}"));
             let value = marked.as_deref().unwrap_or(value);
-            let pattern_tight = format!("{{{{{name}}}}}");
-            let pattern_spaced = format!("{{{{ {name} }}}}");
-            if out.contains(&pattern_tight) {
-                out = out.replace(&pattern_tight, value);
-            }
-            if out.contains(&pattern_spaced) {
-                out = out.replace(&pattern_spaced, value);
-            }
+            out = out.replace(&format!("{{{{{name}}}}}"), value);
         }
         out
     }
 
+    // Facts beside each other, the first of them where reading starts
+    pub fn line<T: Display>(&self, facts: impl IntoIterator<Item = T>) -> String {
+        let is_rtl = self.is_rtl();
+        let facts = facts.into_iter().map(|fact| {
+            if is_rtl {
+                format!("\u{2068}{fact}\u{2069}")
+            } else {
+                fact.to_string()
+            }
+        });
+        let line = facts.collect::<Vec<_>>().join("  ·  ");
+        if is_rtl {
+            format!("\u{200F}{line}")
+        } else {
+            line
+        }
+    }
+
     pub fn export_bundle(&self) -> HashMap<String, String> {
-        let mut out = HashMap::with_capacity(self.fallback.len());
-        for (k, v) in self.fallback.iter() {
-            out.insert(k.clone(), v.clone());
-        }
-        for (k, v) in self.primary.iter() {
-            out.insert(k.clone(), v.clone());
-        }
+        let mut out = (*self.fallback).clone();
+        out.retain(|key, _| {
+            let counted = key.strip_suffix("_one");
+            counted.is_none_or(|key| !self.primary.contains_key(key))
+        });
+        out.extend(self.primary.iter().map(|(k, v)| (k.clone(), v.clone())));
         out
     }
 }
@@ -401,7 +407,6 @@ mod tests {
         let zh = I18n::new("zh-CN");
         assert_eq!(en.t("task.all"), "All");
         assert_eq!(en.t("app.yes"), "Yes");
-        assert_eq!(en.t("app:yes"), "Yes");
         assert_ne!(en.t("app.yes"), zh.t("app.yes"));
         let sample = en.t_args("task.download-complete-message", &[("taskName", "a.zip")]);
         assert!(sample.contains("a.zip"));
@@ -410,8 +415,31 @@ mod tests {
         let arabic = I18n::new("ar").t_args("task.download-complete-message", &args);
         assert!(arabic.contains("\u{2068}a.zip\u{2069}"));
         assert!(!sample.contains('\u{2068}'));
+        assert!(I18n::new("ar")
+            .line(["45.7%", "a"])
+            .starts_with("\u{200F}\u{2068}45.7%"));
         let counts = [("ok", "3"), ("total", "5")];
         let arabic = I18n::new("ar").t_args("task.batch-partial-success", &counts);
         assert!(arabic.contains("3/5"), "{arabic}");
+    }
+
+    #[test]
+    fn one_thing_is_not_spoken_of_as_many() {
+        let files =
+            |locale: &str, count| I18n::new(locale).t_args("share.n-files", &[("count", count)]);
+        assert_eq!(files("en-US", "1"), "1 file");
+        assert_eq!(files("en-US", "21"), "21 files");
+        assert_eq!(files("de", "1"), "1 Datei");
+        // Japanese has one form, and the English one must not take its place
+        assert!(
+            files("ja", "1").contains("ファイル"),
+            "{}",
+            files("ja", "1")
+        );
+        let bundle = I18n::new("ja").export_bundle();
+        assert!(!bundle.contains_key("share.n-files_one"));
+        assert!(I18n::new("en-US")
+            .export_bundle()
+            .contains_key("share.n-files_one"));
     }
 }

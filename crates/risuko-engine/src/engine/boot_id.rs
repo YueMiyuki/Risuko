@@ -23,14 +23,14 @@ pub fn same_boot(stored: &str, current: Option<&str>) -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn boot_id() -> Option<String> {
+fn boot_id() -> Option<String> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let id = id.trim();
     (!id.is_empty()).then(|| id.to_string())
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub fn boot_id() -> Option<String> {
+fn boot_id() -> Option<String> {
     let mut buf = [0u8; 64];
     let mut len = buf.len();
     // SAFETY: the name is NUL-terminated, buf is writable for len bytes and no new value is passed
@@ -52,7 +52,7 @@ pub fn boot_id() -> Option<String> {
 }
 
 #[cfg(windows)]
-pub fn boot_id() -> Option<String> {
+fn boot_id() -> Option<String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
@@ -70,7 +70,7 @@ pub fn boot_id() -> Option<String> {
     target_os = "ios",
     windows
 )))]
-pub fn boot_id() -> Option<String> {
+fn boot_id() -> Option<String> {
     None
 }
 

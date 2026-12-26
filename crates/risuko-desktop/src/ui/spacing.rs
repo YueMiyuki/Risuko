@@ -1,4 +1,4 @@
-use gpui_kit::{px, Pixels};
+use gpui_kit::{px, Pixels, Window};
 
 pub mod gap {
     use super::{px, Pixels};
@@ -17,15 +17,13 @@ pub mod inset {
     pub const CONTROL: Pixels = px(8.0);
     pub const WELL: Pixels = px(12.0);
     pub const CARD: Pixels = px(16.0);
-    pub const DIALOG: Pixels = px(20.0);
+    pub const DIALOG: Pixels = px(24.0);
     pub const PAGE: Pixels = px(32.0);
     pub const EMPTY: Pixels = px(32.0);
 }
 
-pub const TITLEBAR_HEIGHT: Pixels = px(36.0);
-
-pub fn page_inset(window_width: Pixels) -> Pixels {
-    if window_width < px(568.0) {
+pub fn page_inset(window: &Window) -> Pixels {
+    if window.viewport_size().width < px(568.0) {
         inset::CARD
     } else {
         inset::PAGE

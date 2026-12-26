@@ -1,411 +1,276 @@
-use std::time::Duration;
-
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, img, point, px, relative, rgba, Animation, AnimationExt as _, App, BoxShadow, Div,
-    InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _,
+    div, img, px, App, AppContext as _, Context, DismissEvent, Div, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+    Window,
 };
-use risuko_core::i18n::I18n;
 use risuko_core::utils::format::current_year;
 
-use crate::shell::os_services;
-use crate::ui::action::{Dispatch, ModalAction, WorkspaceAction};
-use crate::ui::motion::risuko_ease_out;
+use crate::shell::{os_services, update};
+use crate::ui::kit::modal::{self, Dialog, Leave};
+use crate::ui::kit::{dialog_card, scrolling, Btn, Group, NavItem, Row, TextStyle as _};
+use crate::ui::paragraph::paragraph;
+use crate::ui::shared::{core, i18n, tr};
 use crate::ui::spacing::{gap, inset};
-use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
-use crate::ui::widgets::{pill_badge, BtnSize, IconBtn, UiBtn};
+use crate::ui::system::{copy, open_url};
+use crate::ui::theme::{sp, Palette};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AboutUpdateState {
-    Idle,
-    Checking,
-    Confirming { version: String, url: String },
-    Available { version: String, url: String },
-    Downloading(String),
-    Downloaded(String),
-    UpToDate,
-    Failed(String),
+const SITE: &str = "https://risuko.app";
+const SOURCE: &str = "https://github.com/YueMiyuki/Risuko";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const WIDTH: f32 = 720.;
+const SIDE: f32 = 272.;
+const NARROW: f32 = 440.;
+
+struct About {
+    engine: String,
+    features: Vec<String>,
+    focus: FocusHandle,
 }
 
-pub struct AboutProps<'a> {
-    pub engine_version: &'a str,
-    pub enabled_features: &'a [String],
-    pub update: &'a AboutUpdateState,
-    pub copied: bool,
+impl EventEmitter<DismissEvent> for About {}
+
+pub fn open(window: &mut Window, cx: &mut App) {
+    if modal::raise::<About>(window, cx).is_some() {
+        return;
+    }
+    let info = core(cx).engine_version();
+    let text = |value: &serde_json::Value| value.as_str().map(str::to_string);
+    let features = info["enabledFeatures"].as_array();
+    let dialog = cx.new(|cx| About {
+        engine: text(&info["version"]).unwrap_or_default(),
+        features: features.into_iter().flatten().filter_map(text).collect(),
+        focus: cx.focus_handle(),
+    });
+    modal::open(&dialog, window, cx);
 }
 
-fn update_button_spec(update: &AboutUpdateState, t: &I18n) -> (String, IconName, bool) {
-    match update {
-        AboutUpdateState::Checking => (t.t("app.update-checking"), IconName::LoaderCircle, true),
-        AboutUpdateState::Downloading(_) => {
-            (t.t("app.update-download"), IconName::LoaderCircle, true)
-        }
-        AboutUpdateState::Downloaded(_) => {
-            (t.t("app.update-download"), IconName::CircleCheck, false)
-        }
-        AboutUpdateState::UpToDate => (t.t("app.update-unavailable"), IconName::CircleCheck, false),
-        AboutUpdateState::Available { .. } | AboutUpdateState::Confirming { .. } => {
-            (t.t("app.update-available"), IconName::RefreshCw, false)
-        }
-        AboutUpdateState::Idle | AboutUpdateState::Failed(_) => {
-            (t.t("about.check-updates"), IconName::RefreshCw, false)
-        }
+impl Focusable for About {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
     }
 }
 
-fn render_about_footer(
-    t: &I18n,
-    palette: RisukoPalette,
-    dispatch: &Dispatch,
-    cx: &App,
-) -> gpui_kit::Div {
-    let year = current_year();
-    let d_brand = dispatch.clone();
-    let mut links = h_flex().flex_row_dir(cx).gap(gap::GROUP).items_center();
-    for (id, label, url) in [
-        (
-            "about-gh",
-            "GitHub".to_string(),
-            "https://github.com/YueMiyuki/Risuko",
-        ),
-        (
-            "about-rel",
-            t.t("about.release"),
-            "https://github.com/YueMiyuki/Risuko/releases",
-        ),
-        (
-            "about-sup",
-            t.t("about.support"),
-            "https://github.com/YueMiyuki/Risuko/issues",
-        ),
-        (
-            "about-lic",
-            t.t("about.license"),
-            "https://github.com/YueMiyuki/Risuko/blob/main/LICENSE",
-        ),
-    ] {
-        let d = dispatch.clone();
-        links = links.child(
+impl Dialog for About {
+    fn leave(&mut self, _: Leave, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn confirm(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+}
+
+fn system() -> String {
+    let name = if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "windows") {
+        "Windows"
+    } else {
+        "Linux"
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    format!("{name} {arch}")
+}
+
+fn identity(icon_size: f32, cx: &App) -> Div {
+    let p = Palette::current(cx);
+    let name = v_flex()
+        .items_center()
+        .gap(gap::BOUND)
+        .child(
             div()
-                .id(id)
-                .cursor_pointer()
-                .text_size(sp(11.5))
-                .text_color(palette.text_3)
-                .hover(|s| s.text_color(palette.primary))
-                .on_click(move |_, w, cx| {
-                    d(
-                        WorkspaceAction::Modal(ModalAction::OpenUrl(url.to_string())),
-                        w,
-                        cx,
-                    )
-                })
-                .child(label),
+                .text_size(sp(22.))
+                .line_height(sp(28.))
+                .font_semibold()
+                .text_color(p.text_1)
+                .child("Risuko"),
+        )
+        .child(div().body(&p).child(format!("v{VERSION}")))
+        .child(
+            div()
+                .body(&p)
+                .text_color(p.text_2)
+                .child(paragraph(tr("about.tagline", cx))),
         );
-    }
-
-    h_flex()
-        .flex_row_dir(cx)
-        .justify_between()
+    let check = (!os_services::updates_via_package_manager()).then(|| {
+        Btn::new("about-updates", tr("about.check-updates", cx))
+            .primary()
+            .busy(update::is_busy(cx))
+            .on_click(|_, window, cx| update::check(window, cx))
+    });
+    let site = Btn::new("about-brand-link", format!("© {} Risuko", current_year()))
+        .quiet()
+        .small()
+        .on_click(|_, window, cx| open_url(SITE, window, cx));
+    v_flex()
         .items_center()
-        .gap(gap::GROUP)
-        .px(inset::DIALOG)
-        .py(inset::WELL)
-        .rounded_b(px(9.))
-        .bg(palette.surface_1)
-        .border_t_1()
-        .border_color(palette.border)
-        .child(
-            div()
-                .id("about-brand-link")
-                .cursor_pointer()
-                .text_size(sp(11.5))
-                .font_medium()
-                .text_color(palette.text_2)
-                .hover(|s| s.text_color(palette.primary))
-                .on_click(move |_, w, cx| {
-                    d_brand(
-                        WorkspaceAction::Modal(ModalAction::OpenUrl(
-                            "https://risuko.app".to_string(),
-                        )),
-                        w,
-                        cx,
-                    )
-                })
-                .child(format!("© {year} Risuko")),
-        )
-        .child(links)
-}
-
-fn render_about_header(
-    version: &str,
-    t: &I18n,
-    palette: RisukoPalette,
-    dispatch: &Dispatch,
-    cx: &App,
-) -> Div {
-    let mono = mono_font_family();
-    let logo_shadow = vec![BoxShadow {
-        color: if palette.is_dark {
-            rgba(0x00000040).into()
-        } else {
-            rgba(0x00000018).into()
-        },
-        offset: point(px(0.), px(4.)),
-        blur_radius: px(10.),
-        spread_radius: px(0.),
-        inset: false,
-    }];
-    let logo_box = h_flex()
-        .size(px(60.))
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .child(if cx.reduce_motion() {
-            h_flex()
-                .size(px(60.))
-                .rounded(px(16.))
-                .bg(palette.surface_1)
-                .border_1()
-                .border_color(palette.border_strong)
-                .shadow(logo_shadow)
-                .items_center()
-                .justify_center()
-                .child(img("logo.svg").size(px(38.)))
-                .into_any_element()
-        } else {
-            h_flex()
-                .rounded(px(16.))
-                .bg(palette.surface_1)
-                .border_1()
-                .border_color(palette.border_strong)
-                .shadow(logo_shadow)
-                .items_center()
-                .justify_center()
-                .with_animation(
-                    "about-logo-pop",
-                    Animation::new(Duration::from_millis(420)).with_easing(risuko_ease_out()),
-                    |el, p| {
-                        let scale = 0.86 + 0.14 * p;
-                        el.size(px(60. * scale))
-                            .opacity(p)
-                            .child(img("logo.svg").size(px(38. * scale)))
-                    },
-                )
-                .into_any_element()
-        });
-    let d_cls = dispatch.clone();
-    h_flex()
-        .flex_row_dir(cx)
-        .relative()
-        .pt(inset::DIALOG)
-        .pb(inset::CARD)
-        .ps(inset::DIALOG, cx)
-        .pe(inset::WELL + px(28.) + gap::BOUND, cx)
-        .items_center()
-        .gap(gap::GROUP)
-        .overflow_hidden()
-        .border_b_1()
-        .border_color(palette.border)
-        .child(
-            div()
-                .absolute()
-                .top(inset::WELL)
-                .inset_e(inset::WELL, cx)
-                .child(
-                    IconBtn::new("about-close-x", IconName::X)
-                        .tooltip(t.t("window.close"))
-                        .on_click(move |_, w, cx| {
-                            d_cls(WorkspaceAction::Modal(ModalAction::Close), w, cx);
-                        })
-                        .render(palette),
-                ),
-        )
-        .child(logo_box)
+        .text_center()
+        .gap(gap::REGION)
         .child(
             v_flex()
                 .flex_1()
-                .min_w_0()
-                .gap(gap::BOUND)
-                .child(
-                    h_flex()
-                        .flex_row_dir(cx)
-                        .items_center()
-                        .gap(gap::PEER)
-                        .child(
-                            div()
-                                .text_size(sp(20.))
-                                .line_height(relative(1.15))
-                                .font_bold()
-                                .text_color(palette.text_1)
-                                .child("Risuko"),
-                        )
-                        .child(
-                            pill_badge(format!("v{version}"), palette.text_2, palette.surface_2)
-                                .font_family(mono),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(sp(12.5))
-                        .line_height(relative(1.45))
-                        .text_color(palette.text_2)
-                        .child(t.t("about.tagline")),
-                ),
-        )
-}
-
-fn render_about_specs(
-    engine_version: &str,
-    enabled_features: &[String],
-    t: &I18n,
-    palette: RisukoPalette,
-    cx: &App,
-) -> Div {
-    let mono = mono_font_family();
-    let eng_ver = if engine_version.trim().is_empty() {
-        "--"
-    } else {
-        engine_version
-    };
-    let mut chips = h_flex().flex_row_dir(cx).flex_wrap().gap(gap::BOUND);
-    for feat in enabled_features {
-        chips = chips
-            .child(pill_badge(feat.clone(), palette.text_2, palette.surface_2).font_family(mono));
-    }
-    v_flex()
-        .rounded(px(8.))
-        .bg(palette.surface_1)
-        .border_1()
-        .border_color(palette.border)
-        .child(
-            h_flex()
-                .flex_row_dir(cx)
-                .justify_between()
                 .items_center()
-                .px(inset::WELL)
-                .py(inset::CONTROL)
-                .text_size(sp(12.))
-                .child(
-                    div()
-                        .text_color(palette.text_2)
-                        .child(t.t("about.engine-version")),
-                )
-                .child(
-                    div()
-                        .font_family(mono)
-                        .font_medium()
-                        .text_color(palette.text_1)
-                        .child(eng_ver.to_string()),
-                ),
+                .justify_center()
+                .gap(gap::PEER)
+                .child(img("app-icon.svg").size(px(icon_size)))
+                .child(name),
         )
-        .when(!enabled_features.is_empty(), |box_el| {
-            box_el.child(
-                v_flex()
-                    .px(inset::WELL)
-                    .py(inset::CONTROL)
-                    .gap(gap::PEER)
-                    .border_t_1()
-                    .border_dashed()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .text_size(sp(11.5))
-                            .text_color(palette.text_2)
-                            .child(t.t("about.features")),
-                    )
-                    .child(chips),
-            )
-        })
-}
-
-pub fn render_about_dialog(
-    props: AboutProps<'_>,
-    t: &I18n,
-    palette: RisukoPalette,
-    dispatch: &Dispatch,
-    cx: &App,
-) -> impl IntoElement {
-    let version = env!("CARGO_PKG_VERSION");
-    let show_updater = !os_services::updates_via_package_manager();
-    let (upd_label, upd_icon, upd_busy) = update_button_spec(props.update, t);
-    let d_upd = dispatch.clone();
-    let d_cp = dispatch.clone();
-
-    v_flex()
-        .id("about-dialog")
-        .w(px(420.))
-        .rounded(px(10.))
-        .bg(palette.bg)
-        .border_1()
-        .border_color(palette.border_strong)
-        .shadow_lg()
-        .overflow_hidden()
-        .child(render_about_header(version, t, palette, dispatch, cx))
         .child(
             v_flex()
-                .px(inset::DIALOG)
-                .py(inset::CARD)
-                .gap(gap::GROUP)
-                .child(render_about_specs(
-                    props.engine_version,
-                    props.enabled_features,
-                    t,
-                    palette,
-                    cx,
-                ))
-                .child(
-                    h_flex()
-                        .flex_row_dir(cx)
-                        .w_full()
-                        .gap(gap::PEER)
-                        .when(show_updater, |row| {
-                            row.child(
-                                div().flex_1().child(
-                                    UiBtn::new("about-updates", upd_label)
-                                        .soft()
-                                        .size(BtnSize::Md)
-                                        .icon(upd_icon)
-                                        .loading(upd_busy)
-                                        .on_click(move |_, w, cx| {
-                                            d_upd(
-                                                WorkspaceAction::Modal(ModalAction::CheckUpdates),
-                                                w,
-                                                cx,
-                                            );
-                                        })
-                                        .render(palette, cx),
-                                ),
-                            )
-                        })
-                        .child(
-                            div().flex_1().child(
-                                UiBtn::new(
-                                    "about-copy-info",
-                                    t.t(if props.copied {
-                                        "about.copied"
-                                    } else {
-                                        "about.copy-info"
-                                    }),
-                                )
-                                .size(BtnSize::Md)
-                                .icon(if props.copied {
-                                    IconName::Check
-                                } else {
-                                    IconName::Copy
-                                })
-                                .test_support()
-                                .on_click(move |_, w, cx| {
-                                    d_cp(WorkspaceAction::Modal(ModalAction::CopyAboutInfo), w, cx);
-                                })
-                                .render(palette, cx),
-                            ),
-                        ),
-                ),
+                .items_center()
+                .gap(gap::PEER)
+                .children(check)
+                .child(site),
         )
-        .child(render_about_footer(t, palette, dispatch, cx))
-        .test_support()
+}
+
+fn links(cx: &App) -> Group {
+    let link = |id: &'static str, mark: IconName, label: String, path: &'static str| {
+        let url = format!("{SOURCE}{path}");
+        let item = NavItem::new(id, label, mark, move |_, window, cx| {
+            open_url(&url, window, cx);
+        });
+        div().flex_1().min_w_0().child(item)
+    };
+    let row = || h_flex().flex_row_dir(cx).gap(gap::BOUND);
+    let t = i18n(cx);
+    let grid = v_flex()
+        .p(inset::CHIP)
+        .gap(gap::BOUND)
+        .child(
+            row()
+                .child(link("about-gh", IconName::Github, "GitHub".into(), ""))
+                .child(link(
+                    "about-rel",
+                    IconName::Tag,
+                    t.t("about.release"),
+                    "/releases",
+                )),
+        )
+        .child(
+            row()
+                .child(link(
+                    "about-sup",
+                    IconName::LifeBuoy,
+                    t.t("about.support"),
+                    "/issues",
+                ))
+                .child(link(
+                    "about-lic",
+                    IconName::Scale,
+                    t.t("about.license"),
+                    "/blob/main/LICENSE",
+                )),
+        );
+    Group::new().child(grid)
+}
+
+impl About {
+    fn facts(&self, cx: &App) -> Div {
+        let p = Palette::current(cx);
+        let t = i18n(cx);
+        let value = |text: String| div().body(&p).text_color(p.text_2).child(text);
+        let engine = self.engine.rsplit('/').next().unwrap_or_default();
+        let protocols = self.features.iter().map(|name| {
+            let tag = div().px(inset::CHIP).rounded(px(4.)).bg(p.fill);
+            tag.note(&p).text_color(p.text_2).child(name.clone())
+        });
+        let protocols = h_flex()
+            .flex_row_dir(cx)
+            .flex_wrap()
+            .gap(gap::BOUND)
+            .children(protocols);
+        let info = format!("Risuko {VERSION}\nEngine {}\n{}", self.engine, system());
+        v_flex()
+            .gap(gap::PEER)
+            .child(
+                Group::new()
+                    .child(Row::new(t.t("about.engine-version")).control(value(engine.into())))
+                    .child(Row::new(t.t("health.categories.system")).control(value(system())))
+                    .child(Row::new(t.t("about.protocols")).below(protocols)),
+            )
+            .child(
+                h_flex().flex_row_dir(cx).child(
+                    Btn::new("about-copy-info", t.t("about.copy-info"))
+                        .with_icon(IconName::Copy)
+                        .quiet()
+                        .small()
+                        .on_click(move |_, window, cx| {
+                            copy(info.clone(), "about.copied", window, cx)
+                        }),
+                ),
+            )
+    }
+}
+
+impl Render for About {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::current(cx);
+        let is_wide = window.viewport_size().width >= px(WIDTH) + inset::PAGE * 2.;
+        let (width, icon_size) = if is_wide {
+            (WIDTH, 128.)
+        } else {
+            (NARROW, 80.)
+        };
+        let who = identity(icon_size, cx);
+        let (facts, links) = (self.facts(cx), links(cx));
+        let card = dialog_card("about-dialog", "Risuko", width, cx);
+        let content = scrolling("about-scroll").gap(gap::REGION);
+        let card = if is_wide {
+            let who = who
+                .flex_shrink_0()
+                .w(px(SIDE))
+                .p(inset::DIALOG)
+                .bg(p.surface_1)
+                .rounded_s(px(13.), cx);
+            let content = v_flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .p(inset::DIALOG)
+                .child(content.child(facts).child(links));
+            card.child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .items_stretch()
+                    .min_h_0()
+                    .child(who)
+                    .child(content),
+            )
+        } else {
+            let content = content.p(inset::WELL);
+            card.p(inset::CONTROL)
+                .child(content.child(who).child(facts).child(links))
+        };
+        v_flex().min_h_0().track_focus(&self.focus).child(card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use serde_json::json;
+
+    use crate::shell::Command;
+    use crate::ui::kit::toast::Kind;
+    use crate::ui::stage::Stage;
+
+    #[gpui_kit::test]
+    fn about_copies_the_versions_and_closes(cx: &mut TestAppContext) {
+        let mut stage = Stage::new(&json!({}), 1000., cx);
+        stage.app(|cx| Command::About.send(cx));
+        stage.click("about-copy-info");
+        assert_eq!(stage.last_toast().map(|toast| toast.0), Some(Kind::Success));
+        let copied = stage.app(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert!(copied.is_some_and(|text| text.starts_with("Risuko ")));
+        stage.press("escape");
+        assert!(stage.find("about-dialog").is_none());
+    }
 }

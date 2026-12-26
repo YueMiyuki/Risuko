@@ -3,5 +3,6 @@
 	"close": "Fermer",
 	"minimize": "Réduire",
 	"zoom": "Zoom",
+	"toggle-fullscreen": "Activer/désactiver le plein écran",
 	"front": "Tout mettre au premier plan"
 }

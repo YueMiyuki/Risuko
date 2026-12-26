@@ -1,7 +1,7 @@
 {
 	"tagline": "Ein vollständiger Download-Manager",
 	"engine-version": "Engine Version",
-	"features": "Funktionen",
+	"protocols": "Protokolle",
 	"check-updates": "Nach Updates suchen",
 	"copy-info": "Versionsinfo kopieren",
 	"copied": "Kopiert",

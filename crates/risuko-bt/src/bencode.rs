@@ -111,6 +111,18 @@ pub fn decode_all(input: &[u8]) -> Result<Value, Error> {
     Ok(d.value)
 }
 
+// The value and the bytes of its `info` entry, for a torrent file
+pub(crate) fn decode_torrent(
+    input: &[u8],
+) -> Result<(Value, Option<std::ops::Range<usize>>), Error> {
+    let mut parser = Parser::strict(input);
+    let decoded = parser.parse_value(0)?;
+    if decoded.span.end != input.len() {
+        return Err(Error::TrailingBytes);
+    }
+    Ok((decoded.value, parser.info_span))
+}
+
 pub fn decode_external(input: &[u8], limits: DecodeLimits) -> Result<Decoded, Error> {
     if input.len() > limits.max_input_len {
         return Err(Error::InputLimit {
@@ -135,6 +147,7 @@ pub fn decode_all_external(input: &[u8], limits: DecodeLimits) -> Result<Value, 
 
 const MAX_STRICT_DEPTH: usize = 256;
 const MAX_STRICT_VALUES: usize = 4_194_304;
+const STRICT: DecodeLimits = DecodeLimits::new(usize::MAX, MAX_STRICT_DEPTH, MAX_STRICT_VALUES);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DictMode {
@@ -146,8 +159,10 @@ struct Parser<'a> {
     buf: &'a [u8],
     pos: usize,
     dict_mode: DictMode,
-    limits: Option<DecodeLimits>,
+    limits: DecodeLimits,
     values: usize,
+    // Where the value of the outermost `info` key lies, the info hash is over those bytes
+    info_span: Option<std::ops::Range<usize>>,
 }
 
 impl<'a> Parser<'a> {
@@ -156,8 +171,9 @@ impl<'a> Parser<'a> {
             buf,
             pos: 0,
             dict_mode: DictMode::Canonical,
-            limits: None,
+            limits: STRICT,
             values: 0,
+            info_span: None,
         }
     }
 
@@ -166,8 +182,9 @@ impl<'a> Parser<'a> {
             buf,
             pos: 0,
             dict_mode: DictMode::Relaxed,
-            limits: Some(limits),
+            limits,
             values: 0,
+            info_span: None,
         }
     }
 
@@ -179,30 +196,16 @@ impl<'a> Parser<'a> {
     }
 
     fn note_value(&mut self, depth: usize) -> Result<(), Error> {
-        if let Some(limits) = self.limits {
-            if depth > limits.max_depth {
-                return Err(Error::DepthLimit {
-                    pos: self.pos,
-                    max: limits.max_depth,
-                });
-            }
-            if self.values >= limits.max_values {
-                return Err(Error::ValueLimit {
-                    max: limits.max_values,
-                });
-            }
-        } else {
-            if depth > MAX_STRICT_DEPTH {
-                return Err(Error::DepthLimit {
-                    pos: self.pos,
-                    max: MAX_STRICT_DEPTH,
-                });
-            }
-            if self.values >= MAX_STRICT_VALUES {
-                return Err(Error::ValueLimit {
-                    max: MAX_STRICT_VALUES,
-                });
-            }
+        if depth > self.limits.max_depth {
+            return Err(Error::DepthLimit {
+                pos: self.pos,
+                max: self.limits.max_depth,
+            });
+        }
+        if self.values >= self.limits.max_values {
+            return Err(Error::ValueLimit {
+                max: self.limits.max_values,
+            });
         }
         self.values = self.values.saturating_add(1);
         Ok(())
@@ -357,49 +360,15 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            let value = self.parse_value(depth.saturating_add(1))?.value;
-            items.push((key, value));
+            let value = self.parse_value(depth.saturating_add(1))?;
+            if depth == 0 && key == b"info" && self.info_span.is_none() {
+                self.info_span = Some(value.span);
+            }
+            items.push((key, value.value));
         }
         self.pos += 1;
         Ok(Value::Dict(items))
     }
-}
-
-pub fn top_level_field_span(input: &[u8], key: &[u8]) -> Option<std::ops::Range<usize>> {
-    fn skip(input: &[u8], pos: usize) -> Option<usize> {
-        match *input.get(pos)? {
-            b'i' => Some(pos + input.get(pos..)?.iter().position(|&b| b == b'e')? + 1),
-            b'l' | b'd' => {
-                let mut p = pos + 1;
-                while *input.get(p)? != b'e' {
-                    p = skip(input, p)?;
-                }
-                Some(p + 1)
-            }
-            b'0'..=b'9' => {
-                let colon = pos + input.get(pos..)?.iter().position(|&b| b == b':')?;
-                let len: usize = std::str::from_utf8(&input[pos..colon]).ok()?.parse().ok()?;
-                let end = (colon + 1).checked_add(len)?;
-                (end <= input.len()).then_some(end)
-            }
-            _ => None,
-        }
-    }
-    if *input.first()? != b'd' {
-        return None;
-    }
-    let mut p = 1;
-    while *input.get(p)? != b'e' {
-        let key_end = skip(input, p)?;
-        let colon = p + input.get(p..)?.iter().position(|&b| b == b':')?;
-        let found = input.get(colon + 1..key_end)? == key;
-        let val_end = skip(input, key_end)?;
-        if found {
-            return Some(key_end..val_end);
-        }
-        p = val_end;
-    }
-    None
 }
 
 pub fn encode_to_vec(v: &Value) -> Vec<u8> {
@@ -408,7 +377,7 @@ pub fn encode_to_vec(v: &Value) -> Vec<u8> {
     out
 }
 
-pub fn encode_to_writer<W: Write>(v: &Value, w: &mut W) -> Result<(), Error> {
+fn encode_to_writer<W: Write>(v: &Value, w: &mut W) -> Result<(), Error> {
     match v {
         Value::Int(n) => {
             write!(w, "i{n}e")?;
@@ -444,166 +413,4 @@ pub fn encode_to_writer<W: Write>(v: &Value, w: &mut W) -> Result<(), Error> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decode_int() {
-        assert_eq!(decode_all(b"i42e").unwrap(), Value::Int(42));
-        assert_eq!(decode_all(b"i-7e").unwrap(), Value::Int(-7));
-        assert_eq!(decode_all(b"i0e").unwrap(), Value::Int(0));
-        assert!(decode_all(b"i-0e").is_err());
-        assert!(decode_all(b"i01e").is_err());
-        assert!(decode_all(b"ie").is_err());
-    }
-
-    #[test]
-    fn decode_bytes() {
-        assert_eq!(
-            decode_all(b"4:spam").unwrap(),
-            Value::Bytes(b"spam".to_vec())
-        );
-        assert_eq!(decode_all(b"0:").unwrap(), Value::Bytes(vec![]));
-        assert!(decode_all(b"5:abc").is_err());
-    }
-
-    #[test]
-    fn decode_list_and_dict() {
-        let v = decode_all(b"l4:spami42ee").unwrap();
-        assert_eq!(
-            v,
-            Value::List(vec![Value::Bytes(b"spam".to_vec()), Value::Int(42)])
-        );
-        let d = decode_all(b"d3:bar4:spam3:fooi42ee").unwrap();
-        assert_eq!(
-            d,
-            Value::Dict(vec![
-                (b"bar".to_vec(), Value::Bytes(b"spam".to_vec())),
-                (b"foo".to_vec(), Value::Int(42)),
-            ])
-        );
-    }
-
-    #[test]
-    fn reject_duplicate_keys_accept_unsorted() {
-        assert!(decode_all(b"d3:fooi1e3:fooi2ee").is_err());
-        assert!(decode_all(b"d3:fooi1e3:bari2e3:fooi3ee").is_err());
-        let v = decode_all(b"d3:fooi1e3:bari2ee").unwrap();
-        assert_eq!(v.get(b"bar").and_then(Value::as_int), Some(2));
-    }
-
-    #[test]
-    fn external_decode_accepts_unsorted_and_duplicate_keys_first_wins() {
-        let limits = DecodeLimits::new(128, 8, 32);
-        let value = decode_all_external(b"d3:fooi1e3:bari2e3:fooi3ee", limits).unwrap();
-        let items = value.as_dict().unwrap();
-
-        assert_eq!(items.len(), 3);
-        assert_eq!(value.get(b"foo").and_then(Value::as_int), Some(1));
-    }
-
-    #[test]
-    fn external_decode_allows_only_whitespace_tail() {
-        let limits = DecodeLimits::new(128, 8, 32);
-
-        assert_eq!(
-            decode_all_external(b"i7e \t\n", limits).unwrap(),
-            Value::Int(7)
-        );
-        assert!(matches!(
-            decode_all_external(b"i7ejunk", limits),
-            Err(Error::TrailingBytes)
-        ));
-    }
-
-    #[test]
-    fn strict_decode_rejects_deep_nesting() {
-        let deep = [b"l".repeat(100_000), b"e".repeat(100_000)].concat();
-        assert!(matches!(decode_all(&deep), Err(Error::DepthLimit { .. })));
-        let ok = [b"l".repeat(200), b"e".repeat(200)].concat();
-        assert!(decode_all(&ok).is_ok());
-    }
-
-    #[test]
-    fn strict_decode_enforces_value_budget() {
-        let over = [
-            b"l".to_vec(),
-            b"0:".repeat(MAX_STRICT_VALUES),
-            b"e".to_vec(),
-        ]
-        .concat();
-        assert!(matches!(
-            decode_all(&over),
-            Err(Error::ValueLimit {
-                max: MAX_STRICT_VALUES
-            })
-        ));
-        let large = [
-            b"l".to_vec(),
-            b"0:".repeat(MAX_STRICT_VALUES - 1),
-            b"e".to_vec(),
-        ]
-        .concat();
-        assert!(decode_all(&large).is_ok());
-        let ok = [b"l".to_vec(), b"i0e".repeat(1_000), b"e".to_vec()].concat();
-        assert!(decode_all(&ok).is_ok());
-    }
-
-    #[test]
-    fn external_decode_enforces_input_depth_and_value_limits() {
-        assert!(matches!(
-            decode_external(b"4:spam", DecodeLimits::new(5, 8, 8)),
-            Err(Error::InputLimit { len: 6, max: 5 })
-        ));
-        assert!(matches!(
-            decode_all_external(b"lli1eee", DecodeLimits::new(16, 1, 8)),
-            Err(Error::DepthLimit { max: 1, .. })
-        ));
-        assert!(matches!(
-            decode_all_external(b"li1ei2ee", DecodeLimits::new(16, 8, 2)),
-            Err(Error::ValueLimit { max: 2 })
-        ));
-    }
-
-    #[test]
-    fn external_decode_reports_consumed_header_before_binary_tail() {
-        let limits = DecodeLimits::new(128, 8, 32);
-        let decoded = decode_external(b"d1:ai1ee\0\xff", limits).unwrap();
-
-        assert_eq!(decoded.span, 0..8);
-        assert_eq!(decoded.value.get(b"a").and_then(Value::as_int), Some(1));
-    }
-
-    #[test]
-    fn encode_round_trip_sorts_dicts() {
-        let v = Value::Dict(vec![
-            (b"zeta".to_vec(), Value::Int(1)),
-            (b"alpha".to_vec(), Value::Int(2)),
-        ]);
-        let encoded = encode_to_vec(&v);
-        assert_eq!(encoded, b"d5:alphai2e4:zetai1ee");
-        let round = decode_all(&encoded).unwrap();
-        assert_eq!(
-            round,
-            Value::Dict(vec![
-                (b"alpha".to_vec(), Value::Int(2)),
-                (b"zeta".to_vec(), Value::Int(1)),
-            ])
-        );
-    }
-
-    #[test]
-    fn decode_records_spans() {
-        let input = b"l4:spami42ee";
-        let d = decode(input).unwrap();
-        assert_eq!(d.span, 0..input.len());
-    }
-
-    #[test]
-    fn field_span_matches_raw_decode() {
-        let input = b"d3:bar4:spam4:infod1:ai1e1:bl3:xyzee3:zzzi5ee";
-        let span = top_level_field_span(input, b"info").unwrap();
-        assert_eq!(&input[span], b"d1:ai1e1:bl3:xyzee");
-        assert!(top_level_field_span(input, b"nope").is_none());
-    }
-}
+mod tests;

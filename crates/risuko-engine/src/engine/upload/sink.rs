@@ -1,67 +1,102 @@
-use std::path::Path;
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use serde::{Deserialize, Serialize};
-use std::future::Future;
-use std::pin::Pin;
-use tokio::sync::watch;
+use risuko_http::{RequestBuilder, Response};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone)]
-pub struct UploadFile {
-    pub local_path: PathBuf,
-    pub remote_relative: String,
-    pub size: u64,
+use super::config::SinkConfig;
+use super::ftp::FtpSink;
+use super::s3::S3Sink;
+use super::sftp::SftpSink;
+use super::webdav::WebdavSink;
+use crate::engine::util::{atomic_saturating_sub, ERROR_SNIPPET_BYTES};
+
+pub(super) const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(180);
+pub(super) const UPLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub(super) enum Sink {
+    Webdav(WebdavSink),
+    S3(S3Sink),
+    Sftp(SftpSink),
+    Ftp(FtpSink),
 }
 
-#[derive(Debug, Clone)]
-pub struct UploadProgress {
-    pub uploaded: u64,
-    pub total: u64,
-}
+impl Sink {
+    pub(super) fn new(config: &SinkConfig) -> Result<Self, String> {
+        Ok(match config {
+            SinkConfig::Webdav(c) => Self::Webdav(WebdavSink::new(c.clone())?),
+            SinkConfig::S3(c) => Self::S3(S3Sink::new(c.clone())?),
+            SinkConfig::Sftp(c) => Self::Sftp(SftpSink::new(c.clone())?),
+            SinkConfig::Ftp(c) => Self::Ftp(FtpSink::new(c.clone())?),
+        })
+    }
 
-#[derive(Clone)]
-pub struct UploadControl {
-    pub cancel: CancellationToken,
-    pub progress: watch::Sender<UploadProgress>,
-}
+    // `remote` has passed `validate_remote_relative`
+    pub(super) async fn upload(
+        &self,
+        source: &Source,
+        remote: &str,
+        control: &Control,
+    ) -> Result<(), UploadError> {
+        match self {
+            Self::Webdav(sink) => sink.upload(source, remote, control).await,
+            Self::S3(sink) => sink.upload(source, remote, control).await,
+            Self::Sftp(sink) => sink.upload(source, remote, control).await,
+            Self::Ftp(sink) => sink.upload(source, remote, control).await,
+        }
+    }
 
-impl UploadControl {
-    pub fn report(&self, uploaded: u64, total: u64) {
-        let _ = self.progress.send(UploadProgress { uploaded, total });
+    pub(super) async fn test(&self) -> Result<(), String> {
+        match self {
+            Self::Webdav(sink) => sink.test().await,
+            Self::S3(sink) => sink.test().await,
+            Self::Sftp(sink) => sink.test().await,
+            Self::Ftp(sink) => sink.test().await,
+        }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UploadError {
+pub(super) struct UploadError {
     pub message: String,
     pub retryable: bool,
 }
 
 impl UploadError {
-    pub fn fatal(message: impl Into<String>) -> Self {
+    pub(super) fn fatal(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             retryable: false,
         }
     }
 
-    pub fn transient(message: impl Into<String>) -> Self {
+    pub(super) fn transient(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             retryable: true,
         }
     }
 
-    pub fn http(status: u16, message: impl Into<String>) -> Self {
+    pub(super) fn http(status: u16, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             retryable: status == 408 || status == 429 || status >= 500,
         }
+    }
+
+    pub(super) fn cancelled() -> Self {
+        Self::fatal("cancelled")
+    }
+
+    pub(super) fn stalled() -> Self {
+        Self::transient(format!(
+            "upload stalled: no data moved for {}s",
+            UPLOAD_STALL_TIMEOUT.as_secs()
+        ))
     }
 }
 
@@ -71,508 +106,149 @@ impl std::fmt::Display for UploadError {
     }
 }
 
-pub(super) const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(180);
-pub(super) const UPLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
-
-pub(super) fn stalled() -> String {
-    format!(
-        "upload stalled: no data moved for {}s",
-        UPLOAD_STALL_TIMEOUT.as_secs()
-    )
+// The local file as it was when an attempt began
+pub(super) struct Source {
+    pub path: PathBuf,
+    pub len: u64,
+    modified: Option<SystemTime>,
 }
 
-pub(super) async fn ensure_local_readable(path: &Path) -> Result<(), UploadError> {
-    tokio::fs::File::open(path)
-        .await
-        .map(drop)
-        .map_err(|e| UploadError::fatal(format!("open {}: {e}", path.display())))
-}
-
-pub(super) async fn write_or_stall<W>(
-    writer: &mut W,
-    data: &[u8],
-    cancel: &CancellationToken,
-    label: &str,
-) -> Result<(), UploadError>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    use tokio::io::AsyncWriteExt;
-    let write_all = async {
-        let mut sent = 0;
-        while sent < data.len() {
-            match tokio::time::timeout(UPLOAD_STALL_TIMEOUT, writer.write(&data[sent..])).await {
-                Ok(Ok(0)) => {
-                    return Err(UploadError::transient(format!(
-                        "{label} write: failed to write whole buffer"
-                    )))
-                }
-                Ok(Ok(n)) => sent += n,
-                Ok(Err(e)) => return Err(UploadError::transient(format!("{label} write: {e}"))),
-                Err(_) => return Err(UploadError::transient(stalled())),
-            }
-        }
-        Ok(())
-    };
-    tokio::select! {
-        _ = cancel.cancelled() => Err(UploadError::fatal("cancelled")),
-        written = write_all => written,
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct Heartbeat {
-    start: Instant,
-    last_ms: AtomicU64,
-}
-
-impl Heartbeat {
-    pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            start: Instant::now(),
-            last_ms: AtomicU64::new(0),
+impl Source {
+    pub(super) async fn open(path: &Path) -> Result<Self, UploadError> {
+        let unreadable =
+            |e: std::io::Error| UploadError::fatal(format!("open {}: {e}", path.display()));
+        let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
+        let meta = file.metadata().await.map_err(unreadable)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
         })
     }
 
-    pub(super) fn touch(&self) {
-        let ms = self.start.elapsed().as_millis() as u64;
-        self.last_ms.store(ms, Ordering::Relaxed);
-    }
-
-    fn idle(&self) -> Duration {
-        let now = self.start.elapsed().as_millis() as u64;
-        Duration::from_millis(now.saturating_sub(self.last_ms.load(Ordering::Relaxed)))
+    // What was sent is not the file any more, so it must not be deleted or counted as sent,
+    // but a file that was moved away meanwhile has nothing newer to send
+    pub(super) async fn check_unchanged(&self) -> Result<(), UploadError> {
+        let path = self.path.display();
+        match tokio::fs::metadata(&self.path).await {
+            Ok(now) if (now.len(), now.modified().ok()) == (self.len, self.modified) => Ok(()),
+            Ok(_) => Err(UploadError::transient(format!(
+                "{path} changed while it was being uploaded"
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(UploadError::fatal(format!("open {path}: {e}"))),
+        }
     }
 }
 
-pub(super) async fn run_with_stall<F, T>(
-    fut: F,
-    hb: &Heartbeat,
-    stall: Duration,
-) -> Result<T, String>
-where
-    F: std::future::Future<Output = Result<T, String>>,
-{
-    tokio::pin!(fut);
+#[derive(Default)]
+pub(super) struct Control {
+    pub cancel: CancellationToken,
+    pub sent: Arc<AtomicU64>,
+}
+
+impl Control {
+    pub(super) async fn unless_cancelled<T>(
+        &self,
+        step: impl Future<Output = Result<T, UploadError>>,
+    ) -> Result<T, UploadError> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(UploadError::cancelled()),
+            result = step => result,
+        }
+    }
+}
+
+// Sends a range of the file as the request body. Bytes of a refused or broken
+// request are taken off the progress again, as the range will be sent once more
+pub(super) async fn send_file(
+    request: RequestBuilder,
+    source: &Source,
+    offset: u64,
+    len: u64,
+    control: &Control,
+) -> Result<Response, UploadError> {
+    let moved = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let counted = Arc::new(AtomicU64::new(0));
+    let (last_move, mine, total) = (moved.clone(), counted.clone(), control.sent.clone());
+    let body = risuko_http::file_stream_body_range_with_progress(
+        source.path.clone(),
+        offset,
+        len,
+        move |sent| {
+            *last_move.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            let delta = sent.saturating_sub(mine.swap(sent, Ordering::Relaxed));
+            total.fetch_add(delta, Ordering::Relaxed);
+        },
+        Some(control.cancel.clone()),
+    );
+    let request = request
+        .stream_body(body)
+        .header("content-length", len.to_string());
+    let idle = || moved.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+    let result = unless_stalled(request.send(), idle).await;
+    if !matches!(&result, Ok(Ok(response)) if response.status().is_success()) {
+        atomic_saturating_sub(&control.sent, counted.load(Ordering::Relaxed));
+    }
+    result?.map_err(|e| UploadError::transient(format!("PUT failed: {e}")))
+}
+
+pub(super) async fn refused(what: &str, response: Response) -> UploadError {
+    let status = response.status();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .map(|l| format!(" (Location: {l})"))
+        .unwrap_or_default();
+    let body = response.snippet(ERROR_SNIPPET_BYTES).await;
+    UploadError::http(
+        status.as_u16(),
+        format!("{what} returned {status}{location}: {body}"),
+    )
+}
+
+async fn unless_stalled<T>(
+    step: impl Future<Output = T>,
+    idle: impl Fn() -> Duration,
+) -> Result<T, UploadError> {
+    tokio::pin!(step);
     loop {
-        let idle = hb.idle();
-        if idle >= stall {
-            return Err(format!(
-                "upload stalled: no data moved for {}s",
-                stall.as_secs()
-            ));
+        let left = UPLOAD_STALL_TIMEOUT.saturating_sub(idle());
+        if left.is_zero() {
+            return Err(UploadError::stalled());
         }
         tokio::select! {
-            r = &mut fut => return r,
-            _ = tokio::time::sleep(stall - idle) => {}
+            result = &mut step => return Ok(result),
+            () = tokio::time::sleep(left) => {}
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum SinkConfig {
-    Webdav(WebdavConfig),
-    S3(S3Config),
-    Sftp(SftpConfig),
-    Ftp(FtpConfig),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct WebdavConfig {
-    pub endpoint: String,
-    #[serde(default)]
-    pub base_path: String,
-    #[serde(default)]
-    pub username: String,
-    #[serde(default, skip_serializing)]
-    pub password: String,
-    #[serde(default)]
-    pub insecure: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct S3Config {
-    pub endpoint: String,
-    #[serde(default)]
-    pub region: String,
-    pub bucket: String,
-    pub access_key_id: String,
-    #[serde(default, skip_serializing)]
-    pub secret_access_key: String,
-    #[serde(default)]
-    pub prefix: String,
-    #[serde(default)]
-    pub force_path_style: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct SftpConfig {
-    pub host: String,
-    #[serde(default = "default_sftp_port")]
-    pub port: u16,
-    pub username: String,
-    #[serde(default, skip_serializing)]
-    pub password: String,
-    #[serde(default, skip_serializing)]
-    pub private_key: String,
-    #[serde(default)]
-    pub base_path: String,
-}
-
-fn default_sftp_port() -> u16 {
-    22
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct FtpConfig {
-    pub host: String,
-    #[serde(default = "default_ftp_port")]
-    pub port: u16,
-    #[serde(default)]
-    pub username: String,
-    #[serde(default, skip_serializing)]
-    pub password: String,
-    #[serde(default)]
-    pub base_path: String,
-    #[serde(default)]
-    pub secure: bool,
-    #[serde(default)]
-    pub insecure: bool,
-}
-
-fn default_ftp_port() -> u16 {
-    21
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-#[derive(Default)]
-pub enum PostUploadAction {
-    #[default]
-    Keep,
-    Trash,
-    Move,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UploadSinkRecord {
-    pub id: String,
-    pub label: String,
-    pub config: SinkConfig,
-    #[serde(default)]
-    pub post_action: PostUploadAction,
-    #[serde(default)]
-    pub move_target: Option<PathBuf>,
-    pub created_at: u64,
-    #[serde(default)]
-    pub last_used_at: Option<u64>,
-}
-
-pub type UploadFuture<'a> = Pin<Box<dyn Future<Output = Result<String, UploadError>> + Send + 'a>>;
-pub type TestFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
-
-pub trait UploadSink: Send + Sync {
-    fn upload<'a>(&'a self, file: &'a UploadFile, ctl: &'a UploadControl) -> UploadFuture<'a>;
-
-    fn test<'a>(&'a self) -> TestFuture<'a>;
-}
-
-pub type BoxedSink = Arc<dyn UploadSink>;
-
-pub fn validate_remote_relative(raw: &str) -> Result<String, String> {
-    if raw.is_empty() {
-        return Err("Remote upload path is empty".to_string());
-    }
-    if raw.chars().any(|c| c.is_control() || c == '\\') {
-        return Err(format!("Unsafe characters in remote path: '{raw}'"));
-    }
-    let mut parts = Vec::new();
-    for seg in raw.split('/') {
-        if seg.is_empty() {
-            continue;
-        }
-        if seg == "." || seg == ".." {
-            return Err(format!(
-                "Path traversal not allowed in remote path: '{raw}'"
-            ));
-        }
-        parts.push(seg);
-    }
-    if parts.is_empty() {
-        return Err("Remote upload path is empty".to_string());
-    }
-    Ok(parts.join("/"))
-}
-
-pub fn validate_remote_base_path(raw: &str) -> Result<(), String> {
-    if raw.chars().any(|c| c.is_control() || c == '\\') {
-        return Err(format!("Unsafe characters in remote base path: '{raw}'"));
-    }
-    if raw.split('/').any(|seg| seg == "..") {
-        return Err(format!(
-            "Path traversal not allowed in remote base path: '{raw}'"
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn webdav_config_round_trip_camel_case() {
-        let cfg = SinkConfig::Webdav(WebdavConfig {
-            endpoint: "https://dav.example.com".into(),
-            base_path: "uploads".into(),
-            username: "u".into(),
-            password: String::new(),
-            insecure: true,
-        });
-        let json = serde_json::to_string(&cfg).unwrap();
-        assert!(json.contains("\"kind\":\"webdav\""));
-        assert!(json.contains("\"basePath\":\"uploads\""));
-        let back: SinkConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(cfg, back);
-    }
-
-    #[test]
-    fn s3_config_serializes_camel_case() {
-        let cfg = SinkConfig::S3(S3Config {
-            endpoint: "https://s3.amazonaws.com".into(),
-            region: "us-west-2".into(),
-            bucket: "mybucket".into(),
-            access_key_id: "AKIA".into(),
-            secret_access_key: String::new(),
-            prefix: "folder".into(),
-            force_path_style: true,
-        });
-        let json = serde_json::to_string(&cfg).unwrap();
-        assert!(json.contains("\"kind\":\"s3\""));
-        assert!(json.contains("\"accessKeyId\":\"AKIA\""));
-        assert!(json.contains("\"forcePathStyle\":true"));
-        let back: SinkConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(cfg, back);
-    }
-
-    #[test]
-    fn sftp_default_port_22() {
-        let json = r#"{"kind":"sftp","host":"h","username":"u"}"#;
-        let cfg: SinkConfig = serde_json::from_str(json).unwrap();
-        match cfg {
-            SinkConfig::Sftp(c) => {
-                assert_eq!(c.port, 22);
-                assert_eq!(c.password, "");
-                assert_eq!(c.private_key, "");
-                assert_eq!(c.base_path, "");
-            }
-            _ => panic!("expected sftp"),
-        }
-    }
-
-    #[test]
-    fn ftp_default_port_21() {
-        let json = r#"{"kind":"ftp","host":"h"}"#;
-        let cfg: SinkConfig = serde_json::from_str(json).unwrap();
-        match cfg {
-            SinkConfig::Ftp(c) => {
-                assert_eq!(c.port, 21);
-                assert!(!c.secure);
-                assert_eq!(c.username, "");
-            }
-            _ => panic!("expected ftp"),
-        }
-    }
-
-    #[test]
-    fn post_action_serde_kebab_case() {
-        assert_eq!(
-            serde_json::to_string(&PostUploadAction::Keep).unwrap(),
-            "\"keep\""
-        );
-        assert_eq!(
-            serde_json::to_string(&PostUploadAction::Trash).unwrap(),
-            "\"trash\""
-        );
-        assert_eq!(
-            serde_json::to_string(&PostUploadAction::Move).unwrap(),
-            "\"move\""
-        );
-        assert_eq!(PostUploadAction::default(), PostUploadAction::Keep);
-    }
-
-    #[test]
-    fn upload_sink_record_round_trip() {
-        let rec = UploadSinkRecord {
-            id: "id-1".into(),
-            label: "My Sink".into(),
-            config: SinkConfig::Webdav(WebdavConfig {
-                endpoint: "https://e".into(),
-                base_path: String::new(),
-                username: String::new(),
-                password: String::new(),
-                insecure: false,
-            }),
-            post_action: PostUploadAction::Trash,
-            move_target: None,
-            created_at: 1_700_000_000,
-            last_used_at: Some(1_700_000_100),
-        };
-        let json = serde_json::to_string(&rec).unwrap();
-        assert!(json.contains("\"postAction\":\"trash\""));
-        assert!(json.contains("\"createdAt\":1700000000"));
-        let back: UploadSinkRecord = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.id, rec.id);
-        assert_eq!(back.post_action, rec.post_action);
-    }
-
     #[tokio::test]
-    async fn upload_control_report_propagates() {
-        let (tx, rx) = watch::channel(UploadProgress {
-            uploaded: 0,
-            total: 0,
-        });
-        let ctl = UploadControl {
-            cancel: CancellationToken::new(),
-            progress: tx,
-        };
-        ctl.report(50, 100);
-        let snap = rx.borrow().clone();
-        assert_eq!(snap.uploaded, 50);
-        assert_eq!(snap.total, 100);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn run_with_stall_fails_when_idle() {
-        let hb = Heartbeat::new();
-        let r: Result<(), String> =
-            run_with_stall(std::future::pending(), &hb, Duration::from_secs(10)).await;
-        assert!(r.unwrap_err().contains("stalled"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn write_or_stall_gives_up_on_a_stuck_peer_and_obeys_cancel() {
-        let (mut writer, _reader) = tokio::io::duplex(4);
-        let cancel = CancellationToken::new();
-        let stuck = write_or_stall(&mut writer, &[0u8; 64], &cancel, "TEST").await;
-        assert!(stuck.unwrap_err().message.contains("stalled"));
-        cancel.cancel();
-        let cancelled = write_or_stall(&mut writer, &[0u8; 64], &cancel, "TEST").await;
-        assert_eq!(cancelled.unwrap_err().message, "cancelled");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn write_or_stall_survives_a_slow_peer_that_keeps_making_progress() {
-        use tokio::io::AsyncReadExt;
-        let (mut writer, mut reader) = tokio::io::duplex(4);
-        let drain = tokio::spawn(async move {
-            let mut got = Vec::new();
-            let mut buf = [0u8; 4];
-            while got.len() < 64 {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                let n = reader.read(&mut buf).await.unwrap();
-                got.extend_from_slice(&buf[..n]);
-            }
-            got
-        });
-        let cancel = CancellationToken::new();
-        let data: Vec<u8> = (0..64).collect();
-        let start = tokio::time::Instant::now();
-        write_or_stall(&mut writer, &data, &cancel, "TEST")
-            .await
-            .unwrap();
-        assert!(start.elapsed() > UPLOAD_STALL_TIMEOUT);
-        assert_eq!(drain.await.unwrap(), data);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn run_with_stall_survives_while_progressing() {
-        let hb = Heartbeat::new();
-        let hb2 = hb.clone();
-        let work = async move {
-            for _ in 0..10 {
-                tokio::time::sleep(Duration::from_secs(8)).await;
-                hb2.touch();
-            }
-            Ok::<_, String>(7)
-        };
-        let r = run_with_stall(work, &hb, Duration::from_secs(10)).await;
-        assert_eq!(r.unwrap(), 7);
-    }
-
-    #[test]
-    fn http_errors_retry_only_on_timeouts_throttling_and_server_faults() {
-        for status in [503, 429, 408] {
-            assert!(UploadError::http(status, "x").retryable, "{status}");
-        }
-        for status in [403, 401, 404, 400] {
-            assert!(!UploadError::http(status, "x").retryable, "{status}");
-        }
-    }
-
-    #[test]
-    fn transient_and_fatal_errors_are_explicit() {
-        assert!(UploadError::transient("x").retryable);
-        assert!(!UploadError::fatal("x").retryable);
-        assert_eq!(UploadError::fatal("boom").to_string(), "boom");
-    }
-
-    #[tokio::test]
-    async fn a_missing_or_unreadable_local_file_is_fatal() {
+    async fn a_file_that_was_moved_away_is_sent_and_one_that_grew_is_not() {
         let dir = tempfile::tempdir().unwrap();
-        let err = ensure_local_readable(&dir.path().join("gone.bin"))
-            .await
-            .unwrap_err();
-        assert!(!err.retryable);
-        assert!(err.message.starts_with("open "));
-        let present = dir.path().join("here.bin");
-        std::fs::write(&present, b"x").unwrap();
-        ensure_local_readable(&present).await.unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, "data").unwrap();
+        let source = Source::open(&path).await.unwrap();
+        std::fs::write(&path, "data and more").unwrap();
+        assert!(source.check_unchanged().await.unwrap_err().retryable);
+        std::fs::remove_file(&path).unwrap();
+        source.check_unchanged().await.unwrap();
     }
 
-    #[test]
-    fn file_name_words_do_not_make_a_server_fault_permanent() {
-        let e = UploadError::http(
-            503,
-            "S3 PUT https://h/b/IMG_4031-oauth-login.jpg returned 503 Service Unavailable: busy",
-        );
-        assert!(e.retryable);
-    }
+    #[tokio::test(start_paused = true)]
+    async fn only_a_transfer_that_stops_moving_is_given_up() {
+        let started = Instant::now();
+        let stuck = unless_stalled(std::future::pending::<()>(), || started.elapsed()).await;
+        assert!(stuck.unwrap_err().retryable);
 
-    #[test]
-    fn validate_remote_relative_preserves_spaces_and_rejects_traversal_or_controls() {
-        assert_eq!(
-            validate_remote_relative(" leading.txt").unwrap(),
-            " leading.txt"
-        );
-        assert_eq!(
-            validate_remote_relative("trailing.txt ").unwrap(),
-            "trailing.txt "
-        );
-        assert_eq!(
-            validate_remote_relative("/dir// sub/file.bin ").unwrap(),
-            "dir/ sub/file.bin "
-        );
-        for bad in [
-            "", "/", "///", "../evil", "a/../b", "./a", "a/./b", "a\\b", "a\nb", "a\r", "a\0b",
-        ] {
-            assert!(validate_remote_relative(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn validate_remote_base_path_allows_normal_paths_and_rejects_traversal_or_controls() {
-        for ok in ["", "/", "/uploads/2026", "uploads/ sub "] {
-            assert!(validate_remote_base_path(ok).is_ok(), "{ok:?}");
-        }
-        for bad in ["..", "../uploads", "/a/../b", "a\\b", "a\nb", "a\0b"] {
-            assert!(validate_remote_base_path(bad).is_err(), "{bad:?}");
-        }
+        let slow = tokio::time::sleep(UPLOAD_STALL_TIMEOUT * 3);
+        unless_stalled(slow, || Duration::ZERO).await.unwrap();
     }
 }

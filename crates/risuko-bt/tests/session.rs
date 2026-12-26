@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use common::{quiet_session_opts, wait_until_finished};
 
 use risuko_bt::bencode::{encode_to_vec, Value};
+use risuko_bt::core::metainfo::parse_torrent;
 use risuko_bt::session::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ListenerOptions, Session, SessionOptions,
+    AddTorrentOptions, AddTorrentResponse, ListenerOptions, Session, SessionOptions,
 };
 use sha1::{Digest, Sha1};
 
@@ -57,10 +58,7 @@ async fn add_same_torrent_twice_returns_already_managed() {
     let bytes = make_torrent_bytes("dedup-test");
 
     let first = session
-        .add_torrent(
-            AddTorrent::TorrentFileBytes(bytes.clone().into()),
-            Some(AddTorrentOptions::default()),
-        )
+        .add_from_meta(parse_torrent(&bytes).unwrap(), AddTorrentOptions::default())
         .await
         .expect("first add");
     let first_id = match first {
@@ -69,10 +67,7 @@ async fn add_same_torrent_twice_returns_already_managed() {
     };
 
     let second = session
-        .add_torrent(
-            AddTorrent::TorrentFileBytes(bytes.into()),
-            Some(AddTorrentOptions::default()),
-        )
+        .add_from_meta(parse_torrent(&bytes).unwrap(), AddTorrentOptions::default())
         .await
         .expect("second add");
     match second {
@@ -93,9 +88,9 @@ async fn shutdown_stops_every_torrent_and_clears_the_session() {
     let mut handles = Vec::new();
     for name in ["shutdown-a", "shutdown-b", "shutdown-c"] {
         let added = session
-            .add_torrent(
-                AddTorrent::TorrentFileBytes(make_torrent_bytes(name).into()),
-                Some(AddTorrentOptions::default()),
+            .add_from_meta(
+                parse_torrent(&make_torrent_bytes(name)).unwrap(),
+                AddTorrentOptions::default(),
             )
             .await
             .expect("add");
@@ -104,13 +99,13 @@ async fn shutdown_stops_every_torrent_and_clears_the_session() {
             AddTorrentResponse::AlreadyManaged(..) => panic!("expected Added"),
         }
     }
-    assert_eq!(session.with_torrents(|iter| iter.count()), 3);
+    assert_eq!(session.torrents().len(), 3);
 
     tokio::time::timeout(std::time::Duration::from_secs(15), session.shutdown())
         .await
         .expect("shutdown did not finish");
 
-    assert_eq!(session.with_torrents(|iter| iter.count()), 0);
+    assert!(session.torrents().is_empty());
     for handle in handles {
         assert!(session.pause(&handle).await.is_err());
     }
@@ -148,10 +143,7 @@ async fn readd_after_deleting_payload_does_not_stay_complete() {
         .unwrap();
 
     let first = session
-        .add_torrent(
-            AddTorrent::TorrentFileBytes(bytes.clone().into()),
-            Some(AddTorrentOptions::default()),
-        )
+        .add_from_meta(parse_torrent(&bytes).unwrap(), AddTorrentOptions::default())
         .await
         .expect("first add");
     let (id1, handle1) = match first {
@@ -163,10 +155,7 @@ async fn readd_after_deleting_payload_does_not_stay_complete() {
     std::fs::remove_file(dir.join("payload.bin")).unwrap();
 
     let second = session
-        .add_torrent(
-            AddTorrent::TorrentFileBytes(bytes.into()),
-            Some(AddTorrentOptions::default()),
-        )
+        .add_from_meta(parse_torrent(&bytes).unwrap(), AddTorrentOptions::default())
         .await
         .expect("second add");
     match second {
@@ -201,10 +190,7 @@ async fn readd_of_complete_torrent_rehashes_existing_files() {
         .unwrap();
 
     let first = session
-        .add_torrent(
-            AddTorrent::TorrentFileBytes(bytes.clone().into()),
-            Some(AddTorrentOptions::default()),
-        )
+        .add_from_meta(parse_torrent(&bytes).unwrap(), AddTorrentOptions::default())
         .await
         .expect("first add");
     let id1 = match first {
@@ -216,10 +202,7 @@ async fn readd_of_complete_torrent_rehashes_existing_files() {
     };
 
     let second = session
-        .add_torrent(
-            AddTorrent::TorrentFileBytes(bytes.into()),
-            Some(AddTorrentOptions::default()),
-        )
+        .add_from_meta(parse_torrent(&bytes).unwrap(), AddTorrentOptions::default())
         .await
         .expect("second add");
     match second {
@@ -263,10 +246,7 @@ async fn adding_first_tracker_to_trackerless_torrent_starts_polling() {
         .unwrap();
     let bytes = make_torrent_bytes("no-trackers");
     let added = session
-        .add_torrent(
-            AddTorrent::TorrentFileBytes(bytes.into()),
-            Some(AddTorrentOptions::default()),
-        )
+        .add_from_meta(parse_torrent(&bytes).unwrap(), AddTorrentOptions::default())
         .await
         .expect("add trackerless torrent");
     let handle = match added {
@@ -276,7 +256,7 @@ async fn adding_first_tracker_to_trackerless_torrent_starts_polling() {
 
     let url = format!("http://{tracker_addr}/announce");
     let added = session
-        .add_trackers(handle.info_hash(), vec![url])
+        .add_trackers(handle.info_hash, vec![url])
         .await
         .expect("add first tracker");
     assert_eq!(added, 1);
@@ -312,14 +292,12 @@ async fn a_verified_file_with_the_x_attribute_becomes_executable() {
         .unwrap();
     for (name, attr) in [("tool.bin", "x"), ("plain.bin", "h")] {
         let added = session
-            .add_torrent(
-                AddTorrent::TorrentFileBytes(
-                    make_hashed_torrent_with_attr(name, &payload, attr).into(),
-                ),
-                Some(AddTorrentOptions {
+            .add_from_meta(
+                parse_torrent(&make_hashed_torrent_with_attr(name, &payload, attr)).unwrap(),
+                AddTorrentOptions {
                     create_subfolder: false,
                     ..Default::default()
-                }),
+                },
             )
             .await
             .expect("add");

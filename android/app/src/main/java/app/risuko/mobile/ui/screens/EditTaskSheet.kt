@@ -1,167 +1,140 @@
 package app.risuko.mobile.ui.screens
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import app.risuko.mobile.bridge.RisukoBridge
-import app.risuko.mobile.bridge.RisukoUiState
-import app.risuko.mobile.bridge.TaskItemModel
-import app.risuko.mobile.bridge.optCleanString
-import app.risuko.mobile.ui.theme.Gap
-import app.risuko.mobile.ui.theme.Inset
+import androidx.compose.ui.text.input.KeyboardType
+import app.risuko.mobile.bridge.DetailState
+import app.risuko.mobile.bridge.Repository
+import app.risuko.mobile.bridge.TaskView
+import app.risuko.mobile.bridge.TasksState
+import app.risuko.mobile.bridge.Texts
+import app.risuko.mobile.ui.tasks.BusyButton
+import app.risuko.mobile.ui.tasks.Field
+import app.risuko.mobile.ui.tasks.FolderField
+import app.risuko.mobile.ui.tasks.TaskSheet
+import app.risuko.mobile.ui.tasks.isTorrent
 import kotlinx.coroutines.launch
-import org.json.JSONObject
 
-@OptIn(ExperimentalMaterial3Api::class)
+private const val DOWNLOAD_LIMIT = "max-download-limit"
+private const val UPLOAD_LIMIT = "max-upload-limit"
+private const val SPLIT = "split"
+
+// A limit of 0 is none, and reads as an empty field
+internal fun shownOption(options: Map<String, String>, key: String): String =
+    options[key].orEmpty().takeUnless { it == "0" }.orEmpty()
+
+// Only what was edited is sent, and an emptied limit is sent as none
+internal fun changedOptions(options: Map<String, String>, drafts: Map<String, String>): Map<String, String> =
+    drafts.mapNotNull { (key, draft) ->
+        val value = draft.trim()
+        when {
+            value == shownOption(options, key) -> null
+            value.isNotEmpty() -> key to value
+            key == SPLIT -> null
+            else -> key to "0"
+        }
+    }.toMap()
+
 @Composable
 fun EditTaskSheet(
-    task: TaskItemModel,
-    state: RisukoUiState,
+    task: TaskView,
+    texts: Texts,
+    tasks: TasksState,
+    onPickDirectory: ((String?) -> Unit) -> Unit,
     onDismiss: () -> Unit,
     onSaved: (scheduled: Boolean) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val isTorrent = task.raw.optCleanString("kind").equals("torrent", ignoreCase = true) ||
-        (task.raw.has("bittorrent") && !task.raw.isNull("bittorrent"))
-    var outName by remember(task.gid) { mutableStateOf(task.name) }
+    val state = remember(task.gid) { DetailState(task.gid) }
+    val detail by state.detail.collectAsState()
+    val loadError by state.error.collectAsState()
+    LaunchedEffect(state) { state.watch() }
+
+    var name by remember(task.gid) { mutableStateOf(task.name) }
     var dir by remember(task.gid) { mutableStateOf(task.dir) }
-    var dlLimit by remember(task.gid) { mutableStateOf("") }
-    var ulLimit by remember(task.gid) { mutableStateOf("") }
-    var delayMins by remember(task.gid) { mutableStateOf("") }
-    var saveBusy by remember(task.gid) { mutableStateOf(false) }
-    var errorMsg by remember(task.gid) { mutableStateOf<String?>(null) }
+    var drafts by remember(task.gid) { mutableStateOf(emptyMap<String, String>()) }
+    var delay by remember(task.gid) { mutableStateOf("") }
+    var isSaving by remember(task.gid) { mutableStateOf(false) }
+    var error by remember(task.gid) { mutableStateOf<String?>(null) }
+    val options = detail?.options.orEmpty()
+    // Torrents name themselves and cannot be scheduled
+    val canDelay = !task.isTorrent && !task.state.isStopped
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Inset.Dialog)
-                .padding(bottom = Gap.Region),
-            verticalArrangement = Arrangement.spacedBy(Gap.Group),
-        ) {
-            Text(state.t("task.edit-dialog-title", "Edit task"), style = MaterialTheme.typography.titleLarge)
-            OutlinedTextField(
-                value = outName,
-                onValueChange = { outName = it },
-                enabled = !isTorrent && !saveBusy,
-                label = { Text(state.t("task.task-out", "File name")) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = dir,
-                onValueChange = { dir = it },
-                enabled = !saveBusy,
-                label = { Text(state.t("task.task-dir", "Save to")) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = dlLimit,
-                onValueChange = { dlLimit = it },
-                enabled = !saveBusy,
-                label = { Text(state.t("preferences.transfer-speed-download", "Download limit")) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = ulLimit,
-                onValueChange = { ulLimit = it },
-                enabled = !saveBusy,
-                label = { Text(state.t("preferences.transfer-speed-upload", "Upload limit")) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedTextField(
-                value = delayMins,
-                onValueChange = { delayMins = it },
-                enabled = !saveBusy,
-                label = { Text(state.t("app.mobile.delay-start-minutes", "Delay start (minutes)")) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
+    fun save() {
+        val changed = changedOptions(options, drafts)
+        val minutes = delay.trim().toLongOrNull()
+        val isUntouched = changed.isEmpty() && minutes == null &&
+            (task.isTorrent || name.trim() == task.name) && dir.trim() == task.dir
+        if (isUntouched) {
+            onDismiss()
+            return
+        }
+        isSaving = true
+        error = null
+        scope.launch {
+            val saved = tasks.edit(task, if (task.isTorrent) task.name else name, dir, changed, minutes)
+            isSaving = false
+            saved.onSuccess {
+                Repository.say(texts.t("task.edit-success"))
+                onSaved(it)
+            }.onFailure { error = it.message }
+        }
+    }
 
-            errorMsg?.let {
-                Text(state.isolate(it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-            }
-
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = onDismiss, enabled = !saveBusy) { Text(state.t("app.cancel", "Cancel")) }
-                Button(
-                    enabled = !saveBusy,
-                    onClick = {
-                        saveBusy = true
-                        errorMsg = null
-                        scope.launch {
-                            val opts = JSONObject()
-                            if (dlLimit.isNotBlank()) opts.put("max-download-limit", dlLimit.trim())
-                            if (ulLimit.isNotBlank()) opts.put("max-upload-limit", ulLimit.trim())
-                            if (opts.length() > 0) {
-                                val res = RisukoBridge.call(
-                                    "change_task_option",
-                                    JSONObject().put("gid", task.gid).put("options", opts),
-                                )
-                                if (res.isFailure) {
-                                    saveBusy = false
-                                    errorMsg = res.exceptionOrNull()?.message ?: "Failed to update task options"
-                                    return@launch
-                                }
-                            }
-                            val patch = JSONObject()
-                            val trimmedOut = outName.trim()
-                            val trimmedDir = dir.trim()
-                            if (!isTorrent && trimmedOut.isNotEmpty() && trimmedOut != task.name) {
-                                patch.put("out", trimmedOut)
-                            }
-                            if (trimmedDir.isNotEmpty() && trimmedDir != task.dir) {
-                                patch.put("dir", trimmedDir)
-                            }
-                            if (patch.length() > 0) {
-                                val res = RisukoBridge.call(
-                                    "update_task",
-                                    JSONObject().put("gid", task.gid).put("patch", patch),
-                                )
-                                if (res.isFailure) {
-                                    saveBusy = false
-                                    errorMsg = res.exceptionOrNull()?.message ?: "Failed to update task"
-                                    return@launch
-                                }
-                            }
-                            val mins = delayMins.trim().toLongOrNull()?.takeIf { it > 0L }
-                            if (mins != null) {
-                                val targetSecs = System.currentTimeMillis() / 1000L + mins * 60L
-                                val res = RisukoBridge.call(
-                                    "set_task_schedule",
-                                    JSONObject().put("gid", task.gid).put("startAt", targetSecs),
-                                )
-                                if (res.isFailure) {
-                                    saveBusy = false
-                                    errorMsg = res.exceptionOrNull()?.message ?: "Failed to schedule task"
-                                    return@launch
-                                }
-                            }
-                            saveBusy = false
-                            onSaved(mins != null)
-                        }
-                    },
-                ) { Text(state.t("task.edit-confirm", "Save")) }
-            }
+    TaskSheet(
+        title = texts.t("task.edit-dialog-title"),
+        onDismiss = onDismiss,
+        error = (error ?: loadError.takeIf { detail == null })?.let(texts::isolate),
+        actions = {
+            TextButton(onClick = onDismiss, enabled = !isSaving) { Text(texts.t("app.cancel")) }
+            BusyButton(
+                texts.t("task.edit-confirm"),
+                onClick = ::save,
+                isBusy = isSaving,
+                // Fields show the task's own values only once they are read
+                enabled = detail != null && !dir.startsWith("content://"),
+            )
+        },
+    ) {
+        if (!task.isTorrent) {
+            Field(name, { name = it }, texts.t("task.task-out"))
+        }
+        FolderField(dir, { dir = it }, texts, onPickDirectory)
+        fun draft(key: String) = drafts[key] ?: shownOption(options, key)
+        val limitHint = texts.t("task.edit-speed-limit-placeholder")
+        Field(
+            draft(DOWNLOAD_LIMIT),
+            { drafts = drafts + (DOWNLOAD_LIMIT to it) },
+            texts.t("preferences.transfer-speed-download"),
+            hint = limitHint,
+        )
+        Field(
+            draft(UPLOAD_LIMIT),
+            { drafts = drafts + (UPLOAD_LIMIT to it) },
+            texts.t("preferences.transfer-speed-upload"),
+            hint = limitHint,
+        )
+        Field(
+            draft(SPLIT),
+            { drafts = drafts + (SPLIT to it) },
+            texts.t("task.task-split"),
+            keyboard = KeyboardType.Number,
+        )
+        if (canDelay) {
+            Field(
+                delay,
+                { delay = it },
+                texts.t("app.mobile.delay-start-minutes"),
+                keyboard = KeyboardType.Number,
+            )
         }
     }
 }

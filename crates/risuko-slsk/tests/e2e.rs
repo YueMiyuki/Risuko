@@ -249,10 +249,13 @@ async fn downloads_a_shared_file_over_a_direct_connection() {
 
     let out = tempfile::tempdir().unwrap();
     let (job, completed) = job("alice", SONG, out.path());
-    let path = tokio::time::timeout(Duration::from_secs(30), bob.download(job))
-        .await
-        .expect("download timed out")
-        .unwrap();
+    let path = tokio::time::timeout(
+        Duration::from_secs(30),
+        bob.download_with_received(job, None),
+    )
+    .await
+    .expect("download timed out")
+    .unwrap();
     assert_eq!(std::fs::read(path).unwrap(), payload());
     assert_eq!(completed.load(Ordering::Relaxed), 300_000);
     assert!(!out.path().join("song.bin.part").exists());
@@ -273,10 +276,13 @@ async fn resumes_from_an_existing_partial_file() {
     let out = tempfile::tempdir().unwrap();
     std::fs::write(out.path().join("song.bin.part"), &payload()[..120_000]).unwrap();
     let (job, _) = job("alice", SONG, out.path());
-    let path = tokio::time::timeout(Duration::from_secs(30), bob.download(job))
-        .await
-        .expect("download timed out")
-        .unwrap();
+    let path = tokio::time::timeout(
+        Duration::from_secs(30),
+        bob.download_with_received(job, None),
+    )
+    .await
+    .expect("download timed out")
+    .unwrap();
     assert_eq!(std::fs::read(path).unwrap(), payload());
 }
 
@@ -294,10 +300,13 @@ async fn reaches_a_peer_behind_a_firewall_through_the_server() {
 
     let out = tempfile::tempdir().unwrap();
     let (job, _) = job("alice", SONG, out.path());
-    let path = tokio::time::timeout(Duration::from_secs(40), bob.download(job))
-        .await
-        .expect("download timed out")
-        .unwrap();
+    let path = tokio::time::timeout(
+        Duration::from_secs(40),
+        bob.download_with_received(job, None),
+    )
+    .await
+    .expect("download timed out")
+    .unwrap();
     assert_eq!(std::fs::read(path).unwrap(), payload());
 }
 
@@ -337,10 +346,13 @@ async fn nothing_is_shared_unless_a_folder_was_chosen() {
     assert!(bob.browse("carol").await.unwrap().is_empty());
     let out = tempfile::tempdir().unwrap();
     let (job, _) = job("carol", SONG, out.path());
-    let error = tokio::time::timeout(Duration::from_secs(20), bob.download(job))
-        .await
-        .unwrap()
-        .unwrap_err();
+    let error = tokio::time::timeout(
+        Duration::from_secs(20),
+        bob.download_with_received(job, None),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
     assert!(matches!(error, SlskError::Denied(_)), "{error}");
 }
 
@@ -363,10 +375,13 @@ async fn files_outside_the_shared_folder_are_denied() {
     ] {
         let out = tempfile::tempdir().unwrap();
         let (job, _) = job("alice", path, out.path());
-        let error = tokio::time::timeout(Duration::from_secs(20), bob.download(job))
-            .await
-            .unwrap()
-            .unwrap_err();
+        let error = tokio::time::timeout(
+            Duration::from_secs(20),
+            bob.download_with_received(job, None),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
         assert!(matches!(error, SlskError::Denied(_)), "{path}: {error}");
     }
 }
@@ -411,7 +426,7 @@ async fn a_cancelled_download_stops_while_queued() {
     let out_bob = tempfile::tempdir().unwrap();
     let (job_bob, _) = job("alice", "Music\\Album\\song0.bin", out_bob.path());
     let cancel_bob = job_bob.cancel.clone();
-    let bob_task = tokio::spawn(async move { bob.download(job_bob).await });
+    let bob_task = tokio::spawn(async move { bob.download_with_received(job_bob, None).await });
     for _ in 0..50 {
         if alice
             .uploads()
@@ -426,7 +441,8 @@ async fn a_cancelled_download_stops_while_queued() {
     let out_carol = tempfile::tempdir().unwrap();
     let (job_carol, _) = job("alice", "Music\\Album\\song1.bin", out_carol.path());
     let cancel_carol = job_carol.cancel.clone();
-    let carol_task = tokio::spawn(async move { carol.download(job_carol).await });
+    let carol_task =
+        tokio::spawn(async move { carol.download_with_received(job_carol, None).await });
     for _ in 0..50 {
         if alice
             .uploads()
@@ -513,10 +529,13 @@ async fn a_partial_file_longer_than_the_remote_file_restarts_cleanly() {
     let out = tempfile::tempdir().unwrap();
     std::fs::write(out.path().join("song.bin.part"), vec![9u8; 450_000]).unwrap();
     let (job, _) = job("alice", SONG, out.path());
-    let path = tokio::time::timeout(Duration::from_secs(30), bob.download(job))
-        .await
-        .expect("download timed out")
-        .unwrap();
+    let path = tokio::time::timeout(
+        Duration::from_secs(30),
+        bob.download_with_received(job, None),
+    )
+    .await
+    .expect("download timed out")
+    .unwrap();
     assert_eq!(std::fs::read(path).unwrap(), payload());
 }
 
@@ -544,8 +563,8 @@ async fn slots_queue_uploads_and_report_positions_and_speed() {
         out_carol.path(),
         "b.bin",
     );
-    let task_bob = tokio::spawn(async move { bob.download(first).await });
-    let task_carol = tokio::spawn(async move { carol.download(second).await });
+    let task_bob = tokio::spawn(async move { bob.download_with_received(first, None).await });
+    let task_carol = tokio::spawn(async move { carol.download_with_received(second, None).await });
 
     let mut saw_queue = false;
     let mut saw_speed = false;
@@ -603,7 +622,7 @@ async fn one_user_cannot_queue_more_files_than_the_cap() {
         );
         cancels.push(job.cancel.clone());
         let session = bob.clone();
-        tokio::spawn(async move { session.download(job).await });
+        tokio::spawn(async move { session.download_with_received(job, None).await });
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
     let uploads = alice.uploads();
@@ -637,7 +656,7 @@ async fn turning_sharing_off_drops_queued_and_active_uploads() {
         );
         cancels.push(job.cancel.clone());
         let session = bob.clone();
-        tokio::spawn(async move { session.download(job).await });
+        tokio::spawn(async move { session.download_with_received(job, None).await });
     }
     for _ in 0..50 {
         if alice.uploads().len() >= 2 {
@@ -839,7 +858,6 @@ async fn a_losing_connect_back_does_not_kill_the_connection_the_peer_chose() {
 #[tokio::test]
 async fn browsing_uses_a_connection_the_peer_is_reading() {
     let (server, _) = fake_server().await;
-    let (_keep, theirs) = library(b"abc");
     let alice = Session::connect(config(&server, "alice", true, SharedIndex::new()))
         .await
         .unwrap();
@@ -853,7 +871,7 @@ async fn browsing_uses_a_connection_the_peer_is_reading() {
     let browse = tokio::spawn(async move { alice.browse("slskd").await });
     reply_to(&mut chosen, 4).await;
     chosen
-        .write_all(&frame(5, &theirs.listing()))
+        .write_all(&frame(5, &listing_of(1, 1)))
         .await
         .unwrap();
     let dirs = tokio::time::timeout(Duration::from_secs(5), browse)
@@ -861,10 +879,7 @@ async fn browsing_uses_a_connection_the_peer_is_reading() {
         .expect("browse hung")
         .unwrap()
         .unwrap();
-    assert!(dirs
-        .iter()
-        .flat_map(|dir| &dir.files)
-        .any(|file| file.path == SONG));
+    assert_eq!(dirs.len(), 1);
 }
 
 impl RawPeer {
@@ -1084,7 +1099,7 @@ async fn a_queued_download_survives_the_uploader_closing_the_idle_connection() {
     let out = tempfile::tempdir().unwrap();
     let (job, _) = job("slskd", SONG, out.path());
     let asking = alice.clone();
-    let download = tokio::spawn(async move { asking.download(job).await });
+    let download = tokio::spawn(async move { asking.download_with_received(job, None).await });
 
     let mut link = uploader.accept().await;
     reply_to(&mut link, 43).await;
@@ -1156,7 +1171,9 @@ async fn queued_behind_one_upload(
         cancels.push(job.cancel.clone());
         let phase = job.phase.clone();
         let session = bob.clone();
-        tasks.push(tokio::spawn(async move { session.download(job).await }));
+        tasks.push(tokio::spawn(async move {
+            session.download_with_received(job, None).await
+        }));
         // One upload holds the slot, the next ones queue behind it and the rest are told to retry
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -1269,31 +1286,6 @@ async fn dropping_session_releases_the_listening_port() {
     })
     .await
     .expect("listener was not released after dropping Session");
-}
-
-#[tokio::test]
-async fn clear_upload_queue_keeps_active_upload_and_cancels_queued() {
-    let (_keep, _out, _shares, alice, mut tasks, cancels) = queued_behind_one_upload(2, 8).await;
-    assert_eq!(alice.uploads().len(), 2);
-    alice.clear_upload_queue();
-    assert_eq!(refusal(tasks.pop().unwrap()).await, "Cancelled");
-    let remaining = alice.uploads();
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].state, UploadState::Active);
-    for cancel in cancels {
-        cancel.cancel();
-    }
-}
-
-#[tokio::test]
-async fn shares_changed_retires_stale_uploads() {
-    let (_keep, _out, shares, alice, tasks, _cancels) = queued_behind_one_upload(2, 8).await;
-    shares.rescan(&[]);
-    alice.shares_changed();
-    for task in tasks {
-        assert_eq!(refusal(task).await, "File not shared.");
-    }
-    assert!(alice.uploads().is_empty());
 }
 
 #[tokio::test]

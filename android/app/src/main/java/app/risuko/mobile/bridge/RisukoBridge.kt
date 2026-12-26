@@ -13,105 +13,69 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 object RisukoBridge {
-    @Volatile
-    private var loaded = false
-
     // A bounded buffer drops alerts whenever the main thread falls behind
-    private val _events = MutableSharedFlow<JSONObject>(extraBufferCapacity = Int.MAX_VALUE)
-    val events: SharedFlow<JSONObject> = _events.asSharedFlow()
+    private val _events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = Int.MAX_VALUE)
+    val events: SharedFlow<CoreEvent> = _events.asSharedFlow()
 
-    fun ensureLoaded() {
-        if (!loaded) {
-            synchronized(this) {
-                if (!loaded) {
-                    System.loadLibrary("risuko_mobile")
-                    loaded = true
-                }
-            }
-        }
-    }
-
-    @JvmStatic
-    external fun nativeInit(
-        context: Context,
-        filesDir: String,
-        cacheDir: String,
-        defaultDownloadDir: String,
-        opened: Boolean,
-    ): String?
-
-    @JvmStatic
-    external fun nativeCall(method: String, paramsJson: String): String?
-
-    @JvmStatic
-    fun onCoreEvent(eventJson: String) {
-        try {
-            _events.tryEmit(JSONObject(eventJson))
-        } catch (_: Throwable) {
-        }
-    }
+    private var isLoaded = false
 
     // An alarm and an opening window can both get here, and two at once would start two cores
     private val startLock = Mutex()
 
-    suspend fun start(context: Context, opened: Boolean): Result<JSONObject> =
+    @JvmStatic
+    external fun nativeInit(context: Context, filesDir: String, cacheDir: String, downloadDir: String, isOpened: Boolean): String?
+
+    @JvmStatic external fun nativeCall(request: String): String?
+
+    @JvmStatic
+    fun onCoreEvent(eventJson: String) {
+        val event = runCatching { parseEvent(JSONObject(eventJson)) }.getOrNull() ?: return
+        _events.tryEmit(event)
+    }
+
+    @Synchronized
+    private fun load() {
+        if (isLoaded) return
+        System.loadLibrary("risuko_mobile")
+        isLoaded = true
+    }
+
+    // Locked before the first suspension, so a call made next waits for the engine
+    suspend fun start(context: Context, isOpened: Boolean): Result<Unit> = startLock.withLock {
         withContext(Dispatchers.IO) {
             val app = context.applicationContext
-            val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                 ?.let { File(it, "Risuko") }
-                ?.absolutePath
-                ?: File(app.getExternalFilesDir(null) ?: app.filesDir, "Downloads").absolutePath
-            startLock.withLock {
-                try {
-                    ensureLoaded()
-                    parseEnvelope(
-                        nativeInit(app, app.filesDir.absolutePath, app.cacheDir.absolutePath, downloadsDir, opened),
-                    )
-                } catch (t: Throwable) {
-                    Result.failure(t)
-                }
+                ?: File(app.getExternalFilesDir(null) ?: app.filesDir, "Downloads")
+            runCatching {
+                load()
+                val raw = nativeInit(
+                    app,
+                    app.filesDir.absolutePath,
+                    app.cacheDir.absolutePath,
+                    downloads.absolutePath,
+                    isOpened,
+                )
+                answer(raw).getOrThrow().let { }
             }
-        }
-
-    suspend fun call(method: String, params: JSONObject = JSONObject()): Result<Any?> =
-        withContext(Dispatchers.IO) {
-            try {
-                ensureLoaded()
-                val raw = nativeCall(method, params.toString())
-                parseCallEnvelope(raw)
-            } catch (t: Throwable) {
-                Result.failure(t)
-            }
-        }
-
-    internal fun parseEnvelope(raw: String?): Result<JSONObject> {
-        if (raw == null) {
-            return Result.failure(IllegalStateException("JNI returned null response"))
-        }
-        return try {
-            val obj = JSONObject(raw)
-            if (obj.has("err")) {
-                Result.failure(IllegalStateException(obj.optString("err", "Unknown error")))
-            } else {
-                Result.success(obj)
-            }
-        } catch (t: Throwable) {
-            Result.failure(t)
         }
     }
 
-    internal fun parseCallEnvelope(raw: String?): Result<Any?> =
-        parseEnvelope(raw).map { it.opt("ok") }
-}
+    internal suspend fun <T> call(method: String, params: JSONObject?, parse: (Any) -> T): Result<T> {
+        startLock.withLock {}
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                load()
+                val request = JSONObject().put("method", method)
+                if (params != null) request.put("params", params)
+                parse(answer(nativeCall(request.toString())).getOrThrow())
+            }
+        }
+    }
 
-fun JSONObject.optCleanString(key: String, fallback: String = ""): String {
-    if (!has(key) || isNull(key)) return fallback
-    val v = optString(key, fallback)
-    return if (v == "null") fallback else v
-}
-
-fun JSONObject.optNullableString(key: String): String? {
-    if (!has(key) || isNull(key)) return null
-    val v = optString(key, "")
-    return v.takeIf { it.isNotBlank() && it != "null" }
+    internal fun answer(raw: String?): Result<Any> = runCatching {
+        val envelope = JSONObject(checkNotNull(raw) { "No answer from the engine" })
+        check(!envelope.has("err")) { envelope.optString("err") }
+        envelope.get("ok")
+    }
 }

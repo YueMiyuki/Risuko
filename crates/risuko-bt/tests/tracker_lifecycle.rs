@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use risuko_bt::bencode::{encode_to_vec, Value};
-use risuko_bt::session::{AddTorrent, AddTorrentOptions, AddTorrentResponse, Session};
+use risuko_bt::core::metainfo::parse_torrent;
+use risuko_bt::session::{AddTorrentOptions, AddTorrentResponse, Session};
 use risuko_bt::TorrentIdOrHash;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -91,7 +92,7 @@ async fn add(
     opts: AddTorrentOptions,
 ) -> (usize, std::sync::Arc<risuko_bt::ManagedTorrent>) {
     match session
-        .add_torrent(AddTorrent::TorrentFileBytes(bytes.into()), Some(opts))
+        .add_from_meta(parse_torrent(&bytes).unwrap(), opts)
         .await
         .expect("add")
     {
@@ -127,7 +128,7 @@ async fn reconfiguring_the_p2p_route_keeps_the_tracker_pollers_running() {
 
     tokio::time::timeout(
         Duration::from_secs(20),
-        session.delete(TorrentIdOrHash::Id(id), false),
+        session.delete(TorrentIdOrHash::Id(id)),
     )
     .await
     .expect("delete did not finish")
@@ -190,12 +191,7 @@ async fn extra_trackers_do_not_replace_the_torrents_own_announce_url() {
     .await;
     let started = next_announce(&mut lines, "announce to the torrent's own tracker").await;
     assert!(started.contains("event=started"), "{started}");
-    let announced = handle
-        .metadata
-        .load()
-        .as_ref()
-        .map(|meta| meta.announce_list.clone())
-        .unwrap_or_default();
+    let announced = &handle.meta.announce_list;
     assert_eq!(announced.len(), 2, "{announced:?}");
     assert_eq!(announced[0], [url]);
     server.abort();
@@ -297,7 +293,7 @@ async fn removing_does_not_wait_for_a_tracker_but_adding_it_again_does() {
 
     tokio::time::timeout(
         Duration::from_secs(3),
-        session.delete(TorrentIdOrHash::Id(id), false),
+        session.delete(TorrentIdOrHash::Id(id)),
     )
     .await
     .expect("remove waited for the unresponsive tracker")
@@ -342,7 +338,7 @@ async fn shutdown_waits_for_the_stop_announce_of_a_removed_torrent() {
     assert!(started.contains("event=started"), "{started}");
     tokio::time::sleep(Duration::from_millis(200)).await;
     session
-        .delete(TorrentIdOrHash::Id(id), false)
+        .delete(TorrentIdOrHash::Id(id))
         .await
         .expect("delete");
 

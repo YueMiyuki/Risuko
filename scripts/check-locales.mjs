@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { ROOT } from "./lib/repo.mjs";
+import { isMain } from "./lib/run.mjs";
 
-const ROOT = resolve(import.meta.dirname, "..");
 export const LOCALES_DIR = join(ROOT, "src", "shared", "locales");
-const BASELINE_FILE = join(ROOT, "scripts", "locale-baseline.json");
+const COMPLETE_LOCALES = ["zh-CN", "zh-TW"];
 export const REFERENCE = "en-US";
 
 export function isPlainObject(value) {
@@ -45,7 +45,8 @@ function difference(from, against) {
 	for (const [area, keys] of from) {
 		const other = against.get(area);
 		for (const key of keys) {
-			if (!other?.has(key)) {
+			const manyKey = key.replace(/_one$/, "");
+			if (!other?.has(key) && !(manyKey !== key && other?.has(manyKey))) {
 				result.push(`${area}:${key}`);
 			}
 		}
@@ -92,7 +93,12 @@ function placeholderMismatches(tag, referenceTexts, localeTexts) {
 	return failures;
 }
 
-export function checkLocales({ reference, locales, baseline, texts }) {
+export function checkLocales({
+	reference,
+	locales,
+	complete = COMPLETE_LOCALES,
+	texts,
+}) {
 	const total = countKeys(reference);
 	const rows = [];
 	const failures = [];
@@ -121,14 +127,12 @@ export function checkLocales({ reference, locales, baseline, texts }) {
 			);
 		}
 	}
-	for (const [tag, allowed] of Object.entries(baseline)) {
+	for (const tag of complete) {
 		const row = rows.find((candidate) => candidate.tag === tag);
 		if (!row) {
 			failures.push(`${tag}: locale not found`);
-		} else if (row.missing > allowed) {
-			failures.push(
-				`${tag}: ${row.missing} missing key(s), baseline allows ${allowed}`,
-			);
+		} else if (row.missing > 0) {
+			failures.push(`${tag}: ${row.missing} missing key(s)`);
 		}
 	}
 	return { rows, failures };
@@ -208,24 +212,7 @@ function main() {
 		locales.set(tag, keysByArea(objects));
 		texts.locales.set(tag, textsByArea(objects));
 	}
-	const baseline = JSON.parse(readFileSync(BASELINE_FILE, "utf8"));
-
-	if (process.argv.includes("--update-baseline")) {
-		const { rows } = checkLocales({ reference, locales, baseline: {} });
-		const updated = {};
-		for (const [tag, allowed] of Object.entries(baseline)) {
-			updated[tag] = rows.find((row) => row.tag === tag)?.missing ?? allowed;
-		}
-		writeFileSync(BASELINE_FILE, `${JSON.stringify(updated, null, "\t")}\n`);
-		return;
-	}
-
-	const { rows, failures } = checkLocales({
-		reference,
-		locales,
-		baseline,
-		texts,
-	});
+	const { rows, failures } = checkLocales({ reference, locales, texts });
 	console.log(formatTable(rows));
 	for (const failure of failures) {
 		console.error(failure);
@@ -235,6 +222,6 @@ function main() {
 	}
 }
 
-if (import.meta.url === pathToFileURL(resolve(process.argv[1] ?? "")).href) {
-	await main();
+if (isMain(import.meta)) {
+	main();
 }

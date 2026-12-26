@@ -1,4 +1,6 @@
-use super::types::{Ed2kFileLink, Ed2kSource, MAX_ED2K_FILE_SIZE};
+use std::net::SocketAddrV4;
+
+use super::types::{Ed2kFileLink, MAX_ED2K_FILE_SIZE};
 
 pub fn is_ed2k_uri(uri: &str) -> bool {
     uri.trim().to_lowercase().starts_with("ed2k://")
@@ -41,29 +43,18 @@ pub fn parse_ed2k_link(uri: &str) -> Result<Ed2kFileLink, String> {
         return Err(format!("Invalid ed2k hash: {}", parts[2]));
     }
 
-    let mut sources = Vec::new();
-
-    for part in parts.iter().skip(3) {
-        if let Some(src) = part.strip_prefix("sources,") {
-            for entry in src.split(',') {
-                if let Some((ip, port_str)) = entry.split_once(':') {
-                    if let Ok(port) = port_str.parse::<u16>() {
-                        if port > 0 {
-                            sources.push(Ed2kSource {
-                                ip: ip.to_string(),
-                                port,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let sources = parts
+        .iter()
+        .skip(3)
+        .filter_map(|part| part.strip_prefix("sources,"))
+        .flat_map(|list| list.split(','))
+        .filter_map(|entry| entry.parse::<SocketAddrV4>().ok())
+        .filter(|addr| addr.port() != 0)
+        .collect();
 
     Ok(Ed2kFileLink {
         file_name,
         file_size,
-        file_hash: hash_str,
         file_hash_bytes,
         sources,
     })
@@ -96,7 +87,10 @@ mod tests {
             "The_Two_Towers-The_Purist_Edit-Trailer.avi"
         );
         assert_eq!(parsed.file_size, 14997504);
-        assert_eq!(parsed.file_hash, "965c013e991ee246d63d45ea71954c4d");
+        assert_eq!(
+            hex::encode(parsed.file_hash_bytes),
+            "965c013e991ee246d63d45ea71954c4d"
+        );
         assert!(parsed.sources.is_empty());
     }
 
@@ -104,9 +98,7 @@ mod tests {
     fn test_parse_link_with_sources() {
         let uri = "ed2k://|file|test.avi|14997504|965c013e991ee246d63d45ea71954c4d|/|sources,202.89.123.6:4662|/";
         let parsed = parse_ed2k_link(uri).unwrap();
-        assert_eq!(parsed.sources.len(), 1);
-        assert_eq!(parsed.sources[0].ip, "202.89.123.6");
-        assert_eq!(parsed.sources[0].port, 4662);
+        assert_eq!(parsed.sources, ["202.89.123.6:4662".parse().unwrap()]);
     }
 
     #[test]

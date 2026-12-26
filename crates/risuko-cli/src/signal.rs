@@ -1,56 +1,66 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::note;
+
 static FORCED_EXIT_ARMED: AtomicBool = AtomicBool::new(false);
 
-pub async fn shutdown_signal() -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
+#[cfg(unix)]
+pub struct Stop {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Stop {
+    pub fn listen() -> std::io::Result<Self> {
         use tokio::signal::unix::{signal, SignalKind};
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let mut terminate = signal(SignalKind::terminate())?;
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    async fn next(&mut self) -> i32 {
         tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
+            _ = self.interrupt.recv() => 130,
+            _ = self.terminate.recv() => 143,
         }
     }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await?;
-    exit_on_next_signal();
-    Ok(())
+}
+
+#[cfg(windows)]
+pub struct Stop(tokio::signal::windows::CtrlC);
+
+#[cfg(windows)]
+impl Stop {
+    pub fn listen() -> std::io::Result<Self> {
+        tokio::signal::windows::ctrl_c().map(Self)
+    }
+
+    async fn next(&mut self) -> i32 {
+        self.0.recv().await;
+        130
+    }
+}
+
+impl Stop {
+    pub async fn recv(&mut self) {
+        self.next().await;
+        exit_on_next_signal();
+    }
 }
 
 pub fn exit_on_next_signal() {
     if FORCED_EXIT_ARMED.swap(true, Ordering::SeqCst) {
         return;
     }
-    if let Err(e) = arm_forced_exit() {
-        FORCED_EXIT_ARMED.store(false, Ordering::SeqCst);
-        eprintln!("Warning: a second Ctrl+C will not force an exit: {e}");
-    }
-}
-
-#[cfg(unix)]
-fn arm_forced_exit() -> std::io::Result<()> {
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    tokio::spawn(async move {
-        let code = tokio::select! {
-            _ = interrupt.recv() => 130,
-            _ = terminate.recv() => 143,
-        };
-        std::process::exit(code)
-    });
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn arm_forced_exit() -> std::io::Result<()> {
-    let mut interrupt = tokio::signal::windows::ctrl_c()?;
-    tokio::spawn(async move {
-        if interrupt.recv().await.is_some() {
-            std::process::exit(130)
+    match Stop::listen() {
+        Ok(mut stop) => {
+            tokio::spawn(async move { std::process::exit(stop.next().await) });
         }
-    });
-    Ok(())
+        Err(e) => {
+            FORCED_EXIT_ARMED.store(false, Ordering::SeqCst);
+            note!("Warning: a second Ctrl+C will not force an exit: {e}");
+        }
+    }
 }

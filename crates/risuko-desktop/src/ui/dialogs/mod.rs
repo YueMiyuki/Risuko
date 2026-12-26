@@ -1,11 +1,10 @@
 pub mod about;
 pub mod add_task;
 pub mod cloudflare;
+pub mod confirm;
 pub mod create_torrent;
-pub mod date_time_picker;
 pub mod edit_task;
-pub mod history_dir;
-pub mod legal_gate;
 pub mod login;
-pub mod modals;
 pub mod schedule;
+mod task_options;
+pub mod terms;

@@ -1,3 +1,8 @@
 {
-	"copy": "Másolás"
+	"undo": "Visszavonás",
+	"redo": "Ismétlés",
+	"cut": "Kivágás",
+	"copy": "Másolás",
+	"paste": "Beillesztés",
+	"select-all": "Összes kijelölése"
 }

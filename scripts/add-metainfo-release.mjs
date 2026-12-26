@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-
-import { escapeXml } from "./bundle-desktop.mjs";
+import { escapeXml, ROOT } from "./lib/repo.mjs";
+import { isMain } from "./lib/run.mjs";
 import { normalizeVersion } from "./set-version.mjs";
 
 export const METAINFO = "crates/linux/app.risuko.Risuko.metainfo.xml";
@@ -70,10 +69,7 @@ export function addRelease(xml, version, date, notes = []) {
 	return xml.replace(/<releases>\n/, `<releases>\n${entry}`);
 }
 
-if (
-	process.argv[1] &&
-	import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (isMain(import.meta)) {
 	const [version, date, notesFile] = process.argv.slice(2);
 	if (!version || !date) {
 		console.error(
@@ -81,7 +77,7 @@ if (
 		);
 		process.exit(2);
 	}
-	const path = resolve(import.meta.dirname, "..", METAINFO);
+	const path = resolve(ROOT, METAINFO);
 	const notes = notesFile ? releaseNotes(readFileSync(notesFile, "utf8")) : [];
 	const xml = readFileSync(path, "utf8");
 	const next = addRelease(xml, version, date, notes);

@@ -1,0 +1,120 @@
+use super::*;
+use crate::engine::manager::test_support::*;
+
+#[test]
+fn a_usenet_failure_keeps_the_par2_summary_and_drops_the_warning() {
+    let mut task = usenet_task_with_segments("ugid", TaskStatus::Active);
+    task.usenet_warning = Some("archive-cleanup-unsupported".into());
+    let repair_failure = UsenetRepairFailure {
+        needed_blocks: 184,
+        available_blocks: 62,
+        partials_retained: true,
+    };
+    let runner = UsenetRunner::new(&task, make_test_manager(Vec::new()).tasks, Arc::default());
+    runner.result.lock().repair_failure = Some(repair_failure.clone());
+    let message = "PAR2 recovery is insufficient: need 184 blocks, have 62";
+    let code = classify_error(message, "usenet");
+    runner.fail(&mut task, code);
+
+    assert_eq!(code.to_string(), "554");
+    assert_eq!(task.usenet_stage.as_deref(), Some("error"));
+    assert_eq!(task.usenet_repair_failure, Some(repair_failure));
+    assert!(task.usenet_warning.is_none());
+
+    finish_usenet_success(&mut task, Some("cleanup-incomplete"));
+    assert_eq!(task.usenet_warning.as_deref(), Some("cleanup-incomplete"));
+    assert!(task.usenet_repair_failure.is_none());
+}
+
+#[test]
+fn a_completed_usenet_task_has_no_article_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("one.bin");
+    let second = dir.path().join("two.bin");
+    std::fs::write(&first, b"a").unwrap();
+    std::fs::write(&second, b"b").unwrap();
+    let output_paths = HashMap::from([(0, first.clone()), (1, second.clone())]);
+    let mut task = usenet_task_with_segments("ugid", TaskStatus::Active);
+
+    complete_usenet_task(&mut task, None, &output_paths);
+
+    assert_eq!(task.usenet_stage.as_deref(), Some("complete"));
+    let listed = |file: &DownloadFile| {
+        (
+            PathBuf::from(&file.path),
+            file.length,
+            file.completed_length,
+        )
+    };
+    let files: Vec<_> = task.files.iter().map(listed).collect();
+    assert_eq!(files, [(first, 30, 30), (second, 20, 20)]);
+    let usenet = task.usenet.as_ref().expect("usenet data is kept");
+    let names: Vec<&str> = usenet.files.iter().map(|file| file.name.as_str()).collect();
+    assert_eq!(names, ["one.bin", "two.bin"]);
+    assert!(usenet.files.iter().all(|file| file.segments.is_empty()));
+}
+
+#[test]
+fn a_usenet_file_takes_the_name_and_the_state_it_has_on_disk() {
+    let mut task = make_task("u", TaskStatus::Active);
+    task.kind = TaskKind::Usenet;
+    task.files = vec![mk_metalink_file(1, 10, 0), mk_metalink_file(2, 20, 0)];
+    let mut told = |is_finished| {
+        let output = UsenetEvent::Output {
+            index: 1,
+            path: "/dl/2 (1).bin".into(),
+            is_finished,
+        };
+        apply_usenet_event(&mut task, output);
+        (task.files.iter())
+            .map(|file| (file.path.clone(), file.completed_length))
+            .collect::<Vec<_>>()
+    };
+    let files = |second: u64| {
+        [("/dl/1.bin", 0), ("/dl/2 (1).bin", second)].map(|(path, bytes)| (path.to_string(), bytes))
+    };
+    assert_eq!(told(false), files(0));
+    assert_eq!(told(true), files(20));
+    assert_eq!(told(false), files(0));
+}
+
+#[tokio::test]
+async fn usenet_progress_leaves_per_file_entries_alone() {
+    let file = |name: &str, id: &str, bytes: u64| {
+        format!(
+            r#"<file poster="p" date="1" subject="&quot;{name}&quot; yEnc (1/1)"><groups><group>a.b</group></groups><segments><segment bytes="{bytes}" number="1">{id}</segment></segments></file>"#
+        )
+    };
+    let nzb = format!(
+        r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">{}{}</nzb>"#,
+        file("one.bin", "o@t", 1000),
+        file("two.bin", "t@t", 500),
+    );
+    let mgr = make_test_manager(Vec::new());
+    let mut options = Map::new();
+    options.insert("pause".into(), Value::String("true".into()));
+    let gid = mgr.add_nzb_task(nzb.into_bytes(), options).await.unwrap();
+    mgr.tasks
+        .write()
+        .await
+        .iter_mut()
+        .find(|t| t.gid == gid)
+        .unwrap()
+        .status = TaskStatus::Active;
+    let job = Job {
+        progress: Progress::resuming(1500, 700),
+        ..test_job(&gid)
+    };
+    let mut tasks = mgr.tasks.write().await;
+    let task = tasks.iter_mut().find(|t| t.gid == gid).unwrap();
+    let runner = UsenetRunner::new(task, mgr.tasks.clone(), Arc::default());
+    runner.show(&job, task);
+    assert_eq!(task.total_length, 1500);
+    assert_eq!(task.completed_length, 700);
+    let lengths: Vec<_> = task
+        .files
+        .iter()
+        .map(|f| (f.length, f.completed_length))
+        .collect();
+    assert_eq!(lengths, [(1000, 0), (500, 0)]);
+}

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{HeaderMap, HeaderName, HeaderValue};
+use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use http::Method;
 use serde::Serialize;
 use url::Url;
@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::response::Response;
 
 pub struct RequestBuilder {
-    pub(crate) client: Client,
+    client: Client,
     pub(crate) method: Method,
     pub(crate) url: Result<Url>,
     pub(crate) headers: HeaderMap,
@@ -21,7 +21,7 @@ pub struct RequestBuilder {
 }
 
 impl RequestBuilder {
-    pub fn new(client: Client, method: Method, url: Result<Url>) -> Self {
+    pub(crate) fn new(client: Client, method: Method, url: Result<Url>) -> Self {
         Self {
             client,
             method,
@@ -36,8 +36,6 @@ impl RequestBuilder {
     where
         HeaderName: TryFrom<K>,
         HeaderValue: TryFrom<V>,
-        <HeaderName as TryFrom<K>>::Error: Into<http::Error>,
-        <HeaderValue as TryFrom<V>>::Error: Into<http::Error>,
     {
         match (HeaderName::try_from(key), HeaderValue::try_from(value)) {
             (Ok(k), Ok(v)) => {
@@ -49,19 +47,19 @@ impl RequestBuilder {
     }
 
     pub fn headers(mut self, headers: HeaderMap) -> Self {
-        for (k, v) in headers.iter() {
+        for (k, v) in &headers {
             self.headers.append(k.clone(), v.clone());
         }
         self
     }
 
-    pub fn timeout(mut self, t: Duration) -> Self {
-        self.timeout = Some(t);
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
         self
     }
 
-    pub fn body<B: Into<Bytes>>(mut self, body: B) -> Self {
-        self.body = ReqBody::from_bytes(body);
+    pub fn body(mut self, body: impl Into<Bytes>) -> Self {
+        self.body = ReqBody::Bytes(body.into());
         self
     }
 
@@ -73,19 +71,18 @@ impl RequestBuilder {
     pub fn json<T: Serialize>(mut self, value: &T) -> Self {
         match serde_json::to_vec(value) {
             Ok(bytes) => {
-                self.body = ReqBody::from_bytes(Bytes::from(bytes));
-                self.headers.insert(
-                    http::header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
+                self.headers
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                self.body(bytes)
             }
-            Err(e) => self.url = Err(Error::Encode(e.to_string())),
+            Err(e) => {
+                self.url = Err(Error::Encode(e.to_string()));
+                self
+            }
         }
-        self
     }
 
     pub async fn send(self) -> Result<Response> {
-        let client = self.client.clone();
-        client.execute(self).await
+        self.client.clone().execute(self).await
     }
 }

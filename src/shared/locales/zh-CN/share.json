@@ -1,11 +1,9 @@
 {
 	"title": "分享",
 	"login-required-title": "登录后即可分享文件",
-	"login-required-description": "点对点文件分享需要账户。登录后即可安全地发送和接收文件。",
 	"send": "发送",
 	"receive": "接收",
 	"send-title": "发送文件",
-	"send-description": "选择要分享的文件，接收方输入设备码或打开链接即可接收。",
 	"add-files": "添加文件",
 	"add-folder": "添加文件夹",
 	"generate-code": "生成分享码",
@@ -15,12 +13,6 @@
 	"preparing-hint": "正在准备文件…",
 	"waiting-hint": "把分享码或链接发给接收方。",
 	"transferring-hint": "正在传输 — 请保持应用打开。",
-	"completed-hint": "全部文件已发送。",
-	"terminated-hint": "传输在完成前已结束。",
-	"cancelled-hint": "传输已取消。",
-	"preparing": "准备中…",
-	"device-code": "设备码",
-	"magic-url": "分享链接",
 	"copy-code": "复制设备码",
 	"copy-url": "复制链接",
 	"copied": "已复制到剪贴板",
@@ -30,10 +22,8 @@
 	"code-placeholder": "输入设备码",
 	"look-up": "查询",
 	"scan-qr": "扫描二维码",
-	"scan-failed": "无法扫描二维码",
 	"incoming-files": "待接收文件",
 	"incoming-pending": "发送方尚未选择文件。",
-	"choose-folder-receive": "选择文件夹并接收",
 	"cancel": "取消",
 	"transfers": "传输",
 	"dismiss": "清除",
@@ -52,5 +42,6 @@
 	"status-completed": "已完成",
 	"status-terminated": "已中断",
 	"status-error": "失败",
-	"status-cancelled": "已取消"
+	"status-cancelled": "已取消",
+	"folder-not-full": "请填写文件夹的完整路径"
 }

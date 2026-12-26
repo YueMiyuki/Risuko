@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { basename, join } from "node:path";
 import {
 	compareLocale,
 	isPlainObject,
@@ -13,6 +12,7 @@ import {
 	REFERENCE,
 	textsByArea,
 } from "./check-locales.mjs";
+import { isMain } from "./lib/run.mjs";
 
 const USAGE = `Usage:
   node scripts/locale-tool.mjs export <tag> [--out <file>]
@@ -303,7 +303,7 @@ async function main(argv) {
 	fail(USAGE);
 }
 
-if (import.meta.url === pathToFileURL(resolve(process.argv[1] ?? "")).href) {
+if (isMain(import.meta)) {
 	try {
 		await main(process.argv.slice(2));
 	} catch (error) {

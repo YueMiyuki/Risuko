@@ -139,6 +139,8 @@ fn parse_xml_attr(attrs: &str, name: &str) -> Option<String> {
 fn extract_elements<'a>(xml: &'a str, target: &str) -> Vec<(&'a str, &'a str)> {
     let mut out = Vec::new();
     let mut rest = xml;
+    // Looking again for an end that is not there would make many open tags quadratic
+    let mut has_no_end = false;
     while let Some(open) = rest.find('<') {
         rest = &rest[open + 1..];
         if rest.starts_with("!--") {
@@ -169,23 +171,32 @@ fn extract_elements<'a>(xml: &'a str, target: &str) -> Vec<(&'a str, &'a str)> {
             out.push((attrs, ""));
             continue;
         }
-        let mut scan = rest;
-        while let Some(end_open) = scan.find("</") {
-            let after = &scan[end_open + 2..];
-            let Some(end_close) = after.find('>') else {
-                break;
-            };
-            let end_name = after[..end_close].trim();
-            if xml_local_name(end_name) == target {
-                let len = scan.as_ptr() as usize - rest.as_ptr() as usize + end_open;
-                out.push((attrs, &rest[..len]));
-                rest = &after[end_close + 1..];
-                break;
+        if has_no_end {
+            continue;
+        }
+        match split_at_end_tag(rest, target) {
+            Some((body, after)) => {
+                out.push((attrs, body));
+                rest = after;
             }
-            scan = &after[end_close + 1..];
+            None => has_no_end = true,
         }
     }
     out
+}
+
+fn split_at_end_tag<'a>(xml: &'a str, target: &str) -> Option<(&'a str, &'a str)> {
+    let mut scan = xml;
+    while let Some(end_open) = scan.find("</") {
+        let after = &scan[end_open + 2..];
+        let end_close = after.find('>')?;
+        if xml_local_name(after[..end_close].trim()) == target {
+            let len = xml.len() - scan.len() + end_open;
+            return Some((&xml[..len], &after[end_close + 1..]));
+        }
+        scan = &after[end_close + 1..];
+    }
+    None
 }
 
 fn extract_raw_hashes(section: &str) -> Vec<RawHash> {

@@ -1,0 +1,6 @@
+{
+	"months": "ianuarie|februarie|martie|aprilie|mai|iunie|iulie|august|septembrie|octombrie|noiembrie|decembrie",
+	"title": "{{month}} {{year}}",
+	"weekdays": "dum|lun|mar|mie|joi|vin|sâm",
+	"first-weekday": "1"
+}

@@ -1,314 +1,172 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::rc::Rc;
 
-use gpui_kit::{actions, App, KeyBinding, Menu, MenuItem, OsAction};
+use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+use gpui_kit::{App, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem, OsAction};
 use risuko_core::i18n::I18n;
 
 use super::os_services::updates_via_package_manager;
-use super::{ShellBus, ShellCommand};
+use super::{Command, ListAct, Place};
+use crate::ui::shared::{i18n, prefs};
 
-static MENU_HIDDEN: AtomicBool = AtomicBool::new(false);
+const IS_MAC: bool = cfg!(target_os = "macos");
+const NOT_TYPING: Option<&str> = Some("!Input");
+pub const QUIT_KEYS: &str = if IS_MAC { "⌘Q" } else { "Ctrl+Q" };
 
-actions!(
-    risuko,
-    [
-        NewTask,
-        NewBtTask,
-        OpenTorrentFile,
-        CreateTorrent,
-        ShowTaskList,
-        PauseTask,
-        ResumeTask,
-        PauseAll,
-        ResumeAll,
-        ClearRecentTasks,
-        OpenPreferences,
-        CheckUpdates,
-        ShowAbout,
-        ShowMainWindow,
-        HideApp,
-        HideOtherApps,
-        ShowAllApps,
-        QuitApp,
-        ReloadUi,
-        CloseWindow,
-        MinimizeWindow,
-        MaximizeWindow,
-        ToggleFullscreen,
-        BringAllToFront,
-        FocusSearch,
-        SelectAllTasks,
-        DeleteSelected,
-        OpenWebsite,
-        OpenDocs,
-        OpenReleaseNotes,
-        OpenReportProblem,
-        ShowQuickPanel
-    ]
-);
+pub const WEBSITE: &str = "https://risuko.app";
+pub const MANUAL: &str = "https://risuko.app/docs";
+pub const RELEASES: &str = "https://github.com/YueMiyuki/Risuko/releases";
+pub const ISSUES: &str = "https://github.com/YueMiyuki/Risuko/issues";
 
-#[cfg(target_os = "macos")]
-macro_rules! mod_key {
-    ($suffix:literal) => {
-        concat!("cmd-", $suffix)
+macro_rules! main {
+    ($key:literal) => {
+        if IS_MAC {
+            concat!("cmd-", $key)
+        } else {
+            concat!("ctrl-", $key)
+        }
     };
 }
 
-#[cfg(not(target_os = "macos"))]
-macro_rules! mod_key {
-    ($suffix:literal) => {
-        concat!("ctrl-", $suffix)
+pub fn install(cx: &mut App) {
+    let key = |keys, command: Command, context| KeyBinding::new(keys, command, context);
+    let list = |keys, act, context| key(keys, Command::List(act), context);
+    let mut keys = vec![
+        key(main!("n"), Command::NewTask(None), None),
+        key(main!("shift-n"), Command::PickFiles, None),
+        key(main!("o"), Command::PickFiles, None),
+        key(main!("l"), Command::Go(Place::Tasks), None),
+        key(main!(","), Command::Go(Place::Settings), None),
+        key(main!("q"), Command::Quit, None),
+        key(main!("w"), Command::CloseMain, None),
+        list(main!("r"), ListAct::Refresh, None),
+        list(main!("shift-p"), ListAct::PauseAll, None),
+        list(main!("shift-r"), ListAct::ResumeAll, None),
+        list(main!("f"), ListAct::Search, NOT_TYPING),
+        list(main!("a"), ListAct::SelectAll, NOT_TYPING),
+        list(main!("shift-a"), ListAct::SelectAll, NOT_TYPING),
+        list("delete", ListAct::Delete, NOT_TYPING),
+    ];
+    if IS_MAC {
+        keys.extend([
+            list("backspace", ListAct::Delete, NOT_TYPING),
+            key("cmd-m", Command::Minimize, None),
+            key("cmd-h", Command::HideApp, None),
+            key("cmd-alt-h", Command::HideOthers, None),
+            key("ctrl-cmd-f", Command::Fullscreen, None),
+        ]);
+    } else {
+        keys.push(key("f11", Command::Fullscreen, None));
+    }
+    // A field with several lines would put in a tab and never let the focus go
+    let typing = KeyBindingContextPredicate::parse("Input").ok().map(Rc::new);
+    for (pressed, action) in [("tab", "root::Tab"), ("shift-tab", "root::TabPrev")] {
+        let action = cx.build_action(action, None).ok();
+        keys.extend(action.and_then(|action| {
+            KeyBinding::load(pressed, action, typing.clone(), false, None, cx).ok()
+        }));
+    }
+    cx.bind_keys(keys);
+    update(cx);
+}
+
+pub fn update(cx: &mut App) {
+    let is_hidden = !IS_MAC && prefs(cx).on("hide-app-menu");
+    let menus = if is_hidden {
+        Vec::new()
+    } else {
+        menus(&i18n(cx))
     };
+    cx.set_menus(menus);
 }
 
-pub fn install_app_menus_and_keys(cx: &mut App, t: &I18n, hide_app_menu: bool) {
-    let mut bindings = vec![
-        KeyBinding::new(mod_key!("n"), NewTask, None),
-        KeyBinding::new(mod_key!("shift-n"), NewBtTask, None),
-        KeyBinding::new(mod_key!("o"), OpenTorrentFile, None),
-        KeyBinding::new(mod_key!("l"), ShowTaskList, None),
-        KeyBinding::new(mod_key!("shift-p"), PauseAll, None),
-        KeyBinding::new(mod_key!("shift-r"), ResumeAll, None),
-        KeyBinding::new(mod_key!("shift-a"), SelectAllTasks, Some("!Input")),
-        KeyBinding::new(mod_key!(","), OpenPreferences, None),
-        KeyBinding::new(mod_key!("q"), QuitApp, None),
-        KeyBinding::new(mod_key!("r"), ReloadUi, None),
-        KeyBinding::new(mod_key!("w"), CloseWindow, None),
-        KeyBinding::new(mod_key!("f"), FocusSearch, Some("!Input")),
-        KeyBinding::new(mod_key!("a"), SelectAllTasks, Some("!Input")),
-        KeyBinding::new("delete", DeleteSelected, Some("!Input")),
-    ];
-    if cfg!(target_os = "macos") {
-        bindings.push(KeyBinding::new("backspace", DeleteSelected, Some("!Input")));
-        bindings.push(KeyBinding::new("cmd-m", MinimizeWindow, None));
-        bindings.push(KeyBinding::new("cmd-h", HideApp, None));
-        bindings.push(KeyBinding::new("cmd-alt-h", HideOtherApps, None));
-        bindings.push(KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None));
-    } else {
-        bindings.push(KeyBinding::new("f11", ToggleFullscreen, None));
-    }
-    cx.bind_keys(bindings);
-
-    register_menu_actions(cx);
-    MENU_HIDDEN.store(
-        !cfg!(target_os = "macos") && hide_app_menu,
-        Ordering::Relaxed,
-    );
-    update_native_menus(cx, t);
-}
-
-fn register_menu_actions(cx: &mut App) {
-    cx.on_action(|_: &NewTask, cx| emit(cx, ShellCommand::OpenNewTask(None)));
-    cx.on_action(|_: &NewBtTask, cx| emit(cx, ShellCommand::OpenNewBtTask));
-    cx.on_action(|_: &OpenTorrentFile, cx| emit(cx, ShellCommand::OpenFileDialog));
-    cx.on_action(|_: &CreateTorrent, cx| emit(cx, ShellCommand::OpenCreateTorrent));
-    cx.on_action(|_: &ShowTaskList, cx| emit(cx, ShellCommand::NavigateTasks));
-    cx.on_action(|_: &PauseTask, cx| emit(cx, ShellCommand::PauseSelectedTasks));
-    cx.on_action(|_: &ResumeTask, cx| emit(cx, ShellCommand::ResumeSelectedTasks));
-    cx.on_action(|_: &PauseAll, cx| emit(cx, ShellCommand::PauseAll));
-    cx.on_action(|_: &ResumeAll, cx| emit(cx, ShellCommand::ResumeAll));
-    cx.on_action(|_: &ClearRecentTasks, cx| emit(cx, ShellCommand::ClearRecentTasks));
-    cx.on_action(|_: &OpenPreferences, cx| emit(cx, ShellCommand::NavigatePreferences));
-    cx.on_action(|_: &CheckUpdates, cx| emit(cx, ShellCommand::CheckForUpdates));
-    cx.on_action(|_: &ShowAbout, cx| emit(cx, ShellCommand::ShowAbout));
-    cx.on_action(|_: &ShowMainWindow, cx| emit(cx, ShellCommand::ShowMain));
-    cx.on_action(|_: &HideApp, cx| cx.hide());
-    cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
-    cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &QuitApp, cx| emit(cx, ShellCommand::ConfirmQuit));
-    cx.on_action(|_: &ReloadUi, cx| emit(cx, ShellCommand::ReloadUi));
-    cx.on_action(|_: &CloseWindow, cx| emit(cx, ShellCommand::CloseWindow));
-    cx.on_action(|_: &MinimizeWindow, cx| emit(cx, ShellCommand::MinimizeWindow));
-    cx.on_action(|_: &MaximizeWindow, cx| emit(cx, ShellCommand::MaximizeWindow));
-    cx.on_action(|_: &ToggleFullscreen, cx| emit(cx, ShellCommand::ToggleFullscreen));
-    cx.on_action(|_: &BringAllToFront, cx| emit(cx, ShellCommand::BringAllToFront));
-    cx.on_action(|_: &FocusSearch, cx| emit(cx, ShellCommand::FocusSearch));
-    cx.on_action(|_: &SelectAllTasks, cx| emit(cx, ShellCommand::SelectAllTasks));
-    cx.on_action(|_: &DeleteSelected, cx| emit(cx, ShellCommand::DeleteSelectedTasks));
-    cx.on_action(|_: &ShowQuickPanel, cx| emit(cx, ShellCommand::ToggleFlyout));
-    cx.on_action(|_: &OpenWebsite, _| {
-        super::os_services::open_url_detached("https://risuko.app");
-    });
-    cx.on_action(|_: &OpenDocs, _| {
-        super::os_services::open_url_detached("https://risuko.app/docs");
-    });
-    cx.on_action(|_: &OpenReleaseNotes, _| {
-        super::os_services::open_url_detached("https://github.com/YueMiyuki/Risuko/releases");
-    });
-    cx.on_action(|_: &OpenReportProblem, _| {
-        super::os_services::open_url_detached("https://github.com/YueMiyuki/Risuko/issues");
-    });
-}
-
-fn emit(cx: &App, cmd: ShellCommand) {
-    if let Some(bus) = cx.try_global::<ShellBus>() {
-        bus.send(cmd);
-    }
-}
-
-pub fn set_app_menu_hidden(cx: &mut App, hidden: bool, t: &I18n) {
-    if cfg!(target_os = "macos") {
-        return;
-    }
-    MENU_HIDDEN.store(hidden, Ordering::Relaxed);
-    update_native_menus(cx, t);
-}
-
-fn build_primary_menu(t: &I18n) -> Menu {
-    let mut items = vec![
-        MenuItem::action(t.t("app.about"), ShowAbout),
-        MenuItem::separator(),
-        MenuItem::action(t.t("app.preferences"), OpenPreferences),
-    ];
-    if !updates_via_package_manager() {
-        items.push(MenuItem::action(t.t("app.check-for-updates"), CheckUpdates));
-    }
-    if cfg!(target_os = "macos") {
-        items.extend([
-            MenuItem::separator(),
-            MenuItem::action(t.t("app.hide"), HideApp),
-            MenuItem::action(t.t("app.hide-others"), HideOtherApps),
-            MenuItem::action(t.t("app.show-all"), ShowAllApps),
-            MenuItem::separator(),
-            MenuItem::action(t.t("app.quit"), QuitApp),
-        ]);
-        Menu {
-            name: t.t("menu.app").into(),
-            items,
-            disabled: false,
-        }
-    } else {
-        items.extend([
-            MenuItem::action(t.t("app.show"), ShowMainWindow),
-            MenuItem::separator(),
-            MenuItem::action(t.t("app.quit"), QuitApp),
-        ]);
-        Menu {
-            name: t.t("menu.file").into(),
-            items,
-            disabled: false,
-        }
-    }
-}
-
-fn build_task_menu(t: &I18n) -> Menu {
-    let mut items = vec![
-        MenuItem::action(t.t("task.new-task"), NewTask),
-        MenuItem::action(t.t("task.new-bt-task"), NewBtTask),
-        MenuItem::action(t.t("task.open-file"), OpenTorrentFile),
-        MenuItem::action(t.t("task.create-torrent-menu"), CreateTorrent),
-        MenuItem::separator(),
-        MenuItem::action(t.t("app.task-list"), ShowTaskList),
-        MenuItem::action(t.t("task.pause-task"), PauseTask),
-        MenuItem::action(t.t("task.resume-task"), ResumeTask),
-        MenuItem::action(t.t("task.delete-task"), DeleteSelected),
-        MenuItem::separator(),
-        MenuItem::action(t.t("task.pause-all-task"), PauseAll),
-        MenuItem::action(t.t("task.resume-all-task"), ResumeAll),
-        MenuItem::action(t.t("task.select-all-task"), SelectAllTasks),
-    ];
-    if cfg!(target_os = "macos") {
-        items.push(MenuItem::separator());
-        items.push(MenuItem::action(
-            t.t("task.clear-recent-tasks"),
-            ClearRecentTasks,
-        ));
-    }
-    Menu {
-        name: t.t("menu.task").into(),
-        items,
+fn menus(t: &I18n) -> Vec<Menu> {
+    let item = |key: &str, command| Some(MenuItem::action(t.t(key), command));
+    let mac = |key: &str, command| IS_MAC.then(|| MenuItem::action(t.t(key), command));
+    let line = || Some(MenuItem::separator());
+    let mac_line = || IS_MAC.then(MenuItem::separator);
+    let menu = |key: &str, items: Vec<Option<MenuItem>>| Menu {
+        name: t.t(key).into(),
+        items: items.into_iter().flatten().collect(),
         disabled: false,
-    }
+    };
+    let updates = (!updates_via_package_manager())
+        .then(|| MenuItem::action(t.t("app.check-for-updates"), Command::CheckForUpdates));
+    let show = (!IS_MAC).then(|| MenuItem::action(t.t("app.show"), Command::ShowMain));
+    let list = |key: &str, act| item(key, Command::List(act));
+    vec![
+        menu(
+            if IS_MAC { "menu.app" } else { "menu.file" },
+            vec![
+                item("app.about", Command::About),
+                line(),
+                item("app.preferences", Command::Go(Place::Settings)),
+                updates,
+                mac_line(),
+                mac("app.hide", Command::HideApp),
+                mac("app.hide-others", Command::HideOthers),
+                mac("app.show-all", Command::ShowOthers),
+                show,
+                line(),
+                item("app.quit", Command::Quit),
+            ],
+        ),
+        menu(
+            "menu.task",
+            vec![
+                item("task.new-task", Command::NewTask(None)),
+                item("task.open-file", Command::PickFiles),
+                item("task.create-torrent-menu", Command::CreateTorrent),
+                line(),
+                item("app.task-list", Command::Go(Place::Tasks)),
+                list("task.pause-task", ListAct::Pause),
+                list("task.resume-task", ListAct::Resume),
+                list("task.delete-task", ListAct::Delete),
+                line(),
+                list("task.pause-all-task", ListAct::PauseAll),
+                list("task.resume-all-task", ListAct::ResumeAll),
+                list("task.select-all-task", ListAct::SelectAll),
+                list("task.purge-record", ListAct::ClearFinished),
+            ],
+        ),
+        edit_menu(t),
+        menu(
+            "menu.window",
+            vec![
+                list("window.reload", ListAct::Refresh),
+                item("window.close", Command::CloseMain),
+                item("window.minimize", Command::Minimize),
+                mac("window.zoom", Command::Zoom),
+                item("window.toggle-fullscreen", Command::Fullscreen),
+                item("app.quick-panel", Command::ToggleFlyout),
+                mac_line(),
+                mac("window.front", Command::ShowMain),
+            ],
+        ),
+        menu(
+            "menu.help",
+            vec![
+                item("help.official-website", Command::Visit(WEBSITE)),
+                item("help.manual", Command::Visit(MANUAL)),
+                item("help.release-notes", Command::Visit(RELEASES)),
+                line(),
+                item("help.report-problem", Command::Visit(ISSUES)),
+            ],
+        ),
+    ]
 }
 
-fn build_edit_menu(t: &I18n) -> Menu {
+fn edit_menu(t: &I18n) -> Menu {
     Menu {
         name: t.t("menu.edit").into(),
         items: vec![
-            MenuItem::os_action(
-                t.t("edit.undo"),
-                gpui_kit::component::input::Undo,
-                OsAction::Undo,
-            ),
-            MenuItem::os_action(
-                t.t("edit.redo"),
-                gpui_kit::component::input::Redo,
-                OsAction::Redo,
-            ),
+            MenuItem::os_action(t.t("edit.undo"), Undo, OsAction::Undo),
+            MenuItem::os_action(t.t("edit.redo"), Redo, OsAction::Redo),
             MenuItem::separator(),
-            MenuItem::os_action(
-                t.t("edit.cut"),
-                gpui_kit::component::input::Cut,
-                OsAction::Cut,
-            ),
-            MenuItem::os_action(
-                t.t("edit.copy"),
-                gpui_kit::component::input::Copy,
-                OsAction::Copy,
-            ),
-            MenuItem::os_action(
-                t.t("edit.paste"),
-                gpui_kit::component::input::Paste,
-                OsAction::Paste,
-            ),
-            MenuItem::os_action(
-                t.t("edit.select-all"),
-                gpui_kit::component::input::SelectAll,
-                OsAction::SelectAll,
-            ),
+            MenuItem::os_action(t.t("edit.cut"), Cut, OsAction::Cut),
+            MenuItem::os_action(t.t("edit.copy"), Copy, OsAction::Copy),
+            MenuItem::os_action(t.t("edit.paste"), Paste, OsAction::Paste),
+            MenuItem::os_action(t.t("edit.select-all"), SelectAll, OsAction::SelectAll),
         ],
         disabled: false,
     }
-}
-
-fn build_window_menu(t: &I18n) -> Menu {
-    let mut items = vec![
-        MenuItem::action(t.t("window.reload"), ReloadUi),
-        MenuItem::action(t.t("window.close"), CloseWindow),
-        MenuItem::action(t.t("window.minimize"), MinimizeWindow),
-    ];
-    if cfg!(target_os = "macos") {
-        items.push(MenuItem::action(t.t("window.zoom"), MaximizeWindow));
-    }
-    items.push(MenuItem::action(
-        t.t("window.toggle-fullscreen"),
-        ToggleFullscreen,
-    ));
-    items.push(MenuItem::action(t.t("app.quick-panel"), ShowQuickPanel));
-    if cfg!(target_os = "macos") {
-        items.push(MenuItem::separator());
-        items.push(MenuItem::action(t.t("window.front"), BringAllToFront));
-    }
-    Menu {
-        name: t.t("menu.window").into(),
-        items,
-        disabled: false,
-    }
-}
-
-fn build_help_menu(t: &I18n) -> Menu {
-    Menu {
-        name: t.t("menu.help").into(),
-        items: vec![
-            MenuItem::action(t.t("help.official-website"), OpenWebsite),
-            MenuItem::action(t.t("help.manual"), OpenDocs),
-            MenuItem::action(t.t("help.release-notes"), OpenReleaseNotes),
-            MenuItem::separator(),
-            MenuItem::action(t.t("help.report-problem"), OpenReportProblem),
-        ],
-        disabled: false,
-    }
-}
-
-pub fn update_native_menus(cx: &mut App, t: &I18n) {
-    if !cfg!(target_os = "macos") && MENU_HIDDEN.load(Ordering::Relaxed) {
-        cx.set_menus(Vec::new());
-        return;
-    }
-    cx.set_menus(vec![
-        build_primary_menu(t),
-        build_task_menu(t),
-        build_edit_menu(t),
-        build_window_menu(t),
-        build_help_menu(t),
-    ]);
 }

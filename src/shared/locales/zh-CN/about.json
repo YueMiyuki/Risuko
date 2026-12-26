@@ -1,7 +1,7 @@
 {
 	"tagline": "功能齐全的下载管理器",
 	"engine-version": "引擎版本",
-	"features": "功能特性",
+	"protocols": "支持的协议",
 	"check-updates": "检查更新",
 	"copy-info": "复制版本信息",
 	"copied": "已复制",

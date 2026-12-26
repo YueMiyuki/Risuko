@@ -1,17 +1,16 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+use risuko_engine::config::keys::is_startup_only;
 use serde::Deserialize;
 
 const CONFIG_KEYS_JSON: &str = include_str!("../../../src/shared/configKeys.json");
 const SYNC_CATEGORIES_JSON: &str = include_str!("../../../src/shared/syncCategories.json");
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConfigKeysRegistry {
-    pub user: Vec<String>,
-    pub system: Vec<String>,
-    pub startup_only: Vec<String>,
+// The engine reads the same registry, but does not list it
+#[derive(Deserialize)]
+struct UserKeys {
+    user: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -30,10 +29,6 @@ pub struct SyncCategoriesRegistry {
     pub categories: Vec<SyncCategoryDef>,
 }
 
-pub static CONFIG_KEYS: LazyLock<ConfigKeysRegistry> = LazyLock::new(|| {
-    serde_json::from_str(CONFIG_KEYS_JSON).expect("parse embedded configKeys.json")
-});
-
 pub static SYNC_REGISTRY: LazyLock<SyncCategoriesRegistry> = LazyLock::new(|| {
     serde_json::from_str(SYNC_CATEGORIES_JSON).expect("parse embedded syncCategories.json")
 });
@@ -50,11 +45,12 @@ pub static EFFECTIVE_SYNC_CATEGORIES: LazyLock<Vec<SyncCategoryDef>> = LazyLock:
         .chain(SYNC_REGISTRY.secret_sync_keys.iter())
         .map(String::as_str)
         .collect();
-    let misc: Vec<String> = CONFIG_KEYS
+    let all: UserKeys =
+        serde_json::from_str(CONFIG_KEYS_JSON).expect("parse embedded configKeys.json");
+    let misc: Vec<String> = all
         .user
-        .iter()
+        .into_iter()
         .filter(|k| !categorized.contains(k.as_str()) && !device_local.contains(k.as_str()))
-        .cloned()
         .collect();
     if !misc.is_empty() {
         cats.push(SyncCategoryDef {
@@ -65,18 +61,8 @@ pub static EFFECTIVE_SYNC_CATEGORIES: LazyLock<Vec<SyncCategoryDef>> = LazyLock:
     cats
 });
 
-pub fn is_user_key(key: &str) -> bool {
-    CONFIG_KEYS.user.iter().any(|k| k == key)
-}
-
-pub fn is_system_key(key: &str) -> bool {
-    CONFIG_KEYS.system.iter().any(|k| k == key)
-}
-
 pub fn is_startup_only_key(key: &str) -> bool {
-    CONFIG_KEYS.startup_only.iter().any(|k| k == key)
-        || key == "engine-overrides"
-        || key == "rpc-host"
+    is_startup_only(key) || key == "engine-overrides" || key == "rpc-host"
 }
 
 pub fn categories_for_key(key: &str) -> Vec<String> {
@@ -99,13 +85,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_registries_load_and_have_no_overlap() {
-        let user: HashSet<&str> = CONFIG_KEYS.user.iter().map(String::as_str).collect();
-        let system: HashSet<&str> = CONFIG_KEYS.system.iter().map(String::as_str).collect();
-        assert!(user.is_disjoint(&system));
-        for key in &CONFIG_KEYS.startup_only {
-            assert!(system.contains(key.as_str()), "{key} not in system");
-        }
+    fn every_user_setting_has_a_sync_category_or_stays_on_the_device() {
         assert!(EFFECTIVE_SYNC_CATEGORIES.len() >= 20);
         assert_eq!(categories_for_key("theme"), vec!["appearance"]);
         assert_eq!(categories_for_key("color-scheme-light"), vec!["appearance"]);

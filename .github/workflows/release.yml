@@ -9,9 +9,6 @@ on:
 permissions:
   contents: read
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 concurrency:
   group: release-${{ github.repository }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -27,6 +24,7 @@ jobs:
       desktop_matrix: ${{ steps.targets.outputs.desktop_matrix }}
       cli_matrix: ${{ steps.targets.outputs.cli_matrix }}
       android_matrix: ${{ steps.targets.outputs.android_matrix }}
+      is_latest: ${{ steps.latest.outputs.is_latest }}
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -55,18 +53,39 @@ jobs:
           echo "Releasing $version (tag $tag)"
           printf '{"tag":"%s","version":"%s"}\n' "$tag" "$version" > release-meta.json
 
+      - name: Require the updater signing key
+        if: github.event_name == 'release'
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY != '' || secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [[ "$HAS_SIGNING_KEY" != "true" ]]; then
+            echo "::error::Neither MINISIGN_PRIVATE_KEY nor TAURI_SIGNING_PRIVATE_KEY secret is configured"
+            exit 1
+          fi
+
+      - name: Check whether this is the newest version
+        id: latest
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          newest=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 200 --json tagName --jq '.[].tagName' | sort -V | tail -n1)
+          echo "is_latest=$([[ "$TAG" == "$newest" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
       - name: Select build targets
         id: targets
         shell: bash
         run: |
           set -euo pipefail
           all_desktop='[
-            {"platform":"darwin/x64","os":"macos-latest","target":"x86_64-apple-darwin"},
-            {"platform":"darwin/arm64","os":"macos-latest","target":"aarch64-apple-darwin"},
-            {"platform":"linux/x64","os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},
-            {"platform":"linux/arm64","os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu"},
-            {"platform":"win32/x64","os":"windows-latest","target":"x86_64-pc-windows-msvc"},
-            {"platform":"win32/ia32","os":"windows-latest","target":"i686-pc-windows-msvc"}
+            {"platform":"darwin/x64","label":"darwin-x64","os":"macos-latest","target":"x86_64-apple-darwin"},
+            {"platform":"darwin/arm64","label":"darwin-arm64","os":"macos-latest","target":"aarch64-apple-darwin"},
+            {"platform":"linux/x64","label":"linux-x64","os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},
+            {"platform":"linux/arm64","label":"linux-arm64","os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu"},
+            {"platform":"win32/x64","label":"win32-x64","os":"windows-latest","target":"x86_64-pc-windows-msvc"},
+            {"platform":"win32/ia32","label":"win32-ia32","os":"windows-latest","target":"i686-pc-windows-msvc"}
           ]'
           all_android='[
             {"abi":"arm","label":"arm","task":":app:assembleArmRelease","rust_target":"armv7-linux-androideabi"},
@@ -103,8 +122,6 @@ jobs:
     name: Release (android/${{ matrix.label }})
     needs: meta
     runs-on: ubuntu-22.04
-    env:
-      SCCACHE_ENABLED: ${{ (github.event_name == 'pull_request' && secrets.R2_CACHE_RO_ACCESS_KEY_ID != '' && secrets.R2_CACHE_RO_SECRET_ACCESS_KEY != '') || (github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID != '' && secrets.R2_CACHE_SECRET_ACCESS_KEY != '') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.meta.outputs.android_matrix) }}
@@ -122,74 +139,22 @@ jobs:
       - name: Stamp release version
         run: node scripts/set-version.mjs "${{ needs.meta.outputs.version }}"
 
-      - name: Setup Java
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+      - name: Setup Android
+        uses: ./.github/actions/setup-android
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust-target
         with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Cache Gradle dependencies
-        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
-        with:
-          packages: platform-tools
-
-      - name: Cache Android SDK packages
-        id: android-sdk-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ${{ env.ANDROID_HOME }}/platforms/android-36
-            ${{ env.ANDROID_HOME }}/build-tools/36.0.0
-            ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
-          key: android-sdk-${{ runner.os }}-p36-bt36.0.0-ndk27.2.12479018
-
-      - name: Install Android SDK packages
-        if: steps.android-sdk-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          sdkmanager \
-            "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;27.2.12479018"
-
-      - name: Setup Rust Android target
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
-        with:
-          toolchain: nightly-2026-10-22
-          components: rust-src
-          targets: ${{ matrix.rust_target }}
-
-      - name: Cache cargo registry
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926
-        with:
-          workspaces: "crates -> target"
-          key: android-${{ matrix.abi }}
-          cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
-          save-if: ${{ github.event_name != 'release' }}
-
-      - name: Setup sccache on the R2 build cache
-        if: env.SCCACHE_ENABLED == 'true'
-        uses: ./.github/actions/setup-sccache
-        with:
-          access-key-id: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID || '' }}
-          secret-access-key: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_SECRET_ACCESS_KEY || '' }}
-          read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
-          read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
-
-      - name: Check that Cargo.lock matches the manifests
-        working-directory: crates
-        run: cargo metadata --locked --format-version 1 > /dev/null
+          target: ${{ matrix.rust_target }}
+          cache-key: android-${{ matrix.abi }}
+          sccache-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+          sccache-read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
+          sccache-read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
 
       - name: Build Android release APK
-        shell: bash
         run: node scripts/android-env.mjs ./android/gradlew -p android -PrisukoCargoProfile=${{ needs.meta.outputs.cargo_profile }} ${{ matrix.task }}
         env:
-          ANDROID_NDK_VERSION: 27.2.12479018
-          ANDROID_API_LEVEL: 24
           RISUKO_ANDROID_APPLICATION_ID: ${{ github.event_name == 'pull_request' && 'app.risuko.preview.mobile' || '' }}
 
       - name: Sign Android release APK
@@ -223,94 +188,37 @@ jobs:
           ANDROID_SIGNING_KEY_ALIAS: androiddebugkey
 
       - name: Package Android APK with standardized name
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${{ needs.meta.outputs.version }}"
-          abi="${{ matrix.abi }}"
-          label="${{ matrix.label }}"
-          suffix="${{ github.event_name == 'pull_request' && '-preview' || '' }}"
-          mkdir -p dist/android
-          src="android/app/build/outputs/apk/${abi}/release/app-${abi}-release.apk"
-          if [[ ! -f "$src" ]]; then
-            echo "::error::Signed Android APK not found: $src"
-            find android/app/build/outputs/apk -type f -name '*.apk' -print || true
-            exit 1
-          fi
-          dest="dist/android/Risuko_${version}_android_${label}${suffix}.apk"
-          cp "$src" "$dest"
-          node scripts/write-sha256-sidecar.mjs "$dest"
-          echo "packaged: $dest"
+        run: node scripts/package-release-assets.mjs apk ${{ matrix.rust_target }} ${{ github.event_name == 'pull_request' && '--preview' || '' }}
 
-      - name: Upload Android APK for release
-        if: github.event_name == 'release'
+      - name: Upload Android APK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: release-asset-android-${{ matrix.label }}
-          path: |
-            dist/android/*.apk
-            dist/android/*.apk.sha256
-          retention-days: 1
+          name: ${{ github.event_name == 'release' && format('release-asset-android-{0}', matrix.label) || format('app-android-{0}', matrix.label) }}
+          path: dist/release/Risuko_*
+          retention-days: ${{ github.event_name == 'release' && 1 || 0 }}
           if-no-files-found: error
-
-      - name: Upload Android APK artifact (manual builds)
-        if: github.event_name != 'release'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: app-android-${{ matrix.label }}
-          path: |
-            dist/android/*.apk
-            dist/android/*.apk.sha256
 
       - name: Build Android risuko-cli binary
-        shell: bash
         run: node scripts/android-env.mjs cargo build --manifest-path crates/Cargo.toml --profile ${{ needs.meta.outputs.cargo_profile }} --locked --target ${{ matrix.rust_target }} -p risuko-cli
-        env:
-          ANDROID_NDK_VERSION: 27.2.12479018
-          ANDROID_API_LEVEL: 24
 
       - name: Package Android risuko-cli binary
-        shell: bash
-        run: |
-          set -euo pipefail
-          bin="crates/target/${{ matrix.rust_target }}/${{ needs.meta.outputs.cargo_profile }}/risuko"
-          chmod +x "$bin"
-          mkdir -p dist/android-cli
-          asset="dist/android-cli/risuko-cli-android-${{ matrix.label }}.tar.gz"
-          GZIP=-9 tar czf "$asset" -C "$(dirname "$bin")" risuko -C "$GITHUB_WORKSPACE" LICENSE
-          node scripts/write-sha256-sidecar.mjs "$asset"
-          echo "packaged: $asset"
+        run: node scripts/package-release-assets.mjs cli ${{ matrix.rust_target }} --profile ${{ needs.meta.outputs.cargo_profile }}
 
-      - name: Upload Android risuko-cli for release
-        if: github.event_name == 'release'
+      - name: Upload Android risuko-cli
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: release-asset-cli-${{ matrix.rust_target }}
-          path: |
-            dist/android-cli/*.tar.gz
-            dist/android-cli/*.tar.gz.sha256
-          retention-days: 1
+          name: ${{ github.event_name == 'release' && format('release-asset-cli-{0}', matrix.rust_target) || format('risuko-cli-{0}', matrix.rust_target) }}
+          path: dist/release/risuko-cli-*
+          retention-days: ${{ github.event_name == 'release' && 1 || 0 }}
           if-no-files-found: error
-
-      - name: Upload Android risuko-cli artifact (manual builds)
-        if: github.event_name != 'release'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: risuko-cli-${{ matrix.rust_target }}
-          path: |
-            dist/android-cli/*.tar.gz
-            dist/android-cli/*.tar.gz.sha256
 
   release:
     name: Release (${{ matrix.platform }})
     needs: meta
     runs-on: ${{ matrix.os }}
-    env:
-      SCCACHE_ENABLED: ${{ (github.event_name == 'pull_request' && secrets.R2_CACHE_RO_ACCESS_KEY_ID != '' && secrets.R2_CACHE_RO_SECRET_ACCESS_KEY != '') || (github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID != '' && secrets.R2_CACHE_SECRET_ACCESS_KEY != '') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.meta.outputs.desktop_matrix) }}
-
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -325,41 +233,15 @@ jobs:
       - name: Stamp release version
         run: node scripts/set-version.mjs "${{ needs.meta.outputs.version }}"
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
-        with:
-          toolchain: nightly-2026-10-22
-          components: rust-src
-          targets: ${{ matrix.target }}
-
-      - name: MSVC environment
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
-        with:
-          arch: ${{ matrix.target == 'i686-pc-windows-msvc' && 'x86' || 'amd64' }}
-
-      - name: Cache cargo registry
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926
-        with:
-          workspaces: "crates -> target"
-          key: ${{ matrix.target }}
-          cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
-          save-if: ${{ github.event_name != 'release' }}
-
-      - name: Setup sccache on the R2 build cache
-        if: env.SCCACHE_ENABLED == 'true'
-        uses: ./.github/actions/setup-sccache
-        with:
-          access-key-id: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID || '' }}
-          secret-access-key: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_SECRET_ACCESS_KEY || '' }}
-          read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
-          read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
-
-      - name: Setup fast linker and parallel rustc frontend
-        uses: ./.github/actions/setup-fast-linker
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust-target
         with:
           target: ${{ matrix.target }}
-          optimize-size: "true"
+          cache-key: ${{ matrix.target }}
+          sccache-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+          sccache-read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
+          sccache-read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
 
       - name: Install Linux build dependencies
         if: startsWith(matrix.os, 'ubuntu')
@@ -380,40 +262,11 @@ jobs:
             xdg-utils \
             file
 
-      - name: Setup release packaging tools (Linux)
-        if: startsWith(matrix.os, 'ubuntu') && github.event_name == 'release'
-        shell: bash
-        run: |
-          set -euo pipefail
-          case "${{ matrix.platform }}" in
-            linux/x64)
-              nfpm_asset=nfpm_2.48.0_Linux_x86_64.tar.gz
-              nfpm_sha256=6d7f9a28b2f397934403950fcbba83f598b08d02edbe79a0815b3b4897341750
-              appimage_arch=x86_64
-              appimage_sha256=46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1
-              ;;
-            linux/arm64)
-              nfpm_asset=nfpm_2.48.0_Linux_arm64.tar.gz
-              nfpm_sha256=a9a75213763783b7669719e505474c748c5ad7dc66591a195619deb50f85c2f4
-              appimage_arch=aarch64
-              appimage_sha256=04f45ea45b5aa07bb2b071aed9dbf7a5185d3953b11b47358c1311f11ea94a96
-              ;;
-            *)
-              echo "::error::Unsupported Linux platform ${{ matrix.platform }}"
-              exit 1
-              ;;
-          esac
-          tools_dir="$RUNNER_TEMP/release-tools"
-          mkdir -p "$tools_dir"
-          curl -fsSL -o "$RUNNER_TEMP/nfpm.tar.gz" \
-            "https://github.com/goreleaser/nfpm/releases/download/v2.48.0/$nfpm_asset"
-          echo "$nfpm_sha256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$tools_dir" nfpm
-          curl -fsSL -o "$tools_dir/appimagetool" \
-            "https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-${appimage_arch}.AppImage"
-          echo "$appimage_sha256  $tools_dir/appimagetool" | sha256sum -c -
-          chmod +x "$tools_dir/nfpm" "$tools_dir/appimagetool"
-          echo "$tools_dir" >> "$GITHUB_PATH"
+      - name: Setup Linux packaging tools
+        if: runner.os == 'Linux' && github.event_name == 'release'
+        uses: ./.github/actions/setup-linux-packaging
+        with:
+          appimage: "true"
 
       - name: Setup release packaging tools (Windows)
         if: runner.os == 'Windows'
@@ -430,92 +283,6 @@ jobs:
             Write-Error "makensis.exe not found after installing NSIS"
             exit 1
           }
-
-      - name: Setup minisign and signing key
-        if: github.event_name == 'release'
-        shell: bash
-        env:
-          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY || secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${MINISIGN_PRIVATE_KEY// }" ]]; then
-            echo "::error::Neither MINISIGN_PRIVATE_KEY nor TAURI_SIGNING_PRIVATE_KEY secret is configured"
-            exit 1
-          fi
-          minisign_dir="$RUNNER_TEMP/minisign-0.12"
-          mkdir -p "$minisign_dir"
-          verify_sha256() {
-            if command -v sha256sum >/dev/null 2>&1; then
-              printf '%s  %s\n' "$1" "$2" | sha256sum -c -
-            else
-              printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c -
-            fi
-          }
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
-            case "$RUNNER_ARCH" in
-              X64) minisign_arch=x86_64 ;;
-              ARM64) minisign_arch=aarch64 ;;
-              *) echo "::error::Unsupported Linux runner arch $RUNNER_ARCH"; exit 1 ;;
-            esac
-            archive="minisign-0.12-linux.tar.gz"
-            curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/jedisct1/minisign/releases/download/0.12/$archive"
-            (cd "$RUNNER_TEMP" && verify_sha256 "9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73" "$archive")
-            tar -xzf "$RUNNER_TEMP/$archive" -C "$minisign_dir" --strip-components=2 "minisign-linux/${minisign_arch}/minisign"
-            chmod +x "$minisign_dir/minisign"
-            "$minisign_dir/minisign" -v
-            echo "$minisign_dir" >> "$GITHUB_PATH"
-          elif [[ "$RUNNER_OS" == "macOS" ]]; then
-            if [[ "$RUNNER_ARCH" != "ARM64" ]]; then
-              echo "::error::Unsupported macOS runner arch $RUNNER_ARCH for minisign 0.12 archive"
-              exit 1
-            fi
-            archive="minisign-0.12-macos.zip"
-            curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/jedisct1/minisign/releases/download/0.12/$archive"
-            (cd "$RUNNER_TEMP" && verify_sha256 "89000b19535765f9cffc65a65d64a820f433ef6db8020667f7570e06bf6aac63" "$archive")
-            unzip -ojq "$RUNNER_TEMP/$archive" minisign -d "$minisign_dir"
-            chmod +x "$minisign_dir/minisign"
-            "$minisign_dir/minisign" -v
-            echo "$minisign_dir" >> "$GITHUB_PATH"
-          elif [[ "$RUNNER_OS" == "Windows" ]]; then
-            case "$RUNNER_ARCH" in
-              X64) minisign_arch=x86_64 ;;
-              ARM64) minisign_arch=aarch64 ;;
-              *) echo "::error::Unsupported Windows runner arch $RUNNER_ARCH"; exit 1 ;;
-            esac
-            archive="minisign-0.12-win64.zip"
-            curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/jedisct1/minisign/releases/download/0.12/$archive"
-            (cd "$RUNNER_TEMP" && verify_sha256 "37b600344e20c19314b2e82813db2bfdcc408b77b876f7727889dbd46d539479" "$archive")
-            /c/Windows/System32/tar.exe -xf "$(cygpath -w "$RUNNER_TEMP/$archive")" -C "$(cygpath -w "$minisign_dir")" --strip-components=2 "minisign-win64/${minisign_arch}/minisign.exe"
-            "$minisign_dir/minisign.exe" -v
-            win_dir=$(cygpath -w "$minisign_dir" 2>/dev/null || printf '%s' "$minisign_dir")
-            echo "$win_dir" >> "$GITHUB_PATH"
-          else
-            echo "::error::Unsupported runner OS $RUNNER_OS"
-            exit 1
-          fi
-          umask 077
-          key_path=$(node -e '
-            const fs = require("node:fs");
-            const path = require("node:path");
-            const raw = (process.env.MINISIGN_PRIVATE_KEY || "").trim();
-            const decoded = raw.startsWith("untrusted comment:")
-              ? raw
-              : Buffer.from(raw, "base64").toString("utf8").trim();
-            if (!decoded.startsWith("untrusted comment:")) {
-              console.error("Signing key is neither raw nor base64-encoded minisign format");
-              process.exit(1);
-            }
-            const out = path.join(process.env.RUNNER_TEMP, "minisign.key");
-            fs.writeFileSync(out, decoded.replace(/\r\n/g, "\n") + "\n", { mode: 0o600 });
-            process.stdout.write(out);
-          ')
-          chmod 600 "$key_path" || true
-          echo "RISUKO_MINISIGN_KEY_PATH=$key_path" >> "$GITHUB_ENV"
-
-      - name: Check that Cargo.lock matches the manifests
-        shell: bash
-        working-directory: crates
-        run: cargo metadata --locked --format-version 1 > /dev/null
 
       - name: Setup Apple code signing
         if: runner.os == 'macOS' && github.event_name == 'release'
@@ -535,129 +302,9 @@ jobs:
 
       - name: Bundle native desktop artifacts
         run: node scripts/bundle-desktop.mjs --target ${{ matrix.target }} --profile ${{ needs.meta.outputs.cargo_profile }} ${{ github.event_name == 'release' && runner.os == 'macOS' && '--dmg' || '' }}
-        env:
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD || secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-
-      - name: Verify local bundle output exists
-        shell: bash
-        run: |
-          set -euo pipefail
-          bundle_dir="crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/bundle"
-          if [ ! -d "$bundle_dir" ]; then
-            echo "::error::No bundle output found at $bundle_dir"
-            ls -la "crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}" || true
-            exit 1
-          fi
-          find "$bundle_dir" -maxdepth 3 -type f | sed 's/^/built: /'
 
       - name: Package canonical desktop assets
-        shell: bash
-        env:
-          MATRIX_PLATFORM: ${{ matrix.platform }}
-          MATRIX_TARGET: ${{ matrix.target }}
-          CARGO_PROFILE: ${{ needs.meta.outputs.cargo_profile }}
-          GITHUB_REF: ${{ github.ref }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-          RELEASE_TAGGED: ${{ github.event_name == 'release' }}
-        run: node scripts/package-release-assets.mjs
-
-      - name: Write app bundle SHA-256 sidecar
-        shell: bash
-        run: |
-          set -euo pipefail
-          node scripts/write-sha256-sidecar.mjs "$APP_ASSET"
-
-      - name: Write macOS DMG SHA-256 sidecar
-        if: env.DMG_ASSET != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-          node scripts/write-sha256-sidecar.mjs "$DMG_ASSET"
-
-      - name: Emit updater manifest fragment
-        if: github.event_name == 'release'
-        shell: bash
-        env:
-          MATRIX_TARGET: ${{ matrix.target }}
-          APP_ASSET: ${{ env.APP_ASSET }}
-          UPDATER_SIG_FILE: ${{ env.UPDATER_SIG_FILE }}
-        run: |
-          set -euo pipefail
-          triple="$MATRIX_TARGET"
-          arch="${triple%%-*}"
-          case "$triple" in
-            *apple-darwin) tos=darwin ;;
-            *windows*)     tos=windows ;;
-            *linux*)       tos=linux ;;
-            *) echo "::error::unknown target triple $triple"; exit 1 ;;
-          esac
-          key="${tos}-${arch}"
-          signature=$(tr -d '\n' < "$UPDATER_SIG_FILE")
-          mkdir -p fragments
-          printf '{"key":"%s","asset":"%s","signature":"%s"}' "$key" "$APP_ASSET" "$signature" > "fragments/$key.json"
-          echo "fragment: fragments/${key}.json -> $APP_ASSET"
-
-      - name: Upload updater fragment
-        if: github.event_name == 'release'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: updater-fragment-${{ matrix.target }}
-          path: fragments/*.json
-
-      - name: Upload standardized app bundle for release
-        if: github.event_name == 'release'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: release-asset-desktop-${{ matrix.target }}
-          path: |
-            ${{ env.APP_ASSET }}
-            ${{ env.APP_ASSET }}.sha256
-            ${{ env.APP_ASSET }}.sig
-            ${{ env.EXTRA_APP_ASSETS }}
-          retention-days: 1
-          if-no-files-found: error
-
-      - name: Upload Linux packages for the APT/RPM repos
-        if: runner.os == 'Linux' && github.event_name == 'release'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: linux-packages-${{ matrix.target }}
-          path: ${{ env.LINUX_PACKAGE_ASSETS }}
-          if-no-files-found: error
-
-      - name: Upload standardized app bundle artifact (manual builds)
-        if: github.event_name != 'release'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: app-${{ env.APP_PLATFORM_LABEL }}
-          path: |
-            ${{ env.APP_ASSET }}
-            ${{ env.APP_ASSET }}.sha256
-
-      - name: Write Windows portable SHA-256 sidecar
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          node scripts/write-sha256-sidecar.mjs "$PORTABLE_ASSET"
-
-      - name: Sign Windows portable exe
-        if: runner.os == 'Windows' && github.event_name == 'release'
-        shell: bash
-        env:
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD || secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          VERSION: ${{ needs.meta.outputs.version }}
-        run: |
-          set -euo pipefail
-          printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S -H -s "$RISUKO_MINISIGN_KEY_PATH" -m "$PORTABLE_ASSET" -t "file:${PORTABLE_ASSET}	version:${VERSION}" -x "$PORTABLE_ASSET.raw.sig"
-          node -e 'const fs = require("node:fs"); const raw = fs.readFileSync(process.argv[1], "utf8").trim(); fs.writeFileSync(process.argv[2], Buffer.from(raw, "utf8").toString("base64") + "\n");' "$PORTABLE_ASSET.raw.sig" "$PORTABLE_ASSET.sig"
-          rm -f "$PORTABLE_ASSET.raw.sig"
-          test -s "$PORTABLE_ASSET.sig"
-
-      - name: Clean up minisign key
-        if: always() && github.event_name == 'release'
-        shell: bash
-        run: rm -f "${RISUKO_MINISIGN_KEY_PATH:-$RUNNER_TEMP/minisign.key}"
+        run: node scripts/package-release-assets.mjs desktop ${{ matrix.target }} --profile ${{ needs.meta.outputs.cargo_profile }} ${{ github.event_name == 'release' && '--release' || '' }}
 
       - name: Clean up Apple signing keychain
         if: always() && runner.os == 'macOS' && github.event_name == 'release'
@@ -668,39 +315,21 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/apple-signing"
 
-      - name: Upload Windows portable exe for release
-        if: runner.os == 'Windows' && github.event_name == 'release'
+      - name: Upload desktop app
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: release-asset-portable-${{ matrix.target }}
-          path: |
-            ${{ env.PORTABLE_ASSET }}
-            ${{ env.PORTABLE_ASSET }}.sha256
-            ${{ env.PORTABLE_ASSET }}.sig
-          retention-days: 1
+          name: ${{ github.event_name == 'release' && format('release-asset-desktop-{0}', matrix.target) || format('app-{0}', matrix.label) }}
+          path: dist/release/*
+          retention-days: ${{ github.event_name == 'release' && 1 || 0 }}
           if-no-files-found: error
 
-      - name: Upload Windows portable exe artifact (manual builds)
-        if: runner.os == 'Windows' && github.event_name != 'release'
+      - name: Upload Linux packages for the APT/RPM repos
+        if: runner.os == 'Linux' && github.event_name == 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: app-portable-${{ env.APP_PLATFORM_LABEL }}
-          path: |
-            ${{ env.PORTABLE_ASSET }}
-            ${{ env.PORTABLE_ASSET }}.sha256
-
-      - name: Dump macOS DMG diagnostics on failure
-        if: failure() && startsWith(matrix.platform, 'darwin')
-        shell: bash
-        run: |
-          set -euxo pipefail
-          dmg_dir="crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/bundle/dmg"
-          if [ -d "$dmg_dir" ]; then
-            echo "== DMG bundle directory =="
-            ls -la "$dmg_dir" || true
-          else
-            echo "DMG directory not found: $dmg_dir"
-          fi
+          name: linux-packages-${{ matrix.target }}
+          path: dist/linux-packages/
+          if-no-files-found: error
 
   release-cli:
     name: Release (cli ${{ matrix.platform }})
@@ -709,7 +338,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.meta.outputs.cli_matrix) }}
-
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -724,16 +352,15 @@ jobs:
       - name: Stamp release version
         run: node scripts/set-version.mjs "${{ needs.meta.outputs.version }}"
 
-      - name: Setup Rust for ${{ matrix.target }}
+      - name: Setup Rust
         uses: ./.github/actions/setup-rust-target
         with:
           target: ${{ matrix.target }}
           cache-key: cli-${{ matrix.target }}
-          sccache-access-key-id: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID || '' }}
-          sccache-secret-access-key: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_SECRET_ACCESS_KEY || '' }}
+          sccache-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
           sccache-read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
           sccache-read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
-          use-zigbuild: ${{ runner.os == 'Linux' && 'true' || 'false' }}
 
       - name: Build risuko-cli binary
         if: runner.os != 'Linux'
@@ -770,112 +397,28 @@ jobs:
           fi
           rm -rf "$RUNNER_TEMP/apple-signing"
 
-      - name: Package risuko-cli binary (unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          bin="crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko"
-          chmod +x "$bin"
-          case "${{ matrix.platform }}" in
-            darwin/arm64) label="darwin-arm64" ;;
-            darwin/x64)   label="darwin-x64" ;;
-            linux/x64)    label="linux-x64" ;;
-            linux/arm64)  label="linux-arm64" ;;
-            *)            label="${{ matrix.target }}" ;;
-          esac
-          GZIP=-9 tar czf "risuko-cli-${label}.tar.gz" -C "$(dirname "$bin")" risuko -C "$GITHUB_WORKSPACE" LICENSE
-          echo "CLI_ASSET=risuko-cli-${label}.tar.gz" >> "$GITHUB_ENV"
-
-      - name: Cache nfpm
+      - name: Setup Linux packaging tools
         if: runner.os == 'Linux' && github.event_name == 'release'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        uses: ./.github/actions/setup-linux-packaging
+
+      - name: Package risuko-cli
+        run: node scripts/package-release-assets.mjs cli ${{ matrix.target }} --profile ${{ needs.meta.outputs.cargo_profile }} ${{ github.event_name == 'release' && '--release' || '' }}
+
+      - name: Upload risuko-cli
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          path: ~/.local/share/risuko-nfpm
-          key: nfpm-v2.48.0-${{ matrix.platform }}
-
-      - name: Package risuko-cli for the APT/RPM repos
-        if: runner.os == 'Linux' && github.event_name == 'release'
-        shell: bash
-        env:
-          VERSION: ${{ needs.meta.outputs.version }}
-          CLI_BINARY: crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko
-        run: |
-          set -euo pipefail
-          case "${{ matrix.platform }}" in
-            linux/x64)
-              NFPM_ARCH=amd64
-              nfpm_asset=nfpm_2.48.0_Linux_x86_64.tar.gz
-              nfpm_sha256=6d7f9a28b2f397934403950fcbba83f598b08d02edbe79a0815b3b4897341750
-              ;;
-            linux/arm64)
-              NFPM_ARCH=arm64
-              nfpm_asset=nfpm_2.48.0_Linux_arm64.tar.gz
-              nfpm_sha256=a9a75213763783b7669719e505474c748c5ad7dc66591a195619deb50f85c2f4
-              ;;
-            *)
-              echo "::error::No nfpm build for ${{ matrix.platform }}"
-              exit 1
-              ;;
-          esac
-          export NFPM_ARCH
-          cache_dir="$HOME/.local/share/risuko-nfpm"
-          if [[ ! -x "$cache_dir/nfpm" ]]; then
-            mkdir -p "$cache_dir"
-            curl -fsSL -o "$RUNNER_TEMP/nfpm.tar.gz" \
-              "https://github.com/goreleaser/nfpm/releases/download/v2.48.0/$nfpm_asset"
-            echo "$nfpm_sha256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
-            tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$cache_dir" nfpm
-          fi
-          install -Dm755 "$CLI_BINARY" nfpm-staging/risuko-cli
-          mkdir -p cli-packages
-          for packager in deb rpm; do
-            "$cache_dir/nfpm" package --config crates/risuko-cli/nfpm.yaml \
-              --packager "$packager" --target cli-packages/
-          done
+          name: ${{ github.event_name == 'release' && format('release-asset-cli-{0}', matrix.target) || format('risuko-cli-{0}', matrix.target) }}
+          path: dist/release/*
+          retention-days: ${{ github.event_name == 'release' && 1 || 0 }}
+          if-no-files-found: error
 
       - name: Upload risuko-cli packages for the APT/RPM repos
         if: runner.os == 'Linux' && github.event_name == 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: linux-packages-cli-${{ matrix.target }}
-          path: cli-packages/
+          path: dist/linux-packages/
           if-no-files-found: error
-
-      - name: Package risuko-cli binary (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $bin = "crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko.exe"
-          $label = "win32-x64"
-          Compress-Archive -Path $bin, LICENSE -DestinationPath "risuko-cli-${label}.zip"
-          echo "CLI_ASSET=risuko-cli-${label}.zip" >> $env:GITHUB_ENV
-
-      - name: Write risuko-cli SHA-256 sidecar
-        shell: bash
-        run: |
-          set -euo pipefail
-          node scripts/write-sha256-sidecar.mjs "$CLI_ASSET"
-
-      - name: Upload risuko-cli for release
-        if: github.event_name == 'release'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: release-asset-cli-${{ matrix.target }}
-          path: |
-            ${{ env.CLI_ASSET }}
-            ${{ env.CLI_ASSET }}.sha256
-          retention-days: 1
-          if-no-files-found: error
-
-      - name: Upload risuko-cli artifact (manual builds)
-        if: github.event_name != 'release'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: risuko-cli-${{ matrix.target }}
-          path: |
-            ${{ env.CLI_ASSET }}
-            ${{ env.CLI_ASSET }}.sha256
 
   publish-release-assets:
     name: Upload release assets
@@ -902,27 +445,35 @@ jobs:
           pattern: release-asset-*
           merge-multiple: true
 
-      - name: Stage flat release assets
-        shell: bash
+      - name: Install minisign
         run: |
           set -euo pipefail
-          mkdir -p flat-assets
-          find release-assets -type f -exec cp -f {} flat-assets/ \;
-          shopt -s nullglob
-          files=(flat-assets/*)
-          if (( ${#files[@]} == 0 )); then
-            echo "::error::No release assets found to upload"
-            exit 1
-          fi
-          ls -la flat-assets
+          curl -fsSL -o "$RUNNER_TEMP/minisign.tar.gz" https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-linux.tar.gz
+          echo "9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73  $RUNNER_TEMP/minisign.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/minisign"
+          tar -xzf "$RUNNER_TEMP/minisign.tar.gz" -C "$RUNNER_TEMP/minisign" --strip-components=2 minisign-linux/x86_64/minisign
+          echo "$RUNNER_TEMP/minisign" >> "$GITHUB_PATH"
+
+      - name: Sign updater assets and write latest.json
+        run: node scripts/sign-release-assets.mjs release-assets latest.json
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY || secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD || secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          REPO: ${{ github.repository }}
 
       - name: Upload assets to GitHub Release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
-          files: flat-assets/*
+          files: release-assets/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload latest.json to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ needs.meta.outputs.tag }}" latest.json --clobber --repo "${{ github.repository }}"
 
       - name: Append download table to GitHub Release
         shell: bash
@@ -933,51 +484,13 @@ jobs:
         run: |
           set -euo pipefail
           gh release view "$TAG" --repo "$REPO" --json body --jq .body > "$RUNNER_TEMP/release-body-in.md"
-          node scripts/append-release-downloads.mjs flat-assets "$RUNNER_TEMP/release-body-in.md" "$RUNNER_TEMP/release-body-out.md"
+          node scripts/append-release-downloads.mjs release-assets "$RUNNER_TEMP/release-body-in.md" "$RUNNER_TEMP/release-body-out.md"
           gh release edit "$TAG" --repo "$REPO" --notes-file "$RUNNER_TEMP/release-body-out.md"
-
-  updater-manifest:
-    name: Build updater latest.json
-    needs: [meta, release, publish-release-assets]
-    if: github.event_name == 'release'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Check out Git repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
-        with:
-          node-version: 24
-
-      - name: Download updater fragments
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          path: fragments
-          pattern: updater-fragment-*
-          merge-multiple: true
-
-      - name: Build latest.json
-        shell: bash
-        run: node scripts/build-updater-manifest.mjs fragments latest.json
-        env:
-          VERSION: ${{ needs.meta.outputs.version }}
-          REPO: ${{ github.repository }}
-
-      - name: Upload latest.json to GitHub Release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ needs.meta.outputs.tag }}" latest.json --clobber --repo "${{ github.repository }}"
 
   homebrew:
     name: Bump Homebrew tap
-    needs: [meta, release, release-cli, publish-release-assets, updater-manifest]
-    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: [meta, release, release-cli, publish-release-assets]
+    if: github.event_name == 'release' && !github.event.release.prerelease && needs.meta.outputs.is_latest == 'true'
     uses: ./.github/workflows/bump-homebrew-tap.yml
     with:
       tag: ${{ needs.meta.outputs.tag }}
@@ -1018,7 +531,7 @@ jobs:
 
   r2-mirror:
     name: Mirror release to R2
-    needs: [meta, release, release-cli, android-release, publish-release-assets, updater-manifest]
+    needs: [meta, release, release-cli, android-release, publish-release-assets]
     if: github.event_name == 'release'
     uses: ./.github/workflows/mirror-release-r2.yml
     with:
@@ -1029,7 +542,7 @@ jobs:
 
   sync-version:
     name: Commit version bump (${{ matrix.branch }})
-    needs: [meta, release, release-cli, android-release, publish-release-assets, updater-manifest]
+    needs: [meta, release, release-cli, android-release, publish-release-assets]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:

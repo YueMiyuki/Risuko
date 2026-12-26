@@ -1,3 +1,8 @@
 {
-	"copy": "Sao chép"
+	"undo": "Hoàn tác",
+	"redo": "Làm lại",
+	"cut": "Cắt",
+	"copy": "Sao chép",
+	"paste": "Dán",
+	"select-all": "Chọn tất cả"
 }
