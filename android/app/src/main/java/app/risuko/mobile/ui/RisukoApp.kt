@@ -4,10 +4,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -56,6 +52,7 @@ import app.risuko.mobile.ui.screens.ShareScreen
 import app.risuko.mobile.ui.screens.StatsScreen
 import app.risuko.mobile.ui.screens.TaskDetailScreen
 import app.risuko.mobile.ui.screens.TasksScreen
+import app.risuko.mobile.ui.theme.pageSlot
 import kotlinx.coroutines.flow.update
 
 internal enum class Tab(val label: String, val icon: ImageVector) {
@@ -282,19 +279,20 @@ private fun Home(
                 },
                 floatingActionButton = { AddButton(viewModel, texts, nav, platform) },
             ) { padding ->
-                Box(Modifier.padding(padding).consumeWindowInsets(padding).imePadding()) {
+                val place = if (nav.isHealthOpen) Tab.entries.size else nav.tab.ordinal
+                Box(
+                    Modifier
+                        .padding(padding)
+                        .consumeWindowInsets(padding)
+                        .imePadding()
+                        .pageSlot(place, isVertical = isWide),
+                ) {
                     if (nav.isHealthOpen) {
                         HealthScreen(texts, viewModel, { nav.isHealthOpen = false }, nav::openSetting)
                     } else {
-                        AnimatedContent(
-                            targetState = nav.tab,
-                            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(90)) },
-                            label = "tab",
-                        ) { tab ->
-                            tabs.SaveableStateProvider(tab) {
-                                Column(Modifier.fillMaxSize()) {
-                                    TabPage(tab, viewModel, texts, nav, platform, tasks)
-                                }
+                        tabs.SaveableStateProvider(nav.tab) {
+                            Column(Modifier.fillMaxSize()) {
+                                TabPage(nav.tab, viewModel, texts, nav, platform, tasks)
                             }
                         }
                     }

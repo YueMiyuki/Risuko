@@ -2,6 +2,7 @@ package app.risuko.mobile.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,6 +39,7 @@ import app.risuko.mobile.ui.theme.Panel
 import app.risuko.mobile.ui.theme.RowItem
 import app.risuko.mobile.ui.theme.ScreenBar
 import app.risuko.mobile.ui.theme.groupShape
+import app.risuko.mobile.ui.theme.pageSlot
 
 // The settings that need their own block and have one here
 private val OwnBlocks = setOf(
@@ -85,72 +87,78 @@ fun SettingsScreen(env: SettingsEnv, target: String?, onTargetShown: () -> Unit)
         onTargetShown()
     }
 
-    val shown = tab
-    if (shown != null && sections.isNotEmpty()) {
-        BackPage(
-            onBack = {
+    val shown = tab?.takeIf { sections.isNotEmpty() }
+    Column(Modifier.fillMaxSize().pageSlot(if (shown == null) 0 else 1)) {
+        if (shown != null) {
+            // Done once: coming back to the page keeps where the user scrolled to
+            CategoryPage(env, sections, shown, key, onScrolled = { key = null }) {
                 tab = null
                 key = null
-            },
-        ) {
-            ScreenBar(
-                title = texts.t(tabsOf(sections).firstOrNull { it.first == shown }?.second.orEmpty()),
-                backLabel = texts.t("sync.login-back"),
-                onBack = {
-                    tab = null
-                    key = null
-                },
-            )
-            val groups = remember(sections, shown) { groupsOf(sections, shown) }
-            val list = rememberLazyListState()
-            // Done once: coming back to the page keeps where the user scrolled to
-            ScrollTo(list, groups, key) { key = null }
-            LazyColumn(
-                state = list,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = Inset.Page, end = Inset.Page, bottom = Gap.Region),
-                verticalArrangement = Arrangement.spacedBy(Gap.Bound),
-            ) {
-                for ((index, group) in groups.withIndex()) {
-                    item(key = "title-$index", contentType = "title") {
-                        if (group.title.isEmpty()) {
-                            Spacer(Modifier.height(Gap.Group))
-                        } else {
-                            GroupTitle(texts.t(group.title))
-                        }
+            }
+            return@Column
+        }
+        ScreenBar(texts.t("app.nav-settings"))
+        Field(
+            value = query,
+            onChange = { query = it },
+            label = "",
+            placeholder = texts.t("preferences.search-placeholder"),
+            modifier = Modifier.padding(horizontal = Inset.Page, vertical = Gap.Peer),
+            trailing = {
+                if (query.isNotEmpty()) {
+                    IconButton(onClick = { query = "" }) {
+                        Icon(RisukoIcons.Close, contentDescription = texts.t("preferences.search-clear"))
                     }
-                    itemsIndexed(group.settings, key = { _, it -> it.key }, contentType = { _, it -> it.kind }) { at, setting ->
-                        Panel(shape = groupShape(at == 0, at == group.settings.lastIndex)) {
-                            SettingEntry(env, setting)
-                        }
+                } else {
+                    Icon(RisukoIcons.Search, contentDescription = null)
+                }
+            },
+        )
+        if (query.isBlank()) {
+            Categories(env, tabsOf(sections)) { tab = it }
+        } else {
+            SearchResults(env, query, ::open)
+        }
+    }
+}
+
+@Composable
+private fun CategoryPage(
+    env: SettingsEnv,
+    sections: List<SettingsSection>,
+    tab: String,
+    key: String?,
+    onScrolled: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val texts = env.texts
+    BackPage(onBack) {
+        val title = tabsOf(sections).firstOrNull { it.first == tab }?.second.orEmpty()
+        ScreenBar(texts.t(title), texts.t("sync.login-back"), onBack)
+        val groups = remember(sections, tab) { groupsOf(sections, tab) }
+        val list = rememberLazyListState()
+        ScrollTo(list, groups, key, onScrolled)
+        LazyColumn(
+            state = list,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = Inset.Page, end = Inset.Page, bottom = Gap.Region),
+            verticalArrangement = Arrangement.spacedBy(Gap.Bound),
+        ) {
+            for ((index, group) in groups.withIndex()) {
+                item(key = "title-$index", contentType = "title") {
+                    if (group.title.isEmpty()) {
+                        Spacer(Modifier.height(Gap.Group))
+                    } else {
+                        GroupTitle(texts.t(group.title))
+                    }
+                }
+                itemsIndexed(group.settings, key = { _, it -> it.key }, contentType = { _, it -> it.kind }) { at, setting ->
+                    Panel(shape = groupShape(at == 0, at == group.settings.lastIndex)) {
+                        SettingEntry(env, setting)
                     }
                 }
             }
         }
-        return
-    }
-
-    ScreenBar(texts.t("app.nav-settings"))
-    Field(
-        value = query,
-        onChange = { query = it },
-        label = "",
-        placeholder = texts.t("preferences.search-placeholder"),
-        modifier = Modifier.padding(horizontal = Inset.Page, vertical = Gap.Peer),
-        trailing = {
-            if (query.isNotEmpty()) {
-                IconButton(onClick = { query = "" }) {
-                    Icon(RisukoIcons.Close, contentDescription = texts.t("preferences.search-clear"))
-                }
-            } else {
-                Icon(RisukoIcons.Search, contentDescription = null)
-            }
-        },
-    )
-    if (query.isBlank()) {
-        Categories(env, tabsOf(sections)) { tab = it }
-    } else {
-        SearchResults(env, query, ::open)
     }
 }
 

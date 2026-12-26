@@ -25,7 +25,7 @@ class TasksState(private val scope: CoroutineScope) {
             .conflate()
             .collect { query ->
                 Api.listTasks(query).onSuccess { answer ->
-                    list_.value = answer
+                    list_.value = answer.copy(view = query.view)
                     // What a filter or a removal took out of sight is not acted on
                     selection_.update { picked -> picked.intersect(answer.tasks.mapTo(HashSet()) { it.gid }) }
                 }

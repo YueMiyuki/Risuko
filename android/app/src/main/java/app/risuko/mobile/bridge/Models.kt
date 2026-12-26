@@ -75,6 +75,7 @@ data class StatUpdate(
 )
 
 data class TaskList(
+    val view: TaskFilter = TaskFilter.All,
     val tasks: List<TaskView> = emptyList(),
     val tags: List<String> = emptyList(),
     val stat: StatUpdate = StatUpdate(),
@@ -256,6 +257,8 @@ data class ShareFile(val name: String, val size: Long)
 
 // The core takes the session back as it gave it
 data class ShareSession(val deviceCode: String, val files: List<ShareFile>, val json: JSONObject)
+
+class EngineInfo(val version: String, val protocols: List<String>)
 
 class QrMatrix(val width: Int, val modules: BooleanArray)
 

@@ -2,10 +2,10 @@ package app.risuko.mobile.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -45,6 +45,7 @@ import app.risuko.mobile.ui.tasks.openLabel
 import app.risuko.mobile.ui.theme.FabClearance
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
+import app.risuko.mobile.ui.theme.pageSlot
 
 @Composable
 fun TasksScreen(
@@ -82,34 +83,42 @@ fun TasksScreen(
         }
         FilterRow(texts, viewModel, list, query)
 
-        if (list.tasks.isEmpty()) {
-            // Nothing is said before the engine has answered once
-            if (isInitialized) NoTasks(texts, Modifier.weight(1f))
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth().weight(1f),
-                contentPadding = PaddingValues(
-                    start = Inset.Page,
-                    end = Inset.Page,
-                    top = Gap.Group,
-                    bottom = if (selection.isEmpty()) FabClearance else Gap.Group,
-                ),
-                verticalArrangement = Arrangement.spacedBy(Gap.Peer),
-            ) {
-                items(list.tasks, key = { it.gid }, contentType = { "task" }) { task ->
-                    TaskRow(
-                        task = task,
-                        texts = texts,
-                        isSelected = if (selection.isEmpty()) null else task.gid in selection,
-                        action = mainAction(context, task, viewModel, texts),
-                        flight = flight,
-                        onClick = {
-                            if (selection.isEmpty()) onOpenDetail(task.gid) else viewModel.tasks.toggleSelected(task.gid)
-                        },
-                        onLongClick = { viewModel.tasks.toggleSelected(task.gid) },
-                        onDelete = { delete(listOf(task)) },
-                    )
+        Box(Modifier.weight(1f).pageSlot(list.view.ordinal)) {
+            // Read here, or the list would show new rows a frame before its slot moves
+            val tasks = list.tasks
+            if (tasks.isNotEmpty()) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = Inset.Page,
+                        end = Inset.Page,
+                        top = Gap.Group,
+                        bottom = if (selection.isEmpty()) FabClearance else Gap.Group,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(Gap.Peer),
+                ) {
+                    items(tasks, key = { it.gid }, contentType = { "task" }) { task ->
+                        TaskRow(
+                            task = task,
+                            texts = texts,
+                            isSelected = if (selection.isEmpty()) null else task.gid in selection,
+                            action = mainAction(context, task, viewModel, texts),
+                            flight = flight,
+                            onClick = {
+                                if (selection.isEmpty()) {
+                                    onOpenDetail(task.gid)
+                                } else {
+                                    viewModel.tasks.toggleSelected(task.gid)
+                                }
+                            },
+                            onLongClick = { viewModel.tasks.toggleSelected(task.gid) },
+                            onDelete = { delete(listOf(task)) },
+                        )
+                    }
                 }
+            } else if (isInitialized) {
+                // Nothing is said before the engine has answered once
+                NoTasks(texts)
             }
         }
 
@@ -140,9 +149,9 @@ fun TasksScreen(
 }
 
 @Composable
-private fun NoTasks(texts: Texts, modifier: Modifier) {
+private fun NoTasks(texts: Texts) {
     Column(
-        modifier = modifier.fillMaxWidth().padding(Inset.Empty),
+        modifier = Modifier.fillMaxSize().padding(Inset.Empty),
         verticalArrangement = Arrangement.spacedBy(Gap.Group, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {

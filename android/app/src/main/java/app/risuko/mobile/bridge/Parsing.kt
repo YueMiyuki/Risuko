@@ -298,6 +298,11 @@ private fun parseThemeSide(json: JSONObject): ThemeSide {
 internal fun parsePalettes(json: JSONObject) =
     Palettes(parseThemeSide(json.getJSONObject("light")), parseThemeSide(json.getJSONObject("dark")))
 
+internal fun parseEngineInfo(json: JSONObject) = EngineInfo(
+    version = json.text("version").removePrefix("risuko-engine/"),
+    protocols = json.strings("enabledFeatures"),
+)
+
 internal fun parseQr(json: JSONObject): QrMatrix {
     val width = json.count("width")
     val modules = json.getJSONArray("modules")

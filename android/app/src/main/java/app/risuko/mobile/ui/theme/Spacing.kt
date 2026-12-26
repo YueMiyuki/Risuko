@@ -16,7 +16,7 @@ object Inset {
     val Well = 12.dp
     val Card = 16.dp
     val Page = 16.dp
-    val Dialog = 20.dp
+    val Dialog = 24.dp
     val Empty = 32.dp
 }
 

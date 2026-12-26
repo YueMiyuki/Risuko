@@ -52,6 +52,7 @@ import app.risuko.mobile.ui.theme.RowItem
 import app.risuko.mobile.ui.theme.ScreenBar
 import app.risuko.mobile.ui.theme.Segmented
 import app.risuko.mobile.ui.theme.Sheet
+import app.risuko.mobile.ui.theme.pageSlot
 import app.risuko.mobile.ui.theme.rememberTick
 import kotlinx.coroutines.launch
 
@@ -143,7 +144,7 @@ fun ShareScreen(
     }
 
     // On its side a phone has no height to spare, so the actions go beside the list
-    BoxWithConstraints {
+    BoxWithConstraints(Modifier.pageSlot(mode.ordinal)) {
         if (maxWidth > maxHeight) {
             Row {
                 Transfers(texts, viewModel, mode == ShareMode.Send, Modifier.weight(1f).fillMaxHeight())

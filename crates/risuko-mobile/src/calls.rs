@@ -43,6 +43,7 @@ pub enum Call {
     GetI18nBundle {
         system_locale: String,
     },
+    EngineVersion,
     Settings,
     SearchSettings {
         query: String,
@@ -323,6 +324,7 @@ impl Call {
                 answer(core.save_preference(patch, skip_sync).await?)
             }
             Self::GetI18nBundle { system_locale } => answer(texts(core, &system_locale)),
+            Self::EngineVersion => Ok(core.engine_version()),
             Self::Settings => answer(core.settings()?),
             Self::SearchSettings { query } => answer(core.search_settings(&query)),
             Self::ChangeSetting { key, text } => answer(core.change_setting(&key, &text).await?),

@@ -31,6 +31,8 @@ object Api {
     suspend fun texts(systemLocale: String = Locale.getDefault().toLanguageTag()) =
         obj("get_i18n_bundle", json("systemLocale" to systemLocale), ::parseTextBundle)
 
+    suspend fun engineInfo() = obj("engine_version", parse = ::parseEngineInfo)
+
     suspend fun settings() = array("settings", parse = ::parseSettings)
 
     suspend fun searchSettings(query: String) = array("search_settings", json("query" to query)) { keys ->
