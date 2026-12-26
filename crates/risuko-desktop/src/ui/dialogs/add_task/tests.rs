@@ -58,7 +58,7 @@ fn a_pasted_link_becomes_a_row(cx: &mut TestAppContext) {
     stage.wait_for("add-task-urls");
     let link = gpui_kit::ClipboardItem::new_string("http://127.0.0.1:9/a.bin".into());
     stage.app(|cx| cx.write_to_clipboard(link));
-    stage.press("cmd-v");
+    stage.press("secondary-v");
     stage.wait_for("add-queued-item-1");
 }
 

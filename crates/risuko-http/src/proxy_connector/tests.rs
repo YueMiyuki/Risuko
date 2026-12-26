@@ -440,7 +440,7 @@ async fn socks5_authentication_failure_is_typed() {
     let connector =
         ProxyConnector::from_proxy(Proxy::all(format!("socks5://user:pass@{addr}")).unwrap())
             .connect_timeout(Duration::from_secs(2));
-    let error = match connector.connect_tcp("target.invalid", 443).await {
+    let error = match connector.connect_tcp("198.51.100.7", 443).await {
         Ok(_) => panic!("SOCKS5 authentication unexpectedly succeeded"),
         Err(error) => error,
     };

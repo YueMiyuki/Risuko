@@ -63,7 +63,7 @@ fn checks_report_and_the_log_follows_until_scrolled_up(cx: &mut TestAppContext) 
         Some(lines(300..=300).trim_end().to_string())
     );
     stage.click("log-search");
-    stage.press("cmd-a");
+    stage.press("secondary-a");
     stage.press("backspace");
     stage.press("tab");
     stage.press("home");
