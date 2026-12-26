@@ -37,17 +37,22 @@ pub async fn watch_download(
     let mut line = StatusLine::new(std::io::stdout());
 
     loop {
+        let asks_name = name.is_none();
         let mut keys = POLL_KEYS.to_vec();
         if json_output {
             keys.push("files");
-        } else if name.is_none() {
+        } else if asks_name {
             keys.extend(["files", "bittorrent"]);
         }
         let params = vec![json!(gid), json!(keys)];
         let status = client.call("risuko.tellStatus", params).await?;
         let state = text(&status, "status", "unknown");
-        if name.is_none() {
+        if asks_name {
             name = output::task_name(&status);
+        } else if state == "complete" && !json_output {
+            // It may end under another name, such as .mp4 instead of .ts
+            name = None;
+            continue;
         }
         let shown = name.as_deref().unwrap_or("unknown");
 
