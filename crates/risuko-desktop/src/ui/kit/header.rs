@@ -95,7 +95,7 @@ impl RenderOnce for Header {
                             .children(self.caption.map(|caption| {
                                 div()
                                     .flex_shrink_0()
-                                    .pb(px(4.))
+                                    .pb(gap::BOUND)
                                     .whitespace_nowrap()
                                     .note(&p)
                                     .child(caption)

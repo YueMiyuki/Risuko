@@ -244,6 +244,7 @@ impl CreateTorrent {
                 .start(
                     Btn::new("ctor-another", tr("task.create-torrent-another", cx))
                         .quiet()
+                        .first()
                         .on_click(cx.listener(|this, _, window, cx| this.start_over(window, cx))),
                 )
                 .action(
@@ -303,13 +304,14 @@ impl Dialog for CreateTorrent {
 
 impl Render for CreateTorrent {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match &self.phase {
-            Phase::Editing => self.editing(cx).into_any_element(),
-            Phase::Hashing(hashing) => self.hashing(hashing, cx).into_any_element(),
-            Phase::Done(result) => result::view(result, cx).into_any_element(),
+        let (step, body) = match &self.phase {
+            Phase::Editing => (0, self.editing(cx).into_any_element()),
+            Phase::Hashing(hashing) => (1, self.hashing(hashing, cx).into_any_element()),
+            Phase::Done(result) => (2, result::view(result, cx).into_any_element()),
         };
         let sheet = Sheet::new("create-torrent-dialog", tr("task.create-torrent", cx))
             .width(WIDTH)
+            .step(step)
             .child(scrolling("ctor-body").handle(&self.scroll).child(body));
         div()
             .track_focus(&self.focus)

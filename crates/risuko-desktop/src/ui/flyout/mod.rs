@@ -10,7 +10,7 @@ use gpui_kit::component::theme::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Selectable as _};
 use gpui_kit::{
-    div, px, uniform_list, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
+    div, px, uniform_list, AnyElement, App, AppContext as _, Axis, Context, Entity, FocusHandle,
     Focusable as _, Global, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     TestSupportExt as _, UniformListScrollHandle, Window, WindowControlArea,
@@ -19,6 +19,7 @@ use risuko_core::tasks::{TaskFilter, TaskList, TaskQuery};
 use risuko_core::utils::speed_limit::EngineMode;
 
 use crate::shell::{popup, Command, Place};
+use crate::ui::kit::motion::page_slot;
 use crate::ui::kit::toast::ToastStack;
 use crate::ui::kit::{empty, is_composing, search_field, Btn, TextStyle as _, TIP_DELAY};
 use crate::ui::shared::{prefs, speed_limit, speed_text, tr, AskCore as _};
@@ -190,7 +191,7 @@ impl Flyout {
             .flex_shrink_0()
             .h(px(44.))
             .px(inset::WELL)
-            .gap(px(2.))
+            .gap(gap::BOUND)
             .child(Self::speeds(self.feed.read(cx).list(), cx))
             .child(limit)
             .child(
@@ -240,7 +241,7 @@ impl Flyout {
             .flex_shrink_0()
             .px(inset::WELL)
             .py(inset::CONTROL)
-            .gap(px(2.))
+            .gap(gap::BOUND)
             .border_t_1()
             .border_color(p.border)
             .child(
@@ -274,6 +275,8 @@ impl Render for Flyout {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::sync_window_rem_size(window, cx);
         let p = Palette::current(cx);
+        let tab = self.shown_tab(cx);
+        let slot = page_slot("flyout-slot", tab, Axis::Horizontal, window, cx);
         v_flex()
             .id("flyout-root")
             .track_focus(&self.focus)
@@ -298,7 +301,7 @@ impl Render for Flyout {
                     .child(search_field(&self.search, cx).id("flyout-search")),
             )
             .children(self.adding_bar(cx))
-            .child(div().flex_1().min_h_0().child(self.list(cx)))
+            .child(slot.flex_1().min_h_0().child(self.list(cx)))
             .child(Self::footer(cx))
             .child(self.toasts.clone())
             .test_support()

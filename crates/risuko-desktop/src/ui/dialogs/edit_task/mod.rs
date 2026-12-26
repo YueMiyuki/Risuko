@@ -23,10 +23,10 @@ use crate::ui::shared::{ask_core, i18n, tr, AskCore as _};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    General,
-    Sources,
     Trackers,
     Files,
+    General,
+    Sources,
     Network,
     Seeding,
 }

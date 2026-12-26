@@ -23,7 +23,7 @@ use crate::ui::spacing::gap;
 use crate::ui::theme::Palette;
 
 // Title, buttons and the margins around the sheet
-const AROUND_BODY: Pixels = px(200.);
+const AROUND_BODY: Pixels = px(208.);
 const SHORT_BODY: Pixels = px(300.);
 
 fn note(text: String, cx: &Context<AddTask>) -> Div {

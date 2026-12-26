@@ -15,7 +15,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::v_flex;
 use gpui_kit::{
-    Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
+    Axis, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Task, Window,
 };
 use risuko_core::slsk_view::Status;
@@ -26,6 +26,7 @@ use self::chrome::settings_button;
 use self::search::Search;
 use self::transfers::Transfers;
 use crate::ui::frame::Page;
+use crate::ui::kit::motion::page_slot;
 use crate::ui::kit::{empty, is_composing};
 use crate::ui::shared::{tr, AskCore as _, Turn};
 use crate::ui::spacing::gap;
@@ -265,10 +266,12 @@ impl Render for SoulseekPage {
             Tab::Library => self.library_tab(window, cx),
             Tab::Transfers => self.transfers_tab(window, cx),
         };
+        let at = self.tab as usize;
+        let slot = page_slot("soulseek-slot", at, Axis::Horizontal, window, cx);
         page.gap(gap::PEER)
             .children(self.sign_in_problem(window, cx))
             .child(self.toolbar(window, cx))
-            .child(body)
+            .child(slot.flex().flex_col().flex_1().min_h_0().child(body))
             .children(self.footer(window, cx))
     }
 }

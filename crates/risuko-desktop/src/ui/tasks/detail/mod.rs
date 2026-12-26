@@ -6,7 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    div, px, AnyElement, App, ClickEvent, Context, DismissEvent, EventEmitter, FocusHandle,
+    div, px, AnyElement, App, Axis, ClickEvent, Context, DismissEvent, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
     ScrollHandle, Size, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle,
     Window,
@@ -17,6 +17,7 @@ use super::acts::{is_torrent, toggle_label};
 use super::menu::task_menu;
 use super::row::{face, row_height, toggle_mark};
 use crate::shell::{Command, TaskAct};
+use crate::ui::kit::motion::page_slot;
 use crate::ui::kit::{menu_button, scroll_edge, toast, Btn, Tabs};
 use crate::ui::prefs::RowStyle;
 use crate::ui::shared::{i18n, AskCore as _, Turn};
@@ -39,8 +40,8 @@ fn room_above(cx: &App) -> f32 {
 enum Tab {
     Overview,
     Files,
-    Trackers,
     Peers,
+    Trackers,
 }
 
 pub struct DetailPanel {
@@ -262,7 +263,7 @@ impl DetailPanel {
                 h_flex()
                     .flex_row_dir(cx)
                     .self_start()
-                    .pt(px(12.))
+                    .pt(inset::WELL)
                     .opacity(shown)
                     .child(menu_button(more, move |_, cx| task_menu(&menu, cx)))
                     .child(close),
@@ -332,7 +333,7 @@ impl Focusable for DetailPanel {
 }
 
 impl Render for DetailPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = ((self.unfolded - 0.35) / 0.45).clamp(0., 1.);
         let (width, height) = (self.size.width, self.size.height);
         let is_wide = width > WIDEST;
@@ -354,11 +355,17 @@ impl Render for DetailPanel {
                     .child(self.actions(cx))
                     .children(self.tab_row(cx))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w(if is_wide { WIDEST } else { width })
-                            .child(self.body(cx)),
+                        page_slot(
+                            "detail-slot",
+                            self.tab as usize,
+                            Axis::Horizontal,
+                            window,
+                            cx,
+                        )
+                        .flex_1()
+                        .min_h_0()
+                        .w(if is_wide { WIDEST } else { width })
+                        .child(self.body(cx)),
                     ),
             )
     }

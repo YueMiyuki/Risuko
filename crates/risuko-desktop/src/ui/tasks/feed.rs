@@ -1,6 +1,6 @@
 use gpui_kit::{Context, Subscription, Window};
 use risuko_core::policies::CoreEvent;
-use risuko_core::tasks::{TaskList, TaskQuery, TaskView};
+use risuko_core::tasks::{TaskFilter, TaskList, TaskQuery, TaskView};
 
 use crate::ui::shared::{core, core_events, prefs, run_on_core, Turn};
 
@@ -72,6 +72,11 @@ impl TaskFeed {
 
     pub fn is_loaded(&self) -> bool {
         self.is_loaded
+    }
+
+    // The rows belong to this one until the answer for another is there
+    pub fn shown_filter(&self) -> TaskFilter {
+        self.answered.view
     }
 
     pub fn answers_query(&self) -> bool {

@@ -28,7 +28,7 @@ const RAIL_NEEDS: f32 = 544.;
 // Wide enough for the window buttons of macOS
 const RAIL: f32 = if cfg!(target_os = "macos") { 76. } else { 56. };
 
-pub const FILTERS: [(TaskFilter, &str, &str, IconName); 6] = [
+const FILTERS: [(TaskFilter, &str, &str, IconName); 6] = [
     (
         TaskFilter::All,
         "filter-all",
@@ -67,6 +67,13 @@ pub const FILTERS: [(TaskFilter, &str, &str, IconName); 6] = [
     ),
 ];
 
+pub fn place_of(filter: TaskFilter) -> usize {
+    let mut filters = FILTERS.iter();
+    filters
+        .position(|(other, ..)| *other == filter)
+        .unwrap_or(0)
+}
+
 fn count_of(filter: TaskFilter, counts: &TaskCounts) -> usize {
     match filter {
         TaskFilter::All => counts.all,
@@ -100,10 +107,9 @@ struct Room {
 
 impl Room {
     fn list(self, places: impl IntoIterator<Item = NavItem>) -> Div {
-        let (height, between) = if self.is_low { (28., 0.) } else { (30., 2.) };
-        let places = places.into_iter();
-        let places = places.map(|place| place.rail(self.is_rail).height(height));
-        v_flex().gap(px(between)).children(places)
+        let places = places.into_iter().map(|place| place.rail(self.is_rail));
+        let between = if self.is_low { px(0.) } else { gap::BOUND };
+        v_flex().gap(between).children(places)
     }
 }
 
@@ -266,10 +272,10 @@ impl RenderOnce for Sidebar {
             let corner = h_flex().flex_row_dir(cx).justify_between();
             corner.children([stats, health, settings, about])
         } else if is_low {
-            let corner = v_flex().gap(px(2.)).items_center();
+            let corner = v_flex().gap(gap::BOUND).items_center();
             corner.child(self.more(cx)).child(settings)
         } else {
-            let corner = v_flex().gap(px(2.)).items_center();
+            let corner = v_flex().gap(gap::BOUND).items_center();
             corner.children([stats, health, settings, about])
         };
         let speeds = (!is_rail || !is_low).then(|| self.speeds(is_rail, cx));

@@ -30,7 +30,7 @@ pub fn trackers(detail: &TaskDetail, cx: &App) -> impl IntoElement {
         div()
             .id(SharedString::from(format!("detail-tracker-{index}")))
             .w_full()
-            .py(px(6.))
+            .py(inset::CHIP)
             .truncate()
             .text_size(sp(12.))
             .text_color(p.text_2)

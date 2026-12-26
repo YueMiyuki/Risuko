@@ -3,8 +3,8 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, TestSupportExt as _, Window,
+    div, px, AnyElement, Axis, Context, Div, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::ltr_value;
 use risuko_core::tasks::TaskState;
@@ -15,6 +15,7 @@ use serde_json::Value;
 use super::{patch, EditTask, Tab};
 use crate::ui::dialogs::task_options::{pair, Field, Seeding, Values};
 use crate::ui::kit::modal::{Dialog, Leave};
+use crate::ui::kit::motion::page_slot;
 use crate::ui::kit::{
     code_area, labelled, problem, remark, scrolling, text_field, Btn, Sheet, Tabs, TextStyle as _,
 };
@@ -25,7 +26,7 @@ use crate::ui::theme::Palette;
 
 const BODY_HEIGHT: f32 = 360.;
 // Title, name, tabs, warnings, buttons and the margins around the sheet
-const AROUND_BODY: f32 = 260.;
+const AROUND_BODY: f32 = 268.;
 
 fn note(text: String, cx: &Context<EditTask>) -> Div {
     div().note(&Palette::current(cx)).child(paragraph(text))
@@ -302,11 +303,14 @@ impl Render for EditTask {
         let title = ltr_value(i18n(cx).locale(), &self.title);
         let title = div()
             .note(&Palette::current(cx))
+            .flex_shrink_0()
             .truncate()
             .text_start(cx)
             .mt(gap::PEER - gap::SECTION)
             .child(title);
-        let body = scrolling("edit-task-body-scroll").h(px(height)).child(page);
+        let page = scrolling("edit-task-body-scroll").h(px(height)).child(page);
+        let slot = page_slot("edit-slot", self.tab as usize, Axis::Horizontal, window, cx);
+        let body = slot.flex().flex_col().min_h_0().child(page);
 
         let patch = self.patch(cx);
         let is_running = matches!(self.facts.state, TaskState::Active | TaskState::Seeding);
@@ -324,7 +328,7 @@ impl Render for EditTask {
             .busy(self.is_saving)
             .disabled(!self.can_save(cx))
             .on_click(cx.listener(|dialog, _, window, cx| dialog.save(window, cx)));
-        div().track_focus(&self.focus).child(
+        v_flex().min_h_0().track_focus(&self.focus).child(
             Sheet::new("edit-task-dialog", tr("task.edit-dialog-title", cx))
                 .width(480.)
                 .child(title)

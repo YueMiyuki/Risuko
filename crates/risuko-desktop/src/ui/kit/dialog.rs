@@ -2,21 +2,46 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, ElementId, InteractiveElement as _, IntoElement, ParentElement,
-    RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window,
+    div, px, AnyElement, App, Axis, Div, ElementId, InteractiveElement as _, IntoElement,
+    ParentElement, RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window,
 };
 
+use super::motion::page_slot;
 use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, Palette};
+
+// What every dialog lies on, bare for one that arranges its own content
+pub fn dialog_card(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    width: f32,
+    cx: &App,
+) -> Stateful<Div> {
+    let p = Palette::current(cx);
+    v_flex()
+        .id(id)
+        .role(Role::Dialog)
+        .aria_label(title)
+        .w(px(width))
+        .max_w_full()
+        .max_h_full()
+        .min_h_0()
+        .rounded(px(14.))
+        .bg(p.popover)
+        .border_1()
+        .border_color(p.border)
+        .shadow(p.shadow_3())
+        .on_click(|_, _, cx| cx.stop_propagation())
+}
 
 #[derive(IntoElement)]
 pub struct Sheet {
     id: ElementId,
     title: SharedString,
     width: f32,
-    mark: Option<AnyElement>,
+    step: usize,
     text: Option<SharedString>,
     body: Vec<AnyElement>,
     start: Vec<AnyElement>,
@@ -29,7 +54,7 @@ impl Sheet {
             id: id.into(),
             title: title.into(),
             width: 400.,
-            mark: None,
+            step: 0,
             text: None,
             body: Vec::new(),
             start: Vec::new(),
@@ -42,9 +67,9 @@ impl Sheet {
         self
     }
 
-    // A picture above the title, with both centred
-    pub fn mark(mut self, mark: impl IntoElement) -> Self {
-        self.mark = Some(mark.into_any_element());
+    // Where a dialog of several pages is, so that the next one comes in like a page
+    pub fn step(mut self, step: usize) -> Self {
+        self.step = step;
         self
     }
 
@@ -71,35 +96,23 @@ impl ParentElement for Sheet {
 }
 
 impl RenderOnce for Sheet {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
-        let is_centred = self.mark.is_some();
-        v_flex()
-            .id(self.id)
-            .role(Role::Dialog)
-            .aria_label(self.title.clone())
-            .w(px(self.width))
-            .max_w_full()
-            .max_h_full()
+        let content = page_slot("sheet-slot", self.step, Axis::Horizontal, window, cx)
+            .flex()
+            .flex_col()
             .min_h_0()
             .p(inset::DIALOG)
             .gap(gap::SECTION)
-            .rounded(px(14.))
-            .bg(p.popover)
-            .border_1()
-            .border_color(p.border)
-            .shadow(p.shadow_3())
             .child(
                 v_flex()
                     .gap(gap::PEER)
-                    .when(is_centred, |el| el.items_center().text_center())
-                    .children(self.mark)
                     .child(
                         div()
                             .text_size(sp(15.))
                             .font_semibold()
                             .text_color(p.text_1)
-                            .child(self.title),
+                            .child(self.title.clone()),
                     )
                     .when_some(self.text, |el, text| {
                         el.child(
@@ -116,11 +129,8 @@ impl RenderOnce for Sheet {
                     h_flex()
                         .flex_row_dir(cx)
                         .justify_between()
-                        .when(is_centred, |el| el.justify_center())
                         .gap(gap::PEER)
-                        .when(!is_centred, |el| {
-                            el.child(h_flex().flex_row_dir(cx).children(self.start))
-                        })
+                        .child(h_flex().flex_row_dir(cx).children(self.start))
                         .child(
                             h_flex()
                                 .flex_row_dir(cx)
@@ -128,8 +138,9 @@ impl RenderOnce for Sheet {
                                 .children(self.actions),
                         ),
                 )
-            })
-            .on_click(|_, _, cx| cx.stop_propagation())
+            });
+        dialog_card(self.id, self.title, self.width, cx)
+            .child(content)
             .test_support()
     }
 }

@@ -11,9 +11,9 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, Window,
+    div, px, AppContext as _, Axis, Context, Entity, ExternalPaths, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, Window,
 };
 use risuko_core::policies::CoreEvent;
 use risuko_core::share_service::{QrMatrix, ShareDirection, ShareStatus, ShareTransfer};
@@ -21,6 +21,7 @@ use risuko_core::share_service::{QrMatrix, ShareDirection, ShareStatus, ShareTra
 use self::receive::Receive;
 use crate::ui::dialogs::login;
 use crate::ui::frame::Page;
+use crate::ui::kit::motion::page_slot;
 use crate::ui::kit::{empty, Btn, Header, Tabs};
 use crate::ui::shared::{core, core_events, tr};
 use crate::ui::spacing::{gap, inset, page_inset};
@@ -173,6 +174,8 @@ impl Render for SharePage {
                 Tab::Send => self.send_tab(cx).into_any_element(),
                 Tab::Receive => self.receive_tab(cx).into_any_element(),
             };
+            let at = self.tab as usize;
+            let slot = page_slot("share-slot", at, Axis::Horizontal, window, cx);
             div()
                 .id("share-scroll")
                 .flex_1()
@@ -186,7 +189,7 @@ impl Render for SharePage {
                         .px(page_inset(window))
                         .py(inset::CARD)
                         .gap(gap::REGION)
-                        .child(tab)
+                        .child(slot.child(tab))
                         .children(self.history(cx)),
                 )
                 .into_any_element()

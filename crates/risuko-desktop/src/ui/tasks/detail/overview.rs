@@ -103,7 +103,7 @@ impl Fact {
             .w_full()
             .items_start()
             .gap(gap::GROUP)
-            .py(px(5.))
+            .py(inset::CHIP)
             .text_size(sp(12.))
             .line_height(sp(19.))
             .child(
@@ -388,7 +388,7 @@ fn mirror(index: usize, mirror: &MirrorView, t: &I18n, cx: &App) -> impl IntoEle
         .flex_row_dir(cx)
         .w_full()
         .gap(gap::SECTION)
-        .py(px(5.))
+        .py(inset::CHIP)
         .text_size(sp(12.))
         .cursor_pointer()
         .hover(move |s| s.text_color(p.primary))

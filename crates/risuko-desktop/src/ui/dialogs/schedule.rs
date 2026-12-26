@@ -1,8 +1,8 @@
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    px, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
 use risuko_core::policies::MissedTask;
@@ -85,7 +85,7 @@ impl Render for Schedule {
             .busy(self.is_busy)
             .disabled(is_past)
             .on_click(cx.listener(|dialog, _, window, cx| dialog.confirm(window, cx)));
-        div().track_focus(&self.focus).child(
+        v_flex().min_h_0().track_focus(&self.focus).child(
             Sheet::new("schedule", tr("task.schedule-dialog-title", cx))
                 .text(self.name.clone())
                 .child(self.time.clone())
@@ -193,7 +193,7 @@ impl Render for Missed {
             .primary()
             .busy(self.is_busy)
             .on_click(cx.listener(|dialog, _, window, cx| dialog.confirm(window, cx)));
-        div().track_focus(&self.focus).child(
+        v_flex().min_h_0().track_focus(&self.focus).child(
             Sheet::new("missed", tr("task.missed-schedule-title", cx))
                 .width(440.)
                 .child(list)

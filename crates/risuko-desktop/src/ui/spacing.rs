@@ -17,7 +17,7 @@ pub mod inset {
     pub const CONTROL: Pixels = px(8.0);
     pub const WELL: Pixels = px(12.0);
     pub const CARD: Pixels = px(16.0);
-    pub const DIALOG: Pixels = px(20.0);
+    pub const DIALOG: Pixels = px(24.0);
     pub const PAGE: Pixels = px(32.0);
     pub const EMPTY: Pixels = px(32.0);
 }

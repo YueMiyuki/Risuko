@@ -12,14 +12,15 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Window,
+    div, AppContext as _, Axis, Context, Entity, Focusable as _, IntoElement, ParentElement as _,
+    Render, Styled as _, Subscription, Window,
 };
 
 use checks::Checks;
 use logs::Logs;
 
 use crate::ui::frame::Page;
+use crate::ui::kit::motion::page_slot;
 use crate::ui::kit::{Header, Tabs};
 use crate::ui::shared::tr;
 use crate::ui::spacing::{gap, inset, page_inset};
@@ -157,9 +158,22 @@ impl Render for HealthPage {
                     .child(div().flex_shrink_0().child(tabs))
                     .child(beside),
             )
-            .child(v_flex().flex_1().min_h_0().map(|body| match self.tab {
-                Tab::Checks => body.child(self.checks.clone()),
-                Tab::Logs => body.child(self.logs.clone()),
-            }))
+            .child(
+                page_slot(
+                    "health-slot",
+                    self.tab as usize,
+                    Axis::Horizontal,
+                    window,
+                    cx,
+                )
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .map(|body| match self.tab {
+                    Tab::Checks => body.child(self.checks.clone()),
+                    Tab::Logs => body.child(self.logs.clone()),
+                }),
+            )
     }
 }

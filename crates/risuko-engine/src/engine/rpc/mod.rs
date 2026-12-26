@@ -81,6 +81,12 @@ pub fn enabled_features() -> Vec<&'static str> {
         "FTPS",
         "SFTP",
         "BitTorrent",
+        "eD2K",
+        "Gnutella",
+        "ADC",
+        "Soulseek",
+        "Usenet",
+        "HLS",
         "JSON-RPC",
     ]
 }

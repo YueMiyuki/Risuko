@@ -128,11 +128,13 @@ impl Btn {
     }
 
     // A quiet button in a column of fields: its content starts where they do
+    pub fn first(mut self) -> Self {
+        self.hangs = true;
+        self
+    }
+
     pub fn text(id: impl Into<ElementId>, icon: IconName, label: impl Into<SharedString>) -> Self {
-        Self {
-            hangs: true,
-            ..Self::new(id, label).with_icon(icon).quiet().small()
-        }
+        Self::new(id, label).with_icon(icon).quiet().small().first()
     }
 
     pub fn disclosure(

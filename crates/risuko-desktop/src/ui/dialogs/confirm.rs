@@ -1,3 +1,4 @@
+use gpui_kit::component::v_flex;
 use gpui_kit::{
     div, px, App, AppContext as _, Context, DismissEvent, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
@@ -201,7 +202,8 @@ impl Render for Confirm {
         } else {
             yes.primary()
         };
-        div()
+        v_flex()
+            .min_h_0()
             .track_focus(&self.focus)
             .child(sheet.children(code).children(option).action(no).action(yes))
     }

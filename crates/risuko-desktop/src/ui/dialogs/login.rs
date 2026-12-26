@@ -303,6 +303,7 @@ impl Login {
         };
         Btn::new("login-resend", label)
             .quiet()
+            .first()
             .disabled(self.wait > 0 || self.is_busy)
             .on_click(cx.listener(|dialog, _, window, cx| dialog.send(window, cx)))
     }
@@ -396,6 +397,7 @@ impl Render for Login {
                     .busy(self.is_busy)
                     .on_click(cx.listener(|dialog, _, window, cx| dialog.verify(window, cx)));
                 sheet
+                    .step(1)
                     .text(tr("sync.login-code-sent", cx))
                     .child(labelled(tr("sync.login-verify-code", cx), field, cx))
                     .children(wrong)
@@ -404,6 +406,7 @@ impl Render for Login {
                     .action(verify)
             }
             Step::Link => sheet
+                .step(2)
                 .text(tr("sync.login-link-only", cx))
                 .children(wrong)
                 .action(self.back_button(cx))

@@ -2,7 +2,8 @@ use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
-const LOGO_SVG: &[u8] = include_bytes!("../../../static/logo.svg");
+const APP_ICON: &str = "app-icon.svg";
+const APP_ICON_SVG: &[u8] = include_bytes!("../../icons/icon.svg");
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
@@ -24,10 +25,12 @@ gpui_kit::assets::icon_assets!(
         FolderDown,
         FolderTree,
         Gauge,
+        Github,
         GripVertical,
         Headphones,
         Image,
         LayoutList,
+        LifeBuoy,
         Link,
         ListChecks,
         LogIn,
@@ -41,11 +44,13 @@ gpui_kit::assets::icon_assets!(
         Power,
         Radio,
         RotateCcw,
+        Scale,
         SearchX,
         Share2,
         ShieldCheck,
         ShieldOff,
         SlidersHorizontal,
+        Tag,
         Trash,
         Users,
         Wrench,
@@ -57,8 +62,8 @@ pub struct RisukoAssets;
 
 impl AssetSource for RisukoAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if path == "logo.svg" {
-            return Ok(Some(Cow::Borrowed(LOGO_SVG)));
+        if path == APP_ICON {
+            return Ok(Some(Cow::Borrowed(APP_ICON_SVG)));
         }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
@@ -68,8 +73,8 @@ impl AssetSource for RisukoAssets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = gpui_kit::assets::Assets.list(path)?;
-        if "logo.svg".starts_with(path) {
-            items.push("logo.svg".into());
+        if APP_ICON.starts_with(path) {
+            items.push(APP_ICON.into());
         }
         for extra in ExtraIcons.list(path)? {
             if !items.contains(&extra) {

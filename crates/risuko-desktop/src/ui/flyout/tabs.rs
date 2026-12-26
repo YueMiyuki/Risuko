@@ -4,7 +4,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    px, Context, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
+    px, App, Context, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, UniformListScrollHandle,
 };
 use risuko_core::tasks::TaskFilter;
@@ -48,6 +48,10 @@ const TABS: [(TaskFilter, &str, &str, IconName); 5] = [
     ),
 ];
 
+fn place_in_row(filter: TaskFilter) -> usize {
+    TABS.iter().position(|tab| tab.0 == filter).unwrap_or(0)
+}
+
 impl Flyout {
     pub(super) fn show_filter(&mut self, filter: TaskFilter, cx: &mut Context<Self>) {
         if self.feed.read(cx).query().view != filter {
@@ -56,9 +60,13 @@ impl Flyout {
         }
     }
 
+    // Follows the rows, which stay until those of the other tab are there
+    pub(super) fn shown_tab(&self, cx: &App) -> usize {
+        place_in_row(self.feed.read(cx).shown_filter())
+    }
+
     pub(super) fn step_filter(&mut self, step: isize, cx: &mut Context<Self>) {
-        let shown = self.feed.read(cx).query().view;
-        let at = TABS.iter().position(|tab| tab.0 == shown).unwrap_or(0);
+        let at = place_in_row(self.feed.read(cx).query().view);
         let next = (at as isize + step).rem_euclid(TABS.len() as isize);
         self.show_filter(TABS[next as usize].0, cx);
     }

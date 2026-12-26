@@ -218,6 +218,7 @@ impl OptionsForm {
         let guide = Btn::new(self.id("proxy-docs"), tr("preferences.proxy-tips", cx))
             .quiet()
             .small()
+            .first()
             .on_click(|_, window, cx| system::open_url(PROXY_GUIDE, window, cx));
         let proxy = v_flex()
             .gap(gap::BOUND)
@@ -241,6 +242,7 @@ impl OptionsForm {
         )
         .quiet()
         .small()
+        .first()
         .busy(is_busy)
         .disabled(self.cookie_url.is_none())
         .on_click(cx.listener(|form, _, window, cx| form.list_browsers(window, cx)));

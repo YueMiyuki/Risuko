@@ -14,7 +14,7 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::{
-    div, px, ActivityGuard, AnyView, App, AppContext as _, Context, DragMoveEvent, Entity,
+    div, px, ActivityGuard, AnyView, App, AppContext as _, Axis, Context, DragMoveEvent, Entity,
     ExternalPaths, InteractiveElement as _, IntoElement, ParentElement as _, PlatformInput, Render,
     Styled as _, Subscription, Window,
 };
@@ -28,6 +28,7 @@ use super::dialogs::add_task::{self, Seed};
 use super::dialogs::confirm::{Answer, Confirm};
 use super::dialogs::{about, create_torrent, login, terms};
 use super::kit::modal::{self, Modals};
+use super::kit::motion::page_slot;
 use super::kit::toast::{self, Kind, Toast, ToastStack};
 use super::kit::{top_row_end, Btn, TextStyle as _};
 use super::pages::health::HealthPage;
@@ -43,6 +44,7 @@ use crate::shell::{app_menu, single_instance, update, Command, ListAct, Place, T
 use sidebar::Sidebar;
 
 pub use notices::reference_of;
+pub use sidebar::place_of;
 
 const RAIL_BELOW: f32 = 680.;
 
@@ -579,7 +581,13 @@ impl Render for Workspace {
             .min_w_0()
             .h_full()
             .children(self.shutdown_notice(window, cx))
-            .child(div().flex_1().min_h_0().w_full().child(page));
+            .child(
+                page_slot("page", self.place as usize, Axis::Vertical, window, cx)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(page),
+            );
         let frame = div()
             .id("workspace")
             .relative()

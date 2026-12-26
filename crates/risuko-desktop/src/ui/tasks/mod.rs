@@ -18,9 +18,9 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, uniform_list, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Entity,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Pixels, Render, Role, ScrollStrategy, SharedString,
+    div, px, uniform_list, AnyElement, App, AppContext as _, Axis, Bounds, ClickEvent, Context,
+    Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement as _, Pixels, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
     UniformListScrollHandle, Window,
 };
@@ -30,9 +30,11 @@ use risuko_core::utils::format::bytes_to_size;
 use serde::{Deserialize, Serialize};
 
 use crate::shell::{Command, ListAct, TaskAct};
+use crate::ui::frame::place_of;
+use crate::ui::kit::motion::page_slot;
 use crate::ui::kit::{empty, menu_button, scroll_edge, search_field, Btn, Header};
 use crate::ui::shared::{core, i18n, prefs, tr};
-use crate::ui::spacing::{inset, page_inset};
+use crate::ui::spacing::{gap, inset, page_inset};
 use crate::ui::theme::{list_ring, Palette};
 
 pub use acts::{delete, name_of, run as act_on, run_batch, toggle_label, Batch};
@@ -571,7 +573,7 @@ impl TasksPage {
                 .w_full()
                 .h(height)
                 .px(side)
-                .py(px(1.))
+                .py(gap::BOUND / 2.)
                 .when(away.as_ref() == Some(&task.gid), |el| el.opacity(0.))
                 .on_click(cx.listener(move |page, event, window, cx| {
                     page.click_row(&clicked, event, window, cx);
@@ -640,6 +642,8 @@ impl Render for TasksPage {
             self.flight = None;
         }
         let (room, detail) = shown.unzip();
+        let filter = place_of(self.feed.read(cx).shown_filter());
+        let list = page_slot("task-list-slot", filter, Axis::Vertical, window, cx);
         div()
             .id("tasks-page")
             .relative()
@@ -657,7 +661,13 @@ impl Render for TasksPage {
                     .size_full()
                     .pe(room.unwrap_or_default(), cx)
                     .child(self.header(cx))
-                    .child(self.body(window, cx)),
+                    .child(
+                        list.flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.body(window, cx)),
+                    ),
             )
             .children(detail)
     }

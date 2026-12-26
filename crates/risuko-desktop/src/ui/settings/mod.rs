@@ -10,8 +10,8 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    div, point, px, AnyView, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    div, point, px, AnyView, AppContext as _, Axis, ClickEvent, Context, Entity,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
 use risuko_core::policies::CoreEvent;
@@ -22,6 +22,7 @@ pub use row::SettingRow;
 pub use save::{change, change_one, take_unsaved};
 
 use super::frame::Page;
+use super::kit::motion::page_slot;
 use super::kit::{empty, picker, scroll_edge, search_field, Choice, Group, Header, NavItem};
 use super::shared::{core_events, i18n, prefs, tr, AskCore as _};
 use super::spacing::{gap, inset, page_inset};
@@ -236,7 +237,7 @@ impl SettingsPage {
             NavItem::new(id, tr(tab.label(), cx), mark_of(tab), open)
                 .on(!is_searching && tab == self.tab)
         });
-        let list = v_flex().flex_shrink_0().w(px(TABS_WIDTH)).gap(px(2.));
+        let list = v_flex().flex_shrink_0().w(px(TABS_WIDTH)).gap(gap::BOUND);
         list.ps(inset::PAGE - inset::CONTROL, cx).children(tabs)
     }
 }
@@ -291,6 +292,7 @@ impl Render for SettingsPage {
             let list = v_flex().w_full().max_w(px(CONTENT_WIDTH)).gap(gap::REGION);
             list.pb(inset::PAGE).children(groups).into_any_element()
         };
+        let slot = page_slot("pref-slot", self.tab as usize, Axis::Vertical, window, cx);
         let has_tabs = window.viewport_size().width >= px(TABS_FROM);
         let menu = (!has_tabs).then(|| {
             let menu = picker(&self.menu, cx).id("pref-tabs");
@@ -317,15 +319,15 @@ impl Render for SettingsPage {
                     .items_start()
                     .children(has_tabs.then(|| self.tabs(is_searching, cx)))
                     .child(
-                        div()
-                            .id("pref-content")
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .px(page_inset(window))
-                            .child(content),
+                        slot.flex_1().min_w_0().h_full().child(
+                            div()
+                                .id("pref-content")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .px(page_inset(window))
+                                .child(content),
+                        ),
                     )
                     .child(scroll_edge(&self.scroll, cx)),
             )

@@ -1,7 +1,7 @@
 use gpui_kit::component::v_flex;
 use gpui_kit::{
     App, AppContext as _, Context, DismissEvent, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Window,
 };
 use serde_json::json;
 
@@ -69,7 +69,7 @@ impl Render for Terms {
         let accept = Btn::new("legal-accept", tr("app.legal-agree", cx))
             .primary()
             .on_click(cx.listener(|terms, _, window, cx| terms.accept(window, cx)));
-        v_flex().track_focus(&self.focus).child(
+        v_flex().min_h_0().track_focus(&self.focus).child(
             Sheet::new("legal-gate-card", tr("app.legal-title", cx))
                 .text(tr("app.legal-body", cx))
                 .width(440.)
@@ -78,7 +78,7 @@ impl Render for Terms {
                         .note(&p)
                         .child(tr("app.legal-agree-note", cx)),
                 )
-                .start(terms)
+                .start(terms.first())
                 .start(privacy)
                 .action(accept),
         )
