@@ -28,7 +28,7 @@ fn a_chosen_variant_with_a_new_token_is_still_chosen() {
     let variant = |url: &str, bandwidth| Variant {
         bandwidth,
         url: url.to_string(),
-        has_separate_audio: false,
+        audio_url: None,
     };
     let chosen = |variants: &[Variant], url: &str| {
         let options = Map::from_iter([("m3u8-variant-url".to_string(), json!(url))]);

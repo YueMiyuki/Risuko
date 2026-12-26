@@ -64,6 +64,14 @@ fn segment(url: String) -> Segment {
     }
 }
 
+fn playlist(segments: Vec<Segment>) -> MediaPlaylist {
+    MediaPlaylist {
+        segments,
+        media_sequence: 0,
+        is_complete: true,
+    }
+}
+
 fn encrypted(base: &str, path: &str) -> Segment {
     Segment {
         key: Some(Key {
@@ -93,18 +101,18 @@ async fn fetch_with(
     let primary = segments[0].url.clone();
     let requests = Requests::new(&primary, &options, true).unwrap();
     let throttle = Throttle::unlimited();
-    Download {
+    let playlist = playlist(segments.to_vec());
+    let parts = parts(&playlist, dir);
+    let paths = parts.iter().map(|part| part.path.clone()).collect();
+    let download = Download {
         requests: &requests,
-        dir,
-        segments,
-        media_sequence: 0,
+        parts,
         throttle: &throttle,
         progress,
         received: &AtomicU64::new(0),
         concurrency: 4,
-    }
-    .run()
-    .await
+    };
+    download.run().await.map(|()| paths)
 }
 
 async fn fetch(segments: &[Segment], dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -118,6 +126,28 @@ fn files(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[test]
+fn both_tracks_advance_together() {
+    let of = |count| playlist(vec![segment(String::new()); count]);
+    let (video, audio) = (of(4), of(2));
+    let order = mixed(parts(&video, Path::new("v")), parts(&audio, Path::new("a")));
+    let order: Vec<String> = order
+        .iter()
+        .map(|part| part.path.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "v/seg_000000.ts",
+            "a/seg_000000.ts",
+            "v/seg_000001.ts",
+            "v/seg_000002.ts",
+            "a/seg_000001.ts",
+            "v/seg_000003.ts",
+        ]
+    );
 }
 
 async fn fails_at_once(segment: Segment) -> String {

@@ -10,7 +10,7 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::OnceCell;
 
 use super::decrypt::SegmentDecryptor;
-use super::parser::{ByteRange, Key, Segment};
+use super::parser::{ByteRange, Key, MediaPlaylist, Segment};
 use super::request::{Requests, Trouble};
 use crate::engine::job::Progress;
 use crate::engine::util::{atomic_saturating_sub, redact_url};
@@ -20,11 +20,37 @@ const MAX_ENCRYPTED_BYTES: u64 = 512 << 20;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
+pub(super) struct Part<'a> {
+    segment: &'a Segment,
+    sequence: u128,
+    pub path: PathBuf,
+}
+
+pub(super) fn parts<'a>(playlist: &'a MediaPlaylist, folder: &Path) -> Vec<Part<'a>> {
+    let numbered = (u128::from(playlist.media_sequence)..).zip(&playlist.segments);
+    let parts = numbered
+        .enumerate()
+        .map(|(index, (sequence, segment))| Part {
+            segment,
+            sequence,
+            path: folder.join(format!("seg_{index:06}.ts")),
+        });
+    parts.collect()
+}
+
+// Taken evenly from both tracks, or the size guessed from the finished parts would be far off
+pub(super) fn mixed<'a>(video: Vec<Part<'a>>, audio: Vec<Part<'a>>) -> Vec<Part<'a>> {
+    let (videos, audios) = (video.len(), audio.len());
+    let video = video.into_iter().enumerate().map(|(i, p)| (i * audios, p));
+    let audio = audio.into_iter().enumerate().map(|(i, p)| (i * videos, p));
+    let mut parts: Vec<_> = video.chain(audio).collect();
+    parts.sort_by_key(|(place, _)| *place);
+    parts.into_iter().map(|(_, part)| part).collect()
+}
+
 pub(super) struct Download<'a> {
     pub requests: &'a Requests<'a>,
-    pub dir: &'a Path,
-    pub segments: &'a [Segment],
-    pub media_sequence: u64,
+    pub parts: Vec<Part<'a>>,
     pub throttle: &'a Throttle,
     pub progress: &'a Progress,
     pub received: &'a AtomicU64,
@@ -35,34 +61,31 @@ type Keys<'a> = HashMap<&'a str, OnceCell<[u8; 16]>>;
 
 impl Download<'_> {
     // A segment file only gets its name once it is whole, so one that exists is done
-    pub async fn run(&self) -> Result<Vec<PathBuf>, String> {
-        let paths: Vec<PathBuf> = (0..self.segments.len())
-            .map(|index| self.dir.join(format!("seg_{index:06}.ts")))
-            .collect();
+    pub async fn run(&self) -> Result<(), String> {
         let mut finished = Tally::default();
         let mut pending = Vec::new();
-        for (index, path) in paths.iter().enumerate() {
-            match std::fs::metadata(path) {
+        for part in &self.parts {
+            match std::fs::metadata(&part.path) {
                 Ok(file) => finished.add(file.len()),
-                Err(_) => pending.push(index),
+                Err(_) => pending.push(part),
             }
         }
         let progress = self.progress;
         progress.completed.store(finished.bytes, Ordering::Relaxed);
-        finished.estimate(paths.len(), progress);
+        finished.estimate(self.parts.len(), progress);
 
         let keys: Keys = self
-            .segments
+            .parts
             .iter()
-            .filter_map(|segment| segment.key.as_ref())
+            .filter_map(|part| part.segment.key.as_ref())
             .map(|key| (key.url.as_str(), OnceCell::new()))
             .collect();
         let mut pending = pending.into_iter();
         let mut running = FuturesUnordered::new();
         loop {
             while running.len() < self.concurrency.max(1) {
-                let Some(index) = pending.next() else { break };
-                running.push(self.segment(index, &paths[index], &keys));
+                let Some(part) = pending.next() else { break };
+                running.push(self.part(part, &keys));
             }
             progress
                 .connections
@@ -71,19 +94,17 @@ impl Download<'_> {
                 break;
             };
             finished.add(bytes?);
-            finished.estimate(paths.len(), progress);
+            finished.estimate(self.parts.len(), progress);
         }
-        drop(running);
-        Ok(paths)
+        Ok(())
     }
 
-    async fn segment(&self, index: usize, path: &Path, keys: &Keys<'_>) -> Result<u64, String> {
-        let segment = &self.segments[index];
-        let sequence = u128::from(self.media_sequence) + index as u128;
+    async fn part(&self, part: &Part<'_>, keys: &Keys<'_>) -> Result<u64, String> {
+        let segment = part.segment;
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let trouble = match self.attempt(segment, sequence, path, keys).await {
+            let trouble = match self.attempt(part, keys).await {
                 Ok(bytes) => return Ok(bytes),
                 Err(trouble) => trouble,
             };
@@ -144,15 +165,10 @@ impl Download<'_> {
         Ok(response)
     }
 
-    async fn attempt(
-        &self,
-        segment: &Segment,
-        sequence: u128,
-        path: &Path,
-        keys: &Keys<'_>,
-    ) -> Result<u64, Trouble> {
+    async fn attempt(&self, part: &Part<'_>, keys: &Keys<'_>) -> Result<u64, Trouble> {
+        let Part { segment, path, .. } = part;
         let mut decryptor = match &segment.key {
-            Some(key) => Some(self.decryptor(key, sequence, keys).await?),
+            Some(key) => Some(self.decryptor(key, part.sequence, keys).await?),
             None => None,
         };
         let range = segment.byte_range.filter(|range| range.length > 0);

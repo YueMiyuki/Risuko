@@ -88,7 +88,7 @@ pub(super) async fn checks() -> Vec<HealthCheck> {
         HealthCheck::fail("yt-dlp", message, None)
     });
     let ffmpeg = check("ffmpeg", facts.ffmpeg, || {
-        let message = "ffmpeg not found in PATH — media downloads fall back to single-file quality (no video+audio merge)";
+        let message = "ffmpeg not found in PATH — media downloads fall back to single-file quality (no video+audio merge), and HLS streams with separate sound fail";
         HealthCheck::warn("ffmpeg", message, None)
     });
     vec![yt_dlp, ffmpeg]

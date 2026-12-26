@@ -40,6 +40,19 @@ pub(super) fn folder(dir: &Path, gid: &str, filename: &str, playlist: &Identity)
     }
 }
 
+// Next to the segments of the video. Another audio track gets another name and starts from zero
+pub(super) fn audio_folder(video: &Path, playlist: &Identity) -> PathBuf {
+    let hash = match without_tokens(playlist) {
+        Some((url, segments)) => playlist_hash(&url, &segments, playlist.media_sequence),
+        None => playlist_hash(
+            playlist.media_url,
+            playlist.segments,
+            playlist.media_sequence,
+        ),
+    };
+    video.join(format!("audio_{hash:016x}"))
+}
+
 // 2.1.0 wrote plain segments in place and listed the finished ones, so the rest are not whole
 pub(super) fn adopt_progress_file(folder: &Path, segments: usize) -> Result<(), String> {
     let record = folder.join(PROGRESS_FILE);

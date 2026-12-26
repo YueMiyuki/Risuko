@@ -11,20 +11,77 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Map, Value};
 
 use super::job::Job;
+use super::media::find_ffmpeg;
 use super::options::json_u64;
 use super::speed_meter::SpeedMeter;
 use super::util::redact_url;
 use parser::{MediaPlaylist, Playlist, Variant};
 use request::Requests;
+use segments::Part;
 
 pub(crate) use output::default_name;
 pub use parser::is_m3u8_uri;
 pub(crate) use staging::remove_folders;
 
+const NEEDS_FFMPEG: &str = "The sound of this stream is a separate track. \
+    Joining it with the picture needs ffmpeg, which was not found";
+
+struct Track {
+    url: String,
+    playlist: MediaPlaylist,
+}
+
+impl Track {
+    fn new(url: &str, playlist: MediaPlaylist) -> Result<Self, String> {
+        if !playlist.is_complete {
+            return Err("Live streams (no #EXT-X-ENDLIST) are not supported".to_string());
+        }
+        if playlist.segments.is_empty() {
+            return Err("Media playlist has no segments".to_string());
+        }
+        tracing::info!(
+            "[m3u8] Found {} segments in {}",
+            playlist.segments.len(),
+            redact_url(url)
+        );
+        Ok(Self {
+            url: url.to_string(),
+            playlist,
+        })
+    }
+
+    fn identity<'a>(&'a self, task_uri: &'a str, bandwidth: u64) -> staging::Identity<'a> {
+        staging::Identity {
+            task_uri,
+            media_url: &self.url,
+            bandwidth,
+            segments: &self.playlist.segments,
+            media_sequence: self.playlist.media_sequence,
+        }
+    }
+
+    async fn load(url: &str, requests: &Requests<'_>, has_data: bool) -> Result<Self, String> {
+        match requests.playlist(url, has_data).await? {
+            Playlist::Media(playlist) => Self::new(url, playlist),
+            Playlist::Master(_) => {
+                Err("Expected media playlist after variant resolution".to_string())
+            }
+        }
+    }
+}
+
+struct Source {
+    bandwidth: u64,
+    video: Track,
+    audio: Option<Track>,
+}
+
 struct Staged {
     folder: PathBuf,
     name: String,
-    segments: Vec<PathBuf>,
+    video: Vec<PathBuf>,
+    // empty when the video has its sound inside
+    audio: Vec<PathBuf>,
 }
 
 pub(crate) async fn run_m3u8_download(job: &Job) -> Result<PathBuf, String> {
@@ -46,7 +103,7 @@ pub(crate) async fn run_m3u8_download(job: &Job) -> Result<PathBuf, String> {
         .get("m3u8-output-format")
         .and_then(Value::as_str)
         == Some("mp4");
-    let output = output::assemble(staged.segments, dir, &staged.name, to_mp4, &job.cancel).await?;
+    let output = output::assemble(&staged, dir, to_mp4, &job.cancel).await?;
 
     if let Ok(file) = std::fs::metadata(&output) {
         job.progress.total.store(file.len(), Ordering::Relaxed);
@@ -61,23 +118,7 @@ async fn fetch(job: &Job, dir: &Path, received: &AtomicU64) -> Result<Staged, St
     let (uri, options) = (job.uri(), job.options());
     let concurrency = concurrency(options);
     let requests = Requests::new(uri, options, concurrency > 1)?;
-    let (media_url, bandwidth, playlist) = media_playlist(job, &requests).await?;
-    let MediaPlaylist {
-        segments,
-        media_sequence,
-        is_complete,
-    } = playlist;
-    if !is_complete {
-        return Err("Live streams (no #EXT-X-ENDLIST) are not supported".to_string());
-    }
-    if segments.is_empty() {
-        return Err("Media playlist has no segments".to_string());
-    }
-    tracing::info!(
-        "[m3u8] Downloading {} segments from {}",
-        segments.len(),
-        redact_url(&media_url)
-    );
+    let source = find_tracks(job, &requests).await?;
 
     let name = if job.out.is_empty() {
         default_name(uri)
@@ -88,60 +129,74 @@ async fn fetch(job: &Job, dir: &Path, received: &AtomicU64) -> Result<Staged, St
         dir,
         &job.gid,
         &name,
-        &staging::Identity {
-            task_uri: uri,
-            media_url: &media_url,
-            bandwidth,
-            segments: &segments,
-            media_sequence,
-        },
+        &source.video.identity(uri, source.bandwidth),
     );
-    std::fs::create_dir_all(&folder).map_err(|e| format!("Failed to create temp dir: {e}"))?;
-    staging::adopt_progress_file(&folder, segments.len())?;
+    let make = |folder: &Path| {
+        std::fs::create_dir_all(folder).map_err(|e| format!("Failed to create temp dir: {e}"))
+    };
+    make(&folder)?;
+    staging::adopt_progress_file(&folder, source.video.playlist.segments.len())?;
+    let video = segments::parts(&source.video.playlist, &folder);
+    let audio = match &source.audio {
+        Some(audio) => {
+            let identity = audio.identity(uri, source.bandwidth);
+            let folder = staging::audio_folder(&folder, &identity);
+            make(&folder)?;
+            segments::parts(&audio.playlist, &folder)
+        }
+        None => Vec::new(),
+    };
 
+    let paths = |parts: &[Part]| parts.iter().map(|part| part.path.clone()).collect();
+    let staged = Staged {
+        folder,
+        name,
+        video: paths(&video),
+        audio: paths(&audio),
+    };
     let download = segments::Download {
         requests: &requests,
-        dir: &folder,
-        segments: &segments,
-        media_sequence,
+        parts: segments::mixed(video, audio),
         throttle: &job.throttle,
         progress: &job.progress,
         received,
         concurrency,
     };
-    let segments = download.run().await?;
-    Ok(Staged {
-        folder,
-        name,
-        segments,
-    })
+    download.run().await?;
+    Ok(staged)
 }
 
-async fn media_playlist(
-    job: &Job,
-    requests: &Requests<'_>,
-) -> Result<(String, u64, MediaPlaylist), String> {
+async fn find_tracks(job: &Job, requests: &Requests<'_>) -> Result<Source, String> {
     let has_data = job.progress.completed.load(Ordering::Relaxed) > 0;
     let variants = match requests.playlist(job.uri(), has_data).await? {
-        Playlist::Media(media) => return Ok((job.uri().to_string(), 0, media)),
+        Playlist::Media(media) => {
+            return Ok(Source {
+                bandwidth: 0,
+                video: Track::new(job.uri(), media)?,
+                audio: None,
+            })
+        }
         Playlist::Master(variants) => variants,
     };
     let variant =
         select_variant(&variants, job.options()).ok_or("Master playlist has no variants")?;
-    if variant.has_separate_audio {
-        tracing::warn!(
-            "[m3u8] Variant uses a separate audio rendition, which is not downloaded; the output has no audio"
-        );
-    }
     tracing::info!(
         "[m3u8] Selected variant: bandwidth={}, url={}",
         variant.bandwidth,
         redact_url(&variant.url)
     );
-    match requests.playlist(&variant.url, has_data).await? {
-        Playlist::Media(media) => Ok((variant.url.clone(), variant.bandwidth, media)),
-        Playlist::Master(_) => Err("Expected media playlist after variant resolution".to_string()),
+    if variant.audio_url.is_some() && find_ffmpeg().await.is_none() {
+        return Err(NEEDS_FFMPEG.to_string());
     }
+    let audio = match &variant.audio_url {
+        Some(url) => Some(Track::load(url, requests, has_data).await?),
+        None => None,
+    };
+    Ok(Source {
+        bandwidth: variant.bandwidth,
+        video: Track::load(&variant.url, requests, has_data).await?,
+        audio,
+    })
 }
 
 // The chosen link may carry a new token by now, so a variant alone on its path is the same one

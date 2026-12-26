@@ -52,24 +52,31 @@ fn a_media_playlist_resolves_its_segments_against_its_own_link() {
 }
 
 #[test]
-fn a_master_playlist_lists_variants_and_flags_separate_audio() {
+fn a_master_playlist_lists_variants_with_the_sound_they_lack() {
     let text = "#EXTM3U\n\
-        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"en, us\",URI=\"audio.m3u8\"\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"en, us\",URI=\"en.m3u8\"\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"fr\",DEFAULT=YES,URI=\"fr.m3u8\"\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"notes\"\n\
+        #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"aud\",NAME=\"en\"\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"own\",NAME=\"en\",DEFAULT=YES\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"own\",NAME=\"fr\",URI=\"fr.m3u8\"\n\
         #EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS=\"a,b\",AUDIO=\"aud\"\nv.m3u8\n\
-        #EXT-X-STREAM-INF:BANDWIDTH=2000\nhigh.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=2000,AUDIO=\"own\"\nhigh.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=64,AUDIO=\"aud\"\nfr.m3u8\n\
         #EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=9999999,URI=\"iframe.m3u8\"\n";
     let Ok(Playlist::Master(variants)) = parse(text.as_bytes(), "https://e.com/m.m3u8") else {
         panic!("expected a master playlist");
     };
     let listed: Vec<_> = variants
         .iter()
-        .map(|v| (v.url.as_str(), v.bandwidth, v.has_separate_audio))
+        .map(|v| (v.url.as_str(), v.bandwidth, v.audio_url.as_deref()))
         .collect();
     assert_eq!(
         listed,
         [
-            ("https://e.com/v.m3u8", 1000, true),
-            ("https://e.com/high.m3u8", 2000, false)
+            ("https://e.com/v.m3u8", 1000, Some("https://e.com/fr.m3u8")),
+            ("https://e.com/high.m3u8", 2000, None),
+            ("https://e.com/fr.m3u8", 64, None),
         ]
     );
 }

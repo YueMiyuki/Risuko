@@ -14,18 +14,21 @@ fn a_nameless_link_still_gets_a_file_name() {
 #[tokio::test]
 async fn joining_keeps_the_order_and_a_pause_leaves_only_the_segments() {
     let dir = tempfile::tempdir().unwrap();
-    let parts = vec![dir.path().join("a"), dir.path().join("b")];
-    std::fs::write(&parts[0], b"hello ").unwrap();
-    std::fs::write(&parts[1], b"world").unwrap();
+    let staged = Staged {
+        folder: dir.path().to_path_buf(),
+        name: "v.ts".to_string(),
+        video: vec![dir.path().join("a"), dir.path().join("b")],
+        audio: Vec::new(),
+    };
+    std::fs::write(&staged.video[0], b"hello ").unwrap();
+    std::fs::write(&staged.video[1], b"world").unwrap();
 
     let cancel = CancellationToken::new();
-    let output = assemble(parts.clone(), dir.path(), "v.ts", false, &cancel)
-        .await
-        .unwrap();
+    let output = assemble(&staged, dir.path(), false, &cancel).await.unwrap();
     assert_eq!(std::fs::read(&output).unwrap(), b"hello world");
 
     cancel.cancel();
-    let paused = assemble(parts, dir.path(), "v.ts", false, &cancel).await;
+    let paused = assemble(&staged, dir.path(), false, &cancel).await;
     assert_eq!(paused, Err("cancelled".to_string()));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
 }

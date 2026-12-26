@@ -14,7 +14,7 @@ pub(super) struct MediaPlaylist {
 pub(super) struct Variant {
     pub bandwidth: u64,
     pub url: String,
-    pub has_separate_audio: bool,
+    pub audio_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -73,17 +73,11 @@ pub(super) fn parse(bytes: &[u8], base: &str) -> Result<Playlist, String> {
 }
 
 fn variants(lines: &[&str], base: &str) -> Vec<Variant> {
-    let audio_groups: Vec<&str> = lines
+    let audio: Vec<Attributes> = lines
         .iter()
         .filter_map(|line| line.strip_prefix("#EXT-X-MEDIA:"))
         .map(Attributes::parse)
-        .filter(|media| {
-            media
-                .get("TYPE")
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("AUDIO"))
-                && media.get("URI").is_some_and(|uri| !uri.is_empty())
-        })
-        .filter_map(|media| media.get("GROUP-ID"))
+        .filter(|media| media.has("TYPE", "AUDIO"))
         .collect();
 
     let mut variants = Vec::new();
@@ -94,19 +88,33 @@ fn variants(lines: &[&str], base: &str) -> Vec<Variant> {
         } else if line.starts_with('#') {
             continue;
         } else if let Some(attributes) = announced.take() {
+            let url = resolve(base, line);
+            let audio_url = attributes
+                .get("AUDIO")
+                .and_then(|group| separate_audio(&audio, group))
+                .map(|uri| resolve(base, uri))
+                .filter(|audio| *audio != url);
             variants.push(Variant {
                 bandwidth: attributes
                     .get("BANDWIDTH")
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(0),
-                url: resolve(base, line),
-                has_separate_audio: attributes
-                    .get("AUDIO")
-                    .is_some_and(|group| audio_groups.contains(&group)),
+                url,
+                audio_url,
             });
         }
     }
     variants
+}
+
+// A track without a link is part of the variant itself, which then has sound already
+fn separate_audio<'a>(audio: &[Attributes<'a>], group: &str) -> Option<&'a str> {
+    let tracks = audio
+        .iter()
+        .filter(|track| track.get("GROUP-ID") == Some(group));
+    let default = tracks.clone().find(|track| track.has("DEFAULT", "YES"));
+    let chosen = default.or_else(|| tracks.clone().next())?;
+    chosen.get("URI").filter(|uri| !uri.is_empty())
 }
 
 fn media(lines: &[&str], base: &str) -> Result<MediaPlaylist, String> {
@@ -171,6 +179,11 @@ impl<'a> Attributes<'a> {
                 })
                 .collect(),
         )
+    }
+
+    fn has(&self, name: &str, value: &str) -> bool {
+        self.get(name)
+            .is_some_and(|given| given.eq_ignore_ascii_case(value))
     }
 
     fn get(&self, name: &str) -> Option<&'a str> {
