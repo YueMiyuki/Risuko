@@ -60,7 +60,7 @@ fn handle(event: CoreEvent, cx: &mut App) {
 fn show_activity(stat: &StatUpdate, cx: &mut App) {
     tray::show_speed(stat, cx);
     let progress = stat.progress.filter(|_| prefs(cx).on("show-progress-bar"));
-    os_services::set_taskbar_progress(progress);
+    os_services::show_progress(progress, cx);
 }
 
 fn tell_finished(name: &str, path: &str, seeding: bool, missing_parts: bool, cx: &mut App) {
@@ -108,7 +108,7 @@ pub fn follow_prefs(update: impl FnOnce(&mut App), cx: &mut App) {
     }
     if changed(&["show-progress-bar"]) && !now.on("show-progress-bar") {
         // no statistics arrive while nothing runs, which would leave the badge behind
-        os_services::set_taskbar_progress(None);
+        os_services::show_progress(None, cx);
     }
     if changed(&["clipboard-watch"]) {
         clipboard_watcher::follow(cx);

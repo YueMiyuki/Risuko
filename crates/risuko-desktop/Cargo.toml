@@ -69,6 +69,8 @@ raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 windows-registry = "0.6"
 windows-sys = { version = "0.61", features = [
 	"Win32_Foundation",
