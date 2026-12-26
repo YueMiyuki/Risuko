@@ -144,10 +144,6 @@ impl DownloadStatsManager {
         self.write(move |shared| clear(shared, now)).await
     }
 
-    pub fn clear_sync(&self) -> Result<(), String> {
-        self.write_now(|shared| clear(shared, current_secs()))
-    }
-
     // The guard moves along, so a caller that is cancelled cannot let two writes overlap
     async fn write<R: Send + 'static>(
         &self,

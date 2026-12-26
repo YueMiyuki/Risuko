@@ -103,7 +103,6 @@ impl RisukoCore {
         let mgr = manager().await?;
         self.policies.forget_all_retries();
         mgr.purge_download_result().await;
-        let _ = self.stats.clear().await;
         self.policies.refresh();
         Ok(())
     }

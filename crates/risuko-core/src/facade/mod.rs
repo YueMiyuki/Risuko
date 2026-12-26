@@ -7,7 +7,6 @@ use std::time::Duration;
 use risuko_engine::config::ConfigManager;
 use risuko_engine::engine;
 use risuko_engine::engine::manager::TaskManager;
-use risuko_engine::engine::options::EngineOptions;
 use risuko_engine::engine::stats::DownloadStatsManager;
 use risuko_engine::engine::upload::UploadSinkManager;
 use risuko_engine::traits::StorageBackend;
@@ -165,13 +164,6 @@ impl RisukoCore {
         let stats = Arc::new(DownloadStatsManager::new(storage.clone()));
         if let Err(e) = stats.load() {
             tracing::warn!("Failed to load download stats: {e}");
-        }
-        let options = EngineOptions::from_config(
-            config_mgr.get_system_config(),
-            config_mgr.get_user_config(),
-        );
-        if options.purge_record_on_start() {
-            let _ = stats.clear_sync();
         }
 
         let legacy_saved_creds = config_mgr
