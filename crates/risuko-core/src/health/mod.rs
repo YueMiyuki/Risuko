@@ -20,6 +20,9 @@ use risuko_engine::engine::{self, torrent::BtHealthSnapshot};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use crate::i18n::I18n;
+use crate::settings::{Kind, Setting};
+
 const ENGINE_LIMIT: Duration = Duration::from_secs(5);
 
 // A group shows its highest, so something switched off hides nothing
@@ -104,10 +107,6 @@ impl HealthCheck {
         Self::new(id, HealthStatus::Skipped, message, None)
     }
 
-    fn unanswered(id: &str, what: &str) -> Self {
-        Self::warn(id, format!("{what} did not answer in time"), None)
-    }
-
     fn with_details(mut self, details: Value) -> Self {
         self.details = Some(details);
         self
@@ -137,6 +136,22 @@ pub struct HealthPlatformContext {
     pub autostart_enabled: Option<bool>,
     pub sleep_inhibit_active: bool,
     pub vault_enabled: bool,
+}
+
+// A setting in the words of the settings page
+fn setting_line(key: &str, value: &str, t: &I18n) -> String {
+    let setting = Setting::find(key);
+    let options = match setting.map(|setting| setting.kind) {
+        Some(Kind::Choice { options }) => options,
+        _ => &[],
+    };
+    let option = options.iter().find(|(stored, _)| *stored == value);
+    let name = t.t(setting.map_or(key, |setting| setting.label));
+    let value = t.t(option.map_or(value, |(_, label)| label));
+    t.t_args(
+        "health.results.setting",
+        &[("name", &name), ("value", &value)],
+    )
 }
 
 fn worst(statuses: impl Iterator<Item = HealthStatus>) -> HealthStatus {
@@ -204,6 +219,8 @@ pub async fn run_health_checks(
     platform: HealthPlatformContext,
 ) -> HealthReport {
     let options = EngineOptions::from_config(system_cfg, user_cfg);
+    let locale = user_cfg.get("locale").and_then(Value::as_str);
+    let t = &I18n::new(locale.unwrap_or("auto"));
     let engine_running = engine::engine_uptime().is_some();
     let is_wanted = |id: &str| categories.is_none_or(|list| list.iter().any(|c| c == id));
     let snapshot = if is_wanted("bittorrent") || is_wanted("network") {
@@ -226,33 +243,35 @@ pub async fn run_health_checks(
     }
 
     let general = category("general", is_wanted("general"), async {
-        let locale = user_cfg.get("locale").and_then(Value::as_str);
         let live = engine_running.then(engine::startup_snapshot).flatten();
-        app::general(
-            &options,
-            live.as_ref(),
-            engine_running,
-            locale.unwrap_or("auto"),
-        )
+        app::general(&options, live.as_ref(), engine_running, t)
     });
     let network = category("network", is_wanted("network"), async {
-        network::checks(&options, user_cfg.get("proxy"), slow_probes, &snapshot).await
+        network::checks(&options, user_cfg.get("proxy"), slow_probes, &snapshot, t).await
     });
     let bittorrent = category("bittorrent", is_wanted("bittorrent"), async {
-        bittorrent::checks(&options, &snapshot, slow_probes).await
+        bittorrent::checks(&options, &snapshot, slow_probes, t).await
     });
-    let disk = category("disk", is_wanted("disk"), disk::checks(&options, user_cfg));
+    let disk = category(
+        "disk",
+        is_wanted("disk"),
+        disk::checks(&options, user_cfg, t),
+    );
     let system = category("system", is_wanted("system"), async {
         let prevent_sleep = user_cfg.get("prevent-sleep-while-downloading");
-        app::system(&platform, prevent_sleep.and_then(json_bool).unwrap_or(true))
+        app::system(
+            &platform,
+            prevent_sleep.and_then(json_bool).unwrap_or(true),
+            t,
+        )
     });
     let config = category("config", is_wanted("config"), async {
         let started_with = engine::startup_snapshot();
-        app::config(system_cfg, user_cfg, &options, started_with.as_ref())
+        app::config(system_cfg, user_cfg, &options, started_with.as_ref(), t)
     });
-    let logs = category("logs", is_wanted("logs"), logs::checks(log_dir));
+    let logs = category("logs", is_wanted("logs"), logs::checks(log_dir, t));
     #[cfg(not(target_os = "android"))]
-    let tools = category("tools", is_wanted("tools"), tools::checks());
+    let tools = category("tools", is_wanted("tools"), tools::checks(t));
     #[cfg(target_os = "android")]
     let tools = std::future::ready(None::<HealthCategory>);
 

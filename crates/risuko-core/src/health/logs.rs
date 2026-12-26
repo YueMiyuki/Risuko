@@ -5,27 +5,35 @@ use std::time::Duration;
 use serde_json::json;
 
 use super::{look, HealthCheck, HealthFix};
+use crate::i18n::I18n;
 use crate::logging::{is_valid_log_filename, scan_log_line};
 use crate::utils::format::bytes_to_size;
 
 const TAIL_BYTES: u64 = 1024 * 1024;
 const LIMIT: Duration = Duration::from_secs(10);
 
-pub(super) async fn checks(log_dir: &Path) -> Vec<HealthCheck> {
-    look(log_dir, LIMIT, inspect)
-        .await
-        .unwrap_or_else(|| vec![HealthCheck::unanswered("log-dir", "The log folder")])
+pub(super) async fn checks(log_dir: &Path, t: &I18n) -> Vec<HealthCheck> {
+    const ID: &str = "log-dir";
+    let words = t.clone();
+    let found = look(log_dir, LIMIT, move |dir| inspect(dir, &words)).await;
+    found.unwrap_or_else(|| {
+        let silent = t.t("health.results.log-folder-silent");
+        vec![HealthCheck::warn(ID, silent, None)]
+    })
 }
 
-fn inspect(dir: &Path) -> Vec<HealthCheck> {
+fn inspect(dir: &Path, t: &I18n) -> Vec<HealthCheck> {
+    const ID: &str = "log-dir";
+    let path = dir.to_string_lossy();
+    let path = [("path", path.as_ref())];
     if !dir.exists() {
-        let message = format!("Log directory missing: {}", dir.display());
-        return vec![HealthCheck::warn("log-dir", message, None)];
+        let message = t.t_args("health.results.log-folder-missing", &path);
+        return vec![HealthCheck::warn(ID, message, None)];
     }
-    let found = HealthCheck::ok("log-dir", format!("Log directory: {}", dir.display()));
+    let found = HealthCheck::ok(ID, t.t_args("health.results.log-folder", &path));
     let newest = newest_log(dir).map_or_else(
-        || HealthCheck::skipped("log-file", "No log files yet"),
-        |path| log_file(&path),
+        || HealthCheck::skipped("log-file", t.t("health.logs-no-files")),
+        |path| log_file(&path, t),
     );
     vec![found, newest]
 }
@@ -61,14 +69,21 @@ fn count_levels(path: &Path) -> std::io::Result<(usize, usize)> {
     Ok((errors, warnings))
 }
 
-fn log_file(path: &Path) -> HealthCheck {
+fn log_file(path: &Path, t: &I18n) -> HealthCheck {
     const ID: &str = "log-file";
     let size = std::fs::metadata(path).map_or(0, |m| m.len());
     let (errors, warnings) = count_levels(path).unwrap_or_default();
-    let message = format!(
-        "{}: {}, errors: {errors}, warnings: {warnings}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        bytes_to_size(size)
+    let message = t.t_args(
+        "health.results.log-file",
+        &[
+            (
+                "file",
+                &path.file_name().unwrap_or_default().to_string_lossy(),
+            ),
+            ("size", &bytes_to_size(size)),
+            ("errors", &errors.to_string()),
+            ("warnings", &warnings.to_string()),
+        ],
     );
     let check = if errors > 0 || warnings > 5 {
         HealthCheck::warn(ID, message, Some(HealthFix::open_log_dir()))

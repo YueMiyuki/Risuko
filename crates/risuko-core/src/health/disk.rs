@@ -7,7 +7,8 @@ use risuko_engine::engine::options::EngineOptions;
 use serde_json::{json, Map, Value};
 use tokio::task::JoinSet;
 
-use super::{look, HealthCheck, HealthFix};
+use super::{look, setting_line, HealthCheck, HealthFix};
+use crate::i18n::I18n;
 use crate::utils::format::bytes_to_size;
 
 const FOLDER_LIMIT: Duration = Duration::from_secs(5);
@@ -18,18 +19,24 @@ fn basic() -> Option<HealthFix> {
     Some(HealthFix::open_pref("basic"))
 }
 
-pub(super) async fn checks(options: &EngineOptions, user: &Map<String, Value>) -> Vec<HealthCheck> {
+pub(super) async fn checks(
+    options: &EngineOptions,
+    user: &Map<String, Value>,
+    t: &I18n,
+) -> Vec<HealthCheck> {
     let dir = options.dir();
     let allocation = options.get_str("file-allocation").unwrap_or("falloc");
+    let allocation = setting_line("file-allocation", allocation, t);
     let mut checks = vec![
-        download_dir(dir.clone()).await,
-        HealthCheck::ok("file-allocation", format!("File allocation: {allocation}")),
+        download_dir(dir.clone(), t).await,
+        HealthCheck::ok("file-allocation", allocation),
     ];
 
     let mut recent = JoinSet::new();
     for (index, path) in remembered_dirs(user).into_iter().enumerate() {
         if path != dir {
-            recent.spawn(async move { (index, recent_dir(index, path).await) });
+            let t = t.clone();
+            recent.spawn(async move { (index, recent_dir(index, path, &t).await) });
         }
     }
     let mut problems = recent.join_all().await;
@@ -51,39 +58,44 @@ fn remembered_dirs(user: &Map<String, Value>) -> Vec<String> {
     dirs
 }
 
-async fn download_dir(dir: String) -> HealthCheck {
+async fn download_dir(dir: String, t: &I18n) -> HealthCheck {
     if dir.is_empty() {
-        let message = "No download folder is set";
+        let message = t.t("health.results.folder-unset");
         return HealthCheck::fail(DOWNLOAD_DIR, message, basic());
     }
-    look(Path::new(&dir), FOLDER_LIMIT, probe_download_dir)
-        .await
-        .unwrap_or_else(|| HealthCheck::unanswered(DOWNLOAD_DIR, "The download folder"))
+    let words = t.clone();
+    let probe = move |path: &Path| probe_download_dir(path, &words);
+    let found = look(Path::new(&dir), FOLDER_LIMIT, probe).await;
+    found.unwrap_or_else(|| {
+        let silent = t.t("health.results.folder-silent");
+        HealthCheck::warn(DOWNLOAD_DIR, silent, None)
+    })
 }
 
-fn probe_download_dir(path: &Path) -> HealthCheck {
+fn probe_download_dir(path: &Path, t: &I18n) -> HealthCheck {
     let dir = path.to_string_lossy();
     let problem = if !path.exists() {
-        Some("The download folder does not exist")
+        Some("health.results.folder-gone")
     } else if !path.is_dir() {
-        Some("The download folder is a file")
+        Some("health.results.folder-is-file")
     } else if !is_writable(path) {
-        Some("The download folder cannot be written to")
+        Some("health.results.folder-locked")
     } else {
         None
     };
     if let Some(problem) = problem {
-        return HealthCheck::fail(DOWNLOAD_DIR, format!("{problem}: {dir}"), basic());
+        let message = t.t_args(problem, &[("path", &dir)]);
+        return HealthCheck::fail(DOWNLOAD_DIR, message, basic());
     }
     let space = risuko_util::available_space(path)
         .ok()
         .zip(risuko_util::total_space(path).ok());
-    space_check(&dir, space)
+    space_check(&dir, space, t)
 }
 
-fn space_check(dir: &str, space: Option<(u64, u64)>) -> HealthCheck {
+fn space_check(dir: &str, space: Option<(u64, u64)>, t: &I18n) -> HealthCheck {
     let Some((free, total)) = space else {
-        let message = format!("Download folder: {dir}");
+        let message = t.t_args("health.results.folder-ok", &[("path", dir)]);
         return HealthCheck::ok(DOWNLOAD_DIR, message).with_details(json!({ "path": dir }));
     };
     let percent = if total > 0 {
@@ -91,14 +103,19 @@ fn space_check(dir: &str, space: Option<(u64, u64)>) -> HealthCheck {
     } else {
         100.0
     };
-    let room = format!("{} free of {}", bytes_to_size(free), bytes_to_size(total));
-    let short = || format!("Low disk space: {room} in {dir}");
+    let (free_size, total_size) = (bytes_to_size(free), bytes_to_size(total));
+    let args = [
+        ("free", free_size.as_str()),
+        ("total", &total_size),
+        ("path", dir),
+    ];
+    let short = || t.t_args("health.results.folder-full", &args);
     let check = if free < GIB || percent < 5.0 {
         HealthCheck::fail(DOWNLOAD_DIR, short(), basic())
     } else if free < 5 * GIB || percent < 10.0 {
         HealthCheck::warn(DOWNLOAD_DIR, short(), None)
     } else {
-        HealthCheck::ok(DOWNLOAD_DIR, format!("Download folder: {room}"))
+        HealthCheck::ok(DOWNLOAD_DIR, t.t_args("health.results.folder-space", &args))
     };
     check.with_details(json!({ "path": dir, "freeBytes": free, "totalBytes": total }))
 }
@@ -121,24 +138,24 @@ fn is_writable(dir: &Path) -> bool {
 // Only looks, so that opening this page does not write into every folder ever used
 fn unusable_reason(path: &Path) -> Option<&'static str> {
     let Ok(metadata) = path.metadata() else {
-        return Some("no longer exists");
+        return Some("health.results.recent-gone");
     };
     if !metadata.is_dir() {
-        Some("is not a folder")
+        Some("health.results.recent-is-file")
     } else if cfg!(not(windows)) && metadata.permissions().readonly() {
         // Windows marks ordinary folders read-only to say that they have a custom icon
-        Some("is not writable")
+        Some("health.results.recent-locked")
     } else {
         None
     }
 }
 
-async fn recent_dir(index: usize, path: String) -> Option<HealthCheck> {
+async fn recent_dir(index: usize, path: String, t: &I18n) -> Option<HealthCheck> {
     let id = format!("recent-dir-{index}");
     let problem = match look(Path::new(&path), FOLDER_LIMIT, unusable_reason).await {
         Some(reason) => reason?,
-        None => "did not answer in time",
+        None => "health.results.recent-silent",
     };
-    let message = format!("A recent or favourite download folder {problem}: {path}");
+    let message = t.t_args(problem, &[("path", &path)]);
     Some(HealthCheck::warn(&id, message, basic()))
 }

@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use super::HealthCheck;
+use crate::i18n::I18n;
 
 const ID: &str = "trackers";
 const PER_TRACKER_TIMEOUT: Duration = Duration::from_secs(3);
@@ -23,26 +24,24 @@ enum Answer {
     NotAsked,
 }
 
-pub(super) async fn check(urls: &[String], options: &EngineOptions, is_slow: bool) -> HealthCheck {
+pub(super) async fn check(
+    urls: &[String],
+    options: &EngineOptions,
+    is_slow: bool,
+    t: &I18n,
+) -> HealthCheck {
     if urls.is_empty() {
-        return HealthCheck::skipped(ID, "No running torrents, so no trackers were asked");
+        return HealthCheck::skipped(ID, t.t("health.results.trackers-idle"));
     }
     if !is_slow {
-        let message = format!(
-            "Trackers in use: {}. Run all checks to ask them",
-            urls.len()
-        );
+        let count = urls.len().to_string();
+        let message = t.t_args("health.results.trackers-known", &[("count", &count)]);
         return HealthCheck::skipped(ID, message).with_details(json!({ "trackers": urls.len() }));
     }
-    let proxy = match options.p2p_proxy_connector() {
-        Ok(proxy) => proxy,
-        Err(e) => {
-            let message =
-                format!("The P2P proxy is not set up right ({e}), so no trackers were asked");
-            return HealthCheck::skipped(ID, message);
-        }
+    let Ok(proxy) = options.p2p_proxy_connector() else {
+        return HealthCheck::skipped(ID, t.t("health.results.trackers-proxy"));
     };
-    summary(&ask_all(urls, proxy).await, urls.len())
+    summary(&ask_all(urls, proxy).await, urls.len(), t)
 }
 
 async fn ask_all(urls: &[String], proxy: ProxyConnector) -> Vec<Answer> {
@@ -93,13 +92,20 @@ async fn ask(url: String, proxy: ProxyConnector) -> Answer {
     }
 }
 
-fn summary(answers: &[Answer], known: usize) -> HealthCheck {
+fn summary(answers: &[Answer], known: usize, t: &I18n) -> HealthCheck {
     let count = |answer| answers.iter().filter(|a| **a == answer).count();
     let (ok, warn, fail) = (count(Answer::Ok), count(Answer::Warn), count(Answer::Fail));
     let skipped = count(Answer::NotAsked);
     let total = answers.len();
-    let message = format!(
-        "Trackers: {ok} of {total} answer, {warn} refuse, {fail} fail, {skipped} not asked"
+    let message = t.t_args(
+        "health.results.trackers-asked",
+        &[
+            ("ok", &ok.to_string()),
+            ("total", &total.to_string()),
+            ("refused", &warn.to_string()),
+            ("failed", &fail.to_string()),
+            ("skipped", &skipped.to_string()),
+        ],
     );
     let check = if fail > 0 && ok == 0 {
         HealthCheck::fail(ID, message, None)

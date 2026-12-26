@@ -7,6 +7,7 @@ use risuko_http::{ClientBuilder, Method, Proxy, Url};
 use serde_json::{json, Value};
 
 use super::{kad, EngineSnapshot, HealthCheck, HealthFix};
+use crate::i18n::I18n;
 
 const PROBE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -16,20 +17,22 @@ pub(super) async fn checks(
     stored_proxy: Option<&Value>,
     is_slow: bool,
     snapshot: &EngineSnapshot,
+    t: &I18n,
 ) -> Vec<HealthCheck> {
     let ipv6 = if options.bt_listen_v6() {
-        HealthCheck::ok("ipv6", "IPv6 is on")
+        HealthCheck::ok("ipv6", t.t("health.results.ipv6-on"))
     } else {
-        HealthCheck::skipped("ipv6", "IPv6 is off")
+        HealthCheck::skipped("ipv6", t.t("health.results.ipv6-off"))
     };
     let mut checks = vec![
-        bt_listen_port(&options.bt_listen_ports(), snapshot.bt.as_ref()),
+        bt_listen_port(&options.bt_listen_ports(), snapshot.bt.as_ref(), t),
         dht_listen_port(
             options.dht_listen_port().map_or(0, u64::from),
             snapshot.bt.as_ref(),
+            t,
         ),
         ipv6,
-        kad::check(options, snapshot.kad.as_ref()),
+        kad::check(options, snapshot.kad.as_ref(), t),
     ];
 
     let option = |key: &str| options.get_str(key).unwrap_or("").trim();
@@ -40,11 +43,11 @@ pub(super) async fn checks(
         if udp == p2p {
             return None;
         }
-        Some(proxy_check(ProxyKind::P2pUdp, udp.0, udp.1, is_slow).await)
+        Some(proxy_check(ProxyKind::P2pUdp, udp, is_slow, t).await)
     };
     let (http, p2p, udp) = tokio::join!(
-        proxy_check(ProxyKind::Http, &http.0, &http.1, is_slow),
-        proxy_check(ProxyKind::P2p, p2p.0, p2p.1, is_slow),
+        proxy_check(ProxyKind::Http, (&http.0, &http.1), is_slow, t),
+        proxy_check(ProxyKind::P2p, p2p, is_slow, t),
         udp_check,
     );
     checks.push(http);
@@ -71,56 +74,51 @@ fn http_proxy(options: &EngineOptions, stored: Option<&Value>) -> (String, Strin
     (server.to_string(), bypass.to_string())
 }
 
-fn bt_listen_port(ports: &[u16], bt: Option<&BtHealthSnapshot>) -> HealthCheck {
+fn bt_listen_port(ports: &[u16], bt: Option<&BtHealthSnapshot>, t: &I18n) -> HealthCheck {
     const ID: &str = "listen-port";
     let advanced = || Some(HealthFix::open_pref("advanced"));
     let Some(&first) = ports.first() else {
-        return HealthCheck::warn(ID, "BitTorrent port is not configured", advanced());
+        return HealthCheck::warn(ID, t.t("health.results.bt-port-unset"), advanced());
     };
-    match bt.map(|bt| bt.listen_port).filter(|port| *port != 0) {
-        Some(bound) if !ports.contains(&bound) => HealthCheck::warn(
-            ID,
-            format!(
-                "BitTorrent is listening on port {bound} because the configured ports were unavailable"
-            ),
-            advanced(),
-        ),
-        Some(bound) => HealthCheck::ok(ID, format!("BitTorrent port: {bound}")),
-        None => HealthCheck::skipped(
-            ID,
-            format!("BitTorrent port: {first} (opens with the first torrent)"),
-        ),
+    let bound = bt.map(|bt| bt.listen_port).filter(|port| *port != 0);
+    let port = bound.unwrap_or(first).to_string();
+    let port = [("port", port.as_str())];
+    match bound {
+        Some(bound) if !ports.contains(&bound) => {
+            let message = t.t_args("health.results.bt-port-other", &port);
+            HealthCheck::warn(ID, message, advanced())
+        }
+        Some(_) => HealthCheck::ok(ID, t.t_args("health.results.bt-port", &port)),
+        None => HealthCheck::skipped(ID, t.t_args("health.results.bt-port-later", &port)),
     }
 }
 
-fn dht_listen_port(configured: u64, bt: Option<&BtHealthSnapshot>) -> HealthCheck {
+fn dht_listen_port(configured: u64, bt: Option<&BtHealthSnapshot>, t: &I18n) -> HealthCheck {
     const ID: &str = "dht-listen-port";
     let advanced = || Some(HealthFix::open_pref("advanced"));
     if !(1..=65535).contains(&configured) {
-        return HealthCheck::warn(ID, "DHT port is not configured", advanced());
+        return HealthCheck::warn(ID, t.t("health.results.dht-port-unset"), advanced());
     }
+    let wanted = configured.to_string();
     let Some(bt) = bt else {
-        return HealthCheck::skipped(
-            ID,
-            format!("DHT port: {configured} (opens with the first torrent)"),
-        );
+        let message = t.t_args("health.results.dht-port-later", &[("port", &wanted)]);
+        return HealthCheck::skipped(ID, message);
     };
     if !bt.dht_active {
-        return HealthCheck::skipped(ID, "DHT disabled");
+        return HealthCheck::skipped(ID, t.t("health.results.dht-off"));
     }
     let check = match bt.dht_port {
         Some(bound) if u64::from(bound) == configured => {
-            HealthCheck::ok(ID, format!("DHT port: {bound}"))
+            let message = t.t_args("health.results.dht-port", &[("port", &wanted)]);
+            HealthCheck::ok(ID, message)
         }
-        Some(bound) => HealthCheck::warn(
-            ID,
-            format!("DHT is listening on port {bound} because port {configured} was unavailable"),
-            advanced(),
-        ),
-        None => HealthCheck::skipped(
-            ID,
-            "DHT is routed through the P2P proxy and has no local listen port",
-        ),
+        Some(bound) => {
+            let args = [("port", bound.to_string()), ("wanted", wanted)];
+            let args = args.each_ref().map(|(name, value)| (*name, value.as_str()));
+            let message = t.t_args("health.results.dht-port-other", &args);
+            HealthCheck::warn(ID, message, advanced())
+        }
+        None => HealthCheck::skipped(ID, t.t("health.results.dht-proxy")),
     };
     check.with_details(json!({ "configured": configured, "bound": bt.dht_port }))
 }
@@ -158,7 +156,7 @@ fn redacted(proxy: &str) -> String {
         let _ = url.set_password(None);
         return url.to_string().trim_end_matches('/').to_string();
     }
-    let invalid = || "<invalid proxy>".to_string();
+    let invalid = || "…".to_string();
     let Some((scheme, rest)) = proxy.split_once("://") else {
         return invalid();
     };
@@ -173,28 +171,28 @@ fn redacted(proxy: &str) -> String {
     format!("{}://{host}", scheme.to_ascii_lowercase())
 }
 
-async fn proxy_check(kind: ProxyKind, proxy: &str, bypass: &str, is_slow: bool) -> HealthCheck {
+async fn proxy_check(
+    kind: ProxyKind,
+    (proxy, bypass): (&str, &str),
+    is_slow: bool,
+    t: &I18n,
+) -> HealthCheck {
     let (id, label) = (kind.id(), kind.label());
-    if proxy.is_empty() {
-        return HealthCheck::skipped(id, format!("No {label} proxy"));
-    }
     let shown = redacted(proxy);
+    let args = [("kind", label), ("address", shown.as_str())];
+    if proxy.is_empty() {
+        return HealthCheck::skipped(id, t.t_args("health.results.proxy-none", &args));
+    }
     let check = match Proxy::all(proxy) {
-        Err(_) => HealthCheck::fail(
-            id,
-            format!("{label} proxy URL is invalid ({shown})"),
-            Some(HealthFix::open_pref("advanced")),
-        ),
-        Ok(route) if is_slow => probe(kind, route, &shown).await,
-        Ok(_) if matches!(kind, ProxyKind::Http) => {
-            HealthCheck::ok(id, format!("HTTP proxy ({shown})"))
+        Err(_) => {
+            let message = t.t_args("health.results.proxy-invalid", &args);
+            HealthCheck::fail(id, message, Some(HealthFix::open_pref("advanced")))
         }
-        Ok(_) => HealthCheck::ok(
-            id,
-            format!(
-                "{label} proxy configured ({shown}); SOCKS5/SOCKS5H is required for UDP DHT, trackers, and uTP"
-            ),
-        ),
+        Ok(route) if is_slow => probe(kind, route, &shown, t).await,
+        Ok(_) if matches!(kind, ProxyKind::Http) => {
+            HealthCheck::ok(id, t.t_args("health.results.proxy-set", &args))
+        }
+        Ok(_) => HealthCheck::ok(id, t.t_args("health.results.proxy-set-p2p", &args)),
     };
     check.with_details(json!({
         "profile": label.to_ascii_lowercase(),
@@ -203,30 +201,28 @@ async fn proxy_check(kind: ProxyKind, proxy: &str, bypass: &str, is_slow: bool) 
     }))
 }
 
-async fn probe(kind: ProxyKind, route: Proxy, shown: &str) -> HealthCheck {
-    let (id, label) = (kind.id(), kind.label());
+async fn probe(kind: ProxyKind, route: Proxy, shown: &str, t: &I18n) -> HealthCheck {
+    let id = kind.id();
     let advanced = Some(HealthFix::open_pref("advanced"));
+    let say = |key: &str, code: &str| {
+        let args = [("kind", kind.label()), ("address", shown), ("code", code)];
+        t.t_args(key, &args)
+    };
     let Ok(client) = ClientBuilder::new()
         .proxy(route)
         .timeout(PROBE_TIMEOUT)
         .connect_timeout(PROBE_TIMEOUT)
         .build()
     else {
-        let message = format!("{label} proxy client could not be initialized");
-        return HealthCheck::fail(id, message, advanced);
+        return HealthCheck::fail(id, say("health.results.proxy-broken", ""), advanced);
     };
     let Ok(response) = client.request(Method::HEAD, PROBE_URL).send().await else {
-        let message = format!("{label} proxy probe failed via {shown}");
-        return HealthCheck::fail(id, message, advanced);
+        return HealthCheck::fail(id, say("health.results.proxy-silent", ""), advanced);
     };
     let status = response.status();
-    let code = status.as_u16();
     if status.is_success() || status.is_redirection() {
-        return HealthCheck::ok(
-            id,
-            format!("{label} proxy reachable ({shown}, HTTP {code})"),
-        );
+        return HealthCheck::ok(id, say("health.results.proxy-works", ""));
     }
-    let message = format!("{label} proxy returned HTTP {code} for probe ({shown})");
-    HealthCheck::warn(id, message, advanced)
+    let code = status.as_u16().to_string();
+    HealthCheck::warn(id, say("health.results.proxy-refused", &code), advanced)
 }

@@ -3,6 +3,7 @@ use risuko_engine::engine::options::EngineOptions;
 use serde_json::json;
 
 use super::{HealthCheck, HealthFix};
+use crate::i18n::I18n;
 
 const ID: &str = "ed2k-kad";
 
@@ -14,28 +15,27 @@ fn advanced() -> Option<HealthFix> {
     Some(HealthFix::open_pref("advanced"))
 }
 
-fn disabled() -> HealthCheck {
-    HealthCheck::skipped(ID, "Kad is off")
+fn disabled(t: &I18n) -> HealthCheck {
+    HealthCheck::skipped(ID, t.t("health.results.kad-off"))
 }
 
-pub(super) fn check(options: &EngineOptions, kad: Option<&KadHealthSnapshot>) -> HealthCheck {
-    let configured_port = match options.ed2k_kad_port_checked() {
-        Ok(port) => port,
-        Err(error) => {
-            let message = format!("Kad configuration error: {error}");
-            return HealthCheck::fail(ID, message, advanced());
-        }
+pub(super) fn check(
+    options: &EngineOptions,
+    kad: Option<&KadHealthSnapshot>,
+    t: &I18n,
+) -> HealthCheck {
+    let Ok(configured_port) = options.ed2k_kad_port_checked() else {
+        let message = t.t("preferences.ed2k-kad-port-invalid");
+        return HealthCheck::fail(ID, message, advanced());
     };
     let is_enabled = options.ed2k_enable_kad();
     let Some(kad) = kad else {
         if !is_enabled {
-            return disabled();
+            return disabled(t);
         }
-        let message =
-            format!("Kad is enabled on UDP {configured_port}, but the engine is not running");
-        return HealthCheck::warn(ID, message, restart());
+        return HealthCheck::warn(ID, t.t("health.results.kad-no-engine"), restart());
     };
-    from_snapshot(kad, is_enabled, configured_port).with_details(json!({
+    from_snapshot(kad, is_enabled, configured_port, t).with_details(json!({
         "enabled": kad.enabled,
         "bound": kad.bound,
         "state": kad.state,
@@ -49,62 +49,47 @@ pub(super) fn check(options: &EngineOptions, kad: Option<&KadHealthSnapshot>) ->
     }))
 }
 
-fn from_snapshot(kad: &KadHealthSnapshot, is_enabled: bool, configured_port: u16) -> HealthCheck {
-    let port = kad.udp_port;
-    let contacts = kad.routing_contacts;
-    let error = kad.last_error.as_deref().unwrap_or("unknown error");
-    let warn = |message: String, fix| HealthCheck::warn(ID, message, fix);
+fn from_snapshot(
+    kad: &KadHealthSnapshot,
+    is_enabled: bool,
+    configured_port: u16,
+    t: &I18n,
+) -> HealthCheck {
+    let port = kad.udp_port.to_string();
+    let wanted = configured_port.to_string();
+    let contacts = kad.routing_contacts.to_string();
+    let error = kad.last_error.clone();
+    let error = error.unwrap_or_else(|| t.t("health.log-levels.unknown"));
+    let args = [
+        ("port", port.as_str()),
+        ("wanted", &wanted),
+        ("count", &contacts),
+        ("error", &error),
+    ];
+    let warn = |key: &str, fix| HealthCheck::warn(ID, t.t_args(key, &args), fix);
 
     if kad.bound && !is_enabled {
-        let message = format!("Kad remains bound on UDP {port} until the engine is restarted");
-        return warn(message, restart());
+        return warn("health.results.kad-leaving", restart());
     }
-    if kad.bound && configured_port != port {
-        let message = format!(
-            "Kad is running on UDP {port}; configured UDP {configured_port} applies after restart"
-        );
-        return warn(message, restart());
+    if kad.bound && configured_port != kad.udp_port {
+        return warn("health.results.kad-moving", restart());
     }
     match kad.state {
-        KadState::Disabled if !is_enabled => disabled(),
-        KadState::Disabled => warn(
-            format!("Kad is enabled on UDP {configured_port}, but the service is not running"),
-            restart(),
-        ),
-        KadState::Ready if !kad.bound => {
-            warn(format!("Kad is not bound on UDP {port}"), advanced())
+        KadState::Disabled if !is_enabled => disabled(t),
+        KadState::Disabled => warn("health.results.kad-not-running", restart()),
+        KadState::Ready if !kad.bound => warn("health.results.kad-unbound", advanced()),
+        KadState::Ready if kad.routing_contacts == 0 => {
+            warn("health.results.kad-no-contacts", None)
         }
-        KadState::Ready if contacts == 0 => warn(
-            format!("Kad is bound on UDP {port} but has not learned any routing contacts yet"),
-            None,
-        ),
-        KadState::Ready => HealthCheck::ok(
-            ID,
-            format!("Kad ready on UDP {port} ({contacts} routing contacts)"),
-        ),
-        KadState::Bootstrapping => warn(
-            format!("Kad is bootstrapping on UDP {port} ({contacts} routing contacts)"),
-            None,
-        ),
-        KadState::Searching => warn(
-            format!("Kad is searching on UDP {port} ({contacts} routing contacts)"),
-            None,
-        ),
-        KadState::Timeout => warn(
-            "Kad lookup timed out; eD2K server discovery remains available".into(),
-            advanced(),
-        ),
-        KadState::Error if kad.bound => warn(
-            format!(
-                "Kad lookup failed on UDP {port}: {error}; eD2K server discovery remains available"
-            ),
-            advanced(),
-        ),
-        KadState::Error => HealthCheck::fail(
-            ID,
-            format!("Kad could not bind UDP {port}: {error}"),
-            advanced(),
-        ),
-        KadState::Stopped => warn("Kad service is stopped".into(), restart()),
+        KadState::Ready => HealthCheck::ok(ID, t.t_args("health.results.kad-ready", &args)),
+        KadState::Bootstrapping => warn("health.results.kad-connecting", None),
+        KadState::Searching => warn("health.results.kad-searching", None),
+        KadState::Timeout => warn("health.results.kad-timeout", advanced()),
+        KadState::Error if kad.bound => warn("health.results.kad-failed", advanced()),
+        KadState::Error => {
+            let message = t.t_args("health.results.kad-port-failed", &args);
+            HealthCheck::fail(ID, message, advanced())
+        }
+        KadState::Stopped => warn("health.results.kad-stopped", restart()),
     }
 }

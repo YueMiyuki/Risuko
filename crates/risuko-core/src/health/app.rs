@@ -5,6 +5,7 @@ use risuko_engine::engine::rpc::{is_loopback_host, ALLOW_ORIGIN_ALL_KEY};
 use serde_json::{json, Map, Value};
 
 use super::{HealthCheck, HealthFix, HealthPlatformContext};
+use crate::i18n::I18n;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -12,27 +13,29 @@ pub(super) fn general(
     options: &EngineOptions,
     live: Option<&HashMap<String, Value>>,
     is_running: bool,
-    locale: &str,
+    t: &I18n,
 ) -> Vec<HealthCheck> {
     let (host, port) = (options.rpc_host(), options.rpc_listen_port());
+    let address = format!("{host}:{port}");
+    let endpoint = t.t_args("health.results.rpc-address", &[("address", &address)]);
     vec![
-        engine_running(is_running),
+        engine_running(is_running, t),
         HealthCheck::ok("app-version", format!("Risuko {APP_VERSION}"))
             .with_details(json!({ "version": APP_VERSION })),
-        HealthCheck::ok("rpc-endpoint", format!("RPC listens on {host}:{port}"))
+        HealthCheck::ok("rpc-endpoint", endpoint)
             .with_details(json!({ "host": host, "port": port })),
-        rpc_secret(options, live, locale),
+        rpc_secret(options, live, t),
     ]
 }
 
-fn engine_running(is_running: bool) -> HealthCheck {
+fn engine_running(is_running: bool, t: &I18n) -> HealthCheck {
     const ID: &str = "engine-running";
     if !is_running {
         let fix = Some(HealthFix::restart_engine());
-        return HealthCheck::fail(ID, "Engine is not running", fix);
+        return HealthCheck::fail(ID, t.t("health.results.engine-stopped"), fix);
     }
     let uptime = risuko_engine::engine::engine_uptime().unwrap_or_default();
-    HealthCheck::ok(ID, "Engine is running")
+    HealthCheck::ok(ID, t.t("health.results.engine-running"))
         .with_details(json!({ "uptimeSeconds": uptime.as_secs() }))
 }
 
@@ -46,14 +49,14 @@ fn started_open_to_websites(live: &HashMap<String, Value>) -> bool {
 fn rpc_secret(
     options: &EngineOptions,
     live: Option<&HashMap<String, Value>>,
-    locale: &str,
+    t: &I18n,
 ) -> HealthCheck {
     const ID: &str = "rpc-secret";
     let has_no_secret = options.rpc_secret().is_empty();
     if has_no_secret && !is_loopback_host(&options.rpc_host()) {
         return HealthCheck::warn(
             ID,
-            "RPC is open to the network without a secret",
+            t.t("health.results.rpc-open"),
             Some(HealthFix::open_pref("advanced")),
         );
     }
@@ -61,38 +64,35 @@ fn rpc_secret(
         && options.get_bool(ALLOW_ORIGIN_ALL_KEY).unwrap_or(false))
         || live.is_some_and(started_open_to_websites);
     if is_open_to_websites {
-        let warning = crate::i18n::I18n::new(locale).t("preferences.rpc-allow-origin-all-warning");
+        let warning = t.t("preferences.rpc-allow-origin-all-warning");
         let fix = Some(HealthFix::open_pref(ALLOW_ORIGIN_ALL_KEY));
         return HealthCheck::warn(ID, warning, fix);
     }
-    HealthCheck::ok(
-        ID,
-        "RPC is protected by a secret or open to this device only",
-    )
+    HealthCheck::ok(ID, t.t("health.results.rpc-protected"))
 }
 
-pub(super) fn system(platform: &HealthPlatformContext, prevents_sleep: bool) -> Vec<HealthCheck> {
+pub(super) fn system(
+    platform: &HealthPlatformContext,
+    prevents_sleep: bool,
+    t: &I18n,
+) -> Vec<HealthCheck> {
+    const SLEEP: &str = "sleep-inhibit";
     let vault = if platform.vault_enabled {
-        "Secrets are in the system keychain"
+        t.t("preferences.vault-enabled")
     } else {
-        "No system keychain, secrets are in a file"
+        t.t("preferences.vault-disabled")
     };
     let autostart = platform.autostart_enabled.map(|is_enabled| {
         if is_enabled {
-            HealthCheck::ok("autostart", "Opens at login")
+            HealthCheck::ok("autostart", t.t("health.results.login-on"))
         } else {
-            HealthCheck::skipped("autostart", "Does not open at login")
+            HealthCheck::skipped("autostart", t.t("health.results.login-off"))
         }
     });
     let sleep = match (prevents_sleep, platform.sleep_inhibit_active) {
-        (false, _) => HealthCheck::skipped(
-            "sleep-inhibit",
-            "Keeping the computer awake is off in settings",
-        ),
-        (true, true) => HealthCheck::ok("sleep-inhibit", "Keeping the computer awake"),
-        (true, false) => {
-            HealthCheck::skipped("sleep-inhibit", "Keeps the computer awake during downloads")
-        }
+        (false, _) => HealthCheck::skipped(SLEEP, t.t("health.results.awake-off")),
+        (true, true) => HealthCheck::ok(SLEEP, t.t("health.results.awake-now")),
+        (true, false) => HealthCheck::skipped(SLEEP, t.t("health.results.awake-on")),
     };
     [
         Some(HealthCheck::ok("vault", vault)),
@@ -109,30 +109,32 @@ pub(super) fn config(
     user: &Map<String, Value>,
     options: &EngineOptions,
     started_with: Option<&HashMap<String, Value>>,
+    t: &I18n,
 ) -> Vec<HealthCheck> {
     let confinement = if options.get_bool("rpc-allow-any-dir").unwrap_or(false) {
         HealthCheck::warn(
             "rpc-path-confinement",
-            "RPC clients can write to any local path",
+            t.t("health.results.rpc-any-path"),
             Some(HealthFix::open_pref("rpc-allow-any-dir")),
         )
     } else {
         HealthCheck::ok(
             "rpc-path-confinement",
-            "RPC clients can only save in the download folders",
+            t.t("health.results.rpc-folders-only"),
         )
     };
-    vec![startup_drift(system, user, started_with), confinement]
+    vec![startup_drift(system, user, started_with, t), confinement]
 }
 
 fn startup_drift(
     system: &Map<String, Value>,
     user: &Map<String, Value>,
     started_with: Option<&HashMap<String, Value>>,
+    t: &I18n,
 ) -> HealthCheck {
     const ID: &str = "startup-key-drift";
     let Some(started_with) = started_with else {
-        return HealthCheck::skipped(ID, "Engine has not started yet");
+        return HealthCheck::skipped(ID, t.t("health.results.engine-waiting"));
     };
     let drifted: Vec<&String> = risuko_engine::config::keys::startup_only_keys()
         .iter()
@@ -142,12 +144,10 @@ fn startup_drift(
         })
         .collect();
     if drifted.is_empty() {
-        return HealthCheck::ok(ID, "The running engine uses the current settings");
+        return HealthCheck::ok(ID, t.t("health.results.settings-current"));
     }
-    let message = format!(
-        "{} startup-only key(s) changed since the engine started — restart to apply",
-        drifted.len()
-    );
+    let count = drifted.len().to_string();
+    let message = t.t_args("health.results.settings-changed", &[("count", &count)]);
     HealthCheck::warn(ID, message, Some(HealthFix::restart_engine()))
         .with_details(json!({ "keys": drifted }))
 }

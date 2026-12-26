@@ -35,7 +35,7 @@ fn web_origin_opt_in_warns_only_without_a_secret() {
     options.set("rpc-allow-origin-all".into(), json!(true));
     for (secret, expected) in [("", HealthStatus::Warn), ("secret", HealthStatus::Ok)] {
         options.set("rpc-secret".into(), json!(secret));
-        let checks = app::general(&options, None, true, "en-US");
+        let checks = app::general(&options, None, true, &I18n::default());
         let rpc = checks.iter().find(|c| c.id == "rpc-secret").unwrap();
         assert_eq!(rpc.status, expected);
     }
@@ -49,7 +49,7 @@ fn web_origin_warning_stays_until_the_open_listener_is_gone() {
             (ALLOW_ORIGIN_ALL_KEY.to_string(), json!(true)),
             ("rpc-secret".to_string(), json!(secret)),
         ]);
-        let checks = app::general(&options, Some(&live), true, "en-US");
+        let checks = app::general(&options, Some(&live), true, &I18n::default());
         let rpc = checks.iter().find(|c| c.id == "rpc-secret").unwrap();
         assert_eq!(rpc.status, expected);
     }

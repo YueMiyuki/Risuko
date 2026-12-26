@@ -6,6 +6,7 @@ use risuko_engine::engine::media;
 use serde_json::json;
 
 use super::HealthCheck;
+use crate::i18n::I18n;
 
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const MISSING_RETRY: Duration = Duration::from_secs(10);
@@ -13,6 +14,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 
 #[derive(Clone)]
 enum Tool {
+    // The version, empty where it is not known
     Found(String),
     Missing,
     Unanswered,
@@ -54,12 +56,7 @@ async fn yt_dlp_version() -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Some(if version.is_empty() {
-        "unknown".to_string()
-    } else {
-        version
-    })
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 async fn ffmpeg_version() -> Option<String> {
@@ -68,10 +65,10 @@ async fn ffmpeg_version() -> Option<String> {
     let first_line = output
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .and_then(|text| Some(text.lines().next()?.trim().to_string()));
-    Some(first_line.unwrap_or_else(|| "unknown".to_string()))
+    Some(first_line.unwrap_or_default())
 }
 
-pub(super) async fn checks() -> Vec<HealthCheck> {
+pub(super) async fn checks(t: &I18n) -> Vec<HealthCheck> {
     let facts = match cached() {
         Some(facts) => facts,
         None => {
@@ -83,22 +80,29 @@ pub(super) async fn checks() -> Vec<HealthCheck> {
             facts
         }
     };
-    let yt_dlp = check("yt-dlp", facts.yt_dlp, || {
-        let message = "yt-dlp not found in PATH — media-site downloads will fail";
-        HealthCheck::fail("yt-dlp", message, None)
-    });
-    let ffmpeg = check("ffmpeg", facts.ffmpeg, || {
-        let message = "ffmpeg not found in PATH — media downloads fall back to single-file quality (no video+audio merge), and HLS streams with separate sound fail";
-        HealthCheck::warn("ffmpeg", message, None)
-    });
-    vec![yt_dlp, ffmpeg]
+    vec![
+        found("yt-dlp", facts.yt_dlp, t).unwrap_or_else(|| {
+            HealthCheck::fail("yt-dlp", t.t("health.results.yt-dlp-missing"), None)
+        }),
+        found("ffmpeg", facts.ffmpeg, t).unwrap_or_else(|| {
+            HealthCheck::warn("ffmpeg", t.t("health.results.ffmpeg-missing"), None)
+        }),
+    ]
 }
 
-fn check(name: &str, tool: Tool, missing: impl FnOnce() -> HealthCheck) -> HealthCheck {
+fn found(name: &str, tool: Tool, t: &I18n) -> Option<HealthCheck> {
     match tool {
-        Tool::Found(version) => HealthCheck::ok(name, format!("{name} available ({version})"))
-            .with_details(json!({ "version": version })),
-        Tool::Missing => missing(),
-        Tool::Unanswered => HealthCheck::unanswered(name, name),
+        Tool::Found(version) => {
+            let shown = Some(version).filter(|version| !version.is_empty());
+            let shown = shown.unwrap_or_else(|| t.t("health.log-levels.unknown"));
+            let args = [("tool", name), ("version", shown.as_str())];
+            let check = HealthCheck::ok(name, t.t_args("health.results.tool-found", &args));
+            Some(check.with_details(json!({ "version": shown })))
+        }
+        Tool::Missing => None,
+        Tool::Unanswered => {
+            let silent = t.t_args("health.results.tool-silent", &[("tool", name)]);
+            Some(HealthCheck::warn(name, silent, None))
+        }
     }
 }
