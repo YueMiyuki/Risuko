@@ -14,9 +14,9 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::{
-    div, px, ActivityGuard, AnyView, App, AppContext as _, Context, Entity, ExternalPaths,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
-    Window,
+    div, px, ActivityGuard, AnyView, App, AppContext as _, Context, DragMoveEvent, Entity,
+    ExternalPaths, InteractiveElement as _, IntoElement, ParentElement as _, PlatformInput, Render,
+    Styled as _, Subscription, Window,
 };
 use risuko_core::cloud_auth::LinkLoginOutcome;
 use risuko_core::policies::CoreEvent;
@@ -438,6 +438,16 @@ impl Workspace {
         });
     }
 
+    // GPUI drops nothing while a key was the last input, so the pointer has to speak up
+    fn drag_files(moved: &DragMoveEvent<ExternalPaths>, window: &mut Window, cx: &mut App) {
+        if window.last_input_was_keyboard() {
+            let moved = PlatformInput::MouseMove(moved.event.clone());
+            window.defer(cx, |window, cx| {
+                window.dispatch_event(moved, cx);
+            });
+        }
+    }
+
     fn drop_files(&mut self, dropped: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
         if self.held.is_some() || create_torrent::is_open(window, cx) {
             return;
@@ -580,6 +590,7 @@ impl Render for Workspace {
             .font_features(tabular_nums())
             .bg(p.bg)
             .text_color(p.text_1)
+            .on_drag_move(Self::drag_files)
             .on_drop(cx.listener(Self::drop_files))
             .child(self.sidebar(window, cx))
             .child(main);

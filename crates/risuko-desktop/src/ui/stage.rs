@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    point, px, size, AnyWindowHandle, App, AppContext as _, Bounds, Pixels, TestAppContext, Window,
+    point, px, size, AnyWindowHandle, App, AppContext as _, Bounds, ExternalPaths, FileDropEvent,
+    Pixels, PlatformInput, TestAppContext, Window,
 };
 use risuko_core::paths::AppPaths;
 use risuko_core::RisukoCore;
@@ -108,6 +109,15 @@ impl<'a> Stage<'a> {
 
     pub fn press(&mut self, key: &str) {
         self.draw(|window, cx| window.press(key, cx));
+    }
+
+    pub fn drop_file(&mut self, path: std::path::PathBuf) {
+        let position = point(px(500.), px(300.));
+        let paths = ExternalPaths([path].into_iter().collect());
+        let entered = FileDropEvent::Entered { position, paths };
+        for step in [entered, FileDropEvent::Submit { position }] {
+            self.draw(|window, cx| window.dispatch_event(PlatformInput::FileDrop(step), cx));
+        }
     }
 
     pub fn input(&mut self, text: &str) {

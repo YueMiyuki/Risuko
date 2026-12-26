@@ -20,12 +20,13 @@ fn a_dropped_folder_becomes_a_torrent_next_to_it(cx: &mut TestAppContext) {
     std::fs::write(folder.join("a.jpg"), vec![7; 40_000]).expect("file");
     stage.draw(open);
     stage.wait_for("ctor-source");
+    // A key right before it must not make the window miss the drop
+    stage.press("tab");
+    stage.drop_file(folder);
     stage.draw(|window, cx| {
         let dialog = crate::ui::kit::modal::raise::<super::CreateTorrent>(window, cx);
-        dialog.expect("dialog").update(cx, |dialog, cx| {
-            dialog.choose(folder.clone(), window, cx);
-            dialog.form.is_seeding = false;
-        });
+        let dialog = dialog.expect("dialog");
+        dialog.update(cx, |dialog, _| dialog.form.is_seeding = false);
     });
     stage.click("ctor-submit");
     stage.wait_for("ctor-result");
