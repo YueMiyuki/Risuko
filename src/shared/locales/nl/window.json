@@ -2,6 +2,8 @@
 	"reload": "Vernieuwen",
 	"close": "Sluiten",
 	"minimize": "Minimaliseren",
+	"maximize": "Maximaliseren",
+	"restore": "Vorig formaat",
 	"zoom": "Vergroot/verklein",
 	"toggle-fullscreen": "Schakel schermvullende weergave in/uit",
 	"front": "Alles op voorgrond"

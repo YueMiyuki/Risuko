@@ -2,6 +2,8 @@
 	"reload": "重新加载",
 	"close": "关闭",
 	"minimize": "最小化",
+	"maximize": "最大化",
+	"restore": "还原",
 	"zoom": "缩放",
 	"toggle-fullscreen": "切换全屏",
 	"front": "前置全部窗口"

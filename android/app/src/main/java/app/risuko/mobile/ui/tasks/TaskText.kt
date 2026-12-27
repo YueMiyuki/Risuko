@@ -59,14 +59,14 @@ private fun stateLabel(task: TaskView, texts: Texts, context: Context): String? 
     TaskState.Waiting -> texts.t("task.waiting")
     TaskState.Paused -> texts.t("task.paused")
     TaskState.Seeding -> texts.t("task.seeding")
-    TaskState.Scheduled -> texts.t("task.scheduled") +
+    TaskState.Scheduled -> texts.tArgs("task.scheduled", "count" to 1) +
         task.startAt?.let { " " + texts.isolate(startTime(context, texts.locale, it)) }.orEmpty()
     TaskState.Active -> when {
         task.isConnecting -> texts.t("share.status-connecting")
         task.total > 0 -> percent(task, texts)
         else -> null
     }
-    TaskState.Removed -> texts.t("task.stopped")
+    TaskState.Removed -> texts.tArgs("task.stopped", "count" to 1)
     TaskState.Complete, TaskState.Error -> null
 }
 

@@ -6,6 +6,7 @@
 	"seeding": "Seeding",
 	"scheduled": "In programma",
 	"stopped": "Interrotte",
+	"stopped_one": "Interrotta",
 	"completed": "Completate",
 	"start-now": "Avvia ora",
 	"start-now-fail": "Impossibile avviare “{{taskName}}”",

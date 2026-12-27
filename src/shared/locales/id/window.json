@@ -2,6 +2,8 @@
 	"reload": "Muat Ulang",
 	"close": "Tutup",
 	"minimize": "Minimalkan",
+	"maximize": "Maksimalkan",
+	"restore": "Pulihkan",
 	"zoom": "Zoom",
 	"toggle-fullscreen": "Alihkan Layar Penuh",
 	"front": "Pindahkan Semua ke Depan"

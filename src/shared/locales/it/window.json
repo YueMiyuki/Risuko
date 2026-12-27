@@ -2,6 +2,8 @@
 	"reload": "Ricarica",
 	"close": "Chiudi",
 	"minimize": "Riduci a icona",
+	"maximize": "Ingrandisci",
+	"restore": "Ripristina",
 	"zoom": "Ridimensiona",
 	"toggle-fullscreen": "Attiva/disattiva schermo intero",
 	"front": "Porta tutto in primo piano"

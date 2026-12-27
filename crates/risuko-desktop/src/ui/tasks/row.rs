@@ -128,7 +128,7 @@ pub fn caption(task: &TaskView, t: &I18n) -> (String, bool) {
         TaskState::Scheduled => {
             parts.push(format_local_datetime(task.start_at.unwrap_or_default()));
         }
-        TaskState::Removed => parts.push(t.t("task.stopped")),
+        TaskState::Removed => parts.push(t.t_args("task.stopped", &[("count", "1")])),
         TaskState::Complete | TaskState::Error => {}
     }
     if task.state != TaskState::Checking {

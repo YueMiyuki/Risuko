@@ -2,6 +2,8 @@
 	"reload": "Neu laden",
 	"close": "Schließen",
 	"minimize": "Minimieren",
+	"maximize": "Maximieren",
+	"restore": "Wiederherstellen",
 	"zoom": "Zoomen",
 	"toggle-fullscreen": "Vollbildmodus ein/aus",
 	"front": "Alle nach vorne bringen"

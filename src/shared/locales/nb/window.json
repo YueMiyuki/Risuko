@@ -2,6 +2,8 @@
 	"reload": "Last inn på nytt",
 	"close": "Lukk",
 	"minimize": "Minimer",
+	"maximize": "Maksimer",
+	"restore": "Gjenopprett",
 	"zoom": "Zoom",
 	"toggle-fullscreen": "Slå fullskjerm av/på",
 	"front": "Legg alle øverst"

@@ -2,6 +2,8 @@
 	"reload": "Recharger",
 	"close": "Fermer",
 	"minimize": "Réduire",
+	"maximize": "Agrandir",
+	"restore": "Restaurer",
 	"zoom": "Réduire/agrandir",
 	"toggle-fullscreen": "Activer/désactiver le plein écran",
 	"front": "Tout ramener au premier plan"

@@ -2,6 +2,8 @@
 	"reload": "Reîncarcă",
 	"close": "Închide",
 	"minimize": "Minimizează",
+	"maximize": "Maximizare",
+	"restore": "Restabilire",
 	"zoom": "Zoom",
 	"toggle-fullscreen": "Comută ecranul complet",
 	"front": "Adu tot în față"

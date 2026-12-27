@@ -63,10 +63,10 @@ fn button(spec: Spec, cx: &App) -> impl IntoElement {
 }
 
 pub fn window_buttons(window: &Window, cx: &App) -> impl IntoElement {
-    let size = if window.is_maximized() {
-        IconName::Minimize2
+    let (label, mark) = if window.is_maximized() {
+        ("window.restore", IconName::Minimize2)
     } else {
-        IconName::Maximize2
+        ("window.maximize", IconName::Maximize2)
     };
     let specs = [
         Spec {
@@ -78,8 +78,8 @@ pub fn window_buttons(window: &Window, cx: &App) -> impl IntoElement {
         },
         Spec {
             id: "win-max",
-            label: "window.zoom",
-            mark: size,
+            label,
+            mark,
             area: WindowControlArea::Max,
             act: |window, _| window.zoom_window(),
         },

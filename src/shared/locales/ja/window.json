@@ -2,6 +2,8 @@
 	"reload": "再読み込み",
 	"close": "閉じる",
 	"minimize": "最小化",
+	"maximize": "最大化",
+	"restore": "元に戻す",
 	"zoom": "拡大/縮小",
 	"toggle-fullscreen": "フルスクリーンを切り替え",
 	"front": "すべてを手前に移動"
