@@ -135,6 +135,6 @@
 		"tool-found": "{{tool}} is available ({{version}})",
 		"tool-silent": "{{tool}} did not answer in time",
 		"yt-dlp-missing": "yt-dlp was not found in PATH. Downloads from media sites fail",
-		"ffmpeg-missing": "ffmpeg was not found in PATH. Videos are saved in a lower quality, and HLS streams with separate sound fail"
+		"ffmpeg-missing": "ffmpeg was not found in PATH. Videos are saved in a lower quality"
 	}
 }

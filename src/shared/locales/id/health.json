@@ -134,6 +134,6 @@
 		"tool-found": "{{tool}} tersedia ({{version}})",
 		"tool-silent": "{{tool}} tidak merespons tepat waktu",
 		"yt-dlp-missing": "yt-dlp tidak ditemukan di PATH. Unduhan dari situs media akan gagal",
-		"ffmpeg-missing": "ffmpeg tidak ditemukan di PATH. Video disimpan dalam kualitas lebih rendah, dan stream HLS dengan suara terpisah akan gagal"
+		"ffmpeg-missing": "ffmpeg tidak ditemukan di PATH. Video disimpan dalam kualitas lebih rendah"
 	}
 }

@@ -135,6 +135,6 @@
 		"tool-found": "{{tool}} este disponibil ({{version}})",
 		"tool-silent": "{{tool}} nu a răspuns la timp",
 		"yt-dlp-missing": "yt-dlp nu a fost găsit în PATH. Descărcările de pe site-uri media eșuează",
-		"ffmpeg-missing": "ffmpeg nu a fost găsit în PATH. Videoclipurile se salvează la calitate mai slabă, iar fluxurile HLS cu sunet separat eșuează"
+		"ffmpeg-missing": "ffmpeg nu a fost găsit în PATH. Videoclipurile se salvează la calitate mai slabă"
 	}
 }

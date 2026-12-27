@@ -135,6 +135,6 @@
 		"tool-found": "{{tool}} est disponible ({{version}})",
 		"tool-silent": "{{tool}} n’a pas répondu à temps",
 		"yt-dlp-missing": "yt-dlp est introuvable dans le PATH. Les téléchargements depuis les sites de médias échouent",
-		"ffmpeg-missing": "ffmpeg est introuvable dans le PATH. Les vidéos sont enregistrées en qualité inférieure et les flux HLS à son séparé échouent"
+		"ffmpeg-missing": "ffmpeg est introuvable dans le PATH. Les vidéos sont enregistrées en qualité inférieure"
 	}
 }

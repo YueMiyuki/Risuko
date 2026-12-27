@@ -134,6 +134,6 @@
 		"tool-found": "{{tool}} متاح ({{version}})",
 		"tool-silent": "لم يستجب {{tool}} في الوقت المحدد",
 		"yt-dlp-missing": "لم يُعثر على yt-dlp في PATH. يفشل التنزيل من مواقع الوسائط",
-		"ffmpeg-missing": "لم يُعثر على ffmpeg في PATH. تُحفظ مقاطع الفيديو بجودة أقل، ويفشل تنزيل بث HLS ذي الصوت المنفصل"
+		"ffmpeg-missing": "لم يُعثر على ffmpeg في PATH. تُحفظ مقاطع الفيديو بجودة أقل"
 	}
 }

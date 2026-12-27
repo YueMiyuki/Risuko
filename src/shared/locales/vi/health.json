@@ -134,6 +134,6 @@
 		"tool-found": "Có sẵn {{tool}} ({{version}})",
 		"tool-silent": "{{tool}} không phản hồi kịp",
 		"yt-dlp-missing": "Không tìm thấy yt-dlp trong PATH. Không tải được từ trang đa phương tiện",
-		"ffmpeg-missing": "Không tìm thấy ffmpeg trong PATH. Video được lưu với chất lượng thấp hơn, luồng HLS có âm thanh riêng sẽ lỗi"
+		"ffmpeg-missing": "Không tìm thấy ffmpeg trong PATH. Video được lưu với chất lượng thấp hơn"
 	}
 }

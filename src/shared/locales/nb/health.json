@@ -135,6 +135,6 @@
 		"tool-found": "{{tool}} er tilgjengelig ({{version}})",
 		"tool-silent": "{{tool}} svarte ikke i tide",
 		"yt-dlp-missing": "Fant ikke yt-dlp i PATH. Nedlastinger fra mediesider mislykkes",
-		"ffmpeg-missing": "Fant ikke ffmpeg i PATH. Videoer lagres i lavere kvalitet, og HLS-strømmer med separat lyd mislykkes"
+		"ffmpeg-missing": "Fant ikke ffmpeg i PATH. Videoer lagres i lavere kvalitet"
 	}
 }

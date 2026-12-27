@@ -134,6 +134,6 @@
 		"tool-found": "{{tool}} kullanılabilir ({{version}})",
 		"tool-silent": "{{tool}} zamanında yanıt vermedi",
 		"yt-dlp-missing": "yt-dlp PATH içinde bulunamadı. Medya sitelerinden indirmeler başarısız olur",
-		"ffmpeg-missing": "ffmpeg PATH içinde bulunamadı. Videolar daha düşük kalitede kaydedilir, sesi ayrı olan HLS yayınları başarısız olur"
+		"ffmpeg-missing": "ffmpeg PATH içinde bulunamadı. Videolar daha düşük kalitede kaydedilir"
 	}
 }

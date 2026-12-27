@@ -1,4 +1,5 @@
 mod decrypt;
+mod join;
 mod output;
 mod parser;
 mod request;
@@ -11,7 +12,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Map, Value};
 
 use super::job::Job;
-use super::media::find_ffmpeg;
 use super::options::json_u64;
 use super::speed_meter::SpeedMeter;
 use super::util::redact_url;
@@ -22,9 +22,6 @@ use segments::Part;
 pub(crate) use output::default_name;
 pub use parser::is_m3u8_uri;
 pub(crate) use staging::remove_folders;
-
-pub(crate) const NEEDS_FFMPEG: &str = "The sound of this stream is a separate track. \
-    Joining it with the picture needs ffmpeg, which was not found";
 
 struct Track {
     url: String,
@@ -185,9 +182,6 @@ async fn find_tracks(job: &Job, requests: &Requests<'_>) -> Result<Source, Strin
         variant.bandwidth,
         redact_url(&variant.url)
     );
-    if variant.audio_url.is_some() && find_ffmpeg().await.is_none() {
-        return Err(NEEDS_FFMPEG.to_string());
-    }
     let audio = match &variant.audio_url {
         Some(url) => Some(Track::load(url, requests, has_data).await?),
         None => None,

@@ -134,6 +134,6 @@
 		"tool-found": "{{tool}} elérhető ({{version}})",
 		"tool-silent": "{{tool}} nem válaszolt időben",
 		"yt-dlp-missing": "A yt-dlp nem található a PATH-ban. A médiaoldalakról nem lehet letölteni",
-		"ffmpeg-missing": "Az ffmpeg nem található a PATH-ban. A videók gyengébb minőségben mentődnek, a külön hangsávos HLS-streamek letöltése pedig nem sikerül"
+		"ffmpeg-missing": "Az ffmpeg nem található a PATH-ban. A videók gyengébb minőségben mentődnek"
 	}
 }

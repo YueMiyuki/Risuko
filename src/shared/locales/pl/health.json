@@ -134,6 +134,6 @@
 		"tool-found": "Dostępne: {{tool}} ({{version}})",
 		"tool-silent": "{{tool}}: brak odpowiedzi na czas",
 		"yt-dlp-missing": "Nie znaleziono yt-dlp w PATH. Pobieranie z serwisów multimedialnych się nie uda",
-		"ffmpeg-missing": "Nie znaleziono ffmpeg w PATH. Filmy są zapisywane w niższej jakości, a strumienie HLS z osobnym dźwiękiem się nie pobiorą"
+		"ffmpeg-missing": "Nie znaleziono ffmpeg w PATH. Filmy są zapisywane w niższej jakości"
 	}
 }

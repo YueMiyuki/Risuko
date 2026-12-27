@@ -134,6 +134,6 @@
 		"tool-found": "{{tool}} 可用（{{version}}）",
 		"tool-silent": "{{tool}} 未及時回應",
 		"yt-dlp-missing": "在 PATH 中找不到 yt-dlp，媒體網站的下載會失敗",
-		"ffmpeg-missing": "在 PATH 中找不到 ffmpeg，影片會以較低畫質儲存，聲音分離的 HLS 串流會下載失敗"
+		"ffmpeg-missing": "在 PATH 中找不到 ffmpeg，影片會以較低畫質儲存"
 	}
 }

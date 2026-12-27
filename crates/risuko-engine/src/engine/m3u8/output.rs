@@ -1,9 +1,10 @@
+use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
 
-use super::Staged;
+use super::{join, Staged};
 use crate::engine::media;
 use crate::engine::media::process::{self, RunError};
 use crate::engine::util::{flush_file, reserve_unique_path, safe_filename};
@@ -38,32 +39,31 @@ pub(super) async fn assemble(
     to_mp4: bool,
     cancel: &CancellationToken,
 ) -> Result<PathBuf, String> {
-    let name = safe_filename(&staged.name, "download");
-    let mp4_name = Path::new(&name).with_extension("mp4");
-    let mp4_name = mp4_name.to_string_lossy();
-    let output = if staged.audio.is_empty() {
-        let join = async |output: &Path| concatenate(&staged.video, output, cancel).await;
-        let joined = made(dir, &name, join).await?;
-        let convert = async |output: &Path| ffmpeg(&[&joined], output, true, cancel).await;
-        match to_mp4 {
-            true => match made(dir, &mp4_name, convert).await {
-                Ok(mp4) => {
-                    let _ = tokio::fs::remove_file(&joined).await;
-                    mp4
+    let name = PathBuf::from(safe_filename(&staged.name, "download"));
+    let mp4 = name.with_extension("mp4");
+    // the segments go to a file of their own, or the .mp4 would have to be called .1.mp4
+    let ts = match to_mp4 && name == mp4 {
+        true => name.with_extension("ts"),
+        false => name,
+    };
+    let join = async |output: &Path| join_segments(staged, output, cancel).await;
+    let joined = made(dir, &ts.to_string_lossy(), join).await?;
+    let output = if to_mp4 {
+        let convert = async |output: &Path| convert_to_mp4(&joined, output, cancel).await;
+        match made(dir, &mp4.to_string_lossy(), convert).await {
+            Ok(mp4) => {
+                let _ = tokio::fs::remove_file(&joined).await;
+                mp4
+            }
+            Err(e) => {
+                if !cancel.is_cancelled() {
+                    tracing::warn!("[m3u8] No .mp4 could be made, keeping .ts output: {e}");
                 }
-                Err(e) => {
-                    if !cancel.is_cancelled() {
-                        tracing::warn!("[m3u8] No .mp4 could be made, keeping .ts output: {e}");
-                    }
-                    joined
-                }
-            },
-            false => joined,
+                joined
+            }
         }
     } else {
-        let name = if to_mp4 { &mp4_name } else { name.as_str() };
-        let join = async |output: &Path| join_tracks(staged, output, to_mp4, cancel).await;
-        made(dir, name, join).await?
+        joined
     };
     // the segments are still on disk, so a paused task keeps no output and joins again on resume
     if let Err(e) = check(cancel) {
@@ -93,74 +93,59 @@ async fn made(
     Ok(output)
 }
 
-// ffmpeg reads one file per track, and these lie next to the segments until it is done
-async fn join_tracks(
+async fn join_segments(
     staged: &Staged,
     output: &Path,
-    to_mp4: bool,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
-    let [video, audio] = ["video", "audio"].map(|track| staged.folder.join(track));
-    let work = async {
-        concatenate(&staged.video, &video, cancel).await?;
-        concatenate(&staged.audio, &audio, cancel).await?;
-        ffmpeg(&[&video, &audio], output, to_mp4, cancel).await
-    };
-    let done = work.await;
-    for track in [&video, &audio] {
-        let _ = tokio::fs::remove_file(track).await;
-    }
-    done
-}
-
-async fn concatenate(
-    segments: &[PathBuf],
-    output: &Path,
-    cancel: &CancellationToken,
-) -> Result<(), String> {
-    let (segments, output, cancel) = (segments.to_vec(), output.to_path_buf(), cancel.clone());
+    let (video, audio) = (staged.video.clone(), staged.audio.clone());
+    let (output, cancel) = (output.to_path_buf(), cancel.clone());
     let work = move || {
-        let mut file = std::fs::File::create(&output)
-            .map_err(|e| format!("Failed to create output file: {e}"))?;
-        for path in &segments {
-            check(&cancel)?;
-            let segment = std::fs::File::open(path)
-                .map_err(|e| format!("Failed to open segment {}: {e}", path.display()))?;
-            let mut segment = BufReader::with_capacity(COPY_BUFFER_BYTES, segment);
-            std::io::copy(&mut segment, &mut file)
-                .map_err(|e| format!("Failed to write to output: {e}"))?;
+        let output =
+            File::create(&output).map_err(|e| format!("Failed to create output file: {e}"))?;
+        if audio.is_empty() {
+            return concatenate(&video, output, &cancel);
         }
-        Ok(())
+        let failed = |e| format!("Failed to join picture and sound: {e}");
+        match join::first_picture(&video).map_err(failed)? {
+            Some(start) => join::tracks(&video, &audio, start, output, &cancel).map_err(failed)?,
+            None => concatenate(&audio, output, &cancel)?,
+        }
+        check(&cancel)
     };
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|e| format!("Segment merge task failed: {e}"))?
 }
 
-async fn ffmpeg(
-    inputs: &[&Path],
+fn concatenate(
+    segments: &[PathBuf],
+    mut output: File,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    for path in segments {
+        check(cancel)?;
+        let segment = File::open(path)
+            .map_err(|e| format!("Failed to open segment {}: {e}", path.display()))?;
+        let mut segment = BufReader::with_capacity(COPY_BUFFER_BYTES, segment);
+        std::io::copy(&mut segment, &mut output)
+            .map_err(|e| format!("Failed to write to output: {e}"))?;
+    }
+    Ok(())
+}
+
+async fn convert_to_mp4(
+    input: &Path,
     output: &Path,
-    to_mp4: bool,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     let program = media::find_ffmpeg()
         .await
         .ok_or("ffmpeg is not available in PATH")?;
     let mut command = process::hidden_command(program);
-    command.args(["-loglevel", "error"]);
-    for input in inputs {
-        command.arg("-i").arg(input);
-    }
-    if inputs.len() > 1 {
-        command.args(["-map", "0:v?", "-map", "1:a"]);
-    }
-    command.args(["-c", "copy"]);
-    if to_mp4 {
-        command.args(["-movflags", "+faststart", "-f", "mp4"]);
-    } else {
-        command.args(["-f", "mpegts"]);
-    }
-    command.arg("-y").arg(output);
+    command.args(["-loglevel", "error", "-i"]).arg(input);
+    command.args(["-c", "copy", "-movflags", "+faststart", "-f", "mp4", "-y"]);
+    command.arg(output);
     match process::run(command, MAX_FFMPEG_OUTPUT, None, cancel).await {
         Ok(done) if done.status.success() => Ok(()),
         Ok(done) => Err(format!(

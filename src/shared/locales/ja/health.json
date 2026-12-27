@@ -134,6 +134,6 @@
 		"tool-found": "{{tool}} を利用できます（{{version}}）",
 		"tool-silent": "{{tool}} が時間内に応答しませんでした",
 		"yt-dlp-missing": "yt-dlp が PATH に見つかりません。メディアサイトからのダウンロードは失敗します",
-		"ffmpeg-missing": "ffmpeg が PATH に見つかりません。動画は低画質で保存され、音声が分離した HLS ストリームは失敗します"
+		"ffmpeg-missing": "ffmpeg が PATH に見つかりません。動画は低画質で保存されます"
 	}
 }
