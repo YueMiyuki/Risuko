@@ -21,7 +21,7 @@
 	"cloud-sync-categories-selected": "{{count}} 個のカテゴリを選択中",
 	"category-appearance": "外観",
 	"category-language": "言語",
-	"category-network": "ネットワーク",
+	"category-network": "ネットワークとプロキシ",
 	"category-tracker": "トラッカー",
 	"category-directories": "フォルダー",
 	"category-download": "ダウンロード",

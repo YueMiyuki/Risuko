@@ -16,7 +16,7 @@
 	"logs-error": "Log tidak dapat dibaca: {{error}}",
 	"logs-truncated": "Hanya bagian terbaru berkas ini yang ditampilkan.",
 	"log-levels": {
-		"trace": "Jejak",
+		"trace": "Trace",
 		"debug": "Debug",
 		"info": "Info",
 		"warn": "Peringatan",

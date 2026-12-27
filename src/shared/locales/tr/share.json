@@ -1,5 +1,5 @@
 {
-	"title": "Paylaş",
+	"title": "Paylaşım",
 	"login-required-title": "Dosya paylaşmak için oturum açın",
 	"send": "Gönder",
 	"receive": "Al",
@@ -18,7 +18,7 @@
 	"copied": "Panoya kopyalandı",
 	"qr-hint": "Başka bir cihazda açmak için tarayın",
 	"receive-title": "Dosya al",
-	"receive-description": "Bir cihaz kodu girin veya gönderenin paylaşım bağlantısını açın.",
+	"receive-description": "Kodu girin veya gönderenin paylaşım bağlantısını açın.",
 	"code-placeholder": "Kodu girin",
 	"look-up": "Sorgula",
 	"scan-qr": "QR kodunu tara",

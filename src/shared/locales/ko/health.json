@@ -41,7 +41,7 @@
 	},
 	"fixes": {
 		"open-preference": "설정 열기",
-		"restart-engine": "엔진 재시작",
+		"restart-engine": "엔진 다시 시작",
 		"open-log-dir": "로그 폴더 열기"
 	},
 	"results": {
@@ -49,8 +49,8 @@
 		"engine-running": "엔진이 실행 중입니다",
 		"engine-stopped": "엔진이 실행 중이 아닙니다",
 		"rpc-address": "RPC가 {{address}}에서 수신 대기 중입니다",
-		"rpc-open": "RPC가 비밀 없이 네트워크에 열려 있습니다",
-		"rpc-protected": "RPC에 비밀이 필요하거나 이 기기에만 열려 있습니다",
+		"rpc-open": "RPC가 비밀 키 없이 네트워크에 열려 있습니다",
+		"rpc-protected": "RPC에 비밀 키가 필요하거나 이 기기에만 열려 있습니다",
 		"login-on": "로그인 시 실행됩니다",
 		"login-off": "로그인 시 실행되지 않습니다",
 		"awake-off": "다운로드 중에 기기가 절전 모드로 전환될 수 있습니다",
@@ -60,7 +60,7 @@
 		"rpc-folders-only": "RPC 클라이언트는 다운로드 폴더에만 저장할 수 있습니다",
 		"engine-waiting": "엔진이 아직 시작되지 않았습니다",
 		"settings-current": "엔진이 현재 설정을 사용 중입니다",
-		"settings-changed": "변경된 설정 {{count}}개는 엔진 재시작 후 적용됩니다",
+		"settings-changed": "변경된 설정 {{count}}개는 엔진을 다시 시작한 후 적용됩니다",
 		"log-folder": "로그 폴더: {{path}}",
 		"log-folder-missing": "로그 폴더가 없습니다: {{path}}",
 		"log-folder-silent": "로그 폴더가 제시간에 응답하지 않았습니다",
@@ -119,14 +119,14 @@
 		"proxy-refused": "{{kind}} 프록시가 HTTP {{code}} 응답을 보냈습니다: {{address}}",
 		"kad-off": "Kad가 꺼져 있습니다",
 		"kad-no-engine": "Kad가 켜져 있지만 엔진이 실행 중이 아닙니다",
-		"kad-leaving": "Kad가 엔진 재시작 전까지 UDP {{port}} 포트를 계속 사용합니다",
-		"kad-moving": "Kad가 UDP {{port}} 포트를 사용 중이며, 엔진 재시작 후에는 {{wanted}} 포트를 사용합니다",
+		"kad-leaving": "Kad가 엔진을 다시 시작할 때까지 UDP {{port}} 포트를 계속 사용합니다",
+		"kad-moving": "Kad가 UDP {{port}} 포트를 사용 중이며, 엔진을 다시 시작한 후에는 {{wanted}} 포트를 사용합니다",
 		"kad-not-running": "Kad가 켜져 있지만 실행 중이 아닙니다",
 		"kad-unbound": "Kad가 UDP {{port}} 포트를 열 수 없습니다",
-		"kad-no-contacts": "Kad에 아직 연락처가 없습니다 (UDP 포트 {{port}})",
-		"kad-ready": "Kad 준비됨 (UDP 포트 {{port}}, 연락처: {{count}})",
-		"kad-connecting": "Kad 연결 중 (UDP 포트 {{port}}, 연락처: {{count}})",
-		"kad-searching": "Kad 검색 중 (UDP 포트 {{port}}, 연락처: {{count}})",
+		"kad-no-contacts": "Kad에 아직 노드가 없습니다 (UDP 포트 {{port}})",
+		"kad-ready": "Kad 준비됨 (UDP 포트 {{port}}, 노드: {{count}})",
+		"kad-connecting": "Kad 연결 중 (UDP 포트 {{port}}, 노드: {{count}})",
+		"kad-searching": "Kad 검색 중 (UDP 포트 {{port}}, 노드: {{count}})",
 		"kad-timeout": "Kad 검색이 너무 오래 걸렸습니다. eD2K 서버에는 계속 요청합니다",
 		"kad-failed": "Kad 검색 실패: {{error}}. eD2K 서버에는 계속 요청합니다",
 		"kad-port-failed": "Kad가 UDP {{port}} 포트를 열 수 없습니다: {{error}}",
@@ -134,6 +134,6 @@
 		"tool-found": "{{tool}} 사용 가능 ({{version}})",
 		"tool-silent": "{{tool}} 응답 시간 초과",
 		"yt-dlp-missing": "PATH에서 yt-dlp를 찾을 수 없습니다. 미디어 사이트 다운로드가 실패합니다",
-		"ffmpeg-missing": "PATH에서 ffmpeg를 찾을 수 없습니다. 동영상이 낮은 화질로 저장되고, 오디오가 분리된 HLS 스트림은 실패합니다"
+		"ffmpeg-missing": "PATH에서 ffmpeg을 찾을 수 없습니다. 동영상이 낮은 화질로 저장되고, 오디오가 분리된 HLS 스트림은 실패합니다"
 	}
 }

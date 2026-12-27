@@ -2,7 +2,7 @@
 	"title": "Tình trạng",
 	"checks": "Kiểm tra",
 	"copy-report": "Sao chép báo cáo",
-	"run-all": "Chạy tất cả kiểm tra",
+	"run-all": "Kiểm tra tất cả",
 	"run-group": "Chạy",
 	"last-run": "Lần kiểm tra gần nhất",
 	"error": "Không thể chạy kiểm tra: {{error}}",
@@ -16,7 +16,7 @@
 	"logs-error": "Không thể đọc nhật ký: {{error}}",
 	"logs-truncated": "Chỉ hiển thị phần mới nhất của tệp này.",
 	"log-levels": {
-		"trace": "Theo dõi",
+		"trace": "Dò vết",
 		"debug": "Gỡ lỗi",
 		"info": "Thông tin",
 		"warn": "Cảnh báo",
@@ -41,7 +41,7 @@
 	},
 	"fixes": {
 		"open-preference": "Mở cài đặt",
-		"restart-engine": "Khởi động lại bộ máy",
+		"restart-engine": "Khởi động lại engine",
 		"open-log-dir": "Mở thư mục nhật ký"
 	},
 	"results": {
@@ -49,8 +49,8 @@
 		"engine-running": "Engine đang chạy",
 		"engine-stopped": "Engine không chạy",
 		"rpc-address": "RPC lắng nghe trên {{address}}",
-		"rpc-open": "RPC đang mở cho cả mạng mà không có bí mật",
-		"rpc-protected": "RPC yêu cầu bí mật hoặc chỉ mở cho thiết bị này",
+		"rpc-open": "RPC đang mở cho cả mạng mà không có khóa bí mật",
+		"rpc-protected": "RPC yêu cầu khóa bí mật hoặc chỉ mở cho thiết bị này",
 		"login-on": "Mở khi đăng nhập",
 		"login-off": "Không mở khi đăng nhập",
 		"awake-off": "Thiết bị có thể ngủ trong khi tải xuống",
@@ -83,7 +83,7 @@
 		"bt-limits": "Số peer mỗi torrent: {{peers}}, số yêu cầu đang chờ mỗi peer: {{requests}}",
 		"default-value": "mặc định",
 		"trackers-idle": "Không có torrent nào đang chạy nên chưa hỏi tracker nào",
-		"trackers-known": "Số tracker đang dùng: {{count}}. Chạy tất cả kiểm tra để hỏi chúng",
+		"trackers-known": "Số tracker đang dùng: {{count}}. Kiểm tra tất cả để hỏi chúng",
 		"trackers-proxy": "Địa chỉ proxy P2P không hợp lệ nên chưa hỏi tracker nào",
 		"trackers-asked": "Tracker: {{ok}}/{{total}} phản hồi, {{refused}} từ chối, {{failed}} lỗi, {{skipped}} chưa hỏi",
 		"folder-unset": "Chưa đặt thư mục tải xuống",

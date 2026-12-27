@@ -18,7 +18,7 @@
 	"copied": "Copied to clipboard",
 	"qr-hint": "Scan to open on another device",
 	"receive-title": "Receive files",
-	"receive-description": "Enter a device code, or open a share link from the sender.",
+	"receive-description": "Enter the code, or open the share link from the sender.",
 	"code-placeholder": "Enter code",
 	"look-up": "Look up",
 	"scan-qr": "Scan QR code",

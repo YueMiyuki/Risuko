@@ -1,8 +1,8 @@
 {
 	"tagline": "Um gerenciador de downloads completo",
-	"engine-version": "Versão do motor",
+	"engine-version": "Versão do mecanismo",
 	"protocols": "Protocolos",
-	"check-updates": "Verificar atualizações",
+	"check-updates": "Buscar atualizações",
 	"copy-info": "Copiar detalhes da versão",
 	"copied": "Copiado",
 	"license": "Licença",

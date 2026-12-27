@@ -2,7 +2,7 @@
 	"cloud-sync": "Sincronizzazione cloud",
 	"cloud-sync-server-url": "Server",
 	"cloud-sync-server-url-placeholder": "https://api.risuko.app",
-	"cloud-sync-server-url-unencrypted": "Questo indirizzo non è cifrato, quindi i dati di accesso vengono inviati in chiaro. Usa https, a meno che il server non sia in esecuzione su questo dispositivo.",
+	"cloud-sync-server-url-unencrypted": "Questo indirizzo non è crittografato, quindi i dati di accesso vengono inviati in chiaro. Usa https, a meno che il server non sia in esecuzione su questo dispositivo.",
 	"server-unreachable": "Impossibile raggiungere il server",
 	"cloud-sync-categories": "Cosa sincronizzare",
 	"cloud-sync-auto": "Sincronizza automaticamente",

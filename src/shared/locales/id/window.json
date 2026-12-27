@@ -1,8 +1,8 @@
 {
 	"reload": "Muat Ulang",
 	"close": "Tutup",
-	"minimize": "Perkecil",
+	"minimize": "Minimalkan",
 	"zoom": "Zoom",
 	"toggle-fullscreen": "Alihkan Layar Penuh",
-	"front": "Bawa Semua ke Depan"
+	"front": "Pindahkan Semua ke Depan"
 }

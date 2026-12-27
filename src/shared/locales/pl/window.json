@@ -1,8 +1,8 @@
 {
-	"reload": "Przeładuj",
+	"reload": "Odśwież",
 	"close": "Zamknij",
 	"minimize": "Minimalizuj",
 	"zoom": "Powiększ",
 	"toggle-fullscreen": "Przełącz tryb pełnoekranowy",
-	"front": "Przenieś wszystko na przód"
+	"front": "Umieść wszystko na wierzchu"
 }

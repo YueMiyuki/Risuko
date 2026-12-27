@@ -24,7 +24,7 @@
 		"unknown": "Necunoscut"
 	},
 	"statuses": {
-		"ok": "Sănătos",
+		"ok": "În regulă",
 		"warn": "Avertisment",
 		"fail": "Eșec",
 		"skipped": "Inactiv"

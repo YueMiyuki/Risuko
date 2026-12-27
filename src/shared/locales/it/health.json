@@ -24,7 +24,7 @@
 		"unknown": "Sconosciuto"
 	},
 	"statuses": {
-		"ok": "Integro",
+		"ok": "OK",
 		"warn": "Avviso",
 		"fail": "Fallito",
 		"skipped": "Inattivo"
@@ -131,7 +131,7 @@
 		"kad-timeout": "Una ricerca Kad ha richiesto troppo tempo. I server eD2K vengono comunque interrogati",
 		"kad-failed": "Una ricerca Kad è fallita: {{error}}. I server eD2K vengono comunque interrogati",
 		"kad-port-failed": "Kad non è riuscito ad aprire la porta UDP {{port}}: {{error}}",
-		"kad-stopped": "Kad si è arrestato",
+		"kad-stopped": "Kad si è interrotto",
 		"tool-found": "{{tool}} è disponibile ({{version}})",
 		"tool-silent": "{{tool}} non ha risposto in tempo",
 		"yt-dlp-missing": "yt-dlp non trovato in PATH. I download dai siti multimediali non riescono",

@@ -30,7 +30,7 @@
 		"skipped": "未使用"
 	},
 	"categories": {
-		"general": "概要",
+		"general": "一般",
 		"network": "ネットワーク",
 		"bittorrent": "BitTorrent",
 		"disk": "ディスク",
@@ -42,7 +42,7 @@
 	"fixes": {
 		"open-preference": "設定を開く",
 		"restart-engine": "エンジンを再起動",
-		"open-log-dir": "ログフォルダを開く"
+		"open-log-dir": "ログフォルダーを開く"
 	},
 	"results": {
 		"setting": "{{name}}: {{value}}",

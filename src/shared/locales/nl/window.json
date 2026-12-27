@@ -1,8 +1,8 @@
 {
-	"reload": "Verversen",
+	"reload": "Vernieuwen",
 	"close": "Sluiten",
 	"minimize": "Minimaliseren",
-	"zoom": "Zoomen",
+	"zoom": "Vergroot/verklein",
 	"toggle-fullscreen": "Schakel schermvullende weergave in/uit",
-	"front": "Alles naar voorgrond brengen"
+	"front": "Alles op voorgrond"
 }

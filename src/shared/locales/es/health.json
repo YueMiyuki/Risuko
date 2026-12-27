@@ -25,8 +25,8 @@
 	},
 	"statuses": {
 		"ok": "Correcto",
-		"warn": "Advertencia",
-		"fail": "Fallido",
+		"warn": "Con advertencias",
+		"fail": "Con errores",
 		"skipped": "Inactivo"
 	},
 	"categories": {
@@ -104,7 +104,7 @@
 		"bt-port-unset": "No hay ningún puerto BitTorrent definido",
 		"bt-port": "Puerto BitTorrent: {{port}}",
 		"bt-port-later": "Puerto BitTorrent: {{port}}, se abre con el primer torrent",
-		"bt-port-other": "BitTorrent usa el puerto {{port}} porque los puertos de las preferencias están ocupados",
+		"bt-port-other": "BitTorrent usa el puerto {{port}} porque los puertos de los ajustes están ocupados",
 		"dht-port-unset": "No hay ningún puerto DHT definido",
 		"dht-port": "Puerto DHT: {{port}}",
 		"dht-port-later": "Puerto DHT: {{port}}, se abre con el primer torrent",

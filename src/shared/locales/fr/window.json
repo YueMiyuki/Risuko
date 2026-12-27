@@ -2,7 +2,7 @@
 	"reload": "Recharger",
 	"close": "Fermer",
 	"minimize": "Réduire",
-	"zoom": "Zoom",
+	"zoom": "Réduire/agrandir",
 	"toggle-fullscreen": "Activer/désactiver le plein écran",
-	"front": "Tout mettre au premier plan"
+	"front": "Tout ramener au premier plan"
 }

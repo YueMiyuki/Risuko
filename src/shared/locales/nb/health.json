@@ -1,5 +1,5 @@
 {
-	"title": "Helse",
+	"title": "Tilstand",
 	"checks": "Sjekker",
 	"copy-report": "Kopier rapport",
 	"run-all": "Kjør alle sjekker",
@@ -41,7 +41,7 @@
 	},
 	"fixes": {
 		"open-preference": "Åpne innstilling",
-		"restart-engine": "Start motor på nytt",
+		"restart-engine": "Start motoren på nytt",
 		"open-log-dir": "Åpne loggmappe"
 	},
 	"results": {
@@ -56,7 +56,7 @@
 		"awake-off": "Enheten kan gå i dvale under nedlastinger",
 		"awake-on": "Enheten holdes våken under nedlastinger",
 		"awake-now": "Enheten holdes våken nå",
-		"rpc-any-path": "RPC-klienter kan bruke hvilken som helst lokal bane",
+		"rpc-any-path": "RPC-klienter kan bruke hvilken som helst lokal sti",
 		"rpc-folders-only": "RPC-klienter kan bare lagre i nedlastingsmappene",
 		"engine-waiting": "Motoren har ikke startet ennå",
 		"settings-current": "Motoren bruker gjeldende innstillinger",

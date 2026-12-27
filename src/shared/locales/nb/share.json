@@ -1,5 +1,5 @@
 {
-	"title": "Del",
+	"title": "Deling",
 	"login-required-title": "Logg inn for å dele filer",
 	"send": "Send",
 	"receive": "Motta",
@@ -18,7 +18,7 @@
 	"copied": "Kopiert til utklippstavlen",
 	"qr-hint": "Skann for å åpne på en annen enhet",
 	"receive-title": "Motta filer",
-	"receive-description": "Skriv inn en enhetskode, eller åpne en delingslenke fra avsenderen.",
+	"receive-description": "Skriv inn koden, eller åpne delingslenken fra avsenderen.",
 	"code-placeholder": "Skriv inn kode",
 	"look-up": "Slå opp",
 	"scan-qr": "Skann QR-kode",
@@ -44,5 +44,5 @@
 	"status-terminated": "Avsluttet",
 	"status-error": "Mislyktes",
 	"status-cancelled": "Avbrutt",
-	"folder-not-full": "Velg mappen med full bane"
+	"folder-not-full": "Velg mappen med full sti"
 }
