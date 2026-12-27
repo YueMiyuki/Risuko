@@ -1,8 +1,8 @@
 {
 	"undo": "Cofnij",
-	"redo": "Przywróć",
+	"redo": "Ponów",
 	"cut": "Wytnij",
-	"copy": "Skopiuj",
+	"copy": "Kopiuj",
 	"paste": "Wklej",
 	"select-all": "Zaznacz wszystko"
 }

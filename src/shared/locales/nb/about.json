@@ -3,9 +3,9 @@
 	"engine-version": "Motorversjon",
 	"protocols": "Protokoller",
 	"check-updates": "Se etter oppdateringer",
-	"copy-info": "Kopier versjonsinfo",
+	"copy-info": "Kopier versjonsdetaljer",
 	"copied": "Kopiert",
-	"license": "Tillatelse",
+	"license": "Lisens",
 	"release": "Utgivelser",
 	"support": "Brukerstøtte"
 }

@@ -12,7 +12,7 @@
 	"selected-count": "{{count}} 件を選択",
 	"preparing-hint": "ファイルを準備しています…",
 	"waiting-hint": "コードまたはリンクを受信者に共有してください。",
-	"transferring-hint": "転送中です。アプリを開いたままにしてください。",
+	"transferring-hint": "完了するまで Risuko を開いたままにしてください。",
 	"copy-code": "コードをコピー",
 	"copy-url": "リンクをコピー",
 	"copied": "クリップボードにコピーしました",
@@ -40,7 +40,7 @@
 	"status-connecting": "接続中",
 	"status-transferring": "転送中",
 	"status-completed": "完了",
-	"status-terminated": "中断",
+	"status-terminated": "終了",
 	"status-error": "失敗",
 	"status-cancelled": "キャンセル済み",
 	"folder-not-full": "フォルダーはフルパスで指定してください"

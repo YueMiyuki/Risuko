@@ -12,7 +12,7 @@
 	"selected-count": "Вибрано: {{count}}",
 	"preparing-hint": "Підготовка файлів…",
 	"waiting-hint": "Передайте код або посилання отримувачу.",
-	"transferring-hint": "Триває передавання — не закривайте застосунок.",
+	"transferring-hint": "Не закривайте Risuko, доки це не завершиться.",
 	"copy-code": "Копіювати код",
 	"copy-url": "Копіювати посилання",
 	"copied": "Скопійовано в буфер обміну",
@@ -40,7 +40,7 @@
 	"status-connecting": "Підключення",
 	"status-transferring": "Передавання",
 	"status-completed": "Завершено",
-	"status-terminated": "Перервано",
+	"status-terminated": "Припинено",
 	"status-error": "Помилка",
 	"status-cancelled": "Скасовано",
 	"folder-not-full": "Виберіть теку з повним шляхом до неї"

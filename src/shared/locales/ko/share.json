@@ -12,7 +12,7 @@
 	"selected-count": "{{count}}개 선택됨",
 	"preparing-hint": "파일을 준비하는 중…",
 	"waiting-hint": "받는 사람에게 코드나 링크를 공유하세요.",
-	"transferring-hint": "전송 중입니다. 앱을 열어 두세요.",
+	"transferring-hint": "끝날 때까지 Risuko를 열어 두세요.",
 	"copy-code": "코드 복사",
 	"copy-url": "링크 복사",
 	"copied": "클립보드에 복사됨",

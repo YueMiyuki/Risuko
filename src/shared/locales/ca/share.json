@@ -12,7 +12,7 @@
 	"selected-count": "{{count}} seleccionats",
 	"preparing-hint": "Preparant els fitxers…",
 	"waiting-hint": "Comparteix el codi o l'enllaç amb el receptor.",
-	"transferring-hint": "Transferència en curs: mantén l'aplicació oberta.",
+	"transferring-hint": "Mantén Risuko obert fins que acabi.",
 	"copy-code": "Copia el codi",
 	"copy-url": "Copia l'enllaç",
 	"copied": "Copiat al porta-retalls",
@@ -41,7 +41,7 @@
 	"status-connecting": "Connectant",
 	"status-transferring": "Transferint",
 	"status-completed": "Completada",
-	"status-terminated": "Interrompuda",
+	"status-terminated": "Finalitzada",
 	"status-error": "Fallida",
 	"status-cancelled": "Cancel·lada",
 	"folder-not-full": "Tria la carpeta amb la ruta completa"

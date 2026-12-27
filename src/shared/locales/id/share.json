@@ -12,7 +12,7 @@
 	"selected-count": "{{count}} dipilih",
 	"preparing-hint": "Menyiapkan berkas Anda…",
 	"waiting-hint": "Bagikan kode atau tautan ini kepada penerima.",
-	"transferring-hint": "Transfer sedang berlangsung — biarkan aplikasi tetap terbuka.",
+	"transferring-hint": "Biarkan Risuko tetap terbuka sampai selesai.",
 	"copy-code": "Salin kode",
 	"copy-url": "Salin tautan",
 	"copied": "Disalin ke papan klip",
@@ -40,7 +40,7 @@
 	"status-connecting": "Menghubungkan",
 	"status-transferring": "Mentransfer",
 	"status-completed": "Selesai",
-	"status-terminated": "Dihentikan",
+	"status-terminated": "Berakhir",
 	"status-error": "Gagal",
 	"status-cancelled": "Dibatalkan",
 	"folder-not-full": "Pilih folder dengan jalur lengkapnya"

@@ -3,9 +3,9 @@
 	"engine-version": "エンジンバージョン",
 	"protocols": "対応プロトコル",
 	"check-updates": "アップデートを確認",
-	"copy-info": "バージョン情報をコピー",
+	"copy-info": "バージョンの詳細をコピー",
 	"copied": "コピーしました",
 	"license": "ライセンス",
-	"release": "リリースノート",
+	"release": "リリース",
 	"support": "サポート"
 }

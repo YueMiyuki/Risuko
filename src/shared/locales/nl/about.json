@@ -1,11 +1,11 @@
 {
 	"tagline": "Een complete downloadmanager",
-	"engine-version": "Engine Versie",
+	"engine-version": "Engineversie",
 	"protocols": "Protocollen",
 	"check-updates": "Controleren op updates",
-	"copy-info": "Versie-info kopiëren",
+	"copy-info": "Versiegegevens kopiëren",
 	"copied": "Gekopieerd",
 	"license": "Licentie",
-	"release": "Versie",
+	"release": "Versies",
 	"support": "Ondersteuning"
 }

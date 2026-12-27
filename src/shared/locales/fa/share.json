@@ -12,7 +12,7 @@
 	"selected-count": "{{count}} انتخاب‌شده",
 	"preparing-hint": "در حال آماده‌سازی پرونده‌های شما…",
 	"waiting-hint": "کد یا پیوند را با گیرنده به اشتراک بگذارید.",
-	"transferring-hint": "انتقال در جریان است — برنامه را باز نگه دارید.",
+	"transferring-hint": "تا پایان کار، Risuko را باز نگه دارید.",
 	"copy-code": "رونوشت از کد",
 	"copy-url": "رونوشت از پیوند",
 	"copied": "در کلیپ‌بورد کپی شد",
@@ -40,7 +40,7 @@
 	"status-connecting": "در حال اتصال",
 	"status-transferring": "در حال انتقال",
 	"status-completed": "تکمیل‌شده",
-	"status-terminated": "خاتمه یافت",
+	"status-terminated": "پایان یافت",
 	"status-error": "ناموفق",
 	"status-cancelled": "لغو شد",
 	"folder-not-full": "پوشه را با مسیر کامل آن انتخاب کنید"

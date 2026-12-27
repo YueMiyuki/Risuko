@@ -1,8 +1,8 @@
 {
-	"reload": "Recarregar",
-	"close": "Tancar",
-	"minimize": "Minimitzar",
+	"reload": "Recarrega",
+	"close": "Tanca",
+	"minimize": "Minimitza",
 	"zoom": "Zoom",
 	"toggle-fullscreen": "Activa/desactiva la pantalla completa",
-	"front": "Posar Tot Al Front"
+	"front": "Porta-ho tot al davant"
 }

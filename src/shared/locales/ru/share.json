@@ -12,7 +12,7 @@
 	"selected-count": "Выбрано: {{count}}",
 	"preparing-hint": "Подготовка файлов…",
 	"waiting-hint": "Передайте код или ссылку получателю.",
-	"transferring-hint": "Идёт передача — не закрывайте приложение.",
+	"transferring-hint": "Не закрывайте Risuko до завершения.",
 	"copy-code": "Копировать код",
 	"copy-url": "Копировать ссылку",
 	"copied": "Скопировано в буфер обмена",
@@ -40,7 +40,7 @@
 	"status-connecting": "Подключение",
 	"status-transferring": "Передача",
 	"status-completed": "Завершено",
-	"status-terminated": "Прервано",
+	"status-terminated": "Завершено досрочно",
 	"status-error": "Сбой",
 	"status-cancelled": "Отменено",
 	"folder-not-full": "Выберите папку, указав полный путь"

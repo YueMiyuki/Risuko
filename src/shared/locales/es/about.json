@@ -3,9 +3,9 @@
 	"engine-version": "Versión del motor",
 	"protocols": "Protocolos",
 	"check-updates": "Buscar actualizaciones",
-	"copy-info": "Copiar información de versión",
+	"copy-info": "Copiar datos de versión",
 	"copied": "Copiado",
 	"license": "Licencia",
-	"release": "Versión",
+	"release": "Versiones",
 	"support": "Soporte"
 }

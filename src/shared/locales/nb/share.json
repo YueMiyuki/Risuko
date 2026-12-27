@@ -12,7 +12,7 @@
 	"selected-count": "{{count}} valgt",
 	"preparing-hint": "Forbereder filene dine…",
 	"waiting-hint": "Del koden eller lenken med mottakeren.",
-	"transferring-hint": "Overføring pågår – hold appen åpen.",
+	"transferring-hint": "Hold Risuko åpen til dette er ferdig.",
 	"copy-code": "Kopier kode",
 	"copy-url": "Kopier lenke",
 	"copied": "Kopiert til utklippstavlen",

@@ -12,7 +12,7 @@
 	"selected-count": "{{count}} seçildi",
 	"preparing-hint": "Dosyalarınız hazırlanıyor…",
 	"waiting-hint": "Kodu veya bağlantıyı alıcıyla paylaşın.",
-	"transferring-hint": "Aktarım sürüyor — uygulamayı açık tutun.",
+	"transferring-hint": "Bu bitene kadar Risuko'yu açık tutun.",
 	"copy-code": "Kodu kopyala",
 	"copy-url": "Bağlantıyı kopyala",
 	"copied": "Panoya kopyalandı",
@@ -40,7 +40,7 @@
 	"status-connecting": "Bağlanıyor",
 	"status-transferring": "Aktarılıyor",
 	"status-completed": "Tamamlandı",
-	"status-terminated": "Sonlandırıldı",
+	"status-terminated": "Sonlandı",
 	"status-error": "Başarısız",
 	"status-cancelled": "İptal edildi",
 	"folder-not-full": "Klasörü tam yoluyla seçin"

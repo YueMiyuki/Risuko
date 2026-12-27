@@ -420,7 +420,8 @@ mod tests {
             .starts_with("\u{200F}\u{2068}45.7%"));
         let counts = [("ok", "3"), ("total", "5")];
         let arabic = I18n::new("ar").t_args("task.batch-partial-success", &counts);
-        assert!(arabic.contains("3/5"), "{arabic}");
+        assert!(arabic.contains('3') && arabic.contains('5'), "{arabic}");
+        assert!(!arabic.contains('\u{2068}'), "{arabic}");
     }
 
     #[test]

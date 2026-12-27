@@ -12,7 +12,7 @@
 	"selected-count": "Wybrano: {{count}}",
 	"preparing-hint": "Przygotowywanie plików…",
 	"waiting-hint": "Przekaż kod lub link odbiorcy.",
-	"transferring-hint": "Trwa przesyłanie — nie zamykaj aplikacji.",
+	"transferring-hint": "Nie zamykaj Risuko, dopóki to się nie skończy.",
 	"copy-code": "Skopiuj kod",
 	"copy-url": "Skopiuj link",
 	"copied": "Skopiowano do schowka",
@@ -40,7 +40,7 @@
 	"status-connecting": "Łączenie",
 	"status-transferring": "Przesyłanie",
 	"status-completed": "Ukończono",
-	"status-terminated": "Przerwano",
+	"status-terminated": "Zakończono",
 	"status-error": "Niepowodzenie",
 	"status-cancelled": "Anulowano",
 	"folder-not-full": "Wybierz folder, podając pełną ścieżkę"

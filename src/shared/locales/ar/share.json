@@ -12,7 +12,7 @@
 	"selected-count": "تم تحديد {{count}}",
 	"preparing-hint": "جارٍ تجهيز ملفاتك…",
 	"waiting-hint": "شارك الرمز أو الرابط مع المستلم.",
-	"transferring-hint": "النقل قيد التنفيذ — أبقِ التطبيق مفتوحًا.",
+	"transferring-hint": "أبقِ Risuko مفتوحًا حتى يكتمل النقل.",
 	"copy-code": "نسخ الرمز",
 	"copy-url": "نسخ الرابط",
 	"copied": "تم النسخ إلى الحافظة",
@@ -40,7 +40,7 @@
 	"status-connecting": "جارٍ الاتصال",
 	"status-transferring": "جارٍ النقل",
 	"status-completed": "مكتمل",
-	"status-terminated": "تم الإنهاء",
+	"status-terminated": "انتهى",
 	"status-error": "فشل",
 	"status-cancelled": "ملغى",
 	"folder-not-full": "اختر المجلد بمساره الكامل"

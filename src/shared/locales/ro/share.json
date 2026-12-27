@@ -12,7 +12,7 @@
 	"selected-count": "{{count}} selectate",
 	"preparing-hint": "Se pregătesc fișierele…",
 	"waiting-hint": "Partajați codul sau linkul cu destinatarul.",
-	"transferring-hint": "Transfer în curs — lăsați aplicația deschisă.",
+	"transferring-hint": "Țineți Risuko deschis până la final.",
 	"copy-code": "Copiază codul",
 	"copy-url": "Copiază linkul",
 	"copied": "Copiat în clipboard",
@@ -40,7 +40,7 @@
 	"status-connecting": "Se conectează",
 	"status-transferring": "Se transferă",
 	"status-completed": "Finalizat",
-	"status-terminated": "Întrerupt",
+	"status-terminated": "Încheiat",
 	"status-error": "Eșuat",
 	"status-cancelled": "Anulat",
 	"folder-not-full": "Alegeți folderul indicând calea completă"

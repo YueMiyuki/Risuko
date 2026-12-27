@@ -12,7 +12,7 @@
 	"selected-count": "{{count}} ausgewählt",
 	"preparing-hint": "Ihre Dateien werden vorbereitet…",
 	"waiting-hint": "Teilen Sie den Code oder Link mit dem Empfänger.",
-	"transferring-hint": "Übertragung läuft – lassen Sie die App geöffnet.",
+	"transferring-hint": "Lassen Sie Risuko geöffnet, bis dies fertig ist.",
 	"copy-code": "Code kopieren",
 	"copy-url": "Link kopieren",
 	"copied": "In die Zwischenablage kopiert",

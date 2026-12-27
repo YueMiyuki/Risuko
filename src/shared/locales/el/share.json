@@ -12,7 +12,7 @@
 	"selected-count": "{{count}} επιλεγμένα",
 	"preparing-hint": "Προετοιμασία των αρχείων σας…",
 	"waiting-hint": "Μοιραστείτε τον κωδικό ή τον σύνδεσμο με τον παραλήπτη.",
-	"transferring-hint": "Μεταφορά σε εξέλιξη — κρατήστε την εφαρμογή ανοιχτή.",
+	"transferring-hint": "Κρατήστε το Risuko ανοιχτό μέχρι να ολοκληρωθεί.",
 	"copy-code": "Αντιγραφή κωδικού",
 	"copy-url": "Αντιγραφή συνδέσμου",
 	"copied": "Αντιγράφηκε στο πρόχειρο",
@@ -41,7 +41,7 @@
 	"status-connecting": "Σύνδεση",
 	"status-transferring": "Μεταφορά",
 	"status-completed": "Ολοκληρώθηκε",
-	"status-terminated": "Τερματίστηκε",
+	"status-terminated": "Έληξε",
 	"status-error": "Απέτυχε",
 	"status-cancelled": "Ακυρώθηκε",
 	"folder-not-full": "Επιλέξτε τον φάκελο με την πλήρη διαδρομή του"
