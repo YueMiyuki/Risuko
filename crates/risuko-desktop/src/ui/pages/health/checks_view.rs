@@ -39,13 +39,13 @@ impl Checks {
         let problems = [HealthStatus::Fail, HealthStatus::Warn].into_iter();
         let problems = problems.filter_map(|status| {
             let count = self.count(status);
-            let text = format!("{count} {}", tr(status_label(status), cx));
             (count > 0).then(|| {
                 h_flex()
                     .flex_row_dir(cx)
                     .gap(gap::BOUND)
                     .child(mark(status, 14., cx))
-                    .child(text)
+                    .child(tr(status_label(status), cx))
+                    .child(div().note(&p).child(count.to_string()))
             })
         });
         h_flex()
@@ -74,7 +74,7 @@ impl Checks {
             (count > 0).then(|| {
                 h_flex()
                     .id(SharedString::from(format!("health-count-{id}-{status:?}")))
-                    .aria_label(format!("{count} {label}"))
+                    .aria_label(format!("{label} {count}"))
                     .flex_row_dir(cx)
                     .gap(gap::BOUND)
                     .note(&p)
