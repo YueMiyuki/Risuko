@@ -329,6 +329,22 @@ fn merge_task_options_empty_task_returns_globals() {
 }
 
 #[test]
+fn the_format_of_the_settings_counts_until_a_task_names_its_own() {
+    let mut user = Map::new();
+    user.insert("media-format".into(), json!("best[height<=720]"));
+    user.insert("youtube-format".into(), json!("best[height<=720]"));
+    let opts = EngineOptions::from_config(&make_system(), &user);
+    let format = |task: Value| {
+        let merged = opts.merge_task_options(task.as_object().unwrap());
+        let first = MEDIA_FORMAT_KEYS.iter().find_map(|key| merged.get(*key));
+        first.cloned().unwrap()
+    };
+    assert_eq!(format(json!({})), "best[height<=720]");
+    assert_eq!(format(json!({ "media-format": "22" })), "22");
+    assert_eq!(format(json!({ "yt-format": "18" })), "18");
+}
+
+#[test]
 fn merge_task_options_preserves_explicit_nested_p2p_profile() {
     let mut global = make_system();
     global.insert("p2p-proxy".into(), json!("socks5://global:1080"));

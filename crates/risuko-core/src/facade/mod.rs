@@ -44,7 +44,6 @@ pub use add::{read_torrent_file, AddedFile, TaskOptions, TorrentContent, Torrent
 
 const LEGACY_SESSION_FILENAME: &str = "download.session";
 const ENGINE_VERSION: &str = concat!("risuko-engine/", env!("CARGO_PKG_VERSION"));
-const AUTO_SYNC_TRACKER_INTERVAL_MS: u64 = 12 * 60 * 60 * 1000;
 const RUNTIME_STOP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 pub struct RisukoCore {
@@ -271,6 +270,7 @@ impl RisukoCore {
                 policies_bg.tell(CoreEvent::ShareUpdated);
             }
         });
+        core.keep_trackers_fresh();
 
         Ok(core)
     }

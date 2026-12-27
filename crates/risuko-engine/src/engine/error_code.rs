@@ -429,6 +429,11 @@ pub fn classify_error(msg: &str, protocol: &str) -> ErrorCode {
         return ErrorCode::P2P_HUB_STAY_AWAY;
     }
 
+    // Not a page that was not found
+    if protocol == "m3u8" && message.contains("needs ffmpeg") {
+        return ErrorCode::MEDIA_TOOL_NOT_FOUND;
+    }
+
     let is_web = matches!(protocol, "http" | "m3u8");
     let not_found = if is_web { WEB_NOT_FOUND } else { &[] };
     let own = match protocol {
@@ -547,6 +552,10 @@ mod tests {
         assert_eq!(
             classify_error("failed to decrypt AES segment", "m3u8"),
             ErrorCode::M3U8_DECRYPT_FAILED
+        );
+        assert_eq!(
+            classify_error(crate::engine::m3u8::NEEDS_FFMPEG, "m3u8"),
+            ErrorCode::MEDIA_TOOL_NOT_FOUND
         );
     }
 
@@ -746,7 +755,7 @@ mod tests {
     fn soulseek_errors_classify_permanently_and_ignore_peer_names() {
         assert_eq!(
             classify_error(
-                "Soulseek is turned off; enable it in Preferences > Soulseek",
+                "Soulseek is turned off; turn it on in Settings > P2P > Soulseek",
                 "slsk"
             ),
             ErrorCode::SLSK_DISABLED
@@ -756,7 +765,10 @@ mod tests {
             ErrorCode::SLSK_AUTH_FAILED
         );
         assert_eq!(
-            classify_error("Enter your Soulseek password in Preferences", "slsk"),
+            classify_error(
+                "Enter your Soulseek password in Settings > P2P > Soulseek",
+                "slsk"
+            ),
             ErrorCode::SLSK_AUTH_FAILED
         );
         assert_eq!(

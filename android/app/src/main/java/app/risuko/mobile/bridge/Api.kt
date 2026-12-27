@@ -69,6 +69,8 @@ object Api {
 
     suspend fun taskDetail(gid: String) = obj("task_detail", gid(gid), ::parseDetail)
 
+    suspend fun taskLink(gid: String) = RisukoBridge.call("task_link", gid(gid)) { it as? String }
+
     suspend fun missedSchedules() = array("missed_schedules", parse = ::parseMissedTasks)
 
     suspend fun scheduledStarts() = array("scheduled_starts") { starts -> List(starts.length()) { starts.getLong(it) } }

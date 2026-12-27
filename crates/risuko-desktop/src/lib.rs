@@ -3,7 +3,6 @@ mod shell;
 mod ui;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui_kit::{App, QuitMode};
 use risuko_core::paths::AppPaths;
@@ -87,10 +86,6 @@ fn start_engine(core: Arc<RisukoCore>) {
     core.clone().runtime_handle().spawn(async move {
         if let Err(err) = core.start_engine().await {
             tracing::error!("Engine start failed: {err}");
-        }
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        if let Err(err) = core.auto_sync_trackers_if_due().await {
-            tracing::warn!("Auto tracker sync failed: {err}");
         }
     });
 }

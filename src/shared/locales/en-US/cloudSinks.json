@@ -27,7 +27,7 @@
 	"host": "Host",
 	"port": "Port",
 	"privateKey": "Private key (PEM)",
-	"privateKeyHint": "Used when the password is empty.",
+	"privateKeyHint": "Tried first, then the password.",
 	"savedLogin": "Saved login",
 	"savedLoginNone": "Type a new one",
 	"savedLoginHint": "The server, user name and password or key are taken from that sink.",

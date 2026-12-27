@@ -27,7 +27,7 @@
 	"host": "Host",
 	"port": "Poort",
 	"privateKey": "Privésleutel (PEM)",
-	"privateKeyHint": "Wordt gebruikt als het wachtwoord leeg is.",
+	"privateKeyHint": "Wordt eerst geprobeerd, daarna het wachtwoord.",
 	"savedLogin": "Opgeslagen inloggegevens",
 	"savedLoginNone": "Nieuwe invoeren",
 	"savedLoginHint": "De server, gebruikersnaam en het wachtwoord of de sleutel worden van die bestemming overgenomen.",

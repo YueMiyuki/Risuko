@@ -71,6 +71,9 @@ pub enum Call {
     TaskDetail {
         gid: String,
     },
+    TaskLink {
+        gid: String,
+    },
     MissedSchedules,
     ScheduledStarts,
     AddLinks {
@@ -351,6 +354,7 @@ impl Call {
 
             Self::ListTasks(query) => answer(core.list_tasks(&query).await?),
             Self::TaskDetail { gid } => answer(core.task_detail(&gid, DetailParts::ALL).await?),
+            Self::TaskLink { gid } => answer(core.task_link(&gid).await?),
             Self::MissedSchedules => answer(core.missed_schedules().await?),
             Self::ScheduledStarts => answer(core.scheduled_starts().await?),
             Self::AddLinks {

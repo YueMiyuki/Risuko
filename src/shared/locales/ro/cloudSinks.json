@@ -27,7 +27,7 @@
 	"host": "Gazdă",
 	"port": "Port",
 	"privateKey": "Cheie privată (PEM)",
-	"privateKeyHint": "Se folosește când parola este goală.",
+	"privateKeyHint": "Se încearcă prima, apoi parola.",
 	"savedLogin": "Autentificare salvată",
 	"savedLoginNone": "Introduceți una nouă",
 	"savedLoginHint": "Serverul, numele de utilizator și parola sau cheia sunt preluate din acea destinație.",

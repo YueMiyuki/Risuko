@@ -181,7 +181,7 @@ pub struct ScriptSubject {
 impl ScriptSubject {
     pub fn new(task: &DownloadTask, outcome: &'static str) -> Self {
         Self {
-            path: task.main_path(),
+            path: task.script_path(),
             hash: task.info_hash.clone().unwrap_or_default(),
             outcome,
         }

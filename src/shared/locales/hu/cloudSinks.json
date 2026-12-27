@@ -27,7 +27,7 @@
 	"host": "Gazdagép",
 	"port": "Port",
 	"privateKey": "Privát kulcs (PEM)",
-	"privateKeyHint": "Akkor használatos, ha a jelszó üres.",
+	"privateKeyHint": "Először ezt próbálja, utána a jelszót.",
 	"savedLogin": "Mentett bejelentkezés",
 	"savedLoginNone": "Új megadása",
 	"savedLoginHint": "A kiszolgálót, a felhasználónevet és a jelszót vagy kulcsot az adott felhőcéltól veszi át az alkalmazás.",

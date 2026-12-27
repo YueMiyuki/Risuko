@@ -27,7 +27,7 @@
 	"host": "Host",
 	"port": "Port",
 	"privateKey": "Privater Schlüssel (PEM)",
-	"privateKeyHint": "Wird verwendet, wenn das Passwort leer ist.",
+	"privateKeyHint": "Wird zuerst versucht, danach das Passwort.",
 	"savedLogin": "Gespeicherte Anmeldung",
 	"savedLoginNone": "Neue eingeben",
 	"savedLoginHint": "Server, Benutzername und Passwort oder Schlüssel werden von diesem Ziel übernommen.",

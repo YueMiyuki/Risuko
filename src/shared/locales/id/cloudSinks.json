@@ -27,7 +27,7 @@
 	"host": "Host",
 	"port": "Port",
 	"privateKey": "Kunci privat (PEM)",
-	"privateKeyHint": "Dipakai jika kata sandi kosong.",
+	"privateKeyHint": "Dicoba lebih dulu, lalu kata sandi.",
 	"savedLogin": "Login tersimpan",
 	"savedLoginNone": "Ketik login baru",
 	"savedLoginHint": "Server, nama pengguna, dan kata sandi atau kunci diambil dari tujuan tersebut.",

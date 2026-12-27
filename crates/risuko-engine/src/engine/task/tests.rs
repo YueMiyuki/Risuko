@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use super::*;
 use crate::engine::util::now_ms;
 use serde_json::{json, Map};
@@ -148,6 +150,30 @@ fn new_http_strips_part_from_display_path() {
 
     assert_eq!(task.out, "file.zip.part");
     assert_eq!(task.files[0].path, "/dl/file.zip");
+}
+
+#[test]
+fn a_torrent_without_a_folder_of_its_own_lies_in_the_download_folder() {
+    let file = |index: usize| DownloadFile {
+        index,
+        path: format!("/dl/{index}.bin"),
+        length: 1,
+        completed_length: 1,
+        selected: true,
+        uris: Vec::new(),
+    };
+    let mut task = DownloadTask::new_torrent("gid".into(), "/dl".into(), None, Map::new());
+    task.bt_name = Some("Album".into());
+    task.files = vec![file(1), file(2)];
+    let own_folder = Path::new("/dl").join("Album");
+    assert_eq!(Path::new(&task.main_path()), own_folder);
+    assert_eq!(Path::new(&task.script_path()), own_folder);
+
+    task.options
+        .insert("bt-create-subfolder".into(), json!(false));
+    task.files[0].selected = false;
+    assert_eq!(task.main_path(), "/dl");
+    assert_eq!(task.script_path(), "/dl/2.bin");
 }
 
 #[test]

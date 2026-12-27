@@ -27,7 +27,7 @@
 	"host": "主機",
 	"port": "連接埠",
 	"privateKey": "私鑰（PEM）",
-	"privateKeyHint": "選填。當密碼為空時使用。",
+	"privateKeyHint": "選填。先嘗試私密金鑰，再嘗試密碼。",
 	"savedLogin": "已儲存的登入資訊",
 	"savedLoginNone": "輸入新的登入資訊",
 	"savedLoginHint": "將沿用該儲存的伺服器、使用者名稱以及密碼或金鑰。",

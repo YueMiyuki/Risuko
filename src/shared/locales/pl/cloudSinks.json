@@ -27,7 +27,7 @@
 	"host": "Host",
 	"port": "Port",
 	"privateKey": "Klucz prywatny (PEM)",
-	"privateKeyHint": "Używany, gdy hasło jest puste.",
+	"privateKeyHint": "Próbowany jako pierwszy, potem hasło.",
 	"savedLogin": "Zapisane dane logowania",
 	"savedLoginNone": "Wpisz nowe",
 	"savedLoginHint": "Serwer, nazwa użytkownika oraz hasło lub klucz zostaną pobrane z tego celu.",

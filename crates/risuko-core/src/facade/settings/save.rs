@@ -29,6 +29,8 @@ const LIVE_USER_KEYS: &[&str] = &[
     "enable-seeding",
     "keep-seeding",
     "m3u8-output-format",
+    "media-format",
+    "youtube-format",
 ];
 
 struct Updates {

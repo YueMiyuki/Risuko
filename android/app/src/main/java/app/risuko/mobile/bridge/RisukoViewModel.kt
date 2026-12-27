@@ -113,6 +113,15 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // The engine keeps a finished download as it is, so another copy is a new task
+    fun downloadAgain(gid: String) {
+        viewModelScope.launch {
+            Api.taskLink(gid).onSuccess { link ->
+                if (link == null) tasks.restart(gid) else receiveLink(link)
+            }.orSay()
+        }
+    }
+
     fun consumeIncoming() {
         incoming_.value = Incoming()
     }

@@ -4,9 +4,11 @@ use super::{EngineOptions, TASK_P2P_PROXY_OVERRIDE_KEY};
 use crate::config::{self, parse_proxy};
 
 // User settings that the engine reads next to those of system.json
-const USER_KEYS: [&str; 20] = [
+const USER_KEYS: [&str; 22] = [
     "rpc-host",
     "m3u8-output-format",
+    "media-format",
+    "youtube-format",
     "enable-seeding",
     "keep-seeding",
     "bt-create-subfolder",
@@ -26,6 +28,9 @@ const USER_KEYS: [&str; 20] = [
     "pbh-listen-port",
     "pbh-rpc-secret",
 ];
+
+// They mean the same, and the first one set counts
+pub(crate) const MEDIA_FORMAT_KEYS: [&str; 3] = ["media-format", "youtube-format", "yt-format"];
 
 const HTTP_ROUTE_KEYS: [&str; 2] = ["all-proxy", "no-proxy"];
 const P2P_ROUTE_KEYS: [&str; 4] = [
@@ -97,6 +102,9 @@ impl EngineOptions {
         let mut merged = self.global.clone();
         merged.extend(task.clone());
         let has = |key: &str| task.contains_key(key);
+        if MEDIA_FORMAT_KEYS.iter().any(|key| has(key)) {
+            merged.retain(|key, _| has(key) || !MEDIA_FORMAT_KEYS.contains(&key.as_str()));
+        }
         let [all_proxy, no_proxy] = HTTP_ROUTE_KEYS;
         let [p2p_tcp, p2p_bypass, p2p_udp, p2p_udp_bypass] = P2P_ROUTE_KEYS;
         let proxy = task.get("proxy");

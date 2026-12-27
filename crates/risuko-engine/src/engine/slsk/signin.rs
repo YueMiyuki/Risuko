@@ -61,15 +61,17 @@ impl SlskRuntime {
         // that were replaced or forgotten while this call was waiting
         let options = self.options.read().await.clone();
         if !options.slsk_enabled() {
-            return Err("Soulseek is turned off; enable it in Preferences > Soulseek".into());
+            return Err("Soulseek is turned off; turn it on in Settings > P2P > Soulseek".into());
         }
         let username = options.slsk_username();
         if username.is_empty() {
-            return Err("Enter your Soulseek username and password in Preferences".into());
+            return Err(
+                "Enter your Soulseek username and password in Settings > P2P > Soulseek".into(),
+            );
         }
-        let password = credentials::password()
-            .await
-            .ok_or_else(|| "Enter your Soulseek password in Preferences".to_string())?;
+        let password = credentials::password().await.ok_or_else(|| {
+            "Enter your Soulseek password in Settings > P2P > Soulseek".to_string()
+        })?;
         let print = fingerprint(&options, &password);
         if let Some(session) = &live.session {
             if session.is_alive() && live.fingerprint == print {

@@ -27,7 +27,7 @@
 	"host": "Hôte",
 	"port": "Port",
 	"privateKey": "Clé privée (PEM)",
-	"privateKeyHint": "Utilisée quand le mot de passe est vide.",
+	"privateKeyHint": "Essayée en premier, puis le mot de passe.",
 	"savedLogin": "Identifiants enregistrés",
 	"savedLoginNone": "En saisir de nouveaux",
 	"savedLoginHint": "Le serveur, le nom d’utilisateur et le mot de passe ou la clé sont repris de cette destination.",

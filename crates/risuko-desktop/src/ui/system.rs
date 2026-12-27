@@ -75,7 +75,10 @@ pub fn reveal(path: &str, folder: &str, window: &Window, cx: &mut App) {
     let places = [path, folder].map(|place| PathBuf::from(place.trim()));
     let missing = tr("task.file-not-exist", cx);
     in_background(
-        move || reveal_first(&places).then_some(()).ok_or(missing),
+        move || match &places {
+            [path, folder] if path == folder => os_services::open_path(folder).map_err(|_| missing),
+            _ => reveal_first(&places).then_some(()).ok_or(missing),
+        },
         window,
         cx,
     );

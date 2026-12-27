@@ -27,7 +27,7 @@
 	"host": "Host",
 	"port": "Puerto",
 	"privateKey": "Clave privada (PEM)",
-	"privateKeyHint": "Se usa cuando la contraseña está vacía.",
+	"privateKeyHint": "Se prueba primero; después, la contraseña.",
 	"savedLogin": "Credenciales guardadas",
 	"savedLoginNone": "Nuevas credenciales",
 	"savedLoginHint": "El servidor, el usuario y la contraseña o clave se toman de ese destino.",

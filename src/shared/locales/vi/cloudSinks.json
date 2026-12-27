@@ -27,7 +27,7 @@
 	"host": "Máy chủ",
 	"port": "Cổng",
 	"privateKey": "Khóa riêng (PEM)",
-	"privateKeyHint": "Được dùng khi mật khẩu để trống.",
+	"privateKeyHint": "Được thử trước, sau đó mới đến mật khẩu.",
 	"savedLogin": "Đăng nhập đã lưu",
 	"savedLoginNone": "Nhập mới",
 	"savedLoginHint": "Máy chủ, tên người dùng và mật khẩu hoặc khóa được lấy từ đích đó.",

@@ -27,7 +27,7 @@
 	"host": "主机",
 	"port": "端口",
 	"privateKey": "私钥（PEM）",
-	"privateKeyHint": "可选。当密码为空时使用。",
+	"privateKeyHint": "可选。先尝试私钥，再尝试密码。",
 	"savedLogin": "已保存的登录信息",
 	"savedLoginNone": "输入新的登录信息",
 	"savedLoginHint": "将沿用该存储的服务器、用户名以及密码或密钥。",

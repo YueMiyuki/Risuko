@@ -211,7 +211,7 @@ private fun DetailMenu(
         },
         if (task.state == TaskState.Complete) {
             TaskAction(RisukoIcons.Refresh, texts.t("task.restart-task")) {
-                viewModel.tasks.restart(task.gid)
+                viewModel.downloadAgain(task.gid)
             }
         } else {
             null

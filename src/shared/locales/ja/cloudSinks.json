@@ -27,7 +27,7 @@
 	"host": "ホスト",
 	"port": "ポート",
 	"privateKey": "秘密鍵（PEM）",
-	"privateKeyHint": "パスワードが空の場合に使用します。",
+	"privateKeyHint": "先にこのキーを試し、次にパスワードを試します。",
 	"savedLogin": "保存済みのログイン情報",
 	"savedLoginNone": "新しく入力",
 	"savedLoginHint": "サーバー、ユーザー名、パスワードまたは鍵は、その転送先の設定が使われます。",

@@ -8,7 +8,7 @@ use crate::config::defaults;
 
 mod compose;
 
-pub(crate) use compose::build_p2p_proxy_connector;
+pub(crate) use compose::{build_p2p_proxy_connector, MEDIA_FORMAT_KEYS};
 
 const MAX_LISTEN_PORT_CANDIDATES: usize = 256;
 pub(crate) const TASK_P2P_PROXY_OVERRIDE_KEY: &str = "risuko-task-p2p-proxy-override";

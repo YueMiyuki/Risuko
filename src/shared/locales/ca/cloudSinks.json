@@ -27,7 +27,7 @@
 	"host": "Amfitrió",
 	"port": "Port",
 	"privateKey": "Clau privada (PEM)",
-	"privateKeyHint": "S'usa quan la contrasenya és buida.",
+	"privateKeyHint": "Es prova primer; després, la contrasenya.",
 	"savedLogin": "Credencials desades",
 	"savedLoginNone": "Escriu-ne de noves",
 	"savedLoginHint": "El servidor, el nom d'usuari i la contrasenya o la clau s'agafen d'aquesta destinació.",

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use super::{DownloadTask, TaskKind, TaskStatus};
 use crate::engine::part_claim::swarm_partial_path;
 use crate::engine::part_file::without_part_suffix;
-use crate::engine::torrent::disk_component;
+use crate::engine::torrent::{disk_component, in_subfolder};
 
 fn is_link(path: &str) -> bool {
     path.contains("://") || path.starts_with("magnet:")
@@ -50,13 +50,16 @@ impl DownloadTask {
     }
 
     pub fn main_path(&self) -> String {
-        let folder = match &self.bt_name {
-            Some(name) if self.files.len() > 1 && !name.is_empty() => Some(disk_component(name)),
+        match &self.bt_name {
             None if self.kind == TaskKind::Torrent => return self.dir.clone(),
-            _ => None,
-        };
-        if let Some(folder) = folder {
-            return Path::new(&self.dir).join(folder).to_string_lossy().into();
+            Some(name) if self.files.len() > 1 && !name.is_empty() => {
+                if !in_subfolder(&self.options) {
+                    return self.dir.clone();
+                }
+                let folder = Path::new(&self.dir).join(disk_component(name));
+                return folder.to_string_lossy().into();
+            }
+            _ => {}
         }
         match self.files.first().map(|file| file.path.as_str()) {
             None | Some("") => self.dir.clone(),
@@ -65,6 +68,16 @@ impl DownloadTask {
                 without_part_suffix(path).to_string()
             }
             Some(path) => path.to_string(),
+        }
+    }
+
+    // A script may move what it gets, and the download folder holds other downloads too
+    pub(crate) fn script_path(&self) -> String {
+        let path = self.main_path();
+        let mut chosen = self.files.iter().filter(|file| file.selected);
+        match chosen.find(|file| !file.path.is_empty()) {
+            Some(file) if path == self.dir => file.path.clone(),
+            _ => path,
         }
     }
 }

@@ -23,7 +23,7 @@ pub(crate) use output::default_name;
 pub use parser::is_m3u8_uri;
 pub(crate) use staging::remove_folders;
 
-const NEEDS_FFMPEG: &str = "The sound of this stream is a separate track. \
+pub(crate) const NEEDS_FFMPEG: &str = "The sound of this stream is a separate track. \
     Joining it with the picture needs ffmpeg, which was not found";
 
 struct Track {

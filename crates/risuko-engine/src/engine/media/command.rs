@@ -5,7 +5,7 @@ use tokio::process::Command;
 
 use super::is_youtube_uri;
 use super::process::hidden_command;
-use crate::engine::options::{json_bool, json_u64};
+use crate::engine::options::{json_bool, json_u64, MEDIA_FORMAT_KEYS};
 use crate::engine::speed_limiter::parse_speed_limit;
 
 const DEFAULT_OUTPUT: &str = "%(title)s [%(id)s].%(ext)s";
@@ -121,7 +121,7 @@ pub(super) fn download(job: &Download) -> Result<(Command, WorkDir), String> {
             .unwrap_or("mp4");
         command.args(["--merge-output-format", merged]);
     }
-    let format = ["media-format", "youtube-format", "yt-format"]
+    let format = MEDIA_FORMAT_KEYS
         .iter()
         .find_map(|key| options.get(*key))
         .and_then(Value::as_str)

@@ -127,21 +127,30 @@ pub fn show(event: &CoreEvent, window: &mut Window, cx: &mut App) {
     toast.show(window, cx);
 }
 
-fn show_failure(name: &str, error: &TaskError, window: &Window, cx: &mut App) {
-    let t = i18n(cx);
+fn missing_tool(error: &TaskError) -> Option<&'static str> {
     let message = error.message.to_ascii_lowercase();
-    let lacks_tool = error.code == "540"
+    if message.contains("needs ffmpeg") {
+        return Some("ffmpeg");
+    }
+    let lacks_ytdlp = error.code == "540"
         || message.contains("yt-dlp is not available")
         || message.contains("yt-dlp") && message.contains("command not found");
+    lacks_ytdlp.then_some("yt-dlp")
+}
+
+fn show_failure(name: &str, error: &TaskError, window: &Window, cx: &mut App) {
+    let t = i18n(cx);
+    let tool = missing_tool(error);
     let key = match error.code.as_str() {
-        _ if lacks_tool => "task.media-tool-required",
+        _ if tool.is_some() => "task.media-tool-required",
         "541" => "task.media-auth-required",
         "542" => "task.media-format-unavailable",
         _ => "task.download-error-message",
     };
-    let text = t.t_args(key, &[("taskName", name)]);
+    let args = [("taskName", name), ("tool", tool.unwrap_or_default())];
+    let text = t.t_args(key, &args);
     let reason = error_text(error, &t).filter(|_| key == "task.download-error-message");
-    let is_long = lacks_tool || error.repair.is_some();
+    let is_long = tool.is_some() || error.repair.is_some();
     let toast = Toast::new(Kind::Error, text)
         .detail(reason.unwrap_or_default())
         .lasting(if is_long { 9 } else { 5 });

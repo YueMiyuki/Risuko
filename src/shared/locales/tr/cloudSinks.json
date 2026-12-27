@@ -27,7 +27,7 @@
 	"host": "Sunucu",
 	"port": "Bağlantı noktası",
 	"privateKey": "Özel anahtar (PEM)",
-	"privateKeyHint": "Parola boşsa kullanılır.",
+	"privateKeyHint": "Önce bu denenir, sonra parola.",
 	"savedLogin": "Kayıtlı giriş bilgisi",
 	"savedLoginNone": "Yenisini gir",
 	"savedLoginHint": "Sunucu, kullanıcı adı ve parola veya anahtar bu hedeften alınır.",
