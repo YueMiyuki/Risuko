@@ -5,16 +5,16 @@
 	"run-all": "运行全部检查",
 	"run-group": "运行",
 	"last-run": "上次检查",
-	"error": "检查失败:{{error}}",
-	"logs-title": "应用日志",
+	"error": "无法运行检查：{{error}}",
+	"logs-title": "日志",
 	"logs-all-levels": "全部级别",
-	"logs-search-placeholder": "筛选消息...",
-	"logs-refresh": "刷新日志",
+	"logs-search-placeholder": "筛选消息",
+	"logs-refresh": "重新加载日志",
 	"logs-newest": "跳到最新",
-	"logs-no-files": "未找到日志文件",
-	"logs-empty": "没有符合当前筛选条件的日志条目",
-	"logs-error": "无法读取日志: {{error}}",
-	"logs-truncated": "仅显示此文件最新的限定部分。",
+	"logs-no-files": "没有日志文件",
+	"logs-empty": "没有符合筛选条件的消息",
+	"logs-error": "无法读取日志：{{error}}",
+	"logs-truncated": "仅显示此文件的最新部分。",
 	"log-levels": {
 		"trace": "跟踪",
 		"debug": "调试",
@@ -30,7 +30,7 @@
 		"skipped": "未启用"
 	},
 	"categories": {
-		"general": "概览",
+		"general": "常规",
 		"network": "网络",
 		"bittorrent": "BitTorrent",
 		"disk": "磁盘",
@@ -40,9 +40,9 @@
 		"tools": "工具"
 	},
 	"fixes": {
-		"open-preference": "打开偏好设置",
+		"open-preference": "打开设置",
 		"restart-engine": "重启引擎",
-		"open-log-dir": "打开日志目录"
+		"open-log-dir": "打开日志文件夹"
 	},
 	"results": {
 		"setting": "{{name}}：{{value}}",
@@ -80,10 +80,10 @@
 		"dht-none": "DHT 没有找到节点，网络可能屏蔽了 UDP",
 		"dht-few": "DHT 只找到少量节点：{{count}}",
 		"dht-ready": "DHT 节点：{{count}}",
-		"bt-limits": "每个种子的连接数：{{peers}}，每个 peer 的并发请求数：{{requests}}",
+		"bt-limits": "每个种子的节点数：{{peers}}，每个节点的并发请求数：{{requests}}",
 		"default-value": "默认",
 		"trackers-idle": "没有正在运行的种子，因此未查询 Tracker",
-		"trackers-known": "正在使用的 Tracker：{{count}}。点按“运行全部检查”即可查询",
+		"trackers-known": "正在使用的 Tracker：{{count}}。点击“运行全部检查”即可查询",
 		"trackers-proxy": "P2P 代理地址无效，因此未查询 Tracker",
 		"trackers-asked": "Tracker 共 {{total}} 个：{{ok}} 个正常，{{refused}} 个拒绝，{{failed}} 个失败，{{skipped}} 个未查询",
 		"folder-unset": "未设置下载文件夹",
@@ -133,7 +133,7 @@
 		"kad-stopped": "Kad 已停止",
 		"tool-found": "{{tool}} 可用（{{version}}）",
 		"tool-silent": "{{tool}} 未及时响应",
-		"yt-dlp-missing": "在 PATH 中找不到 yt-dlp，媒体站点的下载会失败",
+		"yt-dlp-missing": "在 PATH 中找不到 yt-dlp，媒体网站的下载会失败",
 		"ffmpeg-missing": "在 PATH 中找不到 ffmpeg，视频会以较低画质保存，声音分离的 HLS 流会下载失败"
 	}
 }
