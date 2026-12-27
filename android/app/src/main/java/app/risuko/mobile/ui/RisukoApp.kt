@@ -2,6 +2,7 @@ package app.risuko.mobile.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.foundation.layout.Box
@@ -52,7 +53,9 @@ import app.risuko.mobile.ui.screens.ShareScreen
 import app.risuko.mobile.ui.screens.StatsScreen
 import app.risuko.mobile.ui.screens.TaskDetailScreen
 import app.risuko.mobile.ui.screens.TasksScreen
-import app.risuko.mobile.ui.theme.pageSlot
+import app.risuko.mobile.ui.theme.EnterWithPage
+import app.risuko.mobile.ui.theme.ExitWithPage
+import app.risuko.mobile.ui.theme.PageSlot
 import kotlinx.coroutines.flow.update
 
 internal enum class Tab(val label: String, val icon: ImageVector) {
@@ -264,7 +267,7 @@ private fun Home(
                 contentWindowInsets = WindowInsets.safeDrawing.only(sides),
                 snackbarHost = { SnackbarHost(snackbar) },
                 bottomBar = {
-                    if (!isWide && !nav.isHealthOpen) {
+                    AnimatedVisibility(!isWide && !nav.isHealthOpen, enter = EnterWithPage, exit = ExitWithPage) {
                         NavigationBar {
                             for (tab in Tab.entries) {
                                 NavigationBarItem(
@@ -279,22 +282,16 @@ private fun Home(
                 },
                 floatingActionButton = { AddButton(viewModel, texts, nav, platform) },
             ) { padding ->
-                val place = if (nav.isHealthOpen) Tab.entries.size else nav.tab.ordinal
-                Box(
-                    Modifier
-                        .padding(padding)
-                        .consumeWindowInsets(padding)
-                        .imePadding()
-                        .pageSlot(place, isVertical = isWide),
-                ) {
-                    if (nav.isHealthOpen) {
+                PageSlot(
+                    nav.tab.takeUnless { nav.isHealthOpen },
+                    { it?.ordinal ?: Tab.entries.size },
+                    Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
+                    isVertical = isWide,
+                ) { tab ->
+                    if (tab == null) {
                         HealthScreen(texts, viewModel, { nav.isHealthOpen = false }, nav::openSetting)
                     } else {
-                        tabs.SaveableStateProvider(nav.tab) {
-                            Column(Modifier.fillMaxSize()) {
-                                TabPage(nav.tab, viewModel, texts, nav, platform, tasks)
-                            }
-                        }
+                        tabs.SaveableStateProvider(tab) { TabPage(tab, viewModel, texts, nav, platform, tasks) }
                     }
                 }
             }
@@ -310,18 +307,20 @@ private fun TabLabel(text: String) = Text(text, maxLines = 1, overflow = TextOve
 private fun AddButton(viewModel: RisukoViewModel, texts: Texts, nav: Navigation, platform: Platform) {
     val selection by viewModel.tasks.selection.collectAsState()
     var isStorageAsked by rememberSaveable { mutableStateOf(false) }
-    if (nav.isHealthOpen || nav.tab != Tab.Tasks || selection.isNotEmpty()) return
-    ExtendedFloatingActionButton(
-        onClick = {
-            if (!isStorageAsked) {
-                isStorageAsked = true
-                val _ = platform.onRequestStorageAccess()
-            }
-            nav.popup = Popup.Add
-        },
-        icon = { Icon(RisukoIcons.Add, contentDescription = null) },
-        text = { Text(texts.t("task.new-task")) },
-    )
+    val isShown = !nav.isHealthOpen && nav.tab == Tab.Tasks && selection.isEmpty()
+    AnimatedVisibility(isShown, enter = EnterWithPage, exit = ExitWithPage) {
+        ExtendedFloatingActionButton(
+            onClick = {
+                if (!isStorageAsked) {
+                    isStorageAsked = true
+                    val _ = platform.onRequestStorageAccess()
+                }
+                nav.popup = Popup.Add
+            },
+            icon = { Icon(RisukoIcons.Add, contentDescription = null) },
+            text = { Text(texts.t("task.new-task")) },
+        )
+    }
 }
 
 @Composable

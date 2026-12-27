@@ -39,7 +39,7 @@ import app.risuko.mobile.ui.theme.Panel
 import app.risuko.mobile.ui.theme.RowItem
 import app.risuko.mobile.ui.theme.ScreenBar
 import app.risuko.mobile.ui.theme.groupShape
-import app.risuko.mobile.ui.theme.pageSlot
+import app.risuko.mobile.ui.theme.PageSlot
 
 // The settings that need their own block and have one here
 private val OwnBlocks = setOf(
@@ -88,14 +88,14 @@ fun SettingsScreen(env: SettingsEnv, target: String?, onTargetShown: () -> Unit)
     }
 
     val shown = tab?.takeIf { sections.isNotEmpty() }
-    Column(Modifier.fillMaxSize().pageSlot(if (shown == null) 0 else 1)) {
-        if (shown != null) {
+    PageSlot(shown, { if (it == null) 0 else 1 }, Modifier.fillMaxSize()) { opened ->
+        if (opened != null) {
             // Done once: coming back to the page keeps where the user scrolled to
-            CategoryPage(env, sections, shown, key, onScrolled = { key = null }) {
+            CategoryPage(env, sections, opened, key, onScrolled = { key = null }) {
                 tab = null
                 key = null
             }
-            return@Column
+            return@PageSlot
         }
         ScreenBar(texts.t("app.nav-settings"))
         Field(

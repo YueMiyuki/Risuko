@@ -48,7 +48,7 @@ import app.risuko.mobile.ui.theme.LocalAccents
 import app.risuko.mobile.ui.theme.Panel
 import app.risuko.mobile.ui.theme.ScreenBar
 import app.risuko.mobile.ui.theme.Segmented
-import app.risuko.mobile.ui.theme.pageSlot
+import app.risuko.mobile.ui.theme.PageSlot
 import app.risuko.mobile.ui.theme.rememberTick
 import kotlinx.coroutines.launch
 
@@ -95,8 +95,8 @@ fun HealthScreen(texts: Texts, viewModel: RisukoViewModel, onBack: () -> Unit, o
             page,
             Modifier.padding(horizontal = Inset.Page, vertical = Gap.Peer),
         ) { page = it }
-        Column(Modifier.fillMaxSize().pageSlot(page.ordinal)) {
-            when (page) {
+        PageSlot(page, HealthPage::ordinal, Modifier.fillMaxSize()) { shown ->
+            when (shown) {
                 HealthPage.Checks -> Checks(texts, viewModel, report, onOpenSetting) { page = HealthPage.Logs }
                 HealthPage.Logs -> Logs(texts, viewModel)
             }

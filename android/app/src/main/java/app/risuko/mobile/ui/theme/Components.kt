@@ -66,6 +66,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.ui.RisukoIcons
+import kotlin.coroutines.cancellation.CancellationException
 
 // A tick for something that was just confirmed
 @Composable
@@ -110,10 +111,12 @@ fun BackPage(onBack: () -> Unit, modifier: Modifier = Modifier, content: @Compos
     PredictiveBackHandler { events ->
         try {
             events.collect { pulled = it.progress }
-            onBack()
-        } finally {
+        } catch (cancelled: CancellationException) {
             pulled = 0f
+            throw cancelled
         }
+        // The page fades out from where it was pulled to
+        onBack()
     }
     Column(
         modifier

@@ -45,7 +45,7 @@ import app.risuko.mobile.ui.tasks.openLabel
 import app.risuko.mobile.ui.theme.FabClearance
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
-import app.risuko.mobile.ui.theme.pageSlot
+import app.risuko.mobile.ui.theme.PageSlot
 
 @Composable
 fun TasksScreen(
@@ -83,10 +83,8 @@ fun TasksScreen(
         }
         FilterRow(texts, viewModel, list, query)
 
-        Box(Modifier.weight(1f).pageSlot(list.view.ordinal)) {
-            // Read here, or the list would show new rows a frame before its slot moves
-            val tasks = list.tasks
-            if (tasks.isNotEmpty()) {
+        PageSlot(list, { it.view.ordinal }, Modifier.weight(1f)) { shown ->
+            if (shown.tasks.isNotEmpty()) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
@@ -97,7 +95,7 @@ fun TasksScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(Gap.Peer),
                 ) {
-                    items(tasks, key = { it.gid }, contentType = { "task" }) { task ->
+                    items(shown.tasks, key = { it.gid }, contentType = { "task" }) { task ->
                         TaskRow(
                             task = task,
                             texts = texts,

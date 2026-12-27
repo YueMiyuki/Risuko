@@ -52,7 +52,7 @@ import app.risuko.mobile.ui.theme.RowItem
 import app.risuko.mobile.ui.theme.ScreenBar
 import app.risuko.mobile.ui.theme.Segmented
 import app.risuko.mobile.ui.theme.Sheet
-import app.risuko.mobile.ui.theme.pageSlot
+import app.risuko.mobile.ui.theme.PageSlot
 import app.risuko.mobile.ui.theme.rememberTick
 import kotlinx.coroutines.launch
 
@@ -112,12 +112,12 @@ fun ShareScreen(
         Modifier.padding(horizontal = Inset.Page, vertical = Gap.Peer),
     ) { mode = it }
 
-    val actions: @Composable (Modifier) -> Unit = { modifier ->
+    val actions: @Composable (ShareMode, Modifier) -> Unit = { shown, modifier ->
         Column(
             modifier.padding(horizontal = Inset.Page, vertical = Gap.Group),
             verticalArrangement = Arrangement.spacedBy(Gap.Peer),
         ) {
-            if (mode == ShareMode.Send) {
+            if (shown == ShareMode.Send) {
                 SendActions(texts, viewModel, onPickFiles, onPickDirectory, onRequestStorageAccess)
             } else {
                 Field(
@@ -144,16 +144,18 @@ fun ShareScreen(
     }
 
     // On its side a phone has no height to spare, so the actions go beside the list
-    BoxWithConstraints(Modifier.pageSlot(mode.ordinal)) {
-        if (maxWidth > maxHeight) {
-            Row {
-                Transfers(texts, viewModel, mode == ShareMode.Send, Modifier.weight(1f).fillMaxHeight())
-                actions(Modifier.width(320.dp).fillMaxHeight().verticalScroll(rememberScrollState()))
-            }
-        } else {
-            Column {
-                Transfers(texts, viewModel, mode == ShareMode.Send, Modifier.weight(1f))
-                actions(Modifier.fillMaxWidth())
+    PageSlot(mode, ShareMode::ordinal) { shown ->
+        BoxWithConstraints {
+            if (maxWidth > maxHeight) {
+                Row {
+                    Transfers(texts, viewModel, shown == ShareMode.Send, Modifier.weight(1f).fillMaxHeight())
+                    actions(shown, Modifier.width(320.dp).fillMaxHeight().verticalScroll(rememberScrollState()))
+                }
+            } else {
+                Column {
+                    Transfers(texts, viewModel, shown == ShareMode.Send, Modifier.weight(1f))
+                    actions(shown, Modifier.fillMaxWidth())
+                }
             }
         }
     }

@@ -25,9 +25,9 @@ import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.ui.theme.BusyButton
 import app.risuko.mobile.ui.theme.Field
 import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.PageSlot
 import app.risuko.mobile.ui.theme.Problem
 import app.risuko.mobile.ui.theme.Sheet
-import app.risuko.mobile.ui.theme.pageSlot
 import app.risuko.mobile.ui.theme.rememberTick
 import kotlinx.coroutines.launch
 
@@ -83,71 +83,73 @@ fun LoginDialog(
     }
 
     Sheet(texts.t(if (signedIn.isLoggedIn) "sync.cloud-sync" else "sync.login-title"), onDismiss) {
-        Column(Modifier.pageSlot(step.ordinal), verticalArrangement = Arrangement.spacedBy(Gap.Group)) {
-            if (signedIn.isLoggedIn) {
-                Text("${texts.t("sync.login-logged-in-as")} ${texts.isolate(signedIn.label.orEmpty())}")
-                Problem(problem)
-                BusyButton(
-                    texts.t("sync.logout"),
-                    onClick = { ask(Busy.Leaving, "sync.logout", account::logout) { onDismiss() } },
-                    modifier = Modifier.fillMaxWidth(),
-                    isBusy = busy == Busy.Leaving,
-                    isTonal = true,
-                )
-            } else if (step == Step.Address) {
-                Field(
-                    email,
-                    { email = it },
-                    texts.t("sync.login-email"),
-                    keyboard = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Send),
-                    actions = KeyboardActions(onSend = { send() }),
-                )
-                Problem(problem)
-                BusyButton(
-                    texts.t("sync.login-send-code"),
-                    onClick = ::send,
-                    modifier = Modifier.fillMaxWidth(),
-                    isBusy = busy == Busy.Sending,
-                    enabled = email.isNotBlank(),
-                )
-                BusyButton(
-                    texts.t("sync.login-github"),
-                    onClick = {
-                        ask(Busy.Github, "sync.login-github-fail", account::githubUrl) { onOpenExternalUrl(it) }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    isBusy = busy == Busy.Github,
-                    isTonal = true,
-                )
-            } else {
-                Text(
-                    texts.t(if (step == Step.LinkOnly) "sync.login-link-only" else "sync.login-code-sent"),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                if (step == Step.Code) {
+        PageSlot(step, Step::ordinal) { shown ->
+            Column(verticalArrangement = Arrangement.spacedBy(Gap.Group)) {
+                if (signedIn.isLoggedIn) {
+                    Text("${texts.t("sync.login-logged-in-as")} ${texts.isolate(signedIn.label.orEmpty())}")
+                    Problem(problem)
+                    BusyButton(
+                        texts.t("sync.logout"),
+                        onClick = { ask(Busy.Leaving, "sync.logout", account::logout) { onDismiss() } },
+                        modifier = Modifier.fillMaxWidth(),
+                        isBusy = busy == Busy.Leaving,
+                        isTonal = true,
+                    )
+                } else if (shown == Step.Address) {
                     Field(
-                        code,
-                        { code = it },
-                        texts.t("sync.login-verify-code"),
-                        keyboard = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                        actions = KeyboardActions(onDone = { verify() }),
+                        email,
+                        { email = it },
+                        texts.t("sync.login-email"),
+                        keyboard = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Send),
+                        actions = KeyboardActions(onSend = { send() }),
                     )
                     Problem(problem)
                     BusyButton(
-                        texts.t("sync.login-verify"),
-                        onClick = ::verify,
+                        texts.t("sync.login-send-code"),
+                        onClick = ::send,
                         modifier = Modifier.fillMaxWidth(),
-                        isBusy = busy == Busy.Verifying,
-                        enabled = code.isNotBlank(),
+                        isBusy = busy == Busy.Sending,
+                        enabled = email.isNotBlank(),
                     )
+                    BusyButton(
+                        texts.t("sync.login-github"),
+                        onClick = {
+                            ask(Busy.Github, "sync.login-github-fail", account::githubUrl) { onOpenExternalUrl(it) }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        isBusy = busy == Busy.Github,
+                        isTonal = true,
+                    )
+                } else {
+                    Text(
+                        texts.t(if (shown == Step.LinkOnly) "sync.login-link-only" else "sync.login-code-sent"),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (shown == Step.Code) {
+                        Field(
+                            code,
+                            { code = it },
+                            texts.t("sync.login-verify-code"),
+                            keyboard = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                            actions = KeyboardActions(onDone = { verify() }),
+                        )
+                        Problem(problem)
+                        BusyButton(
+                            texts.t("sync.login-verify"),
+                            onClick = ::verify,
+                            modifier = Modifier.fillMaxWidth(),
+                            isBusy = busy == Busy.Verifying,
+                            enabled = code.isNotBlank(),
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            step = Step.Address
+                            code = ""
+                            problem = null
+                        },
+                    ) { Text(texts.t("sync.login-back")) }
                 }
-                TextButton(
-                    onClick = {
-                        step = Step.Address
-                        code = ""
-                        problem = null
-                    },
-                ) { Text(texts.t("sync.login-back")) }
             }
         }
     }

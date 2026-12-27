@@ -69,7 +69,7 @@ import app.risuko.mobile.ui.tasks.speedText
 import app.risuko.mobile.ui.tasks.summary
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
-import app.risuko.mobile.ui.theme.pageSlot
+import app.risuko.mobile.ui.theme.PageSlot
 
 private enum class DetailTab(val label: String) {
     General("task.detail-tab-general"),
@@ -161,8 +161,8 @@ fun TaskDetailScreen(
                     }
                 }
             }
-            Box(Modifier.fillMaxSize().pageSlot(shown.ordinal)) {
-                when (shown) {
+            PageSlot(shown, DetailTab::ordinal, Modifier.fillMaxSize()) { drawn ->
+                when (drawn) {
                     DetailTab.General -> GeneralTab(task, detail, texts, viewModel)
                     DetailTab.Files -> FilesTab(detail?.files.orEmpty(), task.dir, state, texts, viewModel)
                     DetailTab.Peers -> PeersTab(detail?.peers.orEmpty(), texts)
