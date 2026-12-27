@@ -105,28 +105,34 @@ impl ManagedTorrent {
         self.cmd_tx.clone()
     }
 
-    pub async fn set_only_files(&self, files: Option<Vec<usize>>) -> Result<(), String> {
-        let (ack, done) = oneshot::channel();
+    pub(crate) async fn ask<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<T>) -> TorrentCommand,
+    ) -> Result<T, String> {
+        let (ack, mut answer) = oneshot::channel();
         self.cmd_tx
-            .send(TorrentCommand::SetOnlyFiles { files, ack })
+            .send(command(ack))
             .await
             .map_err(|e| e.to_string())?;
-        done.await.map_err(|e| e.to_string())?
+        // A command that arrives just as the torrent ends stays in the queue, and nobody answers it
+        let answered = tokio::select! {
+            answered = &mut answer => answered.ok(),
+            () = self.cmd_tx.closed() => answer.try_recv().ok(),
+        };
+        answered.ok_or_else(|| "the torrent has ended".to_string())
+    }
+
+    pub async fn set_only_files(&self, files: Option<Vec<usize>>) -> Result<(), String> {
+        self.ask(|ack| TorrentCommand::SetOnlyFiles { files, ack })
+            .await?
     }
 
     pub async fn complete_file_stamps(&self) -> Option<Vec<create::FileStamp>> {
-        let (ack, reply) = oneshot::channel();
-        self.cmd_tx
-            .send(TorrentCommand::FileStamps(ack))
-            .await
-            .ok()?;
-        reply.await.ok().flatten()
+        self.ask(TorrentCommand::FileStamps).await.ok().flatten()
     }
 
     pub async fn pieces(&self) -> Option<Vec<u8>> {
-        let (ack, reply) = oneshot::channel();
-        self.cmd_tx.send(TorrentCommand::Pieces(ack)).await.ok()?;
-        reply.await.ok()
+        self.ask(TorrentCommand::Pieces).await.ok()
     }
 }
 

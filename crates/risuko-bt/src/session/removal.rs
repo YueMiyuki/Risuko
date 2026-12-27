@@ -33,13 +33,9 @@ impl Session {
         };
         let hash_release = InfoHashReleaseGuard::new(&self.inner, handle.info_hash, handle.id);
         self.list_in_lan(&handle, false);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        handle
-            .cmd_tx()
-            .send(TorrentCommand::Remove(tx, removed_tx))
-            .await
-            .map_err(|error| error.to_string())?;
-        let _ = rx.await;
+        let remove = |ack| TorrentCommand::Remove(ack, removed_tx);
+        // It is gone either way
+        let _ = handle.ask(remove).await;
         drop(hash_release);
         drop(claim);
         Ok(())
@@ -74,12 +70,9 @@ impl Session {
         let stops = handles.iter().map(|handle| {
             let (records, record) = (&records, wants_record(handle.id));
             async move {
-                let (ack, stopped) = tokio::sync::oneshot::channel();
-                let stop = TorrentCommand::Stop { record, ack };
-                if handle.cmd_tx().send(stop).await.is_ok() {
-                    if let Ok(Some(record)) = stopped.await {
-                        records.lock().push((handle.id, record));
-                    }
+                let stop = |ack| TorrentCommand::Stop { record, ack };
+                if let Ok(Some(record)) = handle.ask(stop).await {
+                    records.lock().push((handle.id, record));
                 }
             }
         });

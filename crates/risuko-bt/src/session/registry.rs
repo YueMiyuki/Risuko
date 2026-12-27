@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use risuko_util::sync::Mutex;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
 use super::private::PrivateClaim;
 use super::{torrent_root, AddTorrentOptions, AddTorrentResponse, Session};
@@ -248,15 +248,15 @@ impl Session {
 
     pub async fn pause(&self, handle: &ManagedTorrent) -> Result<(), String> {
         self.list_in_lan(handle, false);
-        tell(handle, TorrentCommand::Pause).await
+        handle.ask(TorrentCommand::Pause).await
     }
 
     pub async fn pause_if_halted(&self, handle: &ManagedTorrent) -> Result<(), String> {
-        tell(handle, TorrentCommand::PauseIfHalted).await
+        handle.ask(TorrentCommand::PauseIfHalted).await
     }
 
     pub async fn unpause(&self, handle: &ManagedTorrent) -> Result<(), String> {
-        tell(handle, TorrentCommand::Unpause).await?;
+        handle.ask(TorrentCommand::Unpause).await?;
         self.list_in_lan(handle, true);
         Ok(())
     }
@@ -279,27 +279,10 @@ impl Session {
         let handle = self
             .get(TorrentIdOrHash::Hash(info_hash))
             .ok_or_else(|| "torrent not found".to_string())?;
-        let (ack_tx, ack_rx) = oneshot::channel();
         handle
-            .cmd_tx()
-            .send(TorrentCommand::AddTrackers { urls, ack: ack_tx })
+            .ask(|ack| TorrentCommand::AddTrackers { urls, ack })
             .await
-            .map_err(|e| e.to_string())?;
-        ack_rx.await.map_err(|e| e.to_string())
     }
-}
-
-async fn tell(
-    handle: &ManagedTorrent,
-    command: fn(oneshot::Sender<()>) -> TorrentCommand,
-) -> Result<(), String> {
-    let (tx, rx) = oneshot::channel();
-    handle
-        .cmd_tx()
-        .send(command(tx))
-        .await
-        .map_err(|e| e.to_string())?;
-    rx.await.map_err(|e| e.to_string())
 }
 
 async fn managed_needs_rescan(handle: &ManagedTorrent) -> bool {

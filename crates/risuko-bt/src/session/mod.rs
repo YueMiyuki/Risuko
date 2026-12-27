@@ -273,16 +273,8 @@ impl Session {
         let rules = crate::blocklist::PreparedRules::parse(&entries);
         let mut meta = self.blocklist.write().replace_prepared(rules);
         for handle in self.torrents() {
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            if handle
-                .cmd_tx()
-                .send(TorrentCommand::ApplyBlocklist { ack: ack_tx })
-                .await
-                .is_err()
-            {
-                continue;
-            }
-            if let Ok((disconnected, removed)) = ack_rx.await {
+            let applied = handle.ask(|ack| TorrentCommand::ApplyBlocklist { ack });
+            if let Ok((disconnected, removed)) = applied.await {
                 meta.disconnected_peers = meta.disconnected_peers.saturating_add(disconnected);
                 meta.removed_peers = meta.removed_peers.saturating_add(removed);
             }

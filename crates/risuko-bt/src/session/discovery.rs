@@ -240,22 +240,18 @@ impl Session {
         proxy: Option<risuko_http::ProxyConnector>,
         dht: Option<Arc<Dht>>,
     ) -> Result<(), String> {
-        let (ack, done) = tokio::sync::oneshot::channel();
-        let command = TorrentCommand::ReconfigureP2p {
+        let command = |ack| TorrentCommand::ReconfigureP2p {
             proxy,
             replace_proxy: !handle.p2p_proxy_is_task_override,
             dht,
             ack,
         };
-        let applied = match handle.cmd_tx().send(command).await {
-            Ok(()) => done.await.map_err(|e| format!("interrupted: {e}")),
-            Err(e) => Err(format!("failed: {e}")),
-        };
-        match applied {
+        match handle.ask(command).await {
             // A torrent removed since the list was taken needs no route
-            Err(error) if self.get(TorrentIdOrHash::Id(handle.id)).is_some() => {
-                Err(format!("torrent {} route update {error}", handle.id))
-            }
+            Err(error) if self.get(TorrentIdOrHash::Id(handle.id)).is_some() => Err(format!(
+                "torrent {} route update failed: {error}",
+                handle.id
+            )),
             _ => Ok(()),
         }
     }
