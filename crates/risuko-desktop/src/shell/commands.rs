@@ -4,7 +4,7 @@ use super::updater::UpdateInfo;
 use super::{app, os_services, popup, windows};
 use crate::ui::shared::{core, run_on_core};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 pub enum Place {
     Tasks,
     Share,

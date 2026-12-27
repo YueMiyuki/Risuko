@@ -28,8 +28,7 @@ impl Flyout {
         range: Range<usize>,
         cx: &mut Context<Self>,
     ) -> Vec<gpui_kit::AnyElement> {
-        let tasks = self.feed.read(cx).tasks();
-        let tasks = tasks.get(range).map(<[TaskView]>::to_vec);
+        let tasks = self.drawn.list.tasks.get(range).map(<[TaskView]>::to_vec);
         tasks
             .into_iter()
             .flatten()

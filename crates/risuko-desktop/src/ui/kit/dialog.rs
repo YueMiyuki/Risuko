@@ -2,12 +2,11 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, Axis, Div, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement, RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
+    div, px, AnyElement, App, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement,
+    RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window,
 };
 
-use super::motion::page_slot;
 use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, Palette};
@@ -41,7 +40,7 @@ pub struct Sheet {
     id: ElementId,
     title: SharedString,
     width: f32,
-    step: usize,
+    slot: Div,
     text: Option<SharedString>,
     body: Vec<AnyElement>,
     start: Vec<AnyElement>,
@@ -54,7 +53,7 @@ impl Sheet {
             id: id.into(),
             title: title.into(),
             width: 400.,
-            step: 0,
+            slot: div(),
             text: None,
             body: Vec::new(),
             start: Vec::new(),
@@ -67,9 +66,9 @@ impl Sheet {
         self
     }
 
-    // Where a dialog of several pages is, so that the next one comes in like a page
-    pub fn step(mut self, step: usize) -> Self {
-        self.step = step;
+    // Holds the pages of a dialog that has several
+    pub fn slot(mut self, slot: Div) -> Self {
+        self.slot = slot;
         self
     }
 
@@ -96,9 +95,10 @@ impl ParentElement for Sheet {
 }
 
 impl RenderOnce for Sheet {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
-        let content = page_slot("sheet-slot", self.step, Axis::Horizontal, window, cx)
+        let content = self
+            .slot
             .flex()
             .flex_col()
             .min_h_0()
@@ -140,6 +140,7 @@ impl RenderOnce for Sheet {
                 )
             });
         dialog_card(self.id, self.title, self.width, cx)
+            .overflow_hidden()
             .child(content)
             .test_support()
     }

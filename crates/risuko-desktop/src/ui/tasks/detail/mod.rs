@@ -6,10 +6,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    div, px, AnyElement, App, Axis, ClickEvent, Context, DismissEvent, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    ScrollHandle, Size, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle,
-    Window,
+    div, px, AnyElement, App, Axis, ClickEvent, Context, DismissEvent, Div, ElementId,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Render, ScrollHandle, Size, StatefulInteractiveElement as _, Styled as _,
+    UniformListScrollHandle, Window,
 };
 use risuko_core::tasks::{DetailParts, TaskDetail, TaskState, TaskView};
 
@@ -36,7 +36,7 @@ fn room_above(cx: &App) -> f32 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
 enum Tab {
     Overview,
     Files,
@@ -48,6 +48,7 @@ pub struct DetailPanel {
     task: TaskView,
     detail: Option<TaskDetail>,
     tab: Tab,
+    drawn: Tab,
     picks: Picks,
     turn: Turn,
     unfolded: f32,
@@ -65,6 +66,7 @@ impl DetailPanel {
             task,
             detail: None,
             tab: Tab::Overview,
+            drawn: Tab::Overview,
             picks: Picks::default(),
             turn: Turn::default(),
             unfolded: 0.,
@@ -165,10 +167,21 @@ impl DetailPanel {
             return;
         }
         self.tab = tab;
-        self.picks.discard(cx);
-        self.scroll_up();
         self.refresh(window, cx);
         cx.notify();
+    }
+
+    // The last tab keeps its picks and its place until it has faded out
+    fn slot(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let id = ElementId::from("detail-slot");
+        let id = (id, self.task.gid.clone());
+        let (tab, slot) = page_slot(id, self.tab, Axis::Horizontal, window, cx);
+        if tab != self.drawn {
+            self.drawn = tab;
+            self.picks.discard(cx);
+            self.scroll_up();
+        }
+        slot
     }
 
     fn tabs(&self, task: &TaskView) -> Vec<Tab> {
@@ -216,7 +229,7 @@ impl DetailPanel {
         let Some(detail) = &self.detail else {
             return div().into_any_element();
         };
-        match self.tab {
+        match self.drawn {
             Tab::Files => self.file_list(cx).into_any_element(),
             Tab::Peers => self.peer_list(cx).into_any_element(),
             Tab::Overview => {
@@ -338,6 +351,7 @@ impl Render for DetailPanel {
         let (width, height) = (self.size.width, self.size.height);
         let is_wide = width > WIDEST;
         let above = room_above(cx);
+        let slot = self.slot(window, cx);
         v_flex()
             .id("task-detail-content")
             .track_focus(&self.focus)
@@ -355,17 +369,10 @@ impl Render for DetailPanel {
                     .child(self.actions(cx))
                     .children(self.tab_row(cx))
                     .child(
-                        page_slot(
-                            "detail-slot",
-                            self.tab as usize,
-                            Axis::Horizontal,
-                            window,
-                            cx,
-                        )
-                        .flex_1()
-                        .min_h_0()
-                        .w(if is_wide { WIDEST } else { width })
-                        .child(self.body(cx)),
+                        slot.flex_1()
+                            .min_h_0()
+                            .w(if is_wide { WIDEST } else { width })
+                            .child(self.body(cx)),
                     ),
             )
     }

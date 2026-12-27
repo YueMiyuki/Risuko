@@ -58,6 +58,8 @@ pub struct SettingsPage {
     query: Entity<InputState>,
     // Only the settings on screen have a view
     rows: HashMap<&'static str, AnyView>,
+    // None while the hits of a search are shown
+    drawn: Option<Tab>,
     scroll: ScrollHandle,
     // Upload rules and history before there is anything to upload to
     pointless: &'static [&'static str],
@@ -70,7 +72,7 @@ impl SettingsPage {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
         let typed = cx.subscribe(&query, |page, _, event, cx| {
             if matches!(event, InputEvent::Change) {
-                page.scroll.set_offset(point(px(0.), px(0.)));
+                page.scroll_up();
                 cx.notify();
             }
         });
@@ -94,6 +96,7 @@ impl SettingsPage {
             menu,
             query,
             rows: HashMap::new(),
+            drawn: Some(Tab::General),
             scroll: ScrollHandle::new(),
             pointless: UPLOADS,
             _watched: [typed, picked, uploads],
@@ -124,38 +127,49 @@ impl SettingsPage {
     // A field saves when it loses the focus, so its view has to live until then
     fn leave_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.blur(cx);
-        let left = std::mem::take(&mut self.rows);
+        let left = self.rows.clone();
         window.on_next_frame(move |window, _| window.on_next_frame(move |_, _| drop(left)));
     }
 
-    pub fn find(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn scroll_up(&self) {
+        self.scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    fn set_query(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.query.update(cx, |query, cx| {
             query.set_value(text.to_string(), window, cx)
         });
-        self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
 
+    pub fn find(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_up();
+        self.set_query(text, window, cx);
+    }
+
     fn open(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if tab == self.tab {
+            self.scroll_up();
+        }
         self.tab = tab;
         self.menu.update(cx, |menu, cx| {
             menu.set_selected_value(&tab, window, cx);
         });
-        self.find("", window, cx);
+        self.set_query("", window, cx);
     }
 
     fn query(&self, cx: &Context<Self>) -> String {
         self.query.read(cx).value().trim().to_string()
     }
 
-    fn sections(&self, cx: &Context<Self>) -> Vec<Titled> {
+    fn sections(&self, tab: Tab, cx: &Context<Self>) -> Vec<Titled> {
         let prefs = prefs(cx);
         let is_shown = |setting: &&Setting| {
             setting.is_here()
                 && setting.is_shown(prefs.all())
                 && !self.pointless.contains(&setting.key)
         };
-        let own = SECTIONS.iter().filter(|section| section.tab == self.tab);
+        let own = SECTIONS.iter().filter(|section| section.tab == tab);
         let own = own.map(|section| {
             (
                 section.title,
@@ -260,10 +274,19 @@ impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.query(cx);
         let is_searching = !query.is_empty();
-        let sections = if is_searching {
-            self.hits(&query, cx)
+        let (shown, slot) = if is_searching {
+            (None, div())
         } else {
-            self.sections(cx)
+            let (tab, slot) = page_slot("pref-slot", self.tab, Axis::Vertical, window, cx);
+            (Some(tab), slot)
+        };
+        if shown != self.drawn {
+            self.drawn = shown;
+            self.scroll_up();
+        }
+        let sections = match shown {
+            Some(tab) => self.sections(tab, cx),
+            None => self.hits(&query, cx),
         };
         let is_shown = |key: &str| {
             let mut shown = sections.iter().flat_map(|(_, settings)| settings);
@@ -292,7 +315,6 @@ impl Render for SettingsPage {
             let list = v_flex().w_full().max_w(px(CONTENT_WIDTH)).gap(gap::REGION);
             list.pb(inset::PAGE).children(groups).into_any_element()
         };
-        let slot = page_slot("pref-slot", self.tab as usize, Axis::Vertical, window, cx);
         let has_tabs = window.viewport_size().width >= px(TABS_FROM);
         let menu = (!has_tabs).then(|| {
             let menu = picker(&self.menu, cx).id("pref-tabs");
@@ -319,14 +341,16 @@ impl Render for SettingsPage {
                     .items_start()
                     .children(has_tabs.then(|| self.tabs(is_searching, cx)))
                     .child(
-                        slot.flex_1().min_w_0().h_full().child(
-                            div()
-                                .id("pref-content")
-                                .size_full()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.scroll)
-                                .px(page_inset(window))
-                                .child(content),
+                        div().flex_1().min_w_0().h_full().overflow_hidden().child(
+                            slot.size_full().child(
+                                div()
+                                    .id("pref-content")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .px(page_inset(window))
+                                    .child(content),
+                            ),
                         ),
                     )
                     .child(scroll_edge(&self.scroll, cx)),

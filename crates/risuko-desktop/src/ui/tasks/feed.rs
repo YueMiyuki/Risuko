@@ -1,13 +1,21 @@
+use std::rc::Rc;
+
 use gpui_kit::{Context, Subscription, Window};
 use risuko_core::policies::CoreEvent;
-use risuko_core::tasks::{TaskFilter, TaskList, TaskQuery, TaskView};
+use risuko_core::tasks::{TaskList, TaskQuery, TaskView};
 
 use crate::ui::shared::{core, core_events, prefs, run_on_core, Turn};
 
+// Rows and what they answer. A view holds on to them while they fade out
+#[derive(Clone)]
+pub struct Answer {
+    pub query: TaskQuery,
+    pub list: TaskList,
+}
+
 pub struct TaskFeed {
     query: TaskQuery,
-    answered: TaskQuery,
-    list: TaskList,
+    answer: Rc<Answer>,
     turn: Turn,
     moves: u64,
     is_loaded: bool,
@@ -23,10 +31,13 @@ pub fn may_follow(window: &Window, cx: &gpui_kit::App) -> bool {
 impl TaskFeed {
     pub fn new(query: TaskQuery, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let events = core_events(cx);
-        let mut feed = Self {
-            answered: query.clone(),
-            query,
+        let answer = Answer {
+            query: query.clone(),
             list: TaskList::default(),
+        };
+        let mut feed = Self {
+            query,
+            answer: Rc::new(answer),
             turn: Turn::default(),
             moves: 0,
             is_loaded: false,
@@ -58,29 +69,28 @@ impl TaskFeed {
         &self.query
     }
 
+    pub fn answer(&self) -> &Rc<Answer> {
+        &self.answer
+    }
+
     pub fn list(&self) -> &TaskList {
-        &self.list
+        &self.answer.list
     }
 
     pub fn tasks(&self) -> &[TaskView] {
-        &self.list.tasks
+        &self.answer.list.tasks
     }
 
     pub fn task(&self, gid: &str) -> Option<&TaskView> {
-        self.list.tasks.iter().find(|task| task.gid == gid)
+        self.tasks().iter().find(|task| task.gid == gid)
     }
 
     pub fn is_loaded(&self) -> bool {
         self.is_loaded
     }
 
-    // The rows belong to this one until the answer for another is there
-    pub fn shown_filter(&self) -> TaskFilter {
-        self.answered.view
-    }
-
     pub fn answers_query(&self) -> bool {
-        self.query == self.answered
+        self.query == self.answer.query
     }
 
     pub fn set_shown(&mut self, is_shown: bool, cx: &mut Context<Self>) {
@@ -123,8 +133,7 @@ impl TaskFeed {
                 }
                 if is_current {
                     if let Ok(Ok(list)) = answer {
-                        feed.list = list;
-                        feed.answered = asked;
+                        feed.answer = Rc::new(Answer { query: asked, list });
                     }
                     feed.is_loaded = true;
                     cx.notify();
@@ -142,11 +151,11 @@ impl TaskFeed {
         after: bool,
         cx: &mut Context<Self>,
     ) {
-        let tasks = &mut self.list.tasks;
-        let is_moved = |task: &TaskView| gids.contains(&task.gid);
         if gids.iter().any(|gid| gid == target) {
             return;
         }
+        let tasks = &mut Rc::make_mut(&mut self.answer).list.tasks;
+        let is_moved = |task: &TaskView| gids.contains(&task.gid);
         let moved: Vec<TaskView> = tasks.extract_if(.., |task| is_moved(task)).collect();
         let place = tasks.iter().position(|task| task.gid == target);
         let place = place.map_or(tasks.len(), |place| place + usize::from(after));

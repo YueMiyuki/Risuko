@@ -8,7 +8,7 @@ pub use search::search;
 pub use table::SECTIONS;
 pub use value::{join_speed, speed_limit, split_speed, Refused};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Tab {
     General,

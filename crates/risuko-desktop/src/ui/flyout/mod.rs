@@ -3,6 +3,8 @@ mod links;
 mod rows;
 mod tabs;
 
+use std::rc::Rc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -10,21 +12,22 @@ use gpui_kit::component::theme::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Selectable as _};
 use gpui_kit::{
-    div, px, uniform_list, AnyElement, App, AppContext as _, Axis, Context, Entity, FocusHandle,
-    Focusable as _, Global, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, UniformListScrollHandle, Window, WindowControlArea,
+    div, px, uniform_list, AnyElement, App, AppContext as _, Axis, Context, Div, Entity,
+    FocusHandle, Focusable as _, Global, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, UniformListScrollHandle, Window, WindowControlArea,
 };
 use risuko_core::tasks::{TaskFilter, TaskList, TaskQuery};
 use risuko_core::utils::speed_limit::EngineMode;
 
+use self::tabs::place_in_row;
 use crate::shell::{popup, Command, Place};
 use crate::ui::kit::motion::page_slot;
 use crate::ui::kit::toast::ToastStack;
 use crate::ui::kit::{empty, is_composing, search_field, Btn, TextStyle as _, TIP_DELAY};
 use crate::ui::shared::{prefs, speed_limit, speed_text, tr, AskCore as _};
 use crate::ui::spacing::{gap, inset};
-use crate::ui::tasks::{run_batch, Batch, TaskFeed};
+use crate::ui::tasks::{run_batch, Answer, Batch, TaskFeed};
 use crate::ui::theme::{self, tabular_nums, Palette};
 
 // The filter and search of the last time the panel was open
@@ -39,6 +42,7 @@ pub struct Flyout {
     search: Entity<InputState>,
     adding: Option<add::Adding>,
     scroll: UniformListScrollHandle,
+    drawn: Rc<Answer>,
     focus: FocusHandle,
     was_active: bool,
     _watched: [Subscription; 4],
@@ -74,8 +78,10 @@ impl Flyout {
             }),
             theme::follow_system(window, cx),
         ];
+        let drawn = feed.read(cx).answer().clone();
         Self {
             feed,
+            drawn,
             toasts: ToastStack::attach(window, cx),
             search,
             adding: None,
@@ -205,14 +211,28 @@ impl Flyout {
             .child(add)
     }
 
+    // The rows of the last tab stay until they have faded out
+    fn slot(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let answer = self.feed.read(cx).answer().clone();
+        let filter = answer.query.view;
+        let next = place_in_row(filter);
+        let (at, slot) = page_slot("flyout-slot", next, Axis::Horizontal, window, cx);
+        if at == next {
+            if filter != self.drawn.query.view {
+                self.scroll = UniformListScrollHandle::new();
+            }
+            self.drawn = answer;
+        }
+        slot
+    }
+
     fn list(&self, cx: &mut Context<Self>) -> AnyElement {
-        let feed = self.feed.read(cx);
-        let count = feed.tasks().len();
+        let count = self.drawn.list.tasks.len();
         if count == 0 {
-            if !feed.is_loaded() || !feed.answers_query() {
+            if !self.feed.read(cx).is_loaded() {
                 return div().into_any_element();
             }
-            let key = if feed.query().text.is_empty() {
+            let key = if self.drawn.query.text.is_empty() {
                 "app.flyout-empty"
             } else {
                 "app.flyout-no-match"
@@ -275,8 +295,7 @@ impl Render for Flyout {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::sync_window_rem_size(window, cx);
         let p = Palette::current(cx);
-        let tab = self.shown_tab(cx);
-        let slot = page_slot("flyout-slot", tab, Axis::Horizontal, window, cx);
+        let slot = self.slot(window, cx);
         v_flex()
             .id("flyout-root")
             .track_focus(&self.focus)

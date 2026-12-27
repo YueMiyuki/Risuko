@@ -19,7 +19,7 @@ use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, uniform_list, AnyElement, App, AppContext as _, Axis, Bounds, ClickEvent, Context,
-    Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
+    Div, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, ParentElement as _, Pixels, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
     UniformListScrollHandle, Window,
@@ -39,7 +39,7 @@ use crate::ui::theme::{list_ring, Palette};
 
 pub use acts::{delete, name_of, run as act_on, run_batch, toggle_label, Batch};
 use detail::DetailPanel;
-pub use feed::{may_follow, TaskFeed};
+pub use feed::{may_follow, Answer, TaskFeed};
 use flight::Flight;
 use gesture::Gesture;
 pub use row::{error_text, lines, mark_of, over_end, speed, toggle_mark, ROW_GROUP};
@@ -59,6 +59,7 @@ pub struct TasksPage {
     search: Entity<InputState>,
     selection: Selection,
     rows: UniformListScrollHandle,
+    drawn: Rc<Answer>,
     gesture: Gesture,
     flight: Option<Flight>,
     area: Rc<Cell<Bounds<Pixels>>>,
@@ -142,11 +143,13 @@ impl TasksPage {
                 }
             }),
         ];
+        let drawn = feed.read(cx).answer().clone();
         Self {
             feed,
             search,
             selection: Selection::default(),
             rows: UniformListScrollHandle::new(),
+            drawn,
             gesture: Gesture::default(),
             flight: None,
             area: Rc::default(),
@@ -189,7 +192,11 @@ impl TasksPage {
 
     pub fn show(&mut self, filter: TaskFilter, window: &mut Window, cx: &mut Context<Self>) {
         self.flight = None;
-        self.start_over();
+        if filter == self.drawn.query.view {
+            self.start_over();
+        } else {
+            self.selection.clear();
+        }
         let change = |query: &mut TaskQuery| {
             query.view = filter;
             query.tag.clear();
@@ -524,7 +531,8 @@ impl TasksPage {
         if !feed.is_loaded() {
             return div().into_any_element();
         }
-        let is_narrowed = !feed.query().text.is_empty() || !feed.query().tag.is_empty();
+        let query = &self.drawn.query;
+        let is_narrowed = !query.text.is_empty() || !query.tag.is_empty();
         if is_narrowed {
             let page = cx.weak_entity();
             let clear = Btn::new("empty-clear-filter", tr("task.clear-filter", cx)).on_click(
@@ -555,13 +563,12 @@ impl TasksPage {
         let width = self.rows.0.borrow().base_handle.bounds().size.width;
         let is_tight = width > px(0.) && width < TIGHT;
         let can_move = self.can_move(cx);
-        let tasks = self.feed.read(cx).tasks();
-        let tasks: Vec<TaskView> = tasks.get(range).unwrap_or_default().to_vec();
+        let all = &self.drawn.list.tasks;
+        let tasks: Vec<TaskView> = all.get(range).unwrap_or_default().to_vec();
         let build = |task: TaskView| {
             let is_selected = self.selection.has(&task.gid);
-            let grip = (can_move && gesture::group_of(&task).is_some()).then(|| {
-                gesture::grip(&task, &self.selection, self.feed.read(cx).tasks(), side, cx)
-            });
+            let grip = (can_move && gesture::group_of(&task).is_some())
+                .then(|| gesture::grip(&task, &self.selection, all, side, cx));
             let (clicked, pressed) = (task.gid.clone(), task.gid.clone());
             div()
                 .id(SharedString::from(format!("task-row-{}", task.gid)))
@@ -592,8 +599,23 @@ impl TasksPage {
         tasks.into_iter().map(build).collect()
     }
 
+    // The rows of the last filter stay until they have faded out
+    fn slot(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let answer = self.feed.read(cx).answer().clone();
+        let filter = answer.query.view;
+        let next = place_of(filter);
+        let (at, slot) = page_slot("task-list-slot", next, Axis::Vertical, window, cx);
+        if at == next {
+            if filter != self.drawn.query.view {
+                self.rows.scroll_to_item(0, ScrollStrategy::Top);
+            }
+            self.drawn = answer;
+        }
+        slot
+    }
+
     fn body(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.feed.read(cx).tasks().len();
+        let count = self.drawn.list.tasks.len();
         if count == 0 {
             return self.nothing_here(cx);
         }
@@ -642,8 +664,7 @@ impl Render for TasksPage {
             self.flight = None;
         }
         let (room, detail) = shown.unzip();
-        let filter = place_of(self.feed.read(cx).shown_filter());
-        let list = page_slot("task-list-slot", filter, Axis::Vertical, window, cx);
+        let list = self.slot(window, cx);
         div()
             .id("tasks-page")
             .relative()
@@ -662,11 +683,13 @@ impl Render for TasksPage {
                     .pe(room.unwrap_or_default(), cx)
                     .child(self.header(cx))
                     .child(
-                        list.flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .child(self.body(window, cx)),
+                        v_flex().flex_1().min_h_0().overflow_hidden().child(
+                            list.flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
+                                .child(self.body(window, cx)),
+                        ),
                     ),
             )
             .children(detail)

@@ -12,6 +12,7 @@ use risuko_core::policies::CoreEvent;
 
 use super::lines::{filter, Filtered, Level, Line};
 use super::source::{read, FileName, Fresh, Reading, Stamp};
+use crate::ui::kit::motion::PAGE_OUT;
 use crate::ui::kit::Choice;
 use crate::ui::shared::{core_events, i18n, tr, AskCore as _};
 use crate::ui::system;
@@ -51,6 +52,7 @@ pub(super) struct Logs {
     asked: u32,
     locale: String,
     timer: Option<Task<()>>,
+    clearing: Option<Task<()>>,
     _watched: [Subscription; 4],
 }
 
@@ -126,6 +128,7 @@ impl Logs {
             asked: 0,
             locale: i18n(cx).locale().to_string(),
             timer: None,
+            clearing: None,
             _watched: watched,
         }
     }
@@ -150,6 +153,8 @@ impl Logs {
         if self.timer.is_some() {
             return;
         }
+        self.clearing = None;
+        self.clear();
         self.state = State::Loading;
         self.reload(window, cx);
         self.timer = Some(cx.spawn_in(window, async move |logs, cx| loop {
@@ -165,10 +170,20 @@ impl Logs {
         }));
     }
 
-    pub fn stop(&mut self) {
-        self.timer = None;
+    // The lines go once the page has faded out
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.timer.take().is_none() {
+            return;
+        }
         self.asked += 1;
         self.is_reading = false;
+        self.clearing = Some(cx.spawn(async move |logs, cx| {
+            cx.background_executor().timer(PAGE_OUT * 2).await;
+            let _ = logs.update(cx, |logs, _| logs.clear());
+        }));
+    }
+
+    fn clear(&mut self) {
         self.drop_lines();
         self.scroll = UniformListScrollHandle::new();
     }

@@ -267,8 +267,8 @@ impl EditTask {
             .children(stops.map(|key| warning(tr(key, cx), cx)))
     }
 
-    fn page(&mut self, height: f32, cx: &mut Context<Self>) -> AnyElement {
-        match self.tab {
+    fn page(&mut self, tab: Tab, height: f32, cx: &mut Context<Self>) -> AnyElement {
+        match tab {
             Tab::General => self.general(cx).into_any_element(),
             Tab::Sources => self.sources(cx).into_any_element(),
             Tab::Trackers => self.tracker_list(cx).into_any_element(),
@@ -299,7 +299,6 @@ impl Render for EditTask {
         for (tab, id, label) in self.tabs() {
             tabs = tabs.tab(id, tr(label, cx), tab);
         }
-        let page = self.page(height, cx);
         let title = ltr_value(i18n(cx).locale(), &self.title);
         let title = div()
             .note(&Palette::current(cx))
@@ -308,8 +307,9 @@ impl Render for EditTask {
             .text_start(cx)
             .mt(gap::PEER - gap::SECTION)
             .child(title);
-        let page = scrolling("edit-task-body-scroll").h(px(height)).child(page);
-        let slot = page_slot("edit-slot", self.tab as usize, Axis::Horizontal, window, cx);
+        let (tab, slot) = page_slot("edit-slot", self.tab, Axis::Horizontal, window, cx);
+        let page = scrolling(("edit-task-body", tab as usize)).h(px(height));
+        let page = page.child(self.page(tab, height, cx));
         let body = slot.flex().flex_col().min_h_0().child(page);
 
         let patch = self.patch(cx);

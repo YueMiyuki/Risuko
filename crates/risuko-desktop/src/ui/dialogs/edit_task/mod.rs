@@ -21,7 +21,7 @@ use crate::ui::kit::modal::{self, Dialog, Leave};
 use crate::ui::kit::toast;
 use crate::ui::shared::{ask_core, i18n, tr, AskCore as _};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd)]
 enum Tab {
     Trackers,
     Files,

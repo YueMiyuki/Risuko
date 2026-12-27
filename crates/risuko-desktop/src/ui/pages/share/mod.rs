@@ -26,7 +26,7 @@ use crate::ui::kit::{empty, Btn, Header, Tabs};
 use crate::ui::shared::{core, core_events, tr};
 use crate::ui::spacing::{gap, inset, page_inset};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
 enum Tab {
     Send,
     Receive,
@@ -170,12 +170,11 @@ impl Render for SharePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_signed_in = core(cx).auth_snapshot().is_logged_in;
         let body = if is_signed_in {
-            let tab = match self.tab {
+            let (tab, slot) = page_slot("share-slot", self.tab, Axis::Horizontal, window, cx);
+            let tab = match tab {
                 Tab::Send => self.send_tab(cx).into_any_element(),
                 Tab::Receive => self.receive_tab(cx).into_any_element(),
             };
-            let at = self.tab as usize;
-            let slot = page_slot("share-slot", at, Axis::Horizontal, window, cx);
             div()
                 .id("share-scroll")
                 .flex_1()

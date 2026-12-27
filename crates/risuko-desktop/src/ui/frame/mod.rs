@@ -105,6 +105,7 @@ impl Default for SavedPlace {
 
 pub struct Workspace {
     place: Place,
+    slot: usize,
     tasks: Entity<TasksPage>,
     pages: HashMap<Place, OpenPage>,
     modals: Entity<Modals>,
@@ -142,6 +143,7 @@ impl Workspace {
         ];
         let mut workspace = Self {
             place: Place::Tasks,
+            slot: 0,
             tasks,
             pages: HashMap::new(),
             modals,
@@ -318,6 +320,8 @@ impl Workspace {
             }
             (ListAct::SelectAll, Some(page)) => (page.ask)(Ask::SelectAll, window, cx),
             (ListAct::Search, Some(_)) => {
+                // Keys only reach a field that is drawn, so this page comes in at once
+                self.slot += 1;
                 self.go(Place::Tasks, window, cx);
                 self.run_list(act, window, cx);
             }
@@ -569,8 +573,10 @@ impl Render for Workspace {
         #[cfg(target_os = "macos")]
         self.drawn(window, cx);
         let p = Palette::current(cx);
-        let page = match self.page(self.place, window, cx) {
-            Some(page) => page.view,
+        let id = ("page", self.slot);
+        let (place, slot) = page_slot(id, self.place, Axis::Vertical, window, cx);
+        let page = match self.pages.get(&place) {
+            Some(page) => page.view.clone(),
             None => self.tasks.clone().into(),
         };
         let main = div()
@@ -580,14 +586,9 @@ impl Render for Workspace {
             .flex_1()
             .min_w_0()
             .h_full()
+            .overflow_hidden()
             .children(self.shutdown_notice(window, cx))
-            .child(
-                page_slot("page", self.place as usize, Axis::Vertical, window, cx)
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(page),
-            );
+            .child(slot.flex_1().min_h_0().w_full().child(page));
         let frame = div()
             .id("workspace")
             .relative()

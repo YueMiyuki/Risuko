@@ -35,7 +35,7 @@ use crate::ui::theme::Palette;
 
 const STATUS_EVERY: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
 enum Tab {
     Search,
     Library,
@@ -288,13 +288,12 @@ impl Render for SoulseekPage {
             let settings = settings_button("app.soulseek-set-up", cx).primary();
             return page.child(empty(IconName::Headphones, text, Some(settings), cx));
         }
-        let body = match self.tab {
+        let (tab, slot) = page_slot("soulseek-slot", self.tab, Axis::Horizontal, window, cx);
+        let body = match tab {
             Tab::Search => self.search_tab(window, cx),
             Tab::Library => self.library_tab(window, cx),
             Tab::Transfers => self.transfers_tab(window, cx),
         };
-        let at = self.tab as usize;
-        let slot = page_slot("soulseek-slot", at, Axis::Horizontal, window, cx);
         page.gap(gap::PEER)
             .children(self.sign_in_problem(window, cx))
             .child(self.toolbar(window, cx))

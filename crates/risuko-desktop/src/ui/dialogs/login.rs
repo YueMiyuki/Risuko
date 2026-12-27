@@ -6,9 +6,9 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::input::{InputContentType, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    div, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
-    Task, Window,
+    div, App, AppContext as _, Axis, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+    Subscription, Task, Window,
 };
 use risuko_core::cloud_auth::{ServerAuthConfig, SyncUser};
 use risuko_core::policies::CoreEvent;
@@ -16,6 +16,7 @@ use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
 use crate::ui::kit::modal::{self, Dialog, Leave};
+use crate::ui::kit::motion::page_slot;
 use crate::ui::kit::{labelled, problem, text_field, toast, Btn, Sheet};
 use crate::ui::shared::{ask_core, core, core_events, i18n, tr, AskCore as _};
 use crate::ui::spacing::gap;
@@ -24,7 +25,7 @@ use crate::ui::theme::{sp, tabular_nums};
 const DIGITS: usize = 6;
 const RESEND_AFTER: u32 = 30;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd)]
 enum Step {
     Email,
     Github,
@@ -380,10 +381,16 @@ impl Dialog for Login {
 }
 
 impl Render for Login {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut sheet = Sheet::new("login", tr("sync.login-title", cx));
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The first page also waits for GitHub
+        let next = match self.step {
+            Step::Email | Step::Github => Step::Email,
+            Step::Code | Step::Link => self.step,
+        };
+        let (step, slot) = page_slot("login-slot", next, Axis::Horizontal, window, cx);
+        let mut sheet = Sheet::new("login", tr("sync.login-title", cx)).slot(slot);
         let wrong = self.problem.clone().map(|text| problem(text, cx));
-        sheet = match self.step {
+        sheet = match step {
             Step::Email | Step::Github => self.email_step(sheet, cx).children(wrong),
             Step::Code => {
                 let field = text_field(&self.code, cx)
@@ -397,7 +404,6 @@ impl Render for Login {
                     .busy(self.is_busy)
                     .on_click(cx.listener(|dialog, _, window, cx| dialog.verify(window, cx)));
                 sheet
-                    .step(1)
                     .text(tr("sync.login-code-sent", cx))
                     .child(labelled(tr("sync.login-verify-code", cx), field, cx))
                     .children(wrong)
@@ -406,7 +412,6 @@ impl Render for Login {
                     .action(verify)
             }
             Step::Link => sheet
-                .step(2)
                 .text(tr("sync.login-link-only", cx))
                 .children(wrong)
                 .action(self.back_button(cx))

@@ -10,7 +10,6 @@ mod tests;
 
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, AppContext as _, Axis, Context, Entity, Focusable as _, IntoElement, ParentElement as _,
     Render, Styled as _, Subscription, Window,
@@ -25,7 +24,7 @@ use crate::ui::kit::{Header, Tabs};
 use crate::ui::shared::tr;
 use crate::ui::spacing::{gap, inset, page_inset};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
 enum Tab {
     Checks,
     Logs,
@@ -74,7 +73,7 @@ impl HealthPage {
         if is_shown && self.tab == Tab::Logs {
             self.logs.update(cx, |logs, cx| logs.start(window, cx));
         } else {
-            self.logs.update(cx, |logs, _| logs.stop());
+            self.logs.update(cx, Logs::stop);
         }
     }
 
@@ -108,7 +107,7 @@ impl Page for HealthPage {
     fn hidden(&mut self, cx: &mut Context<Self>) {
         self.visibility = Visibility::Hidden;
         self.checks.update(cx, |checks, _| checks.stop());
-        self.logs.update(cx, |logs, _| logs.stop());
+        self.logs.update(cx, Logs::stop);
     }
 
     fn search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -142,6 +141,8 @@ impl Render for HealthPage {
                 filters.into_any_element()
             }
         };
+        let (tab, slot) = page_slot("health-slot", self.tab, Axis::Horizontal, window, cx);
+        let slot = slot.flex().flex_col().flex_1().min_h_0();
         v_flex()
             .size_full()
             .child(header)
@@ -158,22 +159,9 @@ impl Render for HealthPage {
                     .child(div().flex_shrink_0().child(tabs))
                     .child(beside),
             )
-            .child(
-                page_slot(
-                    "health-slot",
-                    self.tab as usize,
-                    Axis::Horizontal,
-                    window,
-                    cx,
-                )
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .map(|body| match self.tab {
-                    Tab::Checks => body.child(self.checks.clone()),
-                    Tab::Logs => body.child(self.logs.clone()),
-                }),
-            )
+            .child(match tab {
+                Tab::Checks => slot.child(self.checks.clone()),
+                Tab::Logs => slot.child(self.logs.clone()),
+            })
     }
 }

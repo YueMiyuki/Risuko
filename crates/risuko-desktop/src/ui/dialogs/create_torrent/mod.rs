@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use gpui_kit::{
-    div, App, AppContext as _, Context, DismissEvent, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
-    Styled as _, Task, Window,
+    div, App, AppContext as _, Axis, Context, DismissEvent, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    ScrollHandle, Styled as _, Task, Window,
 };
 use risuko_core::torrent_create::{
     inspect_torrent_source, CreateTorrentRequest, CreateTorrentResult, TorrentCreator,
@@ -22,6 +22,7 @@ use tokio::sync::watch;
 
 use self::form::Form;
 use crate::ui::kit::modal::{self, Dialog, Leave};
+use crate::ui::kit::motion::page_slot;
 use crate::ui::kit::{scrolling, toast, Btn, Sheet};
 use crate::ui::shared::{core, tr, AskCore as _};
 use crate::ui::system::{pick, Pick};
@@ -39,6 +40,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
         form: Form::new(window, cx),
         source: None,
         phase: Phase::Editing,
+        before: None,
         focus: cx.focus_handle(),
         scroll: ScrollHandle::new(),
     });
@@ -60,6 +62,16 @@ enum Phase {
     Editing,
     Hashing(Hashing),
     Done(CreateTorrentResult),
+}
+
+impl Phase {
+    fn step(&self) -> usize {
+        match self {
+            Self::Editing => 0,
+            Self::Hashing(_) => 1,
+            Self::Done(_) => 2,
+        }
+    }
 }
 
 struct Hashing {
@@ -89,6 +101,8 @@ struct CreateTorrent {
     form: Form,
     source: Option<Source>,
     phase: Phase,
+    // Still on screen while it fades out
+    before: Option<Phase>,
     focus: FocusHandle,
     scroll: ScrollHandle,
 }
@@ -96,6 +110,12 @@ struct CreateTorrent {
 impl EventEmitter<DismissEvent> for CreateTorrent {}
 
 impl CreateTorrent {
+    fn turn_to(&mut self, phase: Phase, cx: &mut Context<Self>) {
+        let before = std::mem::replace(&mut self.phase, phase);
+        self.before.get_or_insert(before);
+        cx.notify();
+    }
+
     fn choose(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         match self.phase {
             Phase::Editing => {}
@@ -139,8 +159,7 @@ impl CreateTorrent {
     }
 
     fn can_create(&self, cx: &App) -> bool {
-        matches!(self.phase, Phase::Editing)
-            && self.form.output.read(cx).is_usable(cx)
+        self.form.output.read(cx).is_usable(cx)
             && self
                 .source
                 .as_ref()
@@ -148,7 +167,8 @@ impl CreateTorrent {
     }
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(source) = self.source.as_ref().filter(|_| self.can_create(cx)) else {
+        let may_start = matches!(self.phase, Phase::Editing) && self.can_create(cx);
+        let Some(source) = self.source.as_ref().filter(|_| may_start) else {
             return;
         };
         let request = self.form.request(&source.path, cx);
@@ -168,7 +188,7 @@ impl CreateTorrent {
                 }
             }
         });
-        self.phase = Phase::Hashing(Hashing {
+        let hashing = Hashing {
             job: Job {
                 id: id.clone(),
                 creator: core(cx).torrent_create.clone(),
@@ -178,10 +198,10 @@ impl CreateTorrent {
             total: 0,
             is_cancelling: false,
             _progress: progress,
-        });
+        };
+        self.turn_to(Phase::Hashing(hashing), cx);
         let work = move |core| hash(core, id, request, tx);
         cx.ask(window, work, Self::created);
-        cx.notify();
     }
 
     fn created(
@@ -193,7 +213,7 @@ impl CreateTorrent {
         if let Phase::Hashing(hashing) = &mut self.phase {
             hashing.job.is_running = false;
         }
-        self.phase = match outcome {
+        let next = match outcome {
             Ok(result) => Phase::Done(result),
             Err(error) => {
                 if error == CANCELLED {
@@ -204,14 +224,13 @@ impl CreateTorrent {
                 Phase::Editing
             }
         };
-        cx.notify();
+        self.turn_to(next, cx);
     }
 
     fn start_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form = Form::new(window, cx);
         self.source = None;
-        self.phase = Phase::Editing;
-        cx.notify();
+        self.turn_to(Phase::Editing, cx);
     }
 
     // Hashing stops at its next step, the answer brings the form back
@@ -226,11 +245,11 @@ impl CreateTorrent {
         }
     }
 
-    fn actions(&self, sheet: Sheet, cx: &mut Context<Self>) -> Sheet {
+    fn actions(&self, phase: &Phase, sheet: Sheet, cx: &mut Context<Self>) -> Sheet {
         let cancel = |label: String, cx: &mut Context<Self>| {
             Btn::new("ctor-cancel", label).on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
         };
-        match &self.phase {
+        match phase {
             Phase::Editing => sheet.action(cancel(tr("app.cancel", cx), cx)).action(
                 Btn::new("ctor-submit", tr("task.create-torrent-create", cx))
                     .primary()
@@ -303,15 +322,19 @@ impl Dialog for CreateTorrent {
 }
 
 impl Render for CreateTorrent {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (step, body) = match &self.phase {
-            Phase::Editing => (0, self.editing(cx).into_any_element()),
-            Phase::Hashing(hashing) => (1, self.hashing(hashing, cx).into_any_element()),
-            Phase::Done(result) => (2, result::view(result, cx).into_any_element()),
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let next = self.phase.step();
+        let (step, slot) = page_slot("ctor-slot", next, Axis::Horizontal, window, cx);
+        self.before.take_if(|_| step == next);
+        let phase = self.before.as_ref().unwrap_or(&self.phase);
+        let body = match phase {
+            Phase::Editing => self.editing(cx).into_any_element(),
+            Phase::Hashing(hashing) => self.hashing(hashing, cx).into_any_element(),
+            Phase::Done(result) => result::view(result, cx).into_any_element(),
         };
         let sheet = Sheet::new("create-torrent-dialog", tr("task.create-torrent", cx))
             .width(WIDTH)
-            .step(step)
+            .slot(slot)
             .child(scrolling("ctor-body").handle(&self.scroll).child(body));
         div()
             .track_focus(&self.focus)
@@ -319,6 +342,6 @@ impl Render for CreateTorrent {
             .flex_col()
             .min_h_0()
             .on_drop(cx.listener(Self::dropped))
-            .child(self.actions(sheet, cx))
+            .child(self.actions(phase, sheet, cx))
     }
 }
