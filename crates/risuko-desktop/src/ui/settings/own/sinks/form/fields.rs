@@ -18,7 +18,7 @@ fn field(id: &'static str, label: &str, state: &Entity<InputState>, cx: &App) ->
 fn pair(a: Div, b: Div, cx: &App) -> AnyElement {
     h_flex()
         .flex_row_dir(cx)
-        .items_start()
+        .items_end()
         .gap(gap::PEER)
         .child(a)
         .child(b)

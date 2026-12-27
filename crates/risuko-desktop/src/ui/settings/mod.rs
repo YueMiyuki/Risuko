@@ -28,6 +28,7 @@ use super::shared::{core_events, i18n, prefs, tr, AskCore as _};
 use super::spacing::{gap, inset, page_inset};
 
 const TABS_WIDTH: f32 = 192.;
+const TABS_MOST: f32 = 240.;
 const CONTENT_WIDTH: f32 = 680.;
 // A narrower window offers the tabs in a menu above the settings
 const TABS_FROM: f32 = 900.;
@@ -251,7 +252,11 @@ impl SettingsPage {
             NavItem::new(id, tr(tab.label(), cx), mark_of(tab), open)
                 .on(!is_searching && tab == self.tab)
         });
-        let list = v_flex().flex_shrink_0().w(px(TABS_WIDTH)).gap(gap::BOUND);
+        let list = v_flex()
+            .flex_shrink_0()
+            .min_w(px(TABS_WIDTH))
+            .max_w(px(TABS_MOST))
+            .gap(gap::BOUND);
         list.ps(inset::PAGE - inset::CONTROL, cx).children(tabs)
     }
 }
@@ -325,11 +330,8 @@ impl Render for SettingsPage {
         v_flex()
             .size_full()
             .child(
-                Header::new(tr("app.nav-settings", cx)).child(
-                    div()
-                        .w(px(220.))
-                        .child(search_field(&self.query, cx).id("pref-search")),
-                ),
+                Header::new(tr("app.nav-settings", cx))
+                    .search(220., search_field(&self.query, cx).id("pref-search")),
             )
             .children(menu)
             .child(

@@ -1,5 +1,6 @@
 use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
 use gpui_kit::component::h_flex;
+use gpui_kit::component::input::Input;
 use gpui_kit::{
     div, px, AnyElement, App, InteractiveElement as _, IntoElement, ParentElement, Pixels,
     RenderOnce, SharedString, Styled as _, TestSupportExt as _, Window,
@@ -45,6 +46,12 @@ impl Header {
         self.caption = caption.map(Into::into);
         self
     }
+
+    pub fn search(self, width: f32, field: Input) -> Self {
+        let field = div().w(px(width)).min_w(px(88.)).child(field);
+        // It gives way before the title does
+        self.child(field.flex_shrink(100.))
+    }
 }
 
 impl ParentElement for Header {
@@ -69,7 +76,7 @@ impl RenderOnce for Header {
             .child(
                 title
                     .flex()
-                    .flex_1()
+                    .flex_auto()
                     .min_w_0()
                     .h_full()
                     .items_center()

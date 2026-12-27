@@ -483,12 +483,7 @@ impl TasksPage {
         };
         Header::new(t.t(title_key(query.view)))
             .caption(caption)
-            .child(
-                div()
-                    .w(px(200.))
-                    .min_w(px(88.))
-                    .child(search_field(&self.search, cx)),
-            )
+            .search(200., search_field(&self.search, cx))
             .children((count > 0).then(|| {
                 let label = t.t("task.delete-selected-tasks");
                 Btn::icon("hdr-delete-selected", IconName::Trash, label)

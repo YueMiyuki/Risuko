@@ -41,7 +41,6 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.TaskView
@@ -55,6 +54,7 @@ import app.risuko.mobile.ui.screens.TaskDetailScreen
 import app.risuko.mobile.ui.screens.TasksScreen
 import app.risuko.mobile.ui.theme.EnterWithPage
 import app.risuko.mobile.ui.theme.ExitWithPage
+import app.risuko.mobile.ui.theme.OneLine
 import app.risuko.mobile.ui.theme.PageSlot
 import kotlinx.coroutines.flow.update
 
@@ -257,7 +257,7 @@ private fun Home(
                             selected = nav.tab == tab,
                             onClick = { nav.select(tab) },
                             icon = { Icon(tab.icon, contentDescription = null) },
-                            label = { TabLabel(texts.t(tab.label)) },
+                            label = { OneLine(texts.t(tab.label)) },
                         )
                     }
                 }
@@ -274,7 +274,7 @@ private fun Home(
                                     selected = nav.tab == tab,
                                     onClick = { nav.select(tab) },
                                     icon = { Icon(tab.icon, contentDescription = null) },
-                                    label = { TabLabel(texts.t(tab.label)) },
+                                    label = { OneLine(texts.t(tab.label)) },
                                 )
                             }
                         }
@@ -298,10 +298,6 @@ private fun Home(
         }
     }
 }
-
-// At a large font size a word would break in two
-@Composable
-private fun TabLabel(text: String) = Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis)
 
 @Composable
 private fun AddButton(viewModel: RisukoViewModel, texts: Texts, nav: Navigation, platform: Platform) {

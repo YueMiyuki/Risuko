@@ -164,7 +164,6 @@ private fun Checks(
                 onClick = { viewModel.health.run(false) },
                 modifier = Modifier.weight(1f),
                 enabled = !isChecking,
-                icon = RisukoIcons.Refresh,
             )
         }
     }

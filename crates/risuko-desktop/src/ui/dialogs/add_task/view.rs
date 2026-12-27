@@ -124,9 +124,10 @@ impl AddTask {
             .child(
                 h_flex()
                     .flex_row_dir(cx)
+                    .min_w_0()
                     .gap(gap::PEER)
                     .child(pick)
-                    .child(note(tr("task.add-drop-hint", cx), cx)),
+                    .child(note(tr("task.add-drop-hint", cx), cx).min_w_0()),
             )
             .children(self.typed_kinds(cx));
         v_flex().gap(gap::BOUND).child(field).child(under)

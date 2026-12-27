@@ -128,12 +128,14 @@ impl RenderOnce for Sheet {
                 el.child(
                     h_flex()
                         .flex_row_dir(cx)
-                        .justify_between()
+                        .flex_wrap()
                         .gap(gap::PEER)
                         .child(h_flex().flex_row_dir(cx).children(self.start))
                         .child(
                             h_flex()
                                 .flex_row_dir(cx)
+                                .flex_grow(1.)
+                                .justify_end()
                                 .gap(gap::PEER)
                                 .children(self.actions),
                         ),

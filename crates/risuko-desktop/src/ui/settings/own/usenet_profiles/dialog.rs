@@ -315,7 +315,7 @@ impl ProfileDialog {
                 gpui_kit::component::h_flex()
                     .flex_row_dir(cx)
                     .gap(gap::PEER)
-                    .items_start()
+                    .items_end()
                     .child(div().flex_1().min_w_0().child(field(
                         "preferences.usenet-profile-host",
                         &self.lines.host,

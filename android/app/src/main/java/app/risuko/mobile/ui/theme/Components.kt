@@ -22,8 +22,10 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -33,6 +35,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -60,6 +63,7 @@ import androidx.compose.ui.layout.LocalPinnableContainer
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -75,6 +79,19 @@ fun rememberTick(): () -> Unit {
     return remember(haptics) { { haptics.performHapticFeedback(HapticFeedbackType.Confirm) } }
 }
 
+// A word that is too long gets smaller letters instead of losing its end
+@Composable
+fun OneLine(text: String, style: TextStyle = LocalTextStyle.current, color: Color = LocalContentColor.current) {
+    BasicText(
+        text,
+        style = style,
+        overflow = TextOverflow.Ellipsis,
+        maxLines = 1,
+        color = { color },
+        autoSize = TextAutoSize.StepBased(style.fontSize * 0.75f, style.fontSize),
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ScreenBar(
@@ -84,7 +101,7 @@ fun ScreenBar(
     actions: @Composable () -> Unit = {},
 ) {
     TopAppBar(
-        title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        title = { OneLine(title) },
         navigationIcon = {
             if (onBack != null) {
                 IconButton(onClick = onBack) { Icon(RisukoIcons.ArrowBack, contentDescription = backLabel) }
@@ -254,16 +271,14 @@ fun <T> Segmented(options: List<Pair<T, String>>, selected: T, modifier: Modifie
                     .padding(horizontal = Inset.Chip),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
+                OneLine(
                     label,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (isSelected) {
+                    MaterialTheme.typography.labelLarge,
+                    if (isSelected) {
                         MaterialTheme.colorScheme.onSurface
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

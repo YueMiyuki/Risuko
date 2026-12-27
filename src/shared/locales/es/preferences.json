@@ -138,7 +138,7 @@
 	"lowest-speed-limit-timeout": "Tiempo de espera de estancamiento",
 	"lowest-speed-limit-help": "Se descarta una conexión que siga por debajo de esta velocidad durante el tiempo de espera de estancamiento. 0 lo desactiva.",
 	"uri-selector": "Selección de réplicas",
-	"uri-selector-feedback": "Descartar réplicas lentas o con fallos",
+	"uri-selector-feedback": "Descartar las lentas o con fallos",
 	"uri-selector-inorder": "En el orden indicado",
 	"uri-selector-adaptive": "Preferir la más rápida",
 	"send-auth-to-all-mirrors": "Enviar credenciales a todas las réplicas HTTPS",

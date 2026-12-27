@@ -20,8 +20,8 @@ use crate::ui::spacing::{gap, inset, page_inset};
 use crate::ui::system;
 use crate::ui::theme::{focus_ring, mono_font_family, sp, tabular_nums, Palette};
 
-const FILE_WIDTH: f32 = 230.;
-const LEVEL_WIDTH: f32 = 132.;
+const FILE_WIDTH: f32 = 206.;
+const LEVEL_WIDTH: f32 = 156.;
 const SEARCH_WIDTH: f32 = 200.;
 // The filters take a row of their own rather than squeeze in beside the tabs
 const FILTERS_WIDTH: f32 = 520.;

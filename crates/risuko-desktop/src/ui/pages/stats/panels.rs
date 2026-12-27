@@ -18,6 +18,7 @@ use crate::ui::shared::tr;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, Palette};
 
+const PAIR_WIDTH: f32 = 340.;
 const SPEED_MIN_HEIGHT: f32 = 150.;
 const BOTTOM_HEIGHT: f32 = 196.;
 
@@ -64,7 +65,7 @@ fn total(mark: IconName, label: String, value: String, note: String, p: &Palette
         .child(div().h(sp(16.)).truncate().note(p).child(note))
 }
 
-pub fn totals(stats: &Stats, is_wide: bool, cx: &App) -> impl IntoElement {
+pub fn totals(stats: &Stats, cx: &App) -> impl IntoElement {
     let p = Palette::current(cx);
     let peak = |mark, label: &str, way| {
         let (speed, at) = stats.peak(way);
@@ -95,14 +96,20 @@ pub fn totals(stats: &Stats, is_wide: bool, cx: &App) -> impl IntoElement {
         peak(IconName::ArrowDown, "stats.peak-down", Way::Down),
     ];
     let second = [peak(IconName::ArrowUp, "stats.peak-up", Way::Up), busiest];
-    let row = |boxes: [Div; 2]| h_flex().flex_row_dir(cx).flex_1().children(boxes);
-    let card = v_flex().rounded(px(10.)).bg(p.surface_1).flex_shrink_0();
-    let card = if is_wide {
-        card.flex_row_dir(cx).child(row(first)).child(row(second))
-    } else {
-        card.child(row(first)).child(row(second))
+    let pair = |boxes: [Div; 2]| {
+        let pair = h_flex().flex_row_dir(cx).flex_1().min_w(px(PAIR_WIDTH));
+        pair.children(boxes)
     };
-    card.id("stats-totals").test_support()
+    h_flex()
+        .id("stats-totals")
+        .flex_row_dir(cx)
+        .flex_wrap()
+        .flex_shrink_0()
+        .rounded(px(10.))
+        .bg(p.surface_1)
+        .child(pair(first))
+        .child(pair(second))
+        .test_support()
 }
 
 fn chart_box(chart: Entity<Chart>) -> Div {

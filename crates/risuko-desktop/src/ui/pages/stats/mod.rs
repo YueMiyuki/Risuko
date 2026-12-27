@@ -264,7 +264,7 @@ impl Render for StatsPage {
                 cx,
             )),
             Some(stats) => body
-                .child(panels::totals(stats, is_wide, cx))
+                .child(panels::totals(stats, cx))
                 .child(self.speed_card(stats, cx))
                 .child(self.bottom_row(stats, is_wide, cx)),
         };

@@ -138,7 +138,7 @@
 	"lowest-speed-limit-timeout": "Time-out bij stilstand",
 	"lowest-speed-limit-help": "Een verbinding die langer dan de time-out bij stilstand onder deze snelheid blijft, wordt verbroken. 0 schakelt dit uit.",
 	"uri-selector": "Mirrorselectie",
-	"uri-selector-feedback": "Trage en haperende mirrors overslaan",
+	"uri-selector-feedback": "Trage en haperende overslaan",
 	"uri-selector-inorder": "In de opgegeven volgorde",
 	"uri-selector-adaptive": "Snelste eerst",
 	"send-auth-to-all-mirrors": "Inloggegevens naar alle HTTPS-mirrors verzenden",

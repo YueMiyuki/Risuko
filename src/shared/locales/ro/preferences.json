@@ -137,7 +137,7 @@
 	"lowest-speed-limit-timeout": "Timp limită de blocare",
 	"lowest-speed-limit-help": "O conexiune care rămâne sub această viteză pe durata timpului limită de blocare este închisă. 0 dezactivează opțiunea.",
 	"uri-selector": "Selecția oglinzilor",
-	"uri-selector-feedback": "Renunță la oglinzile lente sau defecte",
+	"uri-selector-feedback": "Renunță la cele lente sau defecte",
 	"uri-selector-inorder": "În ordinea dată",
 	"uri-selector-adaptive": "Preferă cea mai rapidă",
 	"send-auth-to-all-mirrors": "Trimite datele de autentificare tuturor oglinzilor HTTPS",
