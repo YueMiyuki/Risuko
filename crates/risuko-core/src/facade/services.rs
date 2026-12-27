@@ -65,6 +65,11 @@ impl RisukoCore {
         slsk_view::decode(mgr.slsk_status().await)
     }
 
+    pub async fn slsk_rescan(&self) -> Result<slsk_view::Status, String> {
+        manager().await?.slsk_apply().await;
+        self.slsk_status().await
+    }
+
     pub async fn slsk_search(&self, query: &str) -> Result<Value, String> {
         let mgr = manager().await?;
         mgr.slsk_search(query, std::time::Duration::from_secs(8), 400)

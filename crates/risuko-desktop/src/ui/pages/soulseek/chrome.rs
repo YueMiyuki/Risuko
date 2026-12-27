@@ -175,12 +175,25 @@ impl SoulseekPage {
         } else {
             div().truncate().note(&p).text_start(cx).child(text)
         };
+        let rescan = status.sharing.then(|| {
+            let label = tr("app.soulseek-rescan", cx);
+            Btn::icon("slsk-rescan", IconName::RefreshCw, label)
+                .small()
+                .busy(self.is_scanning)
+                .on_click(cx.listener(|page, _, window, cx| page.rescan(window, cx)))
+        });
         Some(
-            line.flex_shrink_0()
+            h_flex()
+                .flex_row_dir(cx)
+                .flex_shrink_0()
+                .items_center()
+                .gap(gap::BOUND)
                 .px(page_inset(window))
-                .py(inset::CONTROL)
+                .py(inset::CHIP)
                 .border_t_1()
-                .border_color(p.border),
+                .border_color(p.border)
+                .child(line.min_w_0().py(inset::CHIP))
+                .children(rescan),
         )
     }
 }
@@ -191,18 +204,9 @@ pub(super) fn settings_button(label: &str, cx: &gpui_kit::App) -> Btn {
 }
 
 fn summary_of(status: &Status, t: &I18n) -> String {
-    let count = |n: u64| n.to_string();
-    let mut parts = Vec::new();
-    if status.sharing && status.shared_files > 0 {
-        let files = count(status.shared_files);
-        let folders = count(status.shared_folders);
-        let args = [("files", files.as_str()), ("folders", &folders)];
-        parts.push(t.t_args("app.soulseek-sharing", &args));
-    } else {
-        parts.push(t.t("app.soulseek-not-sharing"));
-    }
+    let mut parts = vec![status.shared_line(t)];
     if status.unreadable_shares > 0 {
-        let unreadable = count(status.unreadable_shares);
+        let unreadable = status.unreadable_shares.to_string();
         parts.push(t.t_args("app.soulseek-unreadable", &[("count", &unreadable)]));
     }
     if let Some(port) = status.listen_port {

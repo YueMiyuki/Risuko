@@ -44,6 +44,8 @@ class SettingsState(private val scope: CoroutineScope) {
 
     suspend fun soulseekPassword(password: String?) = Api.soulseekPassword(password)
 
+    suspend fun soulseekRescan() = Api.soulseekRescan()
+
     suspend fun testUsenetServer(host: String, port: Int, isTls: Boolean, username: String, password: String) =
         Api.testUsenetServer(host.trim(), port, isTls, username, password)
 

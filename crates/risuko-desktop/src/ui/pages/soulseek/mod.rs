@@ -27,8 +27,8 @@ use self::search::Search;
 use self::transfers::Transfers;
 use crate::ui::frame::Page;
 use crate::ui::kit::motion::page_slot;
-use crate::ui::kit::{empty, is_composing};
-use crate::ui::shared::{tr, AskCore as _, Turn};
+use crate::ui::kit::{empty, is_composing, toast};
+use crate::ui::shared::{i18n, tr, AskCore as _, Turn};
 use crate::ui::spacing::gap;
 use crate::ui::tasks::may_follow;
 use crate::ui::theme::Palette;
@@ -45,6 +45,7 @@ enum Tab {
 pub struct SoulseekPage {
     tab: Tab,
     status: Option<Status>,
+    is_scanning: bool,
     asking: Turn,
     watch: Option<Task<()>>,
     search: Search,
@@ -79,6 +80,7 @@ impl SoulseekPage {
         Self {
             tab: Tab::Search,
             status: None,
+            is_scanning: false,
             asking: Turn::default(),
             watch: None,
             search,
@@ -146,6 +148,31 @@ impl SoulseekPage {
         self.transfers.downloads = transfers::waiting(&status.downloads);
         self.status = Some(status);
         cx.notify();
+    }
+
+    fn rescan(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.is_scanning = true;
+        cx.notify();
+        cx.ask(
+            window,
+            |core| async move { core.slsk_rescan().await },
+            |page, answer: Result<Status, String>, window, cx| {
+                page.is_scanning = false;
+                cx.notify();
+                match answer {
+                    Ok(status) => {
+                        let line = status.shared_line(&i18n(cx));
+                        if status.shared_files > 0 {
+                            toast::success(line, window, cx);
+                        } else {
+                            toast::warning(line, window, cx);
+                        }
+                        page.got_status(status, cx);
+                    }
+                    Err(error) => toast::error(error, window, cx),
+                }
+            },
+        );
     }
 
     fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {

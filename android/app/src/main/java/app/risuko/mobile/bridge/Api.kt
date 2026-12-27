@@ -51,6 +51,8 @@ object Api {
     suspend fun soulseekPassword(password: String?) =
         RisukoBridge.call("soulseek_password", json("password" to password)) { it == true }
 
+    suspend fun soulseekRescan() = text("soulseek_rescan")
+
     suspend fun syncTrackers() = text("sync_trackers", json())
 
     suspend fun listTasks(query: TaskQuery) = obj(

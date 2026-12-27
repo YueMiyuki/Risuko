@@ -61,6 +61,7 @@ pub enum Call {
         password: Option<String>,
     },
     ToggleEngineMode,
+    SoulseekRescan,
     SyncTrackers {
         #[serde(default)]
         urls: Vec<String>,
@@ -337,6 +338,7 @@ impl Call {
                 }
                 None => answer(core.slsk_forget_password().await?),
             },
+            Self::SoulseekRescan => answer(core.slsk_rescan().await?.shared_line(&core.i18n())),
             Self::ToggleEngineMode => answer(core.toggle_engine_mode().await?),
             Self::SyncTrackers { urls } => {
                 let known = TRACKER_SOURCE_OPTIONS.iter().take(2);

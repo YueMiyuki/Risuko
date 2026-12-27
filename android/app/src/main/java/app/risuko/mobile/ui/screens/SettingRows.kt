@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -83,6 +84,7 @@ internal fun SettingEntry(env: SettingsEnv, setting: Setting) {
             ChoiceItem(env, setting, listOf(auto) + texts.languages.map { it.tag to it.label }, ::change)
         }
         "own" -> OwnEntry(env, setting)
+        "folders" -> SharedFoldersItem(env, setting)
         else -> TypedItem(env, setting)
     }
 }
@@ -184,6 +186,27 @@ private fun TypedItem(env: SettingsEnv, setting: Setting) {
             },
             onDismiss = { isOpen = false },
         )
+    }
+}
+
+@Composable
+private fun SharedFoldersItem(env: SettingsEnv, setting: Setting) {
+    val scope = rememberCoroutineScope()
+    var isScanning by remember { mutableStateOf(false) }
+    Column {
+        TypedItem(env, setting)
+        TextButton(
+            enabled = !isScanning,
+            onClick = {
+                isScanning = true
+                scope.launch {
+                    val shared = env.viewModel.settings.soulseekRescan()
+                    env.viewModel.showToast(shared.getOrElse { it.message.orEmpty() })
+                    isScanning = false
+                }
+            },
+            modifier = Modifier.padding(horizontal = Gap.Bound),
+        ) { Text(env.texts.t("app.soulseek-rescan")) }
     }
 }
 

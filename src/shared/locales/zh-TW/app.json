@@ -29,6 +29,7 @@
 	"soulseek-upload-gone": "該上傳已結束",
 	"soulseek-sharing": "正在分享 {{folders}} 個資料夾中的 {{files}} 個檔案",
 	"soulseek-not-sharing": "未分享任何資料夾",
+	"soulseek-rescan": "重新掃描分享資料夾",
 	"soulseek-free-slot": "有空閒名額",
 	"soulseek-busy": "處理中...",
 	"soulseek-bitrate-any": "任意位元率",

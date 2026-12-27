@@ -288,7 +288,7 @@ private fun SoulseekPasswordBlock(env: SettingsEnv, setting: Setting) {
                     env.viewModel.showToast(failure ?: texts.t("preferences.slsk-password-forgotten"))
                 }
             },
-            modifier = Modifier.padding(horizontal = Inset.Control),
+            modifier = Modifier.padding(horizontal = Gap.Bound),
         ) { Text(texts.t("preferences.slsk-password-forget")) }
     }
     if (isOpen) {

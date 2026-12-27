@@ -32,6 +32,7 @@
 	"soulseek-upload-gone": "That upload is no longer running",
 	"soulseek-sharing": "Shared files: {{files}}, folders: {{folders}}",
 	"soulseek-not-sharing": "Not sharing any folders",
+	"soulseek-rescan": "Scan shared folders again",
 	"soulseek-free-slot": "Free slot",
 	"soulseek-busy": "Working…",
 	"soulseek-bitrate-any": "Any bitrate",
