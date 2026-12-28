@@ -178,14 +178,16 @@ async fn cancel_returns_only_after_the_publisher_has_stopped() {
     };
     let entries = staged.into_iter().zip(targets).collect();
     let records = data.clone();
-    tokio::spawn(async move {
+    let publisher = tokio::spawn(async move {
         let _finished = finished;
         let _ = publish(entries, &records, &cancel).await;
         stages.remove().await;
     });
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Every staged file is flushed first, which takes long on a slow disk
+    tokio::time::timeout(Duration::from_secs(60), async {
         while !dest.join("dir-0/item.txt").exists() {
+            assert!(!publisher.is_finished(), "publisher stopped early");
             tokio::task::yield_now().await;
         }
     })
