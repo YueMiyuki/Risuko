@@ -164,7 +164,7 @@ jobs:
           targets: ${{ matrix.rust_target }}
 
       - name: Cache cargo registry
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f
         with:
           workspaces: "crates -> target"
           key: android-${{ matrix.abi }}
@@ -339,7 +339,7 @@ jobs:
           arch: ${{ matrix.target == 'i686-pc-windows-msvc' && 'x86' || 'amd64' }}
 
       - name: Cache cargo registry
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f
         with:
           workspaces: "crates -> target"
           key: ${{ matrix.target }}
@@ -917,7 +917,7 @@ jobs:
           ls -la flat-assets
 
       - name: Upload assets to GitHub Release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           files: flat-assets/*
