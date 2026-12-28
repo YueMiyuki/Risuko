@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     div, hsla, px, AnyView, App, AppContext as _, Context, DismissEvent, Entity, EntityId,
     EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
@@ -221,6 +222,8 @@ impl Render for Modals {
             return backdrop.child(card).into_any_element();
         };
         let leave_by_key = leave.clone();
+        let dialog = top.map(|open| open.focus.clone());
+        let trap = self.focus.clone();
         backdrop
             .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -231,7 +234,17 @@ impl Render for Modals {
                 }
                 match event.keystroke.key.as_str() {
                     "escape" => leave_by_key(Leave::Escape, window, cx),
-                    "enter" => confirm(window, cx),
+                    "enter" => {
+                        // On a checkbox or a list the key is for that control alone
+                        let is_free = trap.is_focused(window)
+                            || dialog
+                                .as_ref()
+                                .is_some_and(|focus| focus.is_focused(window))
+                            || window.focused_input(cx).is_some();
+                        if is_free {
+                            confirm(window, cx);
+                        }
+                    }
                     _ => return,
                 }
                 cx.stop_propagation();

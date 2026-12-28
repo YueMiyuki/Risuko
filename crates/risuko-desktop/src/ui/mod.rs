@@ -144,6 +144,28 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn enter_answers_a_dialog_but_not_from_its_checkbox(cx: &mut TestAppContext) {
+        let mut stage = Stage::new(&json!({}), 1100., cx);
+        let gid = stage.add_paused(&["one.iso"]).remove(0);
+        let row = format!("task-row-{gid}");
+        stage.wait_for(&row);
+        stage.app(|cx| Command::Task(TaskAct::Delete, gid.clone()).send(cx));
+        stage.wait_for("delete-yes");
+        stage.press("tab");
+        stage.press("enter");
+        assert!(stage.find("delete-yes").is_some());
+        stage.press("escape");
+        stage.until("a closed dialog", |stage| {
+            stage.find("delete-yes").is_none()
+        });
+        assert!(stage.find(&row).is_some());
+        stage.app(|cx| Command::Task(TaskAct::Delete, gid).send(cx));
+        stage.wait_for("delete-yes");
+        stage.press("enter");
+        stage.until("a deleted task", |stage| stage.find(&row).is_none());
+    }
+
+    #[gpui_kit::test]
     fn a_speed_limit_without_a_number_leads_to_its_field(cx: &mut TestAppContext) {
         let mut stage = Stage::new(&json!({}), 1100., cx);
         stage.click("toggle-max-speed");
