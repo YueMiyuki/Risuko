@@ -60,6 +60,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.LocalPinnableContainer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
@@ -69,6 +70,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import app.risuko.mobile.ui.RisukoIcons
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -173,6 +175,21 @@ fun GroupTitle(text: String, modifier: Modifier = Modifier) {
         style = MaterialTheme.typography.labelLarge,
         color = MaterialTheme.colorScheme.primary,
     )
+}
+
+// For a row without a card: the touch highlight is round and reaches past the text on both sides
+@Composable
+fun Modifier.looseRow(touch: Modifier): Modifier = layout { row, room ->
+    val out = Inset.Control.roundToPx()
+    val wide = row.measure(room.offset(horizontal = out * 2))
+    layout(wide.width - out * 2, wide.height) { wide.place(-out, 0) }
+}.clip(MaterialTheme.shapes.small).then(touch).padding(horizontal = Inset.Control)
+
+// For text buttons at the start of a column: their words start where the text around them does
+fun Modifier.wordsAtStart(): Modifier = layout { buttons, room ->
+    val out = 12.dp.roundToPx()
+    val wide = buttons.measure(room.offset(horizontal = out))
+    layout(wide.width - out, wide.height) { wide.placeRelative(-out, 0) }
 }
 
 @Composable

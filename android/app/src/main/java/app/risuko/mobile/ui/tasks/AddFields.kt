@@ -23,6 +23,7 @@ import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.bridge.TorrentContentFile
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.wordsAtStart
 import java.io.File
 
 @Composable
@@ -90,7 +91,7 @@ internal fun AdvancedOptions(
     onRenamePattern: (String) -> Unit,
     texts: Texts,
 ) {
-    TextButton(onClick = onToggle, modifier = Modifier.heightIn(min = 48.dp)) {
+    TextButton(onClick = onToggle, modifier = Modifier.wordsAtStart().heightIn(min = 48.dp)) {
         Text(texts.t("task.show-advanced-options"))
         Icon(
             RisukoIcons.KeyboardArrowDown,

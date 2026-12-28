@@ -110,7 +110,7 @@ internal fun TrackersTab(trackers: List<String>, state: DetailState, texts: Text
             Text(
                 texts.isolate(tracker),
                 style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 32.dp),
+                modifier = Modifier.fillMaxWidth(),
             )
         }
     }

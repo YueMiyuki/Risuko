@@ -39,8 +39,6 @@ import androidx.compose.ui.unit.dp
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
 import app.risuko.mobile.ui.theme.Panel
-import kotlin.math.ceil
-import kotlin.math.floor
 
 internal data class AxisLabelPlacement(val index: Int, val leftPx: Float)
 
@@ -65,23 +63,18 @@ internal fun selectAxisLabels(
     }
 
     val gap = minGap.coerceAtLeast(4f)
-    val widest = candidates.maxOf { widths[it] }.coerceAtLeast(1f)
-    val room = floor((plotWidth + gap) / (widest + gap)).toInt().coerceAtLeast(1)
-    val stride = ceil(candidates.size.toDouble() / room).toInt().coerceAtLeast(1)
-
-    val picked = mutableListOf<AxisLabelPlacement>()
-    var allowedRight = Float.POSITIVE_INFINITY
-    for (k in candidates.indices.reversed()) {
-        if ((candidates.lastIndex - k) % stride != 0) continue
-        val index = candidates[k]
+    val places = candidates.map { index ->
         val width = widths[index]
         val left = (centers[index] - width * 0.5f).coerceIn(0f, (plotWidth - width).coerceAtLeast(0f))
-        if (left + width <= allowedRight) {
-            picked.add(AxisLabelPlacement(index, left))
-            allowedRight = left - gap
+        AxisLabelPlacement(index, left)
+    }
+    // The closest even steps back from the last label at which no two touch
+    return (1..places.size).firstNotNullOf { stride ->
+        val picked = (places.lastIndex downTo 0 step stride).map { places[it] }.asReversed()
+        picked.takeIf {
+            picked.zipWithNext().all { (one, next) -> one.leftPx + widths[one.index] + gap <= next.leftPx }
         }
     }
-    return picked.asReversed()
 }
 
 internal enum class ChartKind { Lines, Bars }

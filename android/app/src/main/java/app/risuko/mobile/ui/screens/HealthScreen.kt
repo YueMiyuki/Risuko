@@ -193,7 +193,7 @@ private fun Status(texts: Texts, status: String, style: TextStyle, modifier: Mod
 private fun Category(texts: Texts, category: HealthCategory, onFix: (HealthCheck) -> Unit) {
     Panel {
         Column(Modifier.padding(Inset.Card), verticalArrangement = Arrangement.spacedBy(Gap.Group)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     texts.t("health.categories.${category.id}"),
                     modifier = Modifier.weight(1f),

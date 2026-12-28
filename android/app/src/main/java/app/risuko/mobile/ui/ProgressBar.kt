@@ -11,7 +11,8 @@ fun ProgressBar(progress: () -> Float, modifier: Modifier = Modifier) {
     LinearProgressIndicator(
         progress = progress,
         modifier = modifier,
-        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+        // Shows on every card, also on a chosen one
+        trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f),
         // A gap and an end dot make an empty bar read as a full one
         gapSize = 0.dp,
         drawStopIndicator = {},

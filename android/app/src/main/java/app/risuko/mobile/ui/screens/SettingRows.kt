@@ -44,6 +44,7 @@ import app.risuko.mobile.ui.theme.RowItem
 import app.risuko.mobile.ui.theme.Segmented
 import app.risuko.mobile.ui.theme.ToggleItem
 import app.risuko.mobile.ui.theme.rememberTick
+import app.risuko.mobile.ui.theme.wordsAtStart
 import java.security.SecureRandom
 import kotlinx.coroutines.launch
 
@@ -72,10 +73,8 @@ internal fun SettingEntry(env: SettingsEnv, setting: Setting) {
 
     when (setting.kind) {
         "switch", "either" -> {
-            val isSleep = setting.key == "prevent-sleep-while-downloading"
-            val hint = if (isSleep) texts.t("app.mobile.prevent-sleep-hint") else hintOf(texts, setting)
+            val hint = if (setting.key == KEEP_AWAKE) texts.t("app.mobile.prevent-sleep-hint") else hintOf(texts, setting)
             ToggleItem(texts.t(setting.label), setting.text == "true", hint = hint) { change(it.toString()) }
-            if (isSleep) ExactAlarmItem(env)
         }
         "choice" -> ChoiceItem(env, setting, setting.options.map { (value, label) -> value to texts.t(label) }, ::change)
         "language" -> {
@@ -89,9 +88,13 @@ internal fun SettingEntry(env: SettingsEnv, setting: Setting) {
     }
 }
 
+private const val KEEP_AWAKE = "prevent-sleep-while-downloading"
+
+// The switch of the system for alarms has its place under the one for keeping awake
+internal fun Setting.hasAlarmSwitch() = key == KEEP_AWAKE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
 @Composable
-private fun ExactAlarmItem(env: SettingsEnv) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+internal fun ExactAlarmItem(env: SettingsEnv) {
     val context = LocalContext.current
     var startsOnTime by remember { mutableStateOf(ScheduleAlarm.canSchedule(context)) }
     LifecycleResumeEffect(Unit) {
@@ -323,7 +326,7 @@ internal fun ValueDialog(
                 if (isSpeed) {
                     Segmented(listOf("K" to "KB/s", "M" to "MB/s"), unit) { unit = it }
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
+                Row(Modifier.wordsAtStart(), horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                     spec.random?.let { range ->
                         TextButton(onClick = { draft = range.random().toString() }) {
                             Text(texts.t("preferences.randomize-port"))

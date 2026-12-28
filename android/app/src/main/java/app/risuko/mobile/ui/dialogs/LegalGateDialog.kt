@@ -14,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.wordsAtStart
 
 @Composable
 fun LegalGateDialog(
@@ -34,7 +35,7 @@ fun LegalGateDialog(
                     text = texts.t("app.legal-body"),
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
+                Row(Modifier.wordsAtStart(), horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                     TextButton(onClick = { onOpenExternalUrl("https://risuko.app/legal/terms") }) {
                         Text(texts.t("app.legal-terms"))
                     }

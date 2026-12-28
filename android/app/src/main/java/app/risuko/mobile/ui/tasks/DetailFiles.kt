@@ -39,6 +39,7 @@ import app.risuko.mobile.openFile
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
+import app.risuko.mobile.ui.theme.looseRow
 import java.util.Locale
 import kotlinx.coroutines.launch
 
@@ -150,7 +151,7 @@ private fun FileRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
-            .toggleable(value = isPicked, role = Role.Checkbox, onValueChange = onPick),
+            .looseRow(Modifier.toggleable(value = isPicked, role = Role.Checkbox, onValueChange = onPick)),
         horizontalArrangement = Arrangement.spacedBy(Gap.Group),
         verticalAlignment = Alignment.CenterVertically,
     ) {

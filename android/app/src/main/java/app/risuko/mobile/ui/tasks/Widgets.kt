@@ -48,6 +48,7 @@ import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
+import app.risuko.mobile.ui.theme.looseRow
 
 private val TouchTarget = 48.dp
 
@@ -150,7 +151,9 @@ internal fun CheckRow(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = TouchTarget)
-            .triStateToggleable(state = state, role = Role.Checkbox, onClick = { onChange(!isChecked) }),
+            .looseRow(
+                Modifier.triStateToggleable(state = state, role = Role.Checkbox, onClick = { onChange(!isChecked) }),
+            ),
         horizontalArrangement = Arrangement.spacedBy(Gap.Group),
         verticalAlignment = Alignment.CenterVertically,
     ) {

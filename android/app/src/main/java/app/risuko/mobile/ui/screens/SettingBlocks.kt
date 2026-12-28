@@ -68,7 +68,7 @@ private fun ThemeBlock(env: SettingsEnv, setting: Setting) {
     val palettes by Repository.palettes.collectAsState()
     val isDynamic by env.viewModel.dynamicColor.collectAsState()
     val canBeDynamic = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-    Column(Modifier.padding(vertical = Inset.Control)) {
+    Column(Modifier.padding(top = Inset.Control)) {
         Segmented(
             listOf("auto", "light", "dark").map { it to texts.t("preferences.theme-$it") },
             setting.text,
@@ -79,8 +79,10 @@ private fun ThemeBlock(env: SettingsEnv, setting: Setting) {
         }
         val shown = palettes
         if (shown != null && !(isDynamic && canBeDynamic)) {
-            Schemes(env, "color-scheme-light", shown.light)
-            Schemes(env, "color-scheme-dark", shown.dark)
+            Column(Modifier.padding(bottom = Inset.Control)) {
+                Schemes(env, "color-scheme-light", shown.light)
+                Schemes(env, "color-scheme-dark", shown.dark)
+            }
         }
     }
 }

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -29,6 +28,7 @@ import app.risuko.mobile.bridge.TorrentInfo
 import app.risuko.mobile.bridge.formatBytes
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
+import app.risuko.mobile.ui.theme.looseRow
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -123,29 +123,42 @@ internal fun GeneralTab(task: TaskView, detail: TaskDetail?, texts: Texts, viewM
             }
         }
         if (detail != null && detail.mirrors.size > 1) {
-            item { Text(texts.t("task.edit-mirrors"), style = MaterialTheme.typography.labelLarge) }
-            items(detail.mirrors) { mirror ->
-                MirrorRow(mirror, texts) {
-                    context.copyText(mirror.uri)
-                    viewModel.showToast(texts.t("task.copy-link-success"))
+            item {
+                Column {
+                    Text(texts.t("task.edit-mirrors"), style = MaterialTheme.typography.labelLarge)
+                    for (mirror in detail.mirrors) {
+                        MirrorRow(mirror, texts) {
+                            context.copyText(mirror.uri)
+                            viewModel.showToast(texts.t("task.copy-link-success"))
+                        }
+                    }
                 }
             }
         }
-        items(rows) { fact ->
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(fact.run?.let { Modifier.clickable(onClick = it).heightIn(min = 48.dp) } ?: Modifier),
-                verticalArrangement = Arrangement.spacedBy(Gap.Bound, Alignment.CenterVertically),
-            ) {
-                Text(
-                    fact.label,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(fact.value, style = MaterialTheme.typography.bodyMedium)
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(Gap.Peer)) {
+                for (fact in rows) FactRow(fact)
             }
         }
+    }
+}
+
+@Composable
+private fun FactRow(fact: Fact) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .looseRow(fact.run?.let { Modifier.clickable(onClick = it) } ?: Modifier)
+            .padding(vertical = Inset.Chip),
+        verticalArrangement = Arrangement.spacedBy(Gap.Bound, Alignment.CenterVertically),
+    ) {
+        Text(
+            fact.label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(fact.value, style = MaterialTheme.typography.bodyMedium)
     }
 }
 
@@ -168,7 +181,7 @@ private fun MirrorRow(mirror: Mirror, texts: Texts, onCopy: () -> Unit) {
         else -> texts.t("task.mirror-idle")
     }
     Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onCopy).heightIn(min = 48.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).looseRow(Modifier.clickable(onClick = onCopy)),
         horizontalArrangement = Arrangement.spacedBy(Gap.Group),
         verticalAlignment = Alignment.CenterVertically,
     ) {

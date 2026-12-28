@@ -153,8 +153,11 @@ private fun CategoryPage(
                     }
                 }
                 itemsIndexed(group.settings, key = { _, it -> it.key }, contentType = { _, it -> it.kind }) { at, setting ->
-                    Panel(shape = groupShape(at == 0, at == group.settings.lastIndex)) {
-                        SettingEntry(env, setting)
+                    val isLast = at == group.settings.lastIndex
+                    val hasAlarm = setting.hasAlarmSwitch()
+                    Column(verticalArrangement = Arrangement.spacedBy(Gap.Bound)) {
+                        Panel(shape = groupShape(at == 0, isLast && !hasAlarm)) { SettingEntry(env, setting) }
+                        if (hasAlarm) Panel(shape = groupShape(false, isLast)) { ExactAlarmItem(env) }
                     }
                 }
             }
