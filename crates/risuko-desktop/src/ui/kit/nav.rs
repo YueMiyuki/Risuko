@@ -8,9 +8,9 @@ use gpui_kit::{
     Role, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 
-use super::{icon, keep_activation_key, OnClick, TextStyle as _, TIP_DELAY};
+use super::{icon, KeyPress as _, OnClick, TextStyle as _, TIP_DELAY};
 use crate::ui::spacing::{gap, inset};
-use crate::ui::theme::{focus_ring, sp, Palette};
+use crate::ui::theme::{sp, Palette};
 
 #[derive(IntoElement)]
 pub struct NavItem {
@@ -72,10 +72,7 @@ impl RenderOnce for NavItem {
             .gap(gap::PEER)
             .text_size(sp(13.))
             .text_color(if self.is_on { p.text_1 } else { p.text_2 })
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |s| focus_ring(s, &p))
-            .on_key_down(keep_activation_key)
+            .key_press(&p)
             .on_click(self.on_click)
             .when(self.is_on, |el| el.bg(p.fill_hover).font_medium())
             // Always there: one that comes and goes stays hovered until the pointer moves

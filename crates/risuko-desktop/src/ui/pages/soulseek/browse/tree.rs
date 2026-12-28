@@ -14,7 +14,9 @@ use risuko_engine::engine::slsk::BrowseStage;
 
 use super::super::acts::Target;
 use super::super::model::{base_name, short_folder};
-use super::super::row::{arrows, chevron, entry, mark, numbered, one_line, Look, TREE_ROW_HEIGHT};
+use super::super::row::{
+    arrows, chevron, entry, mark, numbered, one_line, spaced, Look, TREE_ROW_HEIGHT,
+};
 use super::super::SoulseekPage;
 use super::{Open, Shared, MAX_INDENT, STACK_BELOW, TREE_WIDTH};
 use crate::ui::kit::{empty, Btn, TextStyle as _};
@@ -111,10 +113,11 @@ impl SoulseekPage {
                 .flex_col()
                 .child(tree.w_full().h(relative(0.4)).border_b_1())
         } else {
-            div()
-                .flex()
-                .flex_row_dir(cx)
-                .child(tree.w(px(TREE_WIDTH)).border_e(px(1.), cx))
+            div().flex().flex_row_dir(cx).child(
+                tree.w(px(TREE_WIDTH))
+                    .pe(gap::PEER, cx)
+                    .border_e(px(1.), cx),
+            )
         };
         let panes = panes
             .flex_1()
@@ -149,7 +152,6 @@ impl SoulseekPage {
             is_chosen: open.folder == Some(index),
             is_at: self.browse.tree_cursor.at == Some(at),
             depth,
-            height: TREE_ROW_HEIGHT,
         };
         let turn = div()
             .id(numbered("slsk-tc", index))
@@ -190,7 +192,7 @@ impl SoulseekPage {
                 page.show_menu(target, event.position, window, cx);
             }),
         );
-        Some(row.test_support().into_any_element())
+        Some(spaced(row, TREE_ROW_HEIGHT))
     }
 
     pub(super) fn pick_folder(&mut self, folder: usize, cx: &mut Context<Self>) {

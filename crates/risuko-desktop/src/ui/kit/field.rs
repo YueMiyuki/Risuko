@@ -4,7 +4,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{AnyInputState, Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::select::{Select, SelectDelegate, SelectItem, SelectState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{v_flex, StyledExt as _, WindowExt as _};
+use gpui_kit::component::{v_flex, Sizable as _, StyledExt as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, App, Div, ElementId, Entity, Hsla, IntoElement, ParentElement as _, SharedString,
@@ -76,10 +76,12 @@ pub fn search_field(state: &Entity<InputState>, cx: &App) -> Input {
 
 pub fn text_area(state: &Entity<TextareaState>, cx: &App) -> Textarea {
     let p = Palette::current(cx);
+    // The library pads the text itself, in this size by as much as a field of one line
     Textarea::new(state)
+        .small()
         .min_w_0()
         .min_h(px(64.))
-        .px(inset::CONTROL)
+        .py(inset::CHIP)
         .rounded(px(7.))
         .bg(field_color(&p))
         .border_color(p.border)

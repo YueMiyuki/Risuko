@@ -4,8 +4,8 @@ use gpui_kit::base::{LayoutDirection, Root, RootPlugin};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{
     hsla, point, px, rems, rgb, rgba, transparent_black, App, BoxShadow, Context, Div, Empty,
-    FontFallbacks, FontFeatures, Global, Hsla, IntoElement, Pixels, Rems, Render, Rgba,
-    SharedString, Stateful, StyleRefinement, Styled as _, Subscription, Window, WindowAppearance,
+    FontFallbacks, FontFeatures, Global, Hsla, IntoElement, Rems, Render, Rgba, SharedString,
+    Stateful, StyleRefinement, Styled as _, Subscription, Window, WindowAppearance,
 };
 use risuko_core::i18n;
 use risuko_core::theme::contrast::{legible, SHAPE, TEXT};
@@ -258,17 +258,10 @@ impl Palette {
     }
 }
 
-pub fn focus_ring(style: StyleRefinement, p: &Palette) -> StyleRefinement {
-    ring(style, p.primary.opacity(0.6), px(2.))
-}
-
-// Drawn inside the edge, because a list fills its pane. A row at the cursor shows the focus itself
-pub fn list_ring(style: StyleRefinement, has_cursor: bool, p: &Palette) -> StyleRefinement {
-    if has_cursor {
-        return style;
-    }
+// Inside the edge: a ring outside is a filled box, which shows through all that is not solid
+pub fn focus_ring(style: StyleRefinement, color: Hsla) -> StyleRefinement {
     style.shadow(vec![BoxShadow {
-        color: p.primary.opacity(0.6),
+        color: color.opacity(0.6),
         offset: point(px(0.), px(0.)),
         blur_radius: px(0.),
         spread_radius: px(2.),
@@ -276,14 +269,13 @@ pub fn list_ring(style: StyleRefinement, has_cursor: bool, p: &Palette) -> Style
     }])
 }
 
-pub fn ring(style: StyleRefinement, color: Hsla, width: Pixels) -> StyleRefinement {
-    style.shadow(vec![BoxShadow {
-        color,
-        offset: point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: width,
-        inset: false,
-    }])
+// A row at the cursor shows the focus itself
+pub fn list_ring(style: StyleRefinement, has_cursor: bool, p: &Palette) -> StyleRefinement {
+    if has_cursor {
+        style
+    } else {
+        focus_ring(style, p.primary)
+    }
 }
 
 fn theme_mode(preference: &str, system: WindowAppearance) -> ThemeMode {

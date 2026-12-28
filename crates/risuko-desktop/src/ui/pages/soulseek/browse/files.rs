@@ -4,15 +4,17 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    div, uniform_list, AnyElement, ClickEvent, Context, Div, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Stateful,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    div, uniform_list, AnyElement, ClickEvent, Context, Div, InteractiveElement as _, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement as _, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Window,
 };
 use risuko_core::i18n::ltr_value;
 
 use super::super::acts::Target;
 use super::super::model::short_folder;
-use super::super::row::{entry, numbered, on_hover, one_line, texts, tick, Chosen, Look};
+use super::super::row::{
+    entry, numbered, on_hover, one_line, spaced, texts, tick, Chosen, Look, ROW_HEIGHT,
+};
 use super::super::SoulseekPage;
 use super::{Open, Shared};
 use crate::ui::kit::{empty, Btn, TextStyle as _};
@@ -22,7 +24,7 @@ use crate::ui::theme::{list_ring, Palette};
 
 impl SoulseekPage {
     pub(super) fn file_pane(&self, open: &Open, cx: &mut Context<Self>) -> Div {
-        let pane = v_flex().flex_1().min_w_0().min_h_0().gap(gap::BOUND);
+        let pane = v_flex().flex_1().min_w_0().min_h_0().gap(gap::GROUP);
         let Some(folder) = open.folder else {
             let text = tr("app.soulseek-library-pick", cx);
             return pane.child(empty(IconName::Folder, text, None, cx));
@@ -136,7 +138,11 @@ impl SoulseekPage {
         let t = i18n(cx);
         let name = file.name().to_string();
         let is_chosen = open.chosen.contains(&id);
-        let look = Look::tall(0, is_chosen, self.browse.file_cursor.at == Some(at));
+        let look = Look {
+            is_chosen,
+            is_at: self.browse.file_cursor.at == Some(at),
+            depth: 0,
+        };
         let state = if is_chosen {
             Chosen::All
         } else {
@@ -170,7 +176,7 @@ impl SoulseekPage {
                     page.show_menu(target, event.position, window, cx);
                 }),
             );
-        Some(row.test_support().into_any_element())
+        Some(spaced(row, ROW_HEIGHT))
     }
 
     pub(super) fn toggle_file(&mut self, at: usize, cx: &mut Context<Self>) {

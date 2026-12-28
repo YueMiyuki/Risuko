@@ -275,7 +275,7 @@ impl ToastStack {
             .on_click(cx.listener(move |this, _, _, cx| this.leave(id, cx)))
             .child(
                 div()
-                    .pt(px(2.))
+                    .pt(px(4.))
                     .child(if shown.toast.kind == Kind::Working {
                         spinner("toast-working", 14., p.primary, cx)
                     } else {
@@ -296,7 +296,9 @@ impl ToastStack {
                             .child(paragraph(shown.toast.text.clone()))
                             .children(detail),
                     )
-                    .children(action),
+                    .children(
+                        action.map(|action| h_flex().flex_row_dir(cx).w_full().child(action)),
+                    ),
             )
             .child(
                 Btn::icon(("toast-close", id), IconName::X, tr("window.close", cx))

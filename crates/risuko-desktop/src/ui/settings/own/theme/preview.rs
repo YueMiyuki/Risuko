@@ -7,9 +7,10 @@ use gpui_kit::{
     Styled as _, TestSupportExt as _, Toggled, Window,
 };
 
+use crate::ui::kit::KeyPress as _;
 use crate::ui::paragraph::paragraph;
 use crate::ui::spacing::{gap, inset};
-use crate::ui::theme::{focus_ring, sp, Palette};
+use crate::ui::theme::{sp, Palette};
 
 // A tiny window painted with the colors of one palette
 // A rounded frame does not clip what is in it, so the picture is rounded itself
@@ -81,12 +82,11 @@ pub fn tile(
         .gap(gap::BOUND)
         .rounded(px(9.))
         .cursor_pointer()
-        .focusable()
-        .tab_stop(true)
         .role(Role::RadioButton)
         .aria_label(label.clone())
         .aria_toggled(if is_on { Toggled::True } else { Toggled::False })
-        .focus_visible(move |s| focus_ring(s, &p))
+        .hover(move |s| s.bg(p.fill))
+        .key_press(&p)
         .on_click(on_click)
         .child(frame)
         .child(

@@ -1,8 +1,8 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::{
-    div, AnyElement, ClickEvent, Context, Div, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement as _, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    div, px, AnyElement, ClickEvent, Context, Div, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window,
 };
 use risuko_core::i18n::ltr_value;
 use risuko_core::utils::format::{bytes_to_size, format_speed};
@@ -11,7 +11,8 @@ use super::super::acts::Target;
 use super::super::model::short_folder;
 use super::super::results::Row;
 use super::super::row::{
-    arrows, chevron, entry, mark, numbered, on_hover, texts, tick, Chosen, Look,
+    arrows, chevron, entry, mark, numbered, on_hover, spaced, texts, tick, Chosen, Look, MARK,
+    ROW_HEIGHT,
 };
 use super::super::SoulseekPage;
 use crate::ui::kit::Btn;
@@ -148,13 +149,9 @@ impl SoulseekPage {
         cx.notify();
     }
 
-    pub(super) fn wired(
-        &self,
-        row: Stateful<Div>,
-        at: usize,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        row.cursor_pointer()
+    fn wired(&self, row: Stateful<Div>, at: usize, cx: &mut Context<Self>) -> AnyElement {
+        let row = row
+            .cursor_pointer()
             .on_click(cx.listener(move |page, event: &ClickEvent, window, cx| {
                 page.clicked_result(at, event.click_count(), window, cx);
             }))
@@ -168,7 +165,8 @@ impl SoulseekPage {
                     page.search.cursor.press(at, window, cx);
                     page.show_menu(target, event.position, window, cx);
                 }),
-            )
+            );
+        spaced(row, ROW_HEIGHT)
     }
 
     pub(super) fn user_row(
@@ -191,24 +189,22 @@ impl SoulseekPage {
         let count = self.search.files_of(row).len().to_string();
         let count = t.t_args("app.soulseek-user-files", &[("count", &count)]);
         let note = t.line([availability, speed, count]);
-        let look = Look::tall(0, false, self.search.cursor.at == Some(at));
+        let look = Look {
+            is_at: self.search.cursor.at == Some(at),
+            ..Look::default()
+        };
         let browse = name.clone();
         let label = t.t("app.soulseek-menu-browse");
         let browse = Btn::icon(numbered("slsk-ub", user), IconName::FolderOpen, label)
             .on_click(cx.listener(move |page, _, window, cx| page.browse(&browse, window, cx)));
         let tick = self.row_tick(format!("slsk-uc-{user}"), at, &name, cx);
-        self.wired(
-            entry(numbered("slsk-u", user), name.clone(), look, cx),
-            at,
-            cx,
-        )
-        .child(chevron(group.is_open, cx))
-        .child(tick)
-        .child(mark(IconName::CircleUser, cx))
-        .child(texts(name, note, cx))
-        .child(on_hover(cx).child(browse))
-        .test_support()
-        .into_any_element()
+        let row = entry(numbered("slsk-u", user), name.clone(), look, cx)
+            .child(chevron(group.is_open, cx))
+            .child(tick)
+            .child(mark(IconName::CircleUser, cx))
+            .child(texts(name, note, cx))
+            .child(on_hover(cx).child(browse));
+        self.wired(row, at, cx)
     }
 
     pub(super) fn folder_row(
@@ -231,7 +227,11 @@ impl SoulseekPage {
         let count = t.t_args("app.soulseek-user-files", &[("count", &count)]);
         let note = t.line([count, bytes_to_size(size)]);
         let name = ltr_value(t.locale(), &short_folder(&group.path));
-        let look = Look::tall(1, false, self.search.cursor.at == Some(at));
+        let look = Look {
+            is_at: self.search.cursor.at == Some(at),
+            depth: 1,
+            ..Look::default()
+        };
         let (from, path) = (owner.name.clone(), group.path.clone());
         let label = t.t("app.soulseek-download-folder");
         let download = Btn::icon(
@@ -244,14 +244,13 @@ impl SoulseekPage {
         }));
         let tick = self.row_tick(format!("slsk-fc-{user}-{folder}"), at, &name, cx);
         let id = SharedString::from(format!("slsk-f-{user}-{folder}"));
-        self.wired(entry(id, name.clone(), look, cx), at, cx)
+        let row = entry(id, name.clone(), look, cx)
             .child(chevron(group.is_open, cx))
             .child(tick)
             .child(mark(IconName::Folder, cx))
             .child(texts(name, note, cx))
-            .child(on_hover(cx).child(download))
-            .test_support()
-            .into_any_element()
+            .child(on_hover(cx).child(download));
+        self.wired(row, at, cx)
     }
 
     pub(super) fn file_row(
@@ -265,7 +264,11 @@ impl SoulseekPage {
         let file = &self.search.results.files[id];
         let name = file.name().to_string();
         let is_chosen = self.search.chosen.contains(&id);
-        let look = Look::tall(2, is_chosen, self.search.cursor.at == Some(at));
+        let look = Look {
+            is_chosen,
+            is_at: self.search.cursor.at == Some(at),
+            depth: 2,
+        };
         let from = self.search.results.users[user].name.clone();
         let (path, size) = (file.path.clone(), file.size);
         let label = t.t("app.soulseek-download");
@@ -275,15 +278,11 @@ impl SoulseekPage {
             }),
         );
         let tick = self.row_tick(format!("slsk-rc-{id}"), at, &name, cx);
-        self.wired(
-            entry(numbered("slsk-r", id), name.clone(), look, cx),
-            at,
-            cx,
-        )
-        .child(tick)
-        .child(texts(name, file.facts(&t), cx))
-        .child(on_hover(cx).child(download))
-        .test_support()
-        .into_any_element()
+        let row = entry(numbered("slsk-r", id), name.clone(), look, cx)
+            .child(div().w(px(MARK)).flex_shrink_0())
+            .child(tick)
+            .child(texts(name, file.facts(&t), cx))
+            .child(on_hover(cx).child(download));
+        self.wired(row, at, cx)
     }
 }

@@ -7,12 +7,12 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{h_flex, v_flex, Selectable as _};
 use gpui_kit::{
     div, px, App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, WeakEntity, Window,
 };
 use risuko_core::preferences::MAX_HISTORY_DIRECTORIES;
 
-use crate::ui::kit::{problem, text_field, Btn, TextStyle as _};
+use crate::ui::kit::{problem, text_field, Btn, KeyPress as _, TextStyle as _};
 use crate::ui::shared::{prefs, tr, AskCore as _};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::system::{pick, Pick};
@@ -180,14 +180,17 @@ fn known_folder(
             .selected(is_favorite)
             .on_click(move |_, window, cx| toggle(window, cx))
     });
-    h_flex()
+    let name = h_flex()
         .id(SharedString::from(format!("folder-{index}")))
+        .role(Role::Button)
+        .aria_label(folder.clone())
         .flex_row_dir(cx)
-        .w_full()
-        .gap(gap::BOUND)
-        .ps(inset::CONTROL, cx)
+        .flex_1()
+        .min_w_0()
+        .h(px(28.))
+        .px(inset::CONTROL)
         .rounded(px(7.))
-        .hover(move |s| s.bg(p.fill))
+        .key_press(&p)
         .on_click(move |_, window, cx| {
             choose(window, cx);
             popover.update(cx, |popover, cx| popover.dismiss(window, cx));
@@ -197,9 +200,17 @@ fn known_folder(
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .text_ellipsis_start()
+                .text_start(cx)
                 .body(&p)
                 .child(folder.clone()),
-        )
+        );
+    h_flex()
+        .flex_row_dir(cx)
+        .w_full()
+        .rounded(px(7.))
+        .hover(move |s| s.bg(p.fill))
+        .child(name)
         .children(star)
         .child(
             Btn::icon(

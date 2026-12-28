@@ -60,7 +60,8 @@ impl Render for SyncCategories {
             "sync-deselect-all",
             "sync.cloud-sync-deselect-all",
             Vec::new(),
-        );
+        )
+        .last();
         let head = h_flex()
             .flex_row_dir(cx)
             .flex_wrap()

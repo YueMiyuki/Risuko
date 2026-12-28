@@ -55,16 +55,17 @@ pub(super) fn view(result: &CreateTorrentResult, cx: &App) -> impl IntoElement {
     let output = result.output.clone();
     let show = Btn::icon(
         "ctor-reveal",
-        IconName::FolderOpen,
+        IconName::Folder,
         tr("task.show-in-folder", cx),
     )
+    .last()
     .on_click(move |_, window, cx| reveal(&output, "", window, cx));
     let magnet = result.magnet.clone();
-    let copy_magnet = Btn::icon("ctor-copy-magnet", IconName::Copy, tr("edit.copy", cx)).on_click(
-        move |_, window, cx| {
+    let copy_magnet = Btn::icon("ctor-copy-magnet", IconName::Copy, tr("edit.copy", cx))
+        .last()
+        .on_click(move |_, window, cx| {
             copy(magnet.clone(), "task.create-torrent-copied", window, cx);
-        },
-    );
+        });
     let v1 = result.info_hash.as_ref();
     let v2 = result.info_hash_v2.as_ref();
     v_flex()

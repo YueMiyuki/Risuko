@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use risuko_core::tasks::{DetailParts, TaskDetail, TaskState, TaskView};
 
-use super::acts::{is_torrent, toggle_label};
+use super::acts::{delete_label, is_torrent, toggle_label};
 use super::menu::task_menu;
 use super::row::{face, row_height, toggle_mark};
 use crate::shell::{Command, TaskAct};
@@ -263,6 +263,7 @@ impl DetailPanel {
         let menu = self.task.clone();
         let more = Btn::icon("detail-menu", IconName::Ellipsis, t.t("task.more-actions"));
         let close = Btn::icon("detail-close", IconName::X, t.t("window.close"))
+            .last()
             .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)));
         h_flex()
             .flex_row_dir(cx)
@@ -301,11 +302,6 @@ impl DetailPanel {
                 toggle_mark(task.state),
             )
         };
-        let delete = if task.state.is_stopped() {
-            "task.remove-record"
-        } else {
-            "task.delete-task"
-        };
         let copy = task.has_link.then(|| {
             Btn::icon("detail-copy", IconName::Link, t.t("task.copy-link"))
                 .on_click(send(TaskAct::CopyLink))
@@ -332,9 +328,14 @@ impl DetailPanel {
             .children(copy)
             .child(div().flex_1())
             .child(
-                Btn::icon("detail-delete", IconName::Trash, t.t(delete))
-                    .danger()
-                    .on_click(send(TaskAct::Delete)),
+                Btn::icon(
+                    "detail-delete",
+                    IconName::Trash,
+                    t.t(delete_label(task.state)),
+                )
+                .danger()
+                .last()
+                .on_click(send(TaskAct::Delete)),
             )
     }
 }

@@ -135,7 +135,7 @@ impl RenderOnce for Sheet {
                             h_flex()
                                 .flex_row_dir(cx)
                                 .flex_grow(1.)
-                                .justify_end()
+                                .justify_flex_end()
                                 .gap(gap::PEER)
                                 .children(self.actions),
                         ),

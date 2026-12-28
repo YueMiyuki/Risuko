@@ -63,6 +63,7 @@ impl ParentElement for Header {
 impl RenderOnce for Header {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
+        let line = sp(32.);
         let title = drag_area("page-drag", window, cx);
         h_flex()
             .id("page-header")
@@ -81,31 +82,40 @@ impl RenderOnce for Header {
                     .h_full()
                     .items_center()
                     .child(
-                        // One line high, so a caption without room moves out of sight
                         h_flex()
                             .flex_row_dir(cx)
-                            .flex_wrap()
                             .items_end()
                             .w_full()
-                            .h(sp(32.))
-                            .overflow_hidden()
-                            .gap_x(gap::PEER)
+                            .h(line)
+                            .gap(gap::PEER)
                             .child(
                                 div()
                                     .id("page-title")
-                                    .max_w_full()
+                                    .min_w_0()
                                     .truncate()
                                     .title(&p)
                                     .child(self.title)
                                     .test_support(),
                             )
                             .children(self.caption.map(|caption| {
-                                div()
-                                    .flex_shrink_0()
-                                    .pb(gap::BOUND)
-                                    .whitespace_nowrap()
-                                    .note(&p)
-                                    .child(caption)
+                                // Asks for no room, and without room it wraps out of sight
+                                h_flex()
+                                    .flex_row_dir(cx)
+                                    .flex_wrap()
+                                    .items_end()
+                                    .w(px(0.))
+                                    .flex_grow(1.)
+                                    .h(line)
+                                    .overflow_hidden()
+                                    .child(div().h_full())
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .pb(gap::BOUND)
+                                            .whitespace_nowrap()
+                                            .note(&p)
+                                            .child(caption),
+                                    )
                             })),
                     ),
             )

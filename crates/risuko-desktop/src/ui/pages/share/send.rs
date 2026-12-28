@@ -128,14 +128,16 @@ impl SharePage {
                 };
                 let label = tr("share.remove", cx);
                 let id = SharedString::from(format!("staged-rm-{index}"));
-                let remove = Btn::icon(id, IconName::X, label)
-                    .small()
-                    .on_click(cx.listener(move |page, _, _, cx| {
-                        if index < page.staged.len() {
-                            page.staged.remove(index);
-                            cx.notify();
-                        }
-                    }));
+                let remove =
+                    Btn::icon(id, IconName::X, label)
+                        .small()
+                        .last()
+                        .on_click(cx.listener(move |page, _, _, cx| {
+                            if index < page.staged.len() {
+                                page.staged.remove(index);
+                                cx.notify();
+                            }
+                        }));
                 let name = item.path.file_name().unwrap_or(item.path.as_os_str());
                 let name = name.to_string_lossy().into_owned();
                 (mark, name, remove.into_any_element())

@@ -245,6 +245,7 @@ impl Render for StatsPage {
             )
             .child(
                 Btn::icon("stats-clear", IconName::Trash, tr("stats.clear", cx))
+                    .last()
                     .on_click(cx.listener(|page, _, window, cx| page.ask_to_clear(window, cx))),
             );
         let mut body = gpui_kit::component::v_flex()

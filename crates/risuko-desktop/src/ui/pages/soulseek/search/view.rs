@@ -71,7 +71,8 @@ impl SoulseekPage {
             IconName::ChevronsDownUp,
             "app.soulseek-collapse-all",
             false,
-        );
+        )
+        .last();
         vec![
             by.into_any_element(),
             direction.into_any_element(),
@@ -130,7 +131,7 @@ impl SoulseekPage {
             .flex_row_dir(cx)
             .flex_wrap()
             .gap(gap::BOUND)
-            .px(page_inset(window))
+            .px(page_inset(window) - inset::WELL)
             .children(formats)
             .child(bitrate)
             .child(free)
@@ -172,6 +173,7 @@ impl SoulseekPage {
                 Btn::new("slsk-select-all", t.t("app.soulseek-select-all"))
                     .quiet()
                     .small()
+                    .last()
                     .on_click(cx.listener(|page, _, _, cx| {
                         page.search.choose_all();
                         cx.notify();

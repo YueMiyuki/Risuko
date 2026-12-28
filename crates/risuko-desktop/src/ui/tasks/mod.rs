@@ -37,7 +37,7 @@ use crate::ui::shared::{core, i18n, prefs, tr};
 use crate::ui::spacing::{gap, inset, page_inset};
 use crate::ui::theme::{list_ring, Palette};
 
-pub use acts::{delete, name_of, run as act_on, run_batch, toggle_label, Batch};
+pub use acts::{delete, delete_label, name_of, run as act_on, run_batch, toggle_label, Batch};
 use detail::DetailPanel;
 pub use feed::{may_follow, Answer, TaskFeed};
 use flight::Flight;
@@ -516,7 +516,7 @@ impl TasksPage {
                 .on_click(act(pause)),
             )
             .child(menu_button(
-                Btn::icon("list-menu", IconName::Ellipsis, t.t("task.more-actions")),
+                Btn::icon("list-menu", IconName::Ellipsis, t.t("task.more-actions")).last(),
                 move |_, cx| menu::list_menu(&query, &tags, can_clear, cx),
             ))
     }

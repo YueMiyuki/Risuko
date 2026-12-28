@@ -153,7 +153,7 @@ impl SharePage {
         let folder = transfer.dest_dir.clone().map(|folder| {
             let id = SharedString::from(format!("sh-dir-{}", transfer.id));
             let label = tr("task.show-in-folder", cx);
-            Btn::icon(id, IconName::FolderOpen, label).on_click(move |_, window, cx| {
+            Btn::icon(id, IconName::Folder, label).on_click(move |_, window, cx| {
                 let folder = folder.clone();
                 let open = move || os_services::open_path(Path::new(&folder));
                 in_background(open, window, cx);
@@ -174,6 +174,7 @@ impl SharePage {
             IconName::X,
             label,
         )
+        .last()
         .busy(self.cancelling.contains(&id))
         .on_click(cx.listener(move |page, _, window, cx| {
             if is_running {

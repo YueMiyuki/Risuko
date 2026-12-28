@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use self::checked::Saved;
 use self::dialog::ProfileDialog;
 use crate::ui::dialogs::confirm::{Answer, Confirm};
-use crate::ui::kit::{switch, toast, Btn, Row};
+use crate::ui::kit::{switch, toast, unbroken, Btn, Row};
 use crate::ui::settings::change_one;
 use crate::ui::shared::{ask_core, i18n, prefs, tr, AskCore as _};
 use crate::ui::spacing::{gap, inset};
@@ -238,7 +238,7 @@ impl UsenetProfiles {
             ),
         ];
         parts.extend(login.map(|key| locale.t(key)));
-        locale.line(parts)
+        locale.line(parts.iter().map(|part| unbroken(part)))
     }
 
     fn row(&self, index: usize, profile: UsenetProviderProfile, cx: &mut Context<Self>) -> Row {
@@ -255,14 +255,16 @@ impl UsenetProfiles {
         );
         let is_testing = self.testing.as_ref() == Some(&profile.id);
         let tested = profile.clone();
-        let test = Btn::new(id("test"), tr("preferences.usenet-test", cx))
-            .quiet()
-            .small()
-            .busy(is_testing)
-            .disabled(self.testing.is_some() && !is_testing)
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.test(tested.clone(), window, cx);
-            }));
+        let test = Btn::icon(
+            id("test"),
+            IconName::Plug,
+            tr("preferences.usenet-test", cx),
+        )
+        .busy(is_testing)
+        .disabled(self.testing.is_some() && !is_testing)
+        .on_click(cx.listener(move |view, _, window, cx| {
+            view.test(tested.clone(), window, cx);
+        }));
         let edited = profile.clone();
         let edit = Btn::icon(
             id("edit"),
@@ -285,11 +287,12 @@ impl UsenetProfiles {
         }));
         let actions = h_flex()
             .flex_row_dir(cx)
+            .items_center()
             .gap(gap::BOUND)
+            .child(enable)
             .child(test)
             .child(edit)
-            .child(remove)
-            .child(enable);
+            .child(remove);
         Row::new(profile.name.clone())
             .hint(self.details(&profile, cx))
             .control(actions)

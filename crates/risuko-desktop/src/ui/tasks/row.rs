@@ -227,7 +227,9 @@ fn name(task: &TaskView, cx: &App) -> impl IntoElement {
 pub fn speed(task: &TaskView, cx: &App) -> Option<Div> {
     let p = Palette::current(cx);
     let speed = ltr_value(i18n(cx).locale(), &speed_text(task)?);
-    let line = div().flex_shrink_0().whitespace_nowrap();
+    // The buttons of the row show in its place
+    let line = div().group_hover(ROW_GROUP, |s| s.invisible());
+    let line = line.flex_shrink_0().whitespace_nowrap();
     Some(line.note(&p).text_color(p.text_2).child(speed))
 }
 
@@ -304,11 +306,6 @@ fn actions(task: &TaskView, cx: &App) -> impl IntoElement {
     let reveal = send(TaskAct::ShowInFolder);
     let (delete, delete_files) = (send(TaskAct::Delete), send(TaskAct::DeleteWithFiles));
     let menu = task.clone();
-    let label = if task.state.is_stopped() {
-        "task.remove-record"
-    } else {
-        "task.delete-task"
-    };
     h_flex()
         .flex_row_dir(cx)
         .flex_shrink_0()
@@ -317,15 +314,19 @@ fn actions(task: &TaskView, cx: &App) -> impl IntoElement {
                 .on_click(move |_, _, cx| reveal(cx)),
         )
         .child(
-            Btn::icon(id("delete"), IconName::Trash, t.t(label))
-                .danger()
-                .on_click(move |event, _, cx| {
-                    if event.modifiers().shift {
-                        delete_files(cx);
-                    } else {
-                        delete(cx);
-                    }
-                }),
+            Btn::icon(
+                id("delete"),
+                IconName::Trash,
+                t.t(acts::delete_label(task.state)),
+            )
+            .danger()
+            .on_click(move |event, _, cx| {
+                if event.modifiers().shift {
+                    delete_files(cx);
+                } else {
+                    delete(cx);
+                }
+            }),
         )
         .child(menu_button(
             Btn::icon(id("more"), IconName::Ellipsis, t.t("task.more-actions")),
@@ -344,7 +345,6 @@ fn trailing(task: &TaskView, cx: &App) -> Div {
                 .flex_row_dir(cx)
                 .h_full()
                 .justify_flex_end()
-                .group_hover(ROW_GROUP, |s| s.invisible())
                 .children(speed(task, cx)),
         )
         .child(

@@ -9,12 +9,13 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, uniform_list, AnyElement, App, Context, EventEmitter, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, UniformListScrollHandle, Window,
+    IntoElement, ParentElement as _, Pixels, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, UniformListScrollHandle,
+    Window,
 };
 use risuko_core::utils::format::bytes_to_size;
 
-use super::kit::{fold_mark, icon, Btn, TextStyle as _, TIP_DELAY};
+use super::kit::{fold_mark, icon, Btn, KeyPress as _, TextStyle as _, TIP_DELAY};
 use super::shared::i18n;
 use super::spacing::{gap, inset};
 use super::theme::{sp, tabular_nums, Palette};
@@ -256,7 +257,14 @@ impl FilePicker {
     }
 
     pub fn height(&self, most_lines: usize) -> Pixels {
-        px(TOP_HEIGHT + LINE_HEIGHT * self.lines.len().min(most_lines) as f32)
+        let lines = self.lines.len();
+        // Half a line at the edge shows that the list goes on
+        let shown = if lines > most_lines {
+            most_lines as f32 + 0.5
+        } else {
+            lines as f32
+        };
+        px(TOP_HEIGHT + LINE_HEIGHT * shown)
     }
 
     pub fn chosen(&self) -> &BTreeSet<usize> {
@@ -327,12 +335,19 @@ impl FilePicker {
         cx.notify();
     }
 
-    fn mark(&self, id: SharedString, files: Range<usize>, cx: &Context<Self>) -> Checkbox {
+    fn mark(
+        &self,
+        id: SharedString,
+        name: impl Into<SharedString>,
+        files: Range<usize>,
+        cx: &Context<Self>,
+    ) -> Checkbox {
         let total = files.len();
         let leaves = self.files[files.clone()].iter();
         let chosen = leaves.filter(|leaf| self.chosen.contains(&leaf.file.index));
         let chosen = chosen.count();
         Checkbox::new(id)
+            .accessibility_label(name)
             .checked(total > 0 && chosen == total)
             .indeterminate(chosen > 0 && chosen < total)
             .on_click(cx.listener(move |picker, _, _, cx| {
@@ -342,19 +357,41 @@ impl FilePicker {
             }))
     }
 
+    fn turn(&mut self, folder: usize, cx: &mut Context<Self>) {
+        self.folders[folder].is_closed ^= true;
+        self.lay_out();
+        cx.notify();
+    }
+
     fn folder_line(&self, id: usize, cx: &Context<Self>) -> AnyElement {
         let p = Palette::current(cx);
         let folder = &self.folders[id];
-        let mark = self.mark(format!("folder-mark-{id}").into(), folder.files.clone(), cx);
+        let mark = self.mark(
+            format!("folder-mark-{id}").into(),
+            folder.name.clone(),
+            folder.files.clone(),
+            cx,
+        );
+        let fold = h_flex()
+            .id(("folder-turn", id))
+            .role(Role::Button)
+            .aria_label(folder.name.clone())
+            .aria_expanded(!folder.is_closed)
+            .size(px(18.))
+            .mx(px(-3.))
+            .justify_center()
+            .rounded(px(4.))
+            .key_press(&p)
+            .on_click(cx.listener(move |picker, _, _, cx| {
+                cx.stop_propagation();
+                picker.turn(id, cx);
+            }))
+            .child(icon(fold_mark(!folder.is_closed), 12., cx).text_color(p.text_3));
         line(folder.depth, cx)
             .id(("folder", id))
-            .on_click(cx.listener(move |picker, _, _, cx| {
-                picker.folders[id].is_closed ^= true;
-                picker.lay_out();
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |picker, _, _, cx| picker.turn(id, cx)))
             .child(mark)
-            .child(icon(fold_mark(!folder.is_closed), 12., cx).text_color(p.text_3))
+            .child(fold)
             .child(
                 div()
                     .flex_1()
@@ -371,7 +408,12 @@ impl FilePicker {
         let index = leaf.file.index;
         let is_chosen = self.chosen.contains(&index);
         let tip = SharedString::from(leaf.file.path.clone());
-        let mark = self.mark(format!("file-cb-{index}").into(), at..at + 1, cx);
+        let mark = self.mark(
+            format!("file-cb-{index}").into(),
+            leaf.name.clone(),
+            at..at + 1,
+            cx,
+        );
         let note = leaf
             .file
             .note
@@ -437,13 +479,20 @@ impl FilePicker {
                 },
             ))
         });
+        let mut kinds: Vec<Btn> = kinds.collect();
+        let last = kinds.pop().map(Btn::last);
         h_flex()
             .flex_row_dir(cx)
             .h(px(TOP_HEIGHT))
             .flex_shrink_0()
             .px(inset::WELL)
             .gap(gap::PEER)
-            .child(self.mark("files-mark-all".into(), 0..self.files.len(), cx))
+            .child(self.mark(
+                "files-mark-all".into(),
+                t.t("task.select-all-task"),
+                0..self.files.len(),
+                cx,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -453,6 +502,7 @@ impl FilePicker {
                     .child(t.t_args("task.selected-files-sum", &sum)),
             )
             .children(kinds)
+            .children(last)
     }
 }
 
@@ -462,8 +512,9 @@ fn line(depth: usize, cx: &App) -> gpui_kit::Div {
         .flex_row_dir(cx)
         .w_full()
         .h(px(LINE_HEIGHT))
-        .ps(inset::WELL + px(INDENT * depth as f32), cx)
-        .pe(inset::WELL, cx)
+        .ps(inset::CONTROL + px(INDENT * depth as f32), cx)
+        .pe(inset::CONTROL, cx)
+        .rounded(px(7.))
         .gap(gap::PEER)
         .text_size(sp(12.))
         .text_color(p.text_1)
@@ -480,7 +531,9 @@ impl Render for FilePicker {
                 Line::Folder(id) => picker.folder_line(id, cx),
                 Line::File(at) => picker.file_line(at, cx),
             };
-            lines.into_iter().map(draw).collect::<Vec<_>>()
+            let lines = lines.into_iter().map(draw);
+            let lines = lines.map(|line| div().px(inset::CHIP).child(line));
+            lines.collect::<Vec<_>>()
         });
         v_flex().size_full().child(self.top(cx)).child(
             uniform_list("file-lines", self.lines.len(), draw)

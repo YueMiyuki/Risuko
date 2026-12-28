@@ -205,28 +205,16 @@ impl CreateTorrent {
                         code_area(&form.web_seeds, cx),
                         cx,
                     ))
-                    .child(
-                        h_flex()
-                            .flex_row_dir(cx)
-                            .items_start()
-                            .gap(gap::GROUP)
-                            .child(
-                                labelled(
-                                    tr("task.task-bittorrent-comment", cx),
-                                    text_field(&form.comment, cx).id("ctor-comment"),
-                                    cx,
-                                )
-                                .flex_1(),
-                            )
-                            .child(
-                                labelled(
-                                    tr("task.create-torrent-source-tag", cx),
-                                    text_field(&form.source_tag, cx).id("ctor-source-tag"),
-                                    cx,
-                                )
-                                .flex_1(),
-                            ),
-                    )
+                    .child(labelled(
+                        tr("task.task-bittorrent-comment", cx),
+                        text_field(&form.comment, cx).id("ctor-comment"),
+                        cx,
+                    ))
+                    .child(labelled(
+                        tr("task.create-torrent-source-tag", cx),
+                        text_field(&form.source_tag, cx).id("ctor-source-tag"),
+                        cx,
+                    ))
             })
     }
 

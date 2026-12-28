@@ -18,7 +18,7 @@ mod tabs;
 mod text;
 pub mod toast;
 
-pub use button::{keep_activation_key, Btn, OnClick, TIP_DELAY};
+pub use button::{Btn, KeyPress, OnClick, TIP_DELAY};
 pub use chart::{line_chart, trace, Line, Stroke, Under};
 pub use date_time::{Clock, DateTimeField, TimeChosen};
 pub use dialog::{dialog_card, Sheet};
@@ -36,4 +36,4 @@ pub use nav::NavItem;
 pub use progress::{meter, Meter};
 pub use scroll::{reveal_below, scroll_edge, scrolling};
 pub use tabs::Tabs;
-pub use text::{remark, TextStyle};
+pub use text::{remark, unbroken, TextStyle};

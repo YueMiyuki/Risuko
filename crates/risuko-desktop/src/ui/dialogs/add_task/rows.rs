@@ -69,6 +69,7 @@ impl AddTask {
                     )
                     .quiet()
                     .small()
+                    .last()
                     .on_click(cx.listener(move |dialog, _, window, cx| {
                         dialog.resolve_again(number, window, cx);
                     }))
@@ -95,7 +96,7 @@ impl AddTask {
             .id(id("name", number))
             .child(text_field(&self.item_name, cx))
             .test_support();
-        let mut body = v_flex().gap(gap::GROUP).pt(gap::PEER);
+        let mut body = v_flex().gap(gap::GROUP).py(gap::PEER);
         if let Lookup::Files(files) = &item.lookup {
             // The tree has its own inset; its boxes line up with the fields
             let height = files.read(cx).height(MOST_LINES);
@@ -181,7 +182,7 @@ impl AddTask {
             .flex_shrink_0()
             .px(inset::CHIP)
             .rounded(px(4.))
-            .bg(p.surface_1)
+            .bg(p.fill)
             .text_size(sp(11.))
             .text_color(p.text_2)
             .child(kind.unwrap_or("?"));
@@ -200,6 +201,7 @@ impl AddTask {
             tr("task.batch-remove-item", cx),
         )
         .small()
+        .last()
         .disabled(self.is_busy)
         .on_click(cx.listener(move |dialog, _, window, cx| {
             dialog.remove(number, window, cx);
@@ -230,7 +232,7 @@ impl AddTask {
         v_flex()
             .id(id("queued-item", number))
             .w_full()
-            .px(inset::CONTROL)
+            .px(inset::WELL)
             .py(inset::CHIP)
             .rounded(px(10.))
             .bg(p.fill)

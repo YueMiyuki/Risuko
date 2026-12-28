@@ -3,6 +3,7 @@ use std::ops::Range;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, uniform_list, AnyElement, Context, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, TestSupportExt as _, Window,
@@ -90,7 +91,7 @@ impl SavedCookies {
             return Vec::new();
         };
         let p = Palette::current(cx);
-        let locale = i18n(cx).locale().to_string();
+        let locale = i18n(cx);
         let count = tr("preferences.saved-cookies-count", cx);
         let delete = tr("preferences.saved-cookies-delete", cx);
         let rows = range.filter_map(|index| Some((index, entries.get(index)?)));
@@ -100,7 +101,10 @@ impl SavedCookies {
                 format!("{count}: {}", entry.cookie_count),
             ];
             if entry.imported_at > 0 {
-                facts.push(ltr_run(&locale, &format_local_datetime(entry.imported_at)));
+                facts.push(ltr_run(
+                    locale.locale(),
+                    &format_local_datetime(entry.imported_at),
+                ));
             }
             facts.retain(|fact| !fact.is_empty());
             let host = entry.host.clone();
@@ -123,16 +127,21 @@ impl SavedCookies {
                     div()
                         .truncate()
                         .body(&p)
-                        .child(ltr_value(&locale, &entry.host)),
+                        .child(ltr_value(locale.locale(), &entry.host)),
                 )
-                .child(div().truncate().note(&p).child(facts.join(" \u{b7} ")));
+                .child(div().truncate().note(&p).child(locale.line(facts)));
+            let divider = div().absolute().top_0().h(px(1.)).bg(p.border);
             h_flex()
                 .id(id)
+                .relative()
                 .flex_row_dir(cx)
                 .w_full()
                 .h(px(ROW))
                 .px(inset::WELL)
                 .gap(gap::PEER)
+                .when(index > 0, |el| {
+                    el.child(divider.left(inset::WELL).right(inset::WELL))
+                })
                 .child(texts)
                 .child(remove)
                 .test_support()
@@ -158,7 +167,6 @@ impl Render for SavedCookies {
             Cookies::Known(entries) => {
                 let total = entries.len();
                 let clear = Btn::new("cookie-clear", tr("preferences.saved-cookies-clear", cx))
-                    .small()
                     .on_click(cx.listener(|view, _, window, cx| view.ask_clear(window, cx)));
                 let list = uniform_list(
                     "cookie-list",
@@ -167,7 +175,9 @@ impl Render for SavedCookies {
                 )
                 .w_full()
                 .h(px(ROW * total.min(ROWS_SHOWN) as f32));
-                Group::new().child(header.control(clear)).child(list)
+                Group::new()
+                    .child(header.control(clear))
+                    .child(div().pb(inset::CHIP).child(list))
             }
         }
     }

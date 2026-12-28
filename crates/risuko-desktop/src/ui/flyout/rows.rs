@@ -16,7 +16,8 @@ use crate::ui::kit::{icon, toast, Btn, TIP_DELAY};
 use crate::ui::shared::{i18n, tr, AskCore as _};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::tasks::{
-    act_on, lines, mark_of, name_of, over_end, speed, toggle_label, toggle_mark, ROW_GROUP,
+    act_on, delete_label, lines, mark_of, name_of, over_end, speed, toggle_label, toggle_mark,
+    ROW_GROUP,
 };
 use crate::ui::theme::Palette;
 
@@ -40,6 +41,11 @@ impl Flyout {
     fn delete(task: &TaskView, window: &mut Window, cx: &mut Context<Self>) {
         let gid = task.gid.clone();
         let name = name_of(task, cx);
+        let [done, failed] = if task.state.is_stopped() {
+            ["task.remove-record-success", "task.remove-record-fail"]
+        } else {
+            ["task.delete-task-success", "task.delete-task-fail"]
+        };
         cx.ask(
             window,
             |core| async move { core.remove_tasks(&[gid], false).await },
@@ -48,10 +54,10 @@ impl Flyout {
                 let name = [("taskName", name.as_str())];
                 match answer {
                     Ok(_) => {
-                        toast::success(t.t_args("task.delete-task-success", &name), window, cx);
+                        toast::success(t.t_args(done, &name), window, cx);
                     }
                     Err(error) => {
-                        let text = t.t_args("task.delete-task-fail", &name);
+                        let text = t.t_args(failed, &name);
                         toast::error(format!("{text}: {error}"), window, cx);
                     }
                 }
@@ -73,11 +79,12 @@ impl Flyout {
         });
         let reveal = (task.state == TaskState::Complete).then(|| {
             let label = tr("task.show-in-folder", cx);
-            Btn::icon(id("open"), IconName::FolderOpen, label)
+            Btn::icon(id("open"), IconName::Folder, label)
                 .on_click(Self::run(TaskAct::ShowInFolder, task))
         });
         let doomed = task.clone();
-        let delete = Btn::icon(id("del"), IconName::Trash, tr("task.delete-task", cx))
+        let label = tr(delete_label(task.state), cx);
+        let delete = Btn::icon(id("del"), IconName::Trash, label)
             .danger()
             .on_click(cx.listener(move |_, _, window, cx| Self::delete(&doomed, window, cx)));
         h_flex()

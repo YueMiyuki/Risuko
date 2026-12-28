@@ -130,6 +130,7 @@ impl Logs {
             .on_click(|_, window, cx| system::open_log_folder(window, cx));
         let label = tr("health.logs-refresh", cx);
         let refresh = Btn::icon("log-refresh-btn", IconName::RefreshCw, label)
+            .last()
             .busy(self.state == State::Loading)
             .on_click(cx.listener(|logs, _, window, cx| {
                 logs.state = State::Loading;
@@ -149,7 +150,8 @@ impl Logs {
             .min_w_0()
             .gap(gap::PEER)
             .child(
-                div().w(px(FILE_WIDTH)).child(
+                // Fills the line once the search has moved to one of its own
+                div().flex_grow(1.).flex_basis(px(FILE_WIDTH)).child(
                     picker(&self.file_picker, cx)
                         .disabled(self.files.is_empty())
                         .placeholder(tr("health.logs-no-files", cx)),
@@ -162,7 +164,8 @@ impl Logs {
             )
             .child(
                 div()
-                    .flex_1()
+                    .flex_grow(1000.)
+                    .flex_basis(px(0.))
                     .min_w(px(SEARCH_WIDTH))
                     .child(search_field(&self.query, cx).id("log-search")),
             )
@@ -200,7 +203,7 @@ impl Logs {
             .role(Role::List)
             .aria_label(tr("health.logs-title", cx))
             .track_focus(&self.focus)
-            .focus_visible(move |s| focus_ring(s, &p))
+            .focus_visible(move |s| focus_ring(s, p.primary))
             .on_key_down(cx.listener(Self::key))
             // The button to the newest line comes and goes with the scrolling
             .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
@@ -211,7 +214,7 @@ impl Logs {
             .overflow_hidden()
             .rounded(px(10.))
             .bg(p.surface_1)
-            .py(inset::CHIP)
+            .py(inset::CONTROL)
             .font_family(mono_font_family())
             .child(rows)
             .scrollbar(&self.scroll, ScrollbarAxis::Both)

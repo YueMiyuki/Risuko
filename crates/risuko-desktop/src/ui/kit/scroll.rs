@@ -32,10 +32,15 @@ pub fn scroll_edge(handle: &ScrollHandle, cx: &App) -> impl IntoElement {
         .child(edge(handle, |handle| handle.offset().y < px(0.), cx).top_0())
 }
 
-// The part of a dialog that scrolls, with room for the focus rings at its edges
+// The part of a dialog that scrolls. It is as wide as the card, so nothing that sticks out past the
+// fields is cut at the side
 pub fn scrolling(id: impl Into<ElementId>) -> Scroll {
     let id = id.into();
-    let body = v_flex().id(id.clone()).min_h_0().p(inset::CHIP);
+    let body = v_flex()
+        .id(id.clone())
+        .min_h_0()
+        .px(inset::DIALOG)
+        .py(inset::CHIP);
     Scroll {
         id,
         body,
@@ -85,7 +90,8 @@ impl RenderOnce for Scroll {
         v_flex()
             .relative()
             .min_h_0()
-            .m(-inset::CHIP)
+            .mx(-inset::DIALOG)
+            .my(-inset::CHIP)
             .child(body.test_support())
             .child(scroll_edge(&handle, cx))
             .child(

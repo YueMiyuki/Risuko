@@ -4,7 +4,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     canvas, div, fill, point, px, size, App, Bounds, Div, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window,
 };
 use risuko_core::i18n::I18n;
@@ -16,7 +16,7 @@ use risuko_engine::engine::task::{Ed2kKadTaskStatus, MirrorState};
 
 use super::super::row::error_text;
 use crate::ui::frame::reference_of;
-use crate::ui::kit::{line_chart, Btn, Line, TextStyle as _};
+use crate::ui::kit::{line_chart, Btn, KeyPress as _, Line, TextStyle as _};
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::i18n;
 use crate::ui::spacing::{gap, inset};
@@ -77,13 +77,8 @@ impl Fact {
 
     fn draw(self, label_width: f32, cx: &App) -> impl IntoElement {
         let p = Palette::current(cx);
-        let can_click = self.act.is_some();
-        let value = div()
-            .flex_1()
-            .min_w_0()
-            .text_color(p.text_1)
-            .font_features(tabular_nums())
-            .when(can_click, |el| el.hover(move |s| s.text_color(p.primary)));
+        let label = format!("{}: {}", self.label, self.value);
+        let value = div().flex_1().min_w_0().font_features(tabular_nums());
         let value = match self.look {
             Look::Text => value.child(paragraph(self.value)),
             Look::Code => value
@@ -100,12 +95,13 @@ impl Fact {
         h_flex()
             .id(self.id)
             .flex_row_dir(cx)
-            .w_full()
             .items_start()
             .gap(gap::GROUP)
-            .py(inset::CHIP)
+            .p(inset::CHIP)
+            .mx(-inset::CHIP)
             .text_size(sp(12.))
             .line_height(sp(19.))
+            .text_color(p.text_1)
             .child(
                 div()
                     .flex_shrink_0()
@@ -116,6 +112,11 @@ impl Fact {
             .child(value)
             .when_some(self.act, |el, act| {
                 el.cursor_pointer()
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .rounded(px(6.))
+                    .hover(move |s| s.text_color(p.primary))
+                    .key_press(&p)
                     .on_click(move |_, window, cx| act(window, cx))
             })
             .test_support()
@@ -385,10 +386,14 @@ fn mirror(index: usize, mirror: &MirrorView, t: &I18n, cx: &App) -> impl IntoEle
     let uri = mirror.uri.clone();
     h_flex()
         .id(SharedString::from(format!("mirror-{index}")))
+        .role(Role::Button)
+        .aria_label(mirror.label.clone())
         .flex_row_dir(cx)
-        .w_full()
         .gap(gap::SECTION)
-        .py(inset::CHIP)
+        .p(inset::CHIP)
+        .mx(-inset::CHIP)
+        .rounded(px(6.))
+        .key_press(&p)
         .text_size(sp(12.))
         .cursor_pointer()
         .hover(move |s| s.text_color(p.primary))

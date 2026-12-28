@@ -11,7 +11,7 @@ use risuko_core::i18n::ltr_value;
 use super::{Busy, Cloudflare, Found, Way, TITLE};
 use crate::ui::kit::modal::{Dialog as _, Leave};
 use crate::ui::kit::{
-    check, code_area, labelled, picker, remark, Btn, Sheet, Tabs, TextStyle as _,
+    check, code_area, labelled, picker, remark, scrolling, Btn, Sheet, Tabs, TextStyle as _,
 };
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{i18n, tr};
@@ -153,6 +153,7 @@ impl Cloudflare {
         let detect = Btn::new("cf-detect-ua", tr(detect_label, cx))
             .quiet()
             .small()
+            .last()
             .disabled(self.is_detecting)
             .on_click(cx.listener(|this, _, window, cx| this.detect_agent(window, cx)));
         v_flex()
@@ -210,10 +211,7 @@ impl Render for Cloudflare {
         let sheet = Sheet::new("cloudflare-dialog", tr(TITLE, cx))
             .width(460.)
             .child(
-                div()
-                    .id("cf-body")
-                    .min_h_0()
-                    .overflow_y_scroll()
+                scrolling("cf-body")
                     .when(self.busy == Busy::Retrying, |body| body.opacity(0.6))
                     .child(body),
             )

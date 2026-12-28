@@ -30,6 +30,11 @@ pub trait TextStyle: Styled + Sized {
 
 impl<T: Styled> TextStyle for T {}
 
+// A fact in a longer line: the line breaks between the facts and not in one
+pub fn unbroken(fact: &str) -> String {
+    fact.replace(' ', "\u{a0}")
+}
+
 // The colour stays on the mark, words in it are hard to read
 pub fn remark(mark: IconName, color: Hsla, text: impl Into<SharedString>, cx: &App) -> Div {
     let p = Palette::current(cx);

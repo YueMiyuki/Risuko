@@ -6,7 +6,7 @@ use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::{h_flex, StyledExt as _};
 use gpui_kit::{
     div, px, uniform_list, AnyElement, App, Context, IntoElement, ParentElement as _, Styled as _,
-    TestSupportExt as _, Window,
+    Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::slsk_view::{Download, Phase, Status, Upload};
@@ -14,7 +14,7 @@ use risuko_core::utils::format::{bytes_to_size, format_speed};
 
 use super::acts::Act;
 use super::model::base_name;
-use super::row::{entry, mark, numbered, texts, Look};
+use super::row::{entry, mark, numbered, spaced, texts, Look, ROW_HEIGHT};
 use super::SoulseekPage;
 use crate::ui::kit::{empty, menu_button, toast, Btn, TextStyle as _};
 use crate::ui::shared::{i18n, tr, AskCore as _};
@@ -185,7 +185,7 @@ fn heading(key: &str, cx: &App) -> AnyElement {
     h_flex()
         .flex_row_dir(cx)
         .w_full()
-        .h(px(super::row::ROW_HEIGHT))
+        .h(px(ROW_HEIGHT))
         .px(inset::CONTROL)
         .items_end()
         .pb(inset::CONTROL)
@@ -234,6 +234,7 @@ impl SoulseekPage {
         });
         let direction =
             super::search::direction_button("slsk-up-dir", self.transfers.is_ascending, cx)
+                .last()
                 .on_click(cx.listener(|page, _, _, cx| {
                     page.transfers.is_ascending = !page.transfers.is_ascending;
                     page.rearrange(cx);
@@ -281,22 +282,22 @@ impl SoulseekPage {
                     .on_click(cx.listener(move |page, _, window, cx| {
                         page.cancel_upload(user.clone(), path.clone(), window, cx);
                     }));
-                let look = Look::tall(0, false, false);
+                let look = Look::default();
                 let row = entry(numbered("slsk-up", at), name.clone(), look, cx)
                     .child(mark(IconName::ArrowUp, cx))
                     .child(texts(name, upload_text(upload, &t), cx))
                     .child(cancel);
-                Some(row.test_support().into_any_element())
+                Some(spaced(row, ROW_HEIGHT))
             }
             Line::Download(at) => {
                 let waiting = downloads.get(at)?;
                 let name = base_name(&waiting.path).to_string();
                 let note = t.line([waiting.user.clone(), phase_text(waiting, &t)]);
-                let look = Look::tall(0, false, false);
+                let look = Look::default();
                 let row = entry(numbered("slsk-dl", at), name.clone(), look, cx)
                     .child(mark(IconName::ArrowDown, cx))
                     .child(texts(name, note, cx));
-                Some(row.test_support().into_any_element())
+                Some(spaced(row, ROW_HEIGHT))
             }
         }
     }

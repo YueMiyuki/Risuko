@@ -9,9 +9,9 @@ use gpui_kit::{
     TestSupportExt as _, Window,
 };
 
-use super::button::keep_activation_key;
+use super::button::KeyPress as _;
 use crate::ui::spacing::{gap, inset};
-use crate::ui::theme::{focus_ring, sp, Palette};
+use crate::ui::theme::{sp, Palette};
 
 type OnSelect<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
 
@@ -56,8 +56,11 @@ impl<T: Copy + PartialEq + 'static> Tabs<T> {
 }
 
 fn underline(p: &Palette) -> Div {
-    let line = div().absolute().bottom_0().left_0().right_0().h(px(2.));
-    line.rounded_full().bg(p.primary)
+    let line = div().absolute().bottom_0().h(px(2.));
+    line.left(inset::CHIP)
+        .right(inset::CHIP)
+        .rounded_full()
+        .bg(p.primary)
 }
 
 impl<T: Copy + PartialEq + 'static> RenderOnce for Tabs<T> {
@@ -76,20 +79,20 @@ impl<T: Copy + PartialEq + 'static> RenderOnce for Tabs<T> {
                 .h(px(if segments { 26. } else { 28. }))
                 .rounded(px(6.))
                 .justify_center()
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(move |s| focus_ring(s, &p))
-                .on_key_down(keep_activation_key)
+                .key_press(&p)
                 .cursor_pointer()
                 .text_size(sp(13.))
                 .font_medium()
                 .whitespace_nowrap()
                 .text_color(if on { p.text_1 } else { p.text_3 })
-                .when(segments, |el| {
-                    el.flex_1()
-                        .px(inset::CONTROL)
-                        .when(on, |el| el.bg(p.thumb).shadow(p.shadow_1()))
+                .map(|el| {
+                    if segments {
+                        el.flex_1().px(inset::CONTROL)
+                    } else {
+                        el.px(inset::CHIP)
+                    }
                 })
+                .when(on && segments, |el| el.bg(p.thumb).shadow(p.shadow_1()))
                 .when(on && !segments, |el| {
                     el.font_semibold().child(underline(&p))
                 })
@@ -109,7 +112,7 @@ impl<T: Copy + PartialEq + 'static> RenderOnce for Tabs<T> {
                 if segments {
                     el.p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(p.fill)
                 } else {
-                    el.gap(gap::SECTION)
+                    el.gap(gap::PEER).mx(-inset::CHIP)
                 }
             })
             .children(tabs)

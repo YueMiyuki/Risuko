@@ -5,7 +5,7 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     div, px, uniform_list, AnyElement, App, Context, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _,
 };
 use risuko_core::i18n::ltr_value;
@@ -14,7 +14,7 @@ use risuko_core::utils::format::format_speed;
 use risuko_engine::engine::task::PeerInfo;
 
 use super::DetailPanel;
-use crate::ui::kit::{empty, TextStyle as _};
+use crate::ui::kit::{empty, KeyPress as _, TextStyle as _};
 use crate::ui::shared::{i18n, tr};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::system;
@@ -29,8 +29,12 @@ pub fn trackers(detail: &TaskDetail, cx: &App) -> impl IntoElement {
         let copied = tracker.clone();
         div()
             .id(SharedString::from(format!("detail-tracker-{index}")))
-            .w_full()
-            .py(inset::CHIP)
+            .role(Role::Button)
+            .aria_label(tracker.clone())
+            .p(inset::CHIP)
+            .mx(-inset::CHIP)
+            .rounded(px(6.))
+            .key_press(&p)
             .truncate()
             .text_size(sp(12.))
             .text_color(p.text_2)

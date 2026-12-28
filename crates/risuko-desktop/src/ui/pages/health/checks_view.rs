@@ -12,12 +12,12 @@ use risuko_core::health::{HealthCheck, HealthStatus};
 use super::checks::{Checks, Section};
 use super::report::{rank, status_label, Fix, Run};
 use crate::ui::kit::{
-    fold_mark, icon, keep_activation_key, problem, scroll_edge, Btn, Group, TextStyle as _,
+    fold_mark, icon, problem, scroll_edge, Btn, Group, KeyPress as _, TextStyle as _,
 };
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{i18n, tr};
 use crate::ui::spacing::{gap, inset, page_inset};
-use crate::ui::theme::{focus_ring, sp, Palette};
+use crate::ui::theme::{sp, Palette};
 
 // Check rows start under the name of their group
 const INDENT: f32 = 22.;
@@ -93,13 +93,13 @@ impl Checks {
             .flex_1()
             .min_w_0()
             .h(px(28.))
+            .px(inset::CHIP)
+            .mx(-inset::CHIP)
             .gap(gap::PEER)
             .rounded(px(6.))
             .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |s| focus_ring(s, &p))
-            .on_key_down(keep_activation_key)
+            .hover(move |s| s.bg(p.fill))
+            .key_press(&p)
             .on_click(cx.listener(move |checks, _, _, cx| checks.toggle(index, cx)))
             .child(icon(fold_mark(is_open), 14., cx).text_color(p.text_3))
             .child(div().min_w_0().truncate().heading(&p).child(name))
@@ -111,6 +111,7 @@ impl Checks {
             IconName::RefreshCw,
             tr("health.run-group", cx),
         )
+        .last()
         .busy(section.is_busy())
         .on_click(cx.listener(move |checks, _, window, cx| {
             checks.run(index, Run::Quick, window, cx);

@@ -46,8 +46,9 @@ impl SavedLogins {
 
 fn login_row(index: usize, login: &SavedLogin, cx: &Context<SavedLogins>) -> impl IntoElement {
     let p = Palette::current(cx);
-    let account = ltr_value(i18n(cx).locale(), &login.account);
-    let account = format!("{} \u{b7} {account}", login.protocol.to_ascii_uppercase());
+    let locale = i18n(cx);
+    let account = ltr_value(locale.locale(), &login.account);
+    let account = locale.line([login.protocol.to_ascii_uppercase(), account]);
     v_flex()
         .id(SharedString::from(format!("login-{index}")))
         .w_full()

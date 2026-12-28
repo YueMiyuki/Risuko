@@ -2,7 +2,7 @@ use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::App;
 use risuko_core::tasks::{TaskQuery, TaskSort, TaskState, TaskView};
 
-use super::acts::{can_edit, can_schedule, toggle_label};
+use super::acts::{can_edit, can_schedule, delete_label, toggle_label};
 use crate::shell::{Command, ListAct, TaskAct};
 use crate::ui::kit::MenuItems as _;
 use crate::ui::shared::i18n;
@@ -46,12 +46,7 @@ pub fn task_menu(task: &TaskView, cx: &App) -> NativeMenu {
     if task.can_check_files {
         menu = item(menu, "task.check-files", TaskAct::CheckFiles);
     }
-    let delete = if task.state.is_stopped() {
-        "task.remove-record"
-    } else {
-        "task.delete-task"
-    };
-    item(menu.separator(), delete, TaskAct::Delete)
+    item(menu.separator(), delete_label(task.state), TaskAct::Delete)
 }
 
 pub fn selection_menu(cx: &App) -> NativeMenu {

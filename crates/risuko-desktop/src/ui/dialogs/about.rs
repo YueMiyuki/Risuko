@@ -3,14 +3,14 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::{
     div, img, px, App, AppContext as _, Context, DismissEvent, Div, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
-    Window,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Window,
 };
 use risuko_core::utils::format::current_year;
 
 use crate::shell::{os_services, update};
 use crate::ui::kit::modal::{self, Dialog, Leave};
-use crate::ui::kit::{dialog_card, scrolling, Btn, Group, NavItem, Row, TextStyle as _};
+use crate::ui::kit::{dialog_card, Btn, Group, NavItem, Row, TextStyle as _};
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{core, i18n, tr};
 use crate::ui::spacing::{gap, inset};
@@ -222,7 +222,12 @@ impl Render for About {
         let who = identity(icon_size, cx);
         let (facts, links) = (self.facts(cx), links(cx));
         let card = dialog_card("about-dialog", "Risuko", width, cx);
-        let content = scrolling("about-scroll").gap(gap::REGION);
+        let content = v_flex()
+            .id("about-scroll")
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(inset::DIALOG)
+            .gap(gap::REGION);
         let card = if is_wide {
             let who = who
                 .flex_shrink_0()
@@ -230,12 +235,7 @@ impl Render for About {
                 .p(inset::DIALOG)
                 .bg(p.surface_1)
                 .rounded_s(px(13.), cx);
-            let content = v_flex()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .p(inset::DIALOG)
-                .child(content.child(facts).child(links));
+            let content = content.flex_1().min_w_0().child(facts).child(links);
             card.child(
                 h_flex()
                     .flex_row_dir(cx)
@@ -245,9 +245,7 @@ impl Render for About {
                     .child(content),
             )
         } else {
-            let content = content.p(inset::WELL);
-            card.p(inset::CONTROL)
-                .child(content.child(who).child(facts).child(links))
+            card.child(content.child(who).child(facts).child(links))
         };
         v_flex().min_h_0().track_focus(&self.focus).child(card)
     }

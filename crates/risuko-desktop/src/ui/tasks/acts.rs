@@ -30,6 +30,14 @@ pub fn toggle_label(state: TaskState) -> &'static str {
     }
 }
 
+pub fn delete_label(state: TaskState) -> &'static str {
+    if state.is_stopped() {
+        "task.remove-record"
+    } else {
+        "task.delete-task"
+    }
+}
+
 pub fn can_edit(task: &TaskView) -> bool {
     !matches!(task.state, TaskState::Complete | TaskState::Removed)
 }

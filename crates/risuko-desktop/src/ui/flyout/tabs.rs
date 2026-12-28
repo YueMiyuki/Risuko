@@ -10,10 +10,10 @@ use gpui_kit::{
 use risuko_core::tasks::TaskFilter;
 
 use super::Flyout;
-use crate::ui::kit::{icon, keep_activation_key, TIP_DELAY};
+use crate::ui::kit::{icon, KeyPress as _, TIP_DELAY};
 use crate::ui::shared::tr;
 use crate::ui::spacing::{gap, inset};
-use crate::ui::theme::{focus_ring, sp, Palette};
+use crate::ui::theme::{sp, Palette};
 
 const TABS: [(TaskFilter, &str, &str, IconName); 5] = [
     (
@@ -93,10 +93,7 @@ impl Flyout {
                     .justify_center()
                     .gap(gap::BOUND)
                     .rounded(px(6.))
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(move |s| focus_ring(s, &p))
-                    .on_key_down(keep_activation_key)
+                    .key_press(&p)
                     .text_size(sp(11.5))
                     .font_medium()
                     .text_color(if is_on { p.text_1 } else { p.text_3 })

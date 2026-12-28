@@ -8,7 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, transparent_black, App, ClickEvent, ElementId, Hsla, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    StatefulInteractiveElement, Styled as _, TestSupportExt as _, Window,
 };
 
 use super::icon::{fold_mark, icon, spinner};
@@ -71,6 +71,14 @@ enum Shape {
     Icon,
 }
 
+// The side a quiet button sticks out on, so that its content ends where the fields do
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hang {
+    None,
+    Start,
+    End,
+}
+
 #[derive(IntoElement)]
 pub struct Btn {
     id: ElementId,
@@ -81,7 +89,7 @@ pub struct Btn {
     look: Look,
     state: State,
     selected: bool,
-    hangs: bool,
+    hang: Hang,
     height: f32,
     on_click: Option<OnClick>,
 }
@@ -97,7 +105,7 @@ impl Btn {
             look: Look::Fill,
             state: State::Ready,
             selected: false,
-            hangs: false,
+            hang: Hang::None,
             height: 30.,
             on_click: None,
         }
@@ -121,15 +129,13 @@ impl Btn {
         self
     }
 
-    // The last button of a row: its picture ends where other controls end
-    pub fn last(mut self) -> Self {
-        self.hangs = true;
+    pub fn first(mut self) -> Self {
+        self.hang = Hang::Start;
         self
     }
 
-    // A quiet button in a column of fields: its content starts where they do
-    pub fn first(mut self) -> Self {
-        self.hangs = true;
+    pub fn last(mut self) -> Self {
+        self.hang = Hang::End;
         self
     }
 
@@ -208,8 +214,21 @@ impl Selectable for Btn {
     }
 }
 
-// A press on a focused button must not also reach the dialog around it
-pub fn keep_activation_key(event: &KeyDownEvent, _: &mut Window, cx: &mut App) {
+// What a line with a click needs to work without a mouse
+pub trait KeyPress: StatefulInteractiveElement + Sized {
+    fn key_press(self, p: &Palette) -> Self {
+        let color = p.primary;
+        self.focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| focus_ring(s, color))
+            .on_key_down(keep_activation_key)
+    }
+}
+
+impl<T: StatefulInteractiveElement> KeyPress for T {}
+
+// A press on a focused button must not also reach what is around it
+fn keep_activation_key(event: &KeyDownEvent, _: &mut Window, cx: &mut App) {
     if matches!(event.keystroke.key.as_str(), "enter" | "space") {
         cx.stop_propagation();
     }
@@ -222,6 +241,20 @@ impl RenderOnce for Btn {
         let ready = self.state == State::Ready;
         let square = self.shape == Shape::Icon;
         let glyph = if self.height <= 24. { 13. } else { 15. };
+        let side = if self.hang == Hang::None {
+            inset::WELL
+        } else {
+            inset::CONTROL
+        };
+        let out = if square {
+            px((self.height - glyph) / 2.)
+        } else {
+            side
+        };
+        let ring = match self.look {
+            Look::Primary | Look::Danger => paint.label,
+            Look::Fill | Look::Quiet | Look::QuietDanger => p.primary,
+        };
         let spin = ElementId::from((self.id.clone(), "spin"));
         let name = match &self.tip {
             Some(tip) if !square => format!("{tip}: {}", self.label).into(),
@@ -254,15 +287,16 @@ impl RenderOnce for Btn {
                 el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .tooltip_show_delay(TIP_DELAY)
             })
-            .when(!square, |el| el.px(inset::WELL))
-            .when(self.hangs && square, |el| {
-                el.me(px((glyph - self.height) / 2.), cx)
+            .when(!square, |el| el.px(side))
+            .map(|el| match self.hang {
+                Hang::None => el,
+                Hang::Start => el.ms(-out, cx),
+                Hang::End => el.me(-out, cx),
             })
-            .when(self.hangs && !square, |el| el.ms(-inset::WELL, cx))
             .when(self.state != State::Off, |el| {
                 el.focusable()
                     .tab_stop(true)
-                    .focus_visible(move |s| focus_ring(s, &p))
+                    .focus_visible(move |s| focus_ring(s, ring))
             })
             .hover(move |s| {
                 if ready {

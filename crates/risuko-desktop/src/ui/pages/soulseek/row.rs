@@ -6,9 +6,10 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{h_flex, v_flex, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, Div, ElementId, FocusHandle, InteractiveElement as _, ParentElement as _, Role,
-    ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    UniformListScrollHandle, Window,
+    div, px, AnyElement, App, Div, ElementId, FocusHandle, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, Role, ScrollStrategy, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, UniformListScrollHandle,
+    Window,
 };
 
 use crate::ui::kit::{fold_mark, icon, TextStyle as _};
@@ -17,6 +18,7 @@ use crate::ui::theme::Palette;
 
 pub const ROW_HEIGHT: f32 = 44.;
 pub const TREE_ROW_HEIGHT: f32 = 30.;
+pub const MARK: f32 = 15.;
 const INDENT: f32 = 20.;
 
 pub struct Cursor {
@@ -94,22 +96,21 @@ pub fn tick(id: impl Into<ElementId>, state: Chosen, label: impl Into<SharedStri
         .tab_stop(false)
 }
 
+#[derive(Default)]
 pub struct Look {
     pub is_chosen: bool,
     pub is_at: bool,
     pub depth: usize,
-    pub height: f32,
 }
 
-impl Look {
-    pub fn tall(depth: usize, is_chosen: bool, is_at: bool) -> Self {
-        Self {
-            is_chosen,
-            is_at,
-            depth,
-            height: ROW_HEIGHT,
-        }
-    }
+// Chosen neighbours stay apart, and a list keeps rows of one height
+pub fn spaced(row: Stateful<Div>, height: f32) -> AnyElement {
+    div()
+        .w_full()
+        .h(px(height))
+        .py(gap::BOUND / 2.)
+        .child(row.test_support())
+        .into_any_element()
 }
 
 pub fn entry(
@@ -127,8 +128,7 @@ pub fn entry(
         .aria_label(label.into())
         .aria_selected(look.is_chosen)
         .group("slsk-row")
-        .w_full()
-        .h(px(look.height))
+        .size_full()
         .ps(start, cx)
         .pe(inset::CONTROL, cx)
         .gap(gap::PEER)
@@ -167,7 +167,7 @@ pub fn texts(name: impl Into<SharedString>, note: impl Into<SharedString>, cx: &
 }
 
 pub fn mark(name: IconName, cx: &App) -> Icon {
-    icon(name, 15., cx).text_color(Palette::current(cx).text_3)
+    icon(name, MARK, cx).text_color(Palette::current(cx).text_3)
 }
 
 pub fn chevron(is_open: bool, cx: &App) -> Icon {

@@ -12,7 +12,7 @@ use risuko_core::settings::Setting;
 use serde_json::{json, Value};
 
 use super::parts::{at_end, warning, Synced};
-use crate::ui::kit::{text_field, toast, Btn, Row, TextStyle as _};
+use crate::ui::kit::{text_field, toast, unbroken, Btn, Row, TextStyle as _};
 use crate::ui::paragraph::paragraph;
 use crate::ui::settings::change;
 use crate::ui::shared::{i18n, prefs, tr};
@@ -232,7 +232,8 @@ impl UsenetLimits {
                 ("hours", &shown(limits.max_active_seconds, 3600)),
             ],
         );
-        locale.line(first.split(" · ").chain(second.split(" · ")))
+        let facts = first.split(" · ").chain(second.split(" · "));
+        locale.line(facts.map(unbroken))
     }
 
     fn editor(&self, cx: &mut Context<Self>) -> impl IntoElement {

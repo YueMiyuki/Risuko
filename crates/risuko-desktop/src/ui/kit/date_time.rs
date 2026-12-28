@@ -309,8 +309,10 @@ impl Calendar {
             .id("calendar-days")
             .focusable()
             .tab_stop(true)
+            .p(inset::CHIP)
+            .m(-inset::CHIP)
             .rounded(px(7.))
-            .focus_visible(move |s| focus_ring(s, &p))
+            .focus_visible(move |s| focus_ring(s, p.primary))
             .on_key_down(move |event, window, cx| {
                 let _ = field.update(cx, |field, cx| field.on_key(event, window, cx));
             })
