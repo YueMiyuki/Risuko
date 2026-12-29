@@ -8,9 +8,6 @@ on:
 permissions:
   contents: read
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -27,38 +24,15 @@ jobs:
     outputs:
       run: ${{ steps.check.outputs.run }}
     steps:
-      - name: Check PR workflow runs
-        id: check
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" != "push" ]]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
-          workflow_file=$(basename "${GITHUB_WORKFLOW_REF%@*}")
-          shas="$GITHUB_SHA"
-          if pr_shas=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
-            --jq '.[] | select(.merged_at != null and .base.ref == env.GITHUB_REF_NAME) | .head.sha' 2>/dev/null); then
-            if [[ -n "$pr_shas" ]]; then
-              shas=$(printf '%s\n%s\n' "$shas" "$pr_shas" | sort -u)
-            fi
-          fi
-
-          while IFS= read -r sha; do
-            [[ -z "$sha" ]] && continue
-            ran=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file/runs?head_sha=$sha&event=pull_request&per_page=20" \
-              --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or (.status == "completed" and .conclusion == "success"))] | length' 2>/dev/null || echo 0)
-            if [[ "$ran" -gt 0 ]]; then
-              echo "Skipping: $workflow_file already ran on PR head $sha"
-              echo "run=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done <<< "$shas"
-
-          echo "run=true" >> "$GITHUB_OUTPUT"
+      - id: check
+        uses: ./.github/actions/gate
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
   checks:
     name: Checks (lint, locales, config keys, scripts)
@@ -109,38 +83,26 @@ jobs:
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 60
-    env:
-      SCCACHE_ENABLED: ${{ (github.event_name == 'pull_request' && secrets.R2_CACHE_RO_ACCESS_KEY_ID != '' && secrets.R2_CACHE_RO_SECRET_ACCESS_KEY != '') || (github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID != '' && secrets.R2_CACHE_SECRET_ACCESS_KEY != '') }}
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          toolchain: nightly-2026-10-22
+          node-version: 24
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust-target
+        with:
           components: rustfmt, clippy
-
-      - name: Cache cargo registry and build
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926
-        with:
-          workspaces: "crates -> target"
-          key: ci
-          cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
-
-      - name: Setup sccache on the R2 build cache
-        if: env.SCCACHE_ENABLED == 'true'
-        uses: ./.github/actions/setup-sccache
-        with:
-          access-key-id: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID || '' }}
-          secret-access-key: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_SECRET_ACCESS_KEY || '' }}
-          read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
-          read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
-
-      - name: Setup fast linker and parallel rustc frontend
-        uses: ./.github/actions/setup-fast-linker
+          cache-key: ci
+          sccache-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+          sccache-read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
+          sccache-read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
 
       - name: Install Linux build dependencies
         shell: bash
@@ -158,15 +120,15 @@ jobs:
 
       - name: Format
         working-directory: crates
-        run: cargo fmt --all --check
+        run: node ../scripts/cargo-env.mjs cargo fmt --all --check
 
       - name: Clippy
         working-directory: crates
-        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+        run: node ../scripts/cargo-env.mjs cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Tests
         working-directory: crates
-        run: cargo test --workspace --exclude risuko-napi --lib --bins --tests --locked --no-fail-fast
+        run: node ../scripts/cargo-env.mjs cargo test --workspace --exclude risuko-napi --lib --bins --tests --locked --no-fail-fast
 
   rust-desktop:
     name: Rust tests (${{ matrix.os }})
@@ -174,59 +136,10 @@ jobs:
     if: needs.gate.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
-    env:
-      SCCACHE_ENABLED: ${{ (github.event_name == 'pull_request' && secrets.R2_CACHE_RO_ACCESS_KEY_ID != '' && secrets.R2_CACHE_RO_SECRET_ACCESS_KEY != '') || (github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID != '' && secrets.R2_CACHE_SECRET_ACCESS_KEY != '') }}
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
-    steps:
-      - name: Check out Git repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
-        with:
-          toolchain: nightly-2026-10-22
-          components: clippy
-
-      - name: Cache cargo registry and build
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926
-        with:
-          workspaces: "crates -> target"
-          key: ci-${{ matrix.os }}
-          cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
-
-      - name: Setup sccache on the R2 build cache
-        if: env.SCCACHE_ENABLED == 'true'
-        uses: ./.github/actions/setup-sccache
-        with:
-          access-key-id: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID || '' }}
-          secret-access-key: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_SECRET_ACCESS_KEY || '' }}
-          read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
-          read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
-
-      - name: Setup fast linker and parallel rustc frontend
-        uses: ./.github/actions/setup-fast-linker
-
-      - name: Clippy
-        working-directory: crates
-        run: cargo clippy --workspace --locked --all-targets -- -D warnings
-
-      - name: Tests
-        working-directory: crates
-        run: cargo test -p risuko-util -p risuko-http -p risuko-bt -p risuko-ed2k -p risuko-slsk -p risuko-engine -p risuko-share -p risuko-core -p risuko-desktop --locked --no-fail-fast
-
-  android:
-    name: Android (unit tests, arm64 debug APK & CLI)
-    needs: gate
-    if: needs.gate.outputs.run == 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    env:
-      SCCACHE_ENABLED: ${{ (github.event_name == 'pull_request' && secrets.R2_CACHE_RO_ACCESS_KEY_ID != '' && secrets.R2_CACHE_RO_SECRET_ACCESS_KEY != '') || (github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID != '' && secrets.R2_CACHE_SECRET_ACCESS_KEY != '') }}
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -238,70 +151,57 @@ jobs:
         with:
           node-version: 24
 
-      - name: Setup Java
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust-target
         with:
-          distribution: temurin
-          java-version: 17
+          components: clippy
+          cache-key: ci-${{ matrix.os }}
+          sccache-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+          sccache-read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
+          sccache-read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
 
-      - name: Cache Gradle dependencies
-        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
+      - name: Clippy
+        working-directory: crates
+        run: node ../scripts/cargo-env.mjs cargo clippy --workspace --locked --all-targets -- -D warnings
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+      - name: Tests
+        working-directory: crates
+        run: node ../scripts/cargo-env.mjs cargo test -p risuko-util -p risuko-http -p risuko-bt -p risuko-ed2k -p risuko-slsk -p risuko-engine -p risuko-share -p risuko-core -p risuko-desktop --locked --no-fail-fast
+
+  android:
+    name: Android (unit tests, arm64 debug APK & CLI)
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          packages: platform-tools
+          persist-credentials: false
 
-      - name: Cache Android SDK packages
-        id: android-sdk-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          path: |
-            ${{ env.ANDROID_HOME }}/platforms/android-36
-            ${{ env.ANDROID_HOME }}/build-tools/36.0.0
-            ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
-          key: android-sdk-${{ runner.os }}-p36-bt36.0.0-ndk27.2.12479018
+          node-version: 24
 
-      - name: Install Android SDK packages
-        if: steps.android-sdk-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          sdkmanager \
-            "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;27.2.12479018"
+      - name: Setup Android
+        uses: ./.github/actions/setup-android
 
-      - name: Setup Rust Android target
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust-target
         with:
-          toolchain: nightly-2026-10-22
-          targets: aarch64-linux-android
-
-      - name: Cache cargo registry
-        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926
-        with:
-          workspaces: "crates -> target"
-          key: ci-android
-          cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
-
-      - name: Setup sccache on the R2 build cache
-        if: env.SCCACHE_ENABLED == 'true'
-        uses: ./.github/actions/setup-sccache
-        with:
-          access-key-id: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID || '' }}
-          secret-access-key: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_SECRET_ACCESS_KEY || '' }}
-          read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
-          read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
+          target: aarch64-linux-android
+          components: ""
+          cache-key: ci-android
+          sccache-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+          sccache-read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
+          sccache-read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
 
       - name: Android unit tests and debug APK
         run: node scripts/android-env.mjs ./android/gradlew -p android :app:testArm64DebugUnitTest :app:assembleArm64Debug
-        env:
-          ANDROID_NDK_VERSION: 27.2.12479018
-          ANDROID_API_LEVEL: 24
 
       - name: Build Android CLI (arm64)
         run: node scripts/android-env.mjs cargo build --manifest-path crates/Cargo.toml --locked --target aarch64-linux-android -p risuko-cli
-        env:
-          ANDROID_NDK_VERSION: 27.2.12479018
-          ANDROID_API_LEVEL: 24

@@ -2,55 +2,29 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
 	codesignArgs,
-	isDiskImage,
-	isStapleable,
 	notaryCredentialArgs,
 	parseNotaryResult,
-	signingIdentity,
 } from "./macos-sign.mjs";
 
-test("signingIdentity trims and defaults to empty", () => {
-	assert.equal(signingIdentity({}), "");
-	assert.equal(
-		signingIdentity({
-			APPLE_SIGNING_IDENTITY: "  Developer ID Application: A (T)  ",
-		}),
-		"Developer ID Application: A (T)",
-	);
-});
-
-test("notaryCredentialArgs prefers a keychain profile", () => {
+test("notary credentials are a keychain profile or a complete API key", () => {
+	const key = {
+		APPLE_API_KEY_PATH: "/k.p8",
+		APPLE_API_KEY_ID: "ID",
+		APPLE_API_ISSUER: "ISS",
+	};
 	assert.deepEqual(
-		notaryCredentialArgs({
-			APPLE_NOTARY_PROFILE: "risuko-notary",
-			APPLE_API_KEY_PATH: "/k.p8",
-			APPLE_API_KEY_ID: "ID",
-			APPLE_API_ISSUER: "ISS",
-		}),
+		notaryCredentialArgs({ ...key, APPLE_NOTARY_PROFILE: "risuko-notary" }),
 		["--keychain-profile", "risuko-notary"],
 	);
-});
-
-test("notaryCredentialArgs uses a complete API key", () => {
-	assert.deepEqual(
-		notaryCredentialArgs({
-			APPLE_API_KEY_PATH: "/k.p8",
-			APPLE_API_KEY_ID: "ID",
-			APPLE_API_ISSUER: "ISS",
-		}),
-		["--key", "/k.p8", "--key-id", "ID", "--issuer", "ISS"],
-	);
-});
-
-test("notaryCredentialArgs returns null for missing or partial credentials", () => {
-	assert.equal(notaryCredentialArgs({}), null);
-	assert.equal(
-		notaryCredentialArgs({
-			APPLE_API_KEY_PATH: "/k.p8",
-			APPLE_API_KEY_ID: "ID",
-		}),
-		null,
-	);
+	assert.deepEqual(notaryCredentialArgs(key), [
+		"--key",
+		"/k.p8",
+		"--key-id",
+		"ID",
+		"--issuer",
+		"ISS",
+	]);
+	assert.equal(notaryCredentialArgs({ ...key, APPLE_API_ISSUER: "" }), null);
 	assert.equal(notaryCredentialArgs({ APPLE_NOTARY_PROFILE: "  " }), null);
 });
 
@@ -81,26 +55,6 @@ test("codesignArgs uses the hardened runtime for code but not disk images", () =
 		"Dev ID",
 		"/x/Risuko_1.0.0_arm64.dmg",
 	]);
-});
-
-test("isDiskImage and isStapleable classify artifacts", () => {
-	assert.equal(isDiskImage("/x/a.DMG"), true);
-	assert.equal(isDiskImage("/x/Risuko.app"), false);
-	assert.equal(isStapleable("/x/Risuko.app"), true);
-	assert.equal(isStapleable("/x/Risuko.app/"), true);
-	assert.equal(isStapleable("/x/a.dmg"), true);
-	assert.equal(isStapleable("/x/a.pkg"), true);
-	assert.equal(isStapleable("/x/risuko"), false);
-	assert.equal(isStapleable("/x/a.zip"), false);
-});
-
-test("parseNotaryResult reads a JSON result", () => {
-	assert.deepEqual(
-		parseNotaryResult(
-			'{"id":"abc","status":"Accepted","message":"Processing complete"}\n',
-		),
-		{ id: "abc", status: "Accepted" },
-	);
 });
 
 test("parseNotaryResult takes the last JSON line after progress output", () => {

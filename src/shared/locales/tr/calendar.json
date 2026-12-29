@@ -1,0 +1,6 @@
+{
+	"months": "Ocak|Şubat|Mart|Nisan|Mayıs|Haziran|Temmuz|Ağustos|Eylül|Ekim|Kasım|Aralık",
+	"title": "{{month}} {{year}}",
+	"weekdays": "Paz|Pzt|Sal|Çar|Per|Cum|Cmt",
+	"first-weekday": "1"
+}

@@ -1,7 +1,9 @@
-pub mod download;
-pub mod peer;
-pub(crate) mod swarm;
-pub mod types;
+pub(crate) mod download;
+mod http;
+pub(crate) mod link;
+mod sources;
+mod swarm;
+mod worker;
 
-pub use download::run_gnutella_download;
-pub use types::{is_gnutella_uri, parse_gnutella_uri};
+pub(crate) use download::run_gnutella_download;
+pub(crate) use link::{is_gnutella_uri, parse_gnutella_uri};

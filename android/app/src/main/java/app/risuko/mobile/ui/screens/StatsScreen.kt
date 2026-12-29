@@ -1,545 +1,229 @@
 package app.risuko.mobile.ui.screens
 
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.ElevatedCard
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.drawText
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
-import app.risuko.mobile.bridge.optCleanString
+import app.risuko.mobile.bridge.StatsTimeline
+import app.risuko.mobile.bridge.Texts
+import app.risuko.mobile.ui.RisukoIcons
+import app.risuko.mobile.ui.WhileVisible
+import app.risuko.mobile.ui.theme.Chips
+import app.risuko.mobile.ui.theme.EmptyState
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
-import org.json.JSONArray
-import kotlin.math.ceil
-import kotlin.math.floor
+import app.risuko.mobile.ui.theme.LocalAccents
+import app.risuko.mobile.ui.theme.Panel
+import app.risuko.mobile.ui.theme.ScreenBar
+import app.risuko.mobile.ui.theme.Segmented
 
-private data class StatsRangeOption(val key: String, val fallback: String, val preset: String)
+private val Presets = listOf("1d", "7d", "30d", "6mo", "1yr")
+private const val ALL = "all"
 
-private val statsRanges = listOf(
-    StatsRangeOption("stats.preset-1d", "1d", "1d"),
-    StatsRangeOption("stats.preset-7d", "7d", "7d"),
-    StatsRangeOption("stats.preset-30d", "30d", "30d"),
-    StatsRangeOption("stats.preset-6mo", "6mo", "6mo"),
-    StatsRangeOption("stats.preset-1yr", "1yr", "1yr"),
-)
-
-internal data class AxisLabelPlacement(val index: Int, val leftPx: Float)
-
-internal fun selectAxisLabels(
-    centers: FloatArray,
-    widths: FloatArray,
-    labels: List<String>,
-    plotWidth: Float,
-    minGap: Float,
-): List<AxisLabelPlacement> {
-    val n = minOf(centers.size, widths.size, labels.size)
-    if (n == 0 || plotWidth <= 0f) return emptyList()
-
-    val candidates = mutableListOf<Int>()
-    var runStart = 0
-    while (runStart < n) {
-        val lbl = labels[runStart]
-        var runEnd = runStart
-        while (runEnd + 1 < n && labels[runEnd + 1] == lbl) {
-            runEnd += 1
-        }
-        val rep = if (runEnd + 1 == n) runEnd else (runStart + runEnd) / 2
-        candidates.add(rep)
-        runStart = runEnd + 1
-    }
-
-    val m = candidates.size
-    var maxW = 1f
-    for (idx in candidates) {
-        if (widths[idx] > maxW) maxW = widths[idx]
-    }
-    val gap = minGap.coerceAtLeast(4f)
-    val maxLabels = floor(((plotWidth + gap) / (maxW + gap)).toDouble()).toInt().coerceAtLeast(1)
-    val stride = ceil(m.toDouble() / maxLabels.toDouble()).toInt().coerceAtLeast(1)
-
-    val picked = mutableListOf<AxisLabelPlacement>()
-    var allowedRight = Float.POSITIVE_INFINITY
-    for (k in (m - 1) downTo 0) {
-        if ((m - 1 - k) % stride != 0) continue
-        val idx = candidates[k]
-        val w = widths[idx]
-        val left = (centers[idx] - w * 0.5f).coerceIn(0f, (plotWidth - w).coerceAtLeast(0f))
-        if (left + w <= allowedRight) {
-            picked.add(AxisLabelPlacement(idx, left))
-            allowedRight = left - gap
-        }
-    }
-    picked.reverse()
-    return picked
+// The chosen range, for one protocol or for all of them
+internal class Traffic(
+    val bucketLabels: List<String>,
+    val volume: List<Long>,
+    val slotLabels: List<String>,
+    val down: List<Long>,
+    val up: List<Long>,
+    val received: Long,
+    val peakDown: Long,
+    val peakUp: Long,
+    val averageDown: Long,
+) {
+    val isEmpty get() = received == 0L && down.all { it == 0L } && up.all { it == 0L }
 }
 
-private data class VolumeBucketPoint(val label: String, val bytes: Long)
-private data class SpeedSlotPoint(val label: String, val download: Long, val upload: Long)
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun StatsScreen(
-    state: RisukoUiState,
-    viewModel: RisukoViewModel,
-) {
-    var selectedRange by remember { mutableStateOf(statsRanges[2]) }
-    var selectedProtocol by remember { mutableStateOf("all") }
-
-    LaunchedEffect(selectedRange) {
-        viewModel.refreshStats(selectedRange.preset)
+internal fun trafficOf(timeline: StatsTimeline, protocol: String): Traffic {
+    val isAll = protocol == ALL
+    val volume = timeline.buckets.map { bucket ->
+        if (isAll) bucket.total else bucket.protocols.filter { it.protocol == protocol }.sumOf { it.receivedBytes }
     }
-
-    val stats = state.statsView
-    val bucketsArr = stats?.optJSONArray("buckets") ?: JSONArray()
-    val speedArr = stats?.optJSONArray("speedSlots") ?: JSONArray()
-    val protoArr = stats?.optJSONArray("protocolTotals") ?: JSONArray()
-
-    val protocols = buildList {
-        add("all")
-        for (i in 0 until protoArr.length()) {
-            protoArr.optJSONObject(i)?.optCleanString("protocol")?.takeIf { it.isNotBlank() }?.let { add(it) }
-        }
-    }.distinct()
-
-    val effectiveProtocol = if (selectedProtocol in protocols) selectedProtocol else "all"
-
-    val volumeBuckets = buildList {
-        for (i in 0 until bucketsArr.length()) {
-            val b = bucketsArr.optJSONObject(i) ?: continue
-            val label = b.optCleanString("label")
-            val bytes = if (effectiveProtocol == "all") {
-                b.optLong("total", 0L)
-            } else {
-                val ps = b.optJSONArray("protocols") ?: JSONArray()
-                (0 until ps.length()).sumOf { idx ->
-                    val p = ps.optJSONObject(idx)
-                    if (p?.optCleanString("protocol") == effectiveProtocol) p.optLong("receivedBytes", 0L) else 0L
-                }
-            }
-            add(VolumeBucketPoint(label, bytes))
-        }
+    val down = timeline.speeds.map { slot ->
+        if (isAll) slot.download else slot.protocols.filter { it.protocol == protocol }.sumOf { it.download }
     }
-
-    val speedSeries = buildList {
-        for (i in 0 until speedArr.length()) {
-            val pt = speedArr.optJSONObject(i) ?: continue
-            val label = pt.optCleanString("label")
-            if (effectiveProtocol == "all") {
-                add(SpeedSlotPoint(label, pt.optLong("downloadSpeed", 0L), pt.optLong("uploadSpeed", 0L)))
-            } else {
-                val ps = pt.optJSONArray("protocols") ?: JSONArray()
-                var dl = 0L
-                var ul = 0L
-                for (j in 0 until ps.length()) {
-                    val p = ps.optJSONObject(j) ?: continue
-                    if (p.optCleanString("protocol") == effectiveProtocol) {
-                        dl += p.optLong("downloadSpeed", 0L)
-                        ul += p.optLong("uploadSpeed", 0L)
-                    }
-                }
-                add(SpeedSlotPoint(label, dl, ul))
-            }
-        }
+    val up = timeline.speeds.map { slot ->
+        if (isAll) slot.upload else slot.protocols.filter { it.protocol == protocol }.sumOf { it.upload }
     }
-
-    val totalDownloaded = volumeBuckets.sumOf { it.bytes }
-    val maxBucketBytes = volumeBuckets.maxOfOrNull { it.bytes } ?: 0L
-    val peakDl = if (effectiveProtocol == "all") {
-        maxOf(stats?.optLong("peakDownloadSpeed", 0L) ?: 0L, speedSeries.maxOfOrNull { it.download } ?: 0L)
-    } else {
-        speedSeries.maxOfOrNull { it.download } ?: 0L
+    // The core's figures cover every protocol, so one protocol is worked out from its slots
+    val busy = down.filter { it > 0 }
+    val average = when {
+        isAll -> timeline.averageDownloadSpeed
+        busy.isEmpty() -> 0
+        else -> busy.sum() / busy.size
     }
-    val avgDl = if (effectiveProtocol == "all") {
-        stats?.optLong("avgDownloadSpeed", 0L) ?: 0L
-    } else {
-        val active = speedSeries.filter { it.download > 0L }
-        if (active.isNotEmpty()) active.sumOf { it.download } / active.size else 0L
-    }
-
-    val textMeasurer = rememberTextMeasurer()
-    val axisLabelStyle = MaterialTheme.typography.labelSmall.copy(
-        fontSize = 10.sp,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    val peak = down.maxOrNull() ?: 0
+    return Traffic(
+        bucketLabels = timeline.buckets.map { it.label },
+        volume = volume,
+        slotLabels = timeline.speeds.map { it.label },
+        down = down,
+        up = up,
+        received = volume.sum(),
+        peakDown = if (isAll) maxOf(peak, timeline.peakDownloadSpeed) else peak,
+        peakUp = up.maxOrNull() ?: 0,
+        averageDown = average,
     )
+}
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        TopAppBar(title = { Text(state.t("app.nav-stats", "Stats")) })
+private fun protocolName(texts: Texts, protocol: String) = when (protocol) {
+    "media", "unknown", "other" -> texts.t("stats.protocol-$protocol")
+    else -> protocol.uppercase()
+}
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(Inset.Page),
-            verticalArrangement = Arrangement.spacedBy(Gap.Section),
-        ) {
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
-                ) {
-                    for (opt in statsRanges) {
-                        FilterChip(
-                            selected = selectedRange == opt,
-                            onClick = { selectedRange = opt },
-                            label = { Text(state.t(opt.key, opt.fallback)) },
+@Composable
+fun StatsScreen(texts: Texts, viewModel: RisukoViewModel) {
+    val preset by viewModel.stats.preset.collectAsState()
+    val timeline by viewModel.stats.timeline.collectAsState()
+    var chosen by rememberSaveable { mutableStateOf(ALL) }
+    WhileVisible(Unit) { viewModel.stats.watch() }
+
+    ScreenBar(texts.t("app.nav-stats"))
+    Segmented(
+        Presets.map { it to texts.t("stats.preset-$it") },
+        preset,
+        Modifier.padding(horizontal = Inset.Page, vertical = Gap.Peer),
+    ) { viewModel.stats.show(it) }
+
+    val answer = timeline
+    if (answer == null) {
+        LinearProgressIndicator(Modifier.fillMaxWidth().padding(Inset.Page))
+        return
+    }
+    val shown = answer.getOrNull()
+    if (shown == null) {
+        EmptyState(RisukoIcons.BarChart, texts.t("stats.load-failed"))
+        return
+    }
+    val protocols = shown.protocols.map { it.protocol }.filter { it.isNotBlank() }
+    val protocol = chosen.takeIf { it in protocols } ?: ALL
+    val traffic = remember(shown, protocol) { trafficOf(shown, protocol) }
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = Inset.Page, vertical = Gap.Peer),
+        verticalArrangement = Arrangement.spacedBy(Gap.Group),
+    ) {
+        if (protocols.size > 1) {
+            Chips(
+                listOf(ALL to texts.t("app.mobile.all-protocols")) + protocols.map { it to protocolName(texts, it) },
+                protocol,
+            ) { chosen = it }
+        }
+        Summary(texts, traffic)
+        if (traffic.isEmpty) {
+            // The page scrolls, so the empty state needs a height of its own
+            EmptyState(RisukoIcons.BarChart, texts.t("stats.empty"), Modifier.height(280.dp))
+            return@Column
+        }
+        SpeedCard(texts, traffic)
+        VolumeCard(texts, traffic)
+        if (protocols.isNotEmpty()) ProtocolCard(texts, shown)
+    }
+}
+
+// One line each, so that a number never breaks however large the text is
+@Composable
+private fun Summary(texts: Texts, traffic: Traffic) {
+    Panel {
+        Column(Modifier.padding(vertical = Inset.Control)) {
+            Figure(texts.t("stats.received"), texts.size(traffic.received))
+            Figure(
+                texts.t("app.mobile.peak-speed"),
+                "↓ ${texts.speed(traffic.peakDown)}\n↑ ${texts.speed(traffic.peakUp)}",
+            )
+            Figure(texts.t("app.mobile.avg-speed"), texts.speed(traffic.averageDown))
+        }
+    }
+}
+
+@Composable
+private fun Figure(title: String, value: String) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = Inset.Card, vertical = Inset.Control),
+        horizontalArrangement = Arrangement.spacedBy(Gap.Section),
+    ) {
+        Text(
+            title,
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(value, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.End)
+    }
+}
+
+@Composable
+private fun SpeedCard(texts: Texts, traffic: Traffic) {
+    val accents = LocalAccents.current
+    Chart(
+        title = texts.t("app.mobile.speed-timeline"),
+        labels = traffic.slotLabels,
+        series = listOf(
+            Series("↓ ${texts.t("stats.down")}", traffic.down, accents.download),
+            Series("↑ ${texts.t("stats.up")}", traffic.up, accents.upload, isDashed = true),
+        ),
+        format = texts::speed,
+        kind = ChartKind.Lines,
+    )
+}
+
+@Composable
+private fun VolumeCard(texts: Texts, traffic: Traffic) {
+    Chart(
+        title = texts.t("stats.volume-chart-label"),
+        labels = traffic.bucketLabels,
+        series = listOf(Series(texts.t("stats.received"), traffic.volume, LocalAccents.current.download)),
+        format = texts::size,
+        kind = ChartKind.Bars,
+    )
+}
+
+@Composable
+private fun ProtocolCard(texts: Texts, timeline: StatsTimeline) {
+    val largest = timeline.protocols.maxOf { it.receivedBytes }.coerceAtLeast(1)
+    Panel {
+        Column(Modifier.padding(Inset.Card), verticalArrangement = Arrangement.spacedBy(Gap.Group)) {
+            Text(texts.t("app.mobile.by-protocol"), style = MaterialTheme.typography.titleMedium)
+            for (entry in timeline.protocols) {
+                Column(verticalArrangement = Arrangement.spacedBy(Gap.Bound)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(protocolName(texts, entry.protocol), style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            texts.size(entry.receivedBytes),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                }
-            }
-
-            if (protocols.size > 1) {
-                item {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
-                    ) {
-                        for (proto in protocols) {
-                            FilterChip(
-                                selected = effectiveProtocol == proto,
-                                onClick = { selectedProtocol = proto },
-                                label = {
-                                    Text(
-                                        if (proto == "all") {
-                                            state.t("app.mobile.all-protocols", "All protocols")
-                                        } else {
-                                            proto.uppercase()
-                                        },
-                                    )
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
-                ) {
-                    KpiCard(
-                        title = state.t("stats.received", "Received"),
-                        value = state.size(totalDownloaded),
-                        modifier = Modifier.weight(1f),
-                    )
-                    KpiCard(
-                        title = state.t("app.mobile.peak-speed", "Peak speed"),
-                        value = state.speed(peakDl),
-                        modifier = Modifier.weight(1f),
-                    )
-                    KpiCard(
-                        title = state.t("app.mobile.avg-speed", "Average"),
-                        value = state.speed(avgDl),
-                        modifier = Modifier.weight(1f),
+                    LinearProgressIndicator(
+                        progress = { (entry.receivedBytes.toDouble() / largest).toFloat() },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = LocalAccents.current.download,
+                        drawStopIndicator = {},
                     )
                 }
             }
-
-            item {
-                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(Inset.Card),
-                        verticalArrangement = Arrangement.spacedBy(Gap.Group),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                state.t("stats.volume-chart-label", "Received volume"),
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            Text(
-                                state.size(maxBucketBytes),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (volumeBuckets.isEmpty()) {
-                            Text(
-                                state.t("stats.loading", "Loading..."),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        } else {
-                            val barColor = MaterialTheme.colorScheme.primary
-                            val emptyBarColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-                            val emptyBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
-                            val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
-                            Canvas(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(176.dp),
-                            ) {
-                                val plotTop = Gap.Bound.toPx()
-                                val plotH = drawChartGrid(gridColor, plotTop, Gap.Region.toPx())
-
-                                val maxVal = maxBucketBytes.coerceAtLeast(1L).toFloat()
-                                val count = volumeBuckets.size
-                                val slotW = size.width / count
-                                val barW = (slotW * 0.62f).coerceIn(4.dp.toPx(), 32.dp.toPx())
-                                val cornerPx = (barW * 0.28f).coerceIn(2.dp.toPx(), 6.dp.toPx())
-                                val corner = CornerRadius(cornerPx, cornerPx)
-                                val strokeW = 1.dp.toPx()
-
-                                val centers = FloatArray(count)
-                                val widths = FloatArray(count)
-                                val labels = ArrayList<String>(count)
-                                val layouts = ArrayList<TextLayoutResult>(count)
-
-                                volumeBuckets.forEachIndexed { idx, bucket ->
-                                    val center = (idx + 0.5f) * slotW
-                                    val left = center - barW * 0.5f
-                                    drawRoundRect(
-                                        color = emptyBarColor,
-                                        topLeft = Offset(left, plotTop),
-                                        size = Size(barW, plotH),
-                                        cornerRadius = corner,
-                                    )
-                                    drawRoundRect(
-                                        color = emptyBorderColor,
-                                        topLeft = Offset(left, plotTop),
-                                        size = Size(barW, plotH),
-                                        cornerRadius = corner,
-                                        style = Stroke(width = strokeW),
-                                    )
-                                    if (bucket.bytes > 0L) {
-                                        val barH = ((bucket.bytes / maxVal) * plotH)
-                                            .coerceIn(4.dp.toPx(), plotH)
-                                        drawRoundRect(
-                                            color = barColor,
-                                            topLeft = Offset(left, plotTop + plotH - barH),
-                                            size = Size(barW, barH),
-                                            cornerRadius = corner,
-                                        )
-                                    }
-                                    val measured = textMeasurer.measure(bucket.label, axisLabelStyle)
-                                    centers[idx] = center
-                                    widths[idx] = measured.size.width.toFloat()
-                                    labels.add(bucket.label)
-                                    layouts.add(measured)
-                                }
-
-                                drawChartXAxis(centers, widths, labels, layouts, plotTop + plotH + Gap.Bound.toPx(), Gap.Peer.toPx())
-                            }
-                        }
-                    }
-                }
-            }
-
-            item {
-                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(Inset.Card),
-                        verticalArrangement = Arrangement.spacedBy(Gap.Group),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                state.t("app.mobile.speed-timeline", "Speed timeline"),
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            Text(
-                                state.speed(speedSeries.maxOfOrNull { maxOf(it.download, it.upload) } ?: 0L),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (speedSeries.size < 2) {
-                            Text(
-                                state.t("stats.loading", "Loading..."),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        } else {
-                            val dlColor = MaterialTheme.colorScheme.primary
-                            val ulColor = MaterialTheme.colorScheme.tertiary
-                            val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
-                            Canvas(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(168.dp),
-                            ) {
-                                val plotTop = Gap.Bound.toPx()
-                                val plotH = drawChartGrid(gridColor, plotTop, Gap.Region.toPx())
-
-                                val maxVal = (speedSeries.maxOfOrNull { maxOf(it.download, it.upload) } ?: 1L)
-                                    .coerceAtLeast(1024L)
-                                    .toFloat()
-                                val denom = (speedSeries.size - 1).toFloat()
-                                val dlPath = Path()
-                                val ulPath = Path()
-                                val centers = FloatArray(speedSeries.size)
-                                val widths = FloatArray(speedSeries.size)
-                                val labels = ArrayList<String>(speedSeries.size)
-                                val layouts = ArrayList<TextLayoutResult>(speedSeries.size)
-
-                                speedSeries.forEachIndexed { idx, pt ->
-                                    val x = size.width * (idx / denom)
-                                    val dlY = plotTop + plotH - (pt.download / maxVal).coerceIn(0f, 1f) * (plotH - 4f) - 2f
-                                    val ulY = plotTop + plotH - (pt.upload / maxVal).coerceIn(0f, 1f) * (plotH - 4f) - 2f
-                                    if (idx == 0) {
-                                        dlPath.moveTo(x, dlY)
-                                        ulPath.moveTo(x, ulY)
-                                    } else {
-                                        dlPath.lineTo(x, dlY)
-                                        ulPath.lineTo(x, ulY)
-                                    }
-                                    val measured = textMeasurer.measure(pt.label, axisLabelStyle)
-                                    centers[idx] = x
-                                    widths[idx] = measured.size.width.toFloat()
-                                    labels.add(pt.label)
-                                    layouts.add(measured)
-                                }
-                                drawPath(dlPath, color = dlColor, style = Stroke(width = 4f, cap = StrokeCap.Round))
-                                drawPath(ulPath, color = ulColor, style = Stroke(width = 3f, cap = StrokeCap.Round))
-
-                                drawChartXAxis(centers, widths, labels, layouts, plotTop + plotH + Gap.Bound.toPx(), Gap.Peer.toPx())
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (protoArr.length() > 0) {
-                item {
-                    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(Inset.Card),
-                            verticalArrangement = Arrangement.spacedBy(Gap.Peer),
-                        ) {
-                            Text(state.t("app.mobile.by-protocol", "By protocol"), style = MaterialTheme.typography.titleMedium)
-                            for (i in 0 until protoArr.length()) {
-                                val p = protoArr.optJSONObject(i) ?: continue
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(
-                                        p.optCleanString("protocol").uppercase(),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    Text(
-                                        state.size(p.optLong("receivedBytes", 0L)),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun DrawScope.drawChartGrid(
-    gridColor: Color,
-    plotTop: Float,
-    labelAreaPx: Float,
-): Float {
-    val plotH = (size.height - labelAreaPx - plotTop).coerceAtLeast(1f)
-    val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
-    for (step in floatArrayOf(0f, 0.5f, 1f)) {
-        val y = plotTop + plotH * step
-        drawLine(
-            color = gridColor,
-            start = Offset(0f, y),
-            end = Offset(size.width, y),
-            strokeWidth = 1.dp.toPx(),
-            pathEffect = dash,
-        )
-    }
-    return plotH
-}
-
-private fun DrawScope.drawChartXAxis(
-    centers: FloatArray,
-    widths: FloatArray,
-    labels: List<String>,
-    layouts: List<TextLayoutResult>,
-    labelY: Float,
-    minGap: Float,
-) {
-    val visible = selectAxisLabels(
-        centers = centers,
-        widths = widths,
-        labels = labels,
-        plotWidth = size.width,
-        minGap = minGap,
-    )
-    for (p in visible) {
-        drawText(
-            textLayoutResult = layouts[p.index],
-            topLeft = Offset(p.leftPx, labelY),
-        )
-    }
-}
-
-@Composable
-private fun KpiCard(title: String, value: String, modifier: Modifier = Modifier) {
-    ElevatedCard(modifier = modifier) {
-        Column(
-            modifier = Modifier.padding(Inset.Well),
-            verticalArrangement = Arrangement.spacedBy(Gap.Bound),
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-            )
-            Text(
-                text = value,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
         }
     }
 }

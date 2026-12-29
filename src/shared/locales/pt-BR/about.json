@@ -1,11 +1,11 @@
 {
 	"tagline": "Um gerenciador de downloads completo",
-	"engine-version": "Versão da Engine",
-	"features": "Recursos",
-	"check-updates": "Verificar atualizações",
-	"copy-info": "Copiar informações da versão",
+	"engine-version": "Versão do mecanismo",
+	"protocols": "Protocolos",
+	"check-updates": "Buscar atualizações",
+	"copy-info": "Copiar detalhes da versão",
 	"copied": "Copiado",
 	"license": "Licença",
-	"release": "Release",
+	"release": "Versões",
 	"support": "Suporte"
 }

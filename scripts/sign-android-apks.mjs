@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
 import {
 	existsSync,
 	mkdtempSync,
@@ -8,53 +7,18 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { walkFiles } from "./walk-files.mjs";
+import { basename, join } from "node:path";
+import { ROOT, walkFiles } from "./lib/repo.mjs";
+import { run } from "./lib/run.mjs";
 
-const projectRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const APK_ROOT = join(ROOT, "android", "app", "build", "outputs", "apk");
 
-const envFile = resolve(projectRoot, ".env");
-if (existsSync(envFile)) {
-	process.loadEnvFile(envFile);
-}
-
-const apkRoot = resolve(projectRoot, "android/app/build/outputs/apk");
-
-function fail(message) {
-	throw new Error(message);
-}
-
-function run(command, args, options = {}) {
-	const result = spawnSync(command, args, {
-		stdio: "inherit",
-		env: process.env,
-		shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(command),
-		...options,
-	});
-	if (result.error) {
-		fail(`Failed to run ${command}: ${result.error.message}`);
+function requireEnv(name) {
+	const value = process.env[name];
+	if (!value) {
+		throw new Error(`${name} is required`);
 	}
-	if (result.status !== 0) {
-		fail(`${command} failed with exit code ${result.status}`);
-	}
-}
-
-function versionParts(version) {
-	return version.split(".").map((part) => Number(part));
-}
-
-function compareVersions(a, b) {
-	const left = versionParts(a);
-	const right = versionParts(b);
-	const length = Math.max(left.length, right.length);
-	for (let index = 0; index < length; index += 1) {
-		const diff = (left[index] || 0) - (right[index] || 0);
-		if (diff !== 0) {
-			return diff;
-		}
-	}
-	return 0;
+	return value;
 }
 
 function findBuildTool(name) {
@@ -62,131 +26,96 @@ function findBuildTool(name) {
 	if (explicit) {
 		return explicit;
 	}
-	const sdkRoot = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
-	if (!sdkRoot) {
-		fail(
+	const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
+	if (!sdk) {
+		throw new Error(
 			"ANDROID_HOME or ANDROID_SDK_ROOT is required to locate Android build tools",
 		);
 	}
-	const buildToolsRoot = join(sdkRoot, "build-tools");
-	if (!existsSync(buildToolsRoot)) {
-		fail(`Android build-tools directory not found: ${buildToolsRoot}`);
+	const root = join(sdk, "build-tools");
+	const names =
+		process.platform === "win32" ? [`${name}.exe`, `${name}.bat`] : [name];
+	const newestFirst = existsSync(root)
+		? readdirSync(root).sort((a, b) =>
+				b.localeCompare(a, "en", { numeric: true }),
+			)
+		: [];
+	const found = newestFirst
+		.flatMap((version) => names.map((file) => join(root, version, file)))
+		.find((path) => existsSync(path));
+	if (!found) {
+		throw new Error(`${name} not found under ${root}`);
 	}
-	const candidates =
-		process.platform === "win32"
-			? [`${name}.exe`, `${name}.bat`, `${name}.cmd`, name]
-			: [name];
-	const versions = readdirSync(buildToolsRoot)
-		.filter((entry) =>
-			candidates.some((candidate) =>
-				existsSync(join(buildToolsRoot, entry, candidate)),
-			),
-		)
-		.sort(compareVersions)
-		.reverse();
-	if (versions.length === 0) {
-		fail(`${name} not found under ${buildToolsRoot}`);
-	}
-	const toolName = candidates.find((candidate) =>
-		existsSync(join(buildToolsRoot, versions[0], candidate)),
-	);
-	return join(buildToolsRoot, versions[0], toolName);
+	return found;
 }
 
-function findApks(root, matches) {
-	if (!existsSync(root)) {
-		fail(`APK output directory not found: ${root}`);
-	}
-	return walkFiles(root)
-		.filter((path) => matches(basename(path)))
-		.sort();
-}
-
-function findUnsignedApks(root) {
-	return findApks(root, (name) => name.endsWith("-unsigned.apk"));
-}
-
-function findDebugApks(root) {
-	return findApks(
-		root,
-		(name) => /-debug\.apk$/.test(name) && !name.includes("-aligned"),
-	);
-}
-
-function resolveKeystore() {
-	const keystorePath = process.env.ANDROID_SIGNING_KEYSTORE_PATH;
-	if (keystorePath) {
-		return { path: keystorePath };
-	}
-	const encoded = process.env.ANDROID_SIGNING_KEYSTORE_BASE64;
-	if (!encoded) {
-		fail(
-			"ANDROID_SIGNING_KEYSTORE_PATH or ANDROID_SIGNING_KEYSTORE_BASE64 is required",
+function findApks(isDebug) {
+	const pattern = isDebug ? /-debug\.apk$/ : /-unsigned\.apk$/;
+	const apks = existsSync(APK_ROOT)
+		? walkFiles(APK_ROOT).filter((path) => pattern.test(basename(path)))
+		: [];
+	if (apks.length === 0) {
+		throw new Error(
+			`No ${isDebug ? "debug" : "unsigned release"} APKs found under ${APK_ROOT}`,
 		);
 	}
+	return apks;
+}
+
+function openKeystore() {
+	const path = process.env.ANDROID_SIGNING_KEYSTORE_PATH;
+	if (path) {
+		return { path, close: () => {} };
+	}
+	const encoded = requireEnv("ANDROID_SIGNING_KEYSTORE_BASE64");
 	const dir = mkdtempSync(join(tmpdir(), "risuko-android-signing-"));
-	const path = join(dir, "release.keystore");
-	writeFileSync(path, Buffer.from(encoded, "base64"));
-	return { path, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+	const file = join(dir, "release.keystore");
+	writeFileSync(file, Buffer.from(encoded, "base64"), { mode: 0o600 });
+	return {
+		path: file,
+		close: () => rmSync(dir, { recursive: true, force: true }),
+	};
 }
 
-const storePassword = process.env.ANDROID_SIGNING_KEYSTORE_PASSWORD;
-const alias = process.env.ANDROID_SIGNING_KEY_ALIAS;
-if (!storePassword) {
-	fail("ANDROID_SIGNING_KEYSTORE_PASSWORD is required");
-}
-if (!alias) {
-	fail("ANDROID_SIGNING_KEY_ALIAS is required");
-}
-if (!process.env.ANDROID_SIGNING_KEY_PASSWORD) {
-	process.env.ANDROID_SIGNING_KEY_PASSWORD = storePassword;
-}
-
-const debugMode = process.argv.includes("--debug");
-const apksigner = findBuildTool("apksigner");
-const zipalign = findBuildTool("zipalign");
-const apksToSign = debugMode
-	? findDebugApks(apkRoot)
-	: findUnsignedApks(apkRoot);
-
-if (apksToSign.length === 0) {
-	fail(
-		debugMode
-			? `No debug APKs found under ${apkRoot}`
-			: `No unsigned release APKs found under ${apkRoot}`,
-	);
-}
-
-const keystore = resolveKeystore();
-
-try {
-	for (const inputApk of apksToSign) {
-		const outputApk = debugMode
-			? inputApk
-			: inputApk.replace(/-unsigned\.apk$/, ".apk");
-		const alignedApk = join(
-			dirname(inputApk),
-			`${basename(inputApk, ".apk")}-aligned.apk`,
-		);
-		run(zipalign, ["-f", "-p", "4", inputApk, alignedApk]);
-		run(apksigner, [
-			"sign",
-			"--ks",
-			keystore.path,
-			"--ks-key-alias",
-			alias,
-			"--ks-pass",
-			"env:ANDROID_SIGNING_KEYSTORE_PASSWORD",
-			"--key-pass",
-			"env:ANDROID_SIGNING_KEY_PASSWORD",
-			"--out",
-			outputApk,
-			alignedApk,
-		]);
-		run(apksigner, ["verify", "--verbose", "--print-certs", outputApk]);
-		rmSync(alignedApk, { force: true });
-		console.log(`signed: ${outputApk}`);
+function main() {
+	const envFile = join(ROOT, ".env");
+	if (existsSync(envFile)) {
+		process.loadEnvFile(envFile);
 	}
-} finally {
-	keystore.cleanup?.();
+	const storePassword = requireEnv("ANDROID_SIGNING_KEYSTORE_PASSWORD");
+	const alias = requireEnv("ANDROID_SIGNING_KEY_ALIAS");
+	process.env.ANDROID_SIGNING_KEY_PASSWORD ||= storePassword;
+
+	const apksigner = findBuildTool("apksigner");
+	const zipalign = findBuildTool("zipalign");
+	const apks = findApks(process.argv.includes("--debug"));
+	const keystore = openKeystore();
+	try {
+		for (const input of apks) {
+			const output = input.replace(/-unsigned\.apk$/, ".apk");
+			const aligned = input.replace(/\.apk$/, "-aligned.apk");
+			run(zipalign, ["-f", "-p", "4", input, aligned]);
+			run(apksigner, [
+				"sign",
+				"--ks",
+				keystore.path,
+				"--ks-key-alias",
+				alias,
+				"--ks-pass",
+				"env:ANDROID_SIGNING_KEYSTORE_PASSWORD",
+				"--key-pass",
+				"env:ANDROID_SIGNING_KEY_PASSWORD",
+				"--out",
+				output,
+				aligned,
+			]);
+			run(apksigner, ["verify", "--verbose", "--print-certs", output]);
+			rmSync(aligned, { force: true });
+			console.log(`signed: ${output}`);
+		}
+	} finally {
+		keystore.close();
+	}
 }
+
+main();

@@ -15,6 +15,7 @@ pub const MAX_INFLATED_FOLDER: usize = 32 << 20;
 pub const MAX_SHARE_LIST: usize = 128 << 20;
 pub const MAX_INFLATED_SHARES: usize = 512 << 20;
 pub const MAX_INIT_FRAME: usize = 1024;
+pub const COMPRESSED_TOO_LARGE: &str = "compressed payload too large";
 
 #[derive(Default)]
 pub struct Writer {
@@ -129,12 +130,6 @@ impl<'a> Reader<'a> {
         Ok(decode_text(bytes))
     }
 
-    pub fn rest(&mut self) -> &'a [u8] {
-        let slice = &self.buf[self.pos..];
-        self.pos = self.buf.len();
-        slice
-    }
-
     pub fn count(&mut self, min_item: usize) -> Result<usize, SlskError> {
         let count = self.u32()? as usize;
         if count.saturating_mul(min_item.max(1)) > self.remaining() {
@@ -168,7 +163,7 @@ pub async fn read_frame_max<R: AsyncRead + Unpin>(
     let mut body = Vec::with_capacity(len.min(64 * 1024));
     let read = reader.take(len as u64).read_to_end(&mut body).await?;
     if read != len {
-        return Err(SlskError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
     }
     Ok(body)
 }
@@ -193,7 +188,7 @@ pub fn decompress_max(data: &[u8], max: usize) -> Result<Vec<u8>, SlskError> {
         .read_to_end(&mut out)
         .map_err(|_| SlskError::Malformed("invalid compressed payload"))?;
     if read > max {
-        return Err(SlskError::Malformed("compressed payload too large"));
+        return Err(SlskError::Malformed(COMPRESSED_TOO_LARGE));
     }
     Ok(out)
 }

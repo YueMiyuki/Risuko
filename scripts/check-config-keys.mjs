@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { join } from "node:path";
+import { ROOT } from "./lib/repo.mjs";
+import { isMain } from "./lib/run.mjs";
 
-const ROOT = resolve(import.meta.dirname, "..");
 const CONFIG_KEYS_FILE = join(ROOT, "src", "shared", "configKeys.json");
 const SYNC_CATEGORIES_JSON_FILE = join(
 	ROOT,
@@ -19,7 +19,10 @@ const DEFAULTS_FILE = join(
 	"config",
 	"defaults.rs",
 );
-const EXCEPTIONS_FILE = join(ROOT, "scripts", "config-key-exceptions.json");
+const EXCEPTIONS = {
+	"rpc-secret-initialized":
+		"Internal marker the engine sets once it has ensured an RPC secret exists, never edited in the window",
+};
 
 const BODY_END = /^(fn |pub fn |#\[cfg\(test\)\])/;
 const INSERT = /\bm\.insert\(\s*"([^"]+)"/g;
@@ -132,7 +135,7 @@ export function checkConfigKeys({
 	return failures;
 }
 
-async function main() {
+function main() {
 	const {
 		user: userKeys,
 		system: systemKeys,
@@ -142,18 +145,16 @@ async function main() {
 	const syncKeys = syncCategoryKeys(
 		readFileSync(SYNC_CATEGORIES_JSON_FILE, "utf8"),
 	);
-	const exceptions = JSON.parse(readFileSync(EXCEPTIONS_FILE, "utf8"));
-
 	const failures = checkConfigKeys({
 		userKeys,
 		systemKeys,
 		startupOnlyKeys,
 		defaults,
 		syncKeys,
-		exceptions,
+		exceptions: EXCEPTIONS,
 	});
 	console.log(
-		`${userKeys.length} user keys, ${systemKeys.length} system keys, ${defaults.user.length + defaults.system.length} defaults, ${syncKeys.length} sync names, ${Object.keys(exceptions).length} exceptions`,
+		`${userKeys.length} user keys, ${systemKeys.length} system keys, ${defaults.user.length + defaults.system.length} defaults, ${syncKeys.length} sync names, ${Object.keys(EXCEPTIONS).length} exceptions`,
 	);
 	for (const failure of failures) {
 		console.error(failure);
@@ -163,6 +164,6 @@ async function main() {
 	}
 }
 
-if (import.meta.url === pathToFileURL(resolve(process.argv[1] ?? "")).href) {
-	await main();
+if (isMain(import.meta)) {
+	main();
 }

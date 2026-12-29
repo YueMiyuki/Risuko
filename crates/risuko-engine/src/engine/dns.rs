@@ -3,6 +3,8 @@ use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 
+use super::options::json_bool;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DohSettings {
     pub enabled: bool,
@@ -13,8 +15,7 @@ pub struct DohSettings {
 
 impl DohSettings {
     pub fn from_options(opts: &Map<String, Value>) -> Self {
-        let enabled =
-            crate::config::parse_keep_seeding_option(opts.get("doh-enable")).unwrap_or(false);
+        let enabled = opts.get("doh-enable").and_then(json_bool).unwrap_or(false);
         let url = opts
             .get("doh-url")
             .and_then(|v| v.as_str())
@@ -26,8 +27,7 @@ impl DohSettings {
             .and_then(|v| v.as_str())
             .map(parse_bootstrap)
             .unwrap_or_default();
-        let fallback =
-            crate::config::parse_keep_seeding_option(opts.get("doh-fallback")).unwrap_or(true);
+        let fallback = opts.get("doh-fallback").and_then(json_bool).unwrap_or(true);
         Self {
             enabled,
             url,

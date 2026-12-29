@@ -1,4 +1,9 @@
-use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum EngineStatus {
@@ -8,113 +13,95 @@ pub enum EngineStatus {
     Unreachable(String),
 }
 
-impl EngineStatus {
-    pub fn is_present(&self) -> bool {
-        !matches!(self, EngineStatus::NotRunning)
-    }
-
-    pub fn problem(&self) -> Option<String> {
-        match self {
-            EngineStatus::Running | EngineStatus::NotRunning => None,
-            EngineStatus::AuthFailed(e) => Some(format!(
-                "A Risuko instance is running but rejected the RPC secret ({e}); pass --rpc-secret or check rpc-secret in system.json"
-            )),
-            EngineStatus::Unreachable(e) => Some(format!(
-                "A Risuko instance is listening but did not answer the RPC request: {e}"
-            )),
-        }
-    }
-}
-
 pub struct RpcClient {
     host: String,
     port: u16,
     url: String,
     secret: Option<String>,
     client: risuko_http::Client,
-    id_counter: std::sync::atomic::AtomicU64,
+    next_id: AtomicU64,
 }
 
 impl RpcClient {
-    pub fn new_with_host(host: &str, port: u16, secret: Option<String>) -> Self {
+    pub fn new(host: &str, port: u16, secret: Option<String>) -> Self {
         let client = risuko_http::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
+            .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .expect("Failed to build HTTP client with custom config");
-        let connect_host = match host.trim() {
+        let host = match host.trim() {
             "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
-            h => h,
+            host => host,
         };
-        let url = if connect_host.contains(':') && !connect_host.starts_with('[') {
-            format!("http://[{}]:{}/jsonrpc", connect_host, port)
+        let url = if host.contains(':') && !host.starts_with('[') {
+            format!("http://[{host}]:{port}/jsonrpc")
         } else {
-            format!("http://{}:{}/jsonrpc", connect_host, port)
+            format!("http://{host}:{port}/jsonrpc")
         };
         Self {
-            host: connect_host.to_string(),
+            host: host.to_string(),
             port,
             url,
-            secret,
+            secret: secret.filter(|secret| !secret.is_empty()),
             client,
-            id_counter: std::sync::atomic::AtomicU64::new(1),
+            next_id: AtomicU64::new(1),
         }
     }
 
-    pub async fn call(&self, method: &str, params: Vec<Value>) -> Result<Value, RpcError> {
-        let id = self
-            .id_counter
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-        let params = if let Some(ref secret) = self.secret {
-            let mut p = vec![json!(format!("token:{}", secret))];
-            p.extend(params);
-            p
-        } else {
-            params
-        };
-
+    pub async fn call(&self, method: &str, mut params: Vec<Value>) -> Result<Value, RpcError> {
+        if let Some(secret) = &self.secret {
+            params.insert(0, json!(format!("token:{secret}")));
+        }
         let body = json!({
             "jsonrpc": "2.0",
-            "id": id,
+            "id": self.next_id.fetch_add(1, Ordering::Relaxed),
             "method": method,
             "params": params,
         });
-
-        let resp = self
+        let response = self
             .client
             .post(&self.url)
             .json(&body)
             .send()
             .await
             .map_err(|e| RpcError::Connection(e.to_string()))?;
-
-        let result: Value = resp
+        let mut answer: Value = response
             .json()
             .await
             .map_err(|e| RpcError::Parse(e.to_string()))?;
-
-        if let Some(error) = result.get("error") {
-            let message = error
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("Unknown RPC error");
+        if let Some(error) = answer.get("error") {
+            let message = error["message"].as_str().unwrap_or("Unknown RPC error");
             return Err(RpcError::Rpc(message.to_string()));
         }
-
-        result
-            .get("result")
-            .cloned()
-            .ok_or_else(|| RpcError::Parse("Missing 'result' in RPC response".to_string()))
+        match answer.get_mut("result") {
+            Some(result) => Ok(result.take()),
+            None => Err(RpcError::Parse(
+                "Missing 'result' in RPC response".to_string(),
+            )),
+        }
     }
 
-    pub async fn engine_status(&self) -> EngineStatus {
-        let connect = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            tokio::net::TcpStream::connect((self.host.as_str(), self.port)),
-        )
-        .await;
-        match connect {
+    pub async fn add(&self, method: &str, params: Vec<Value>) -> crate::CliResult<String> {
+        match self.call(method, params).await?.as_str() {
+            Some(gid) if !gid.is_empty() => Ok(gid.to_string()),
+            _ => Err("Failed to get task GID from engine".into()),
+        }
+    }
+
+    pub async fn add_torrent(
+        &self,
+        torrent: &[u8],
+        options: &Map<String, Value>,
+    ) -> crate::CliResult<String> {
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, torrent);
+        let params = vec![json!(data), json!([]), json!(options)];
+        self.add("risuko.addTorrent", params).await
+    }
+
+    pub async fn status(&self) -> EngineStatus {
+        let address = (self.host.as_str(), self.port);
+        let connect = tokio::net::TcpStream::connect(address);
+        match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                 return EngineStatus::NotRunning
@@ -140,9 +127,9 @@ pub enum RpcError {
 impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RpcError::Connection(e) => write!(f, "Connection error: {}", e),
-            RpcError::Parse(e) => write!(f, "Parse error: {}", e),
-            RpcError::Rpc(e) => write!(f, "RPC error: {}", e),
+            RpcError::Connection(e) => write!(f, "Connection error: {e}"),
+            RpcError::Parse(e) => write!(f, "Parse error: {e}"),
+            RpcError::Rpc(e) => write!(f, "RPC error: {e}"),
         }
     }
 }
@@ -160,28 +147,24 @@ mod tests {
             let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
             l.local_addr().unwrap().port()
         };
-        let client = RpcClient::new_with_host("127.0.0.1", port, None);
-        let status = client.engine_status().await;
-        assert_eq!(status, EngineStatus::NotRunning);
-        assert!(!status.is_present());
+        let client = RpcClient::new("127.0.0.1", port, None);
+        assert_eq!(client.status().await, EngineStatus::NotRunning);
     }
 
     #[tokio::test]
     async fn wrong_secret_is_not_mistaken_for_not_running() {
         let (mut server, port, _dir) = start_server("right-secret").await;
-        let wrong = RpcClient::new_with_host("127.0.0.1", port, Some("wrong".into()));
-        let missing = RpcClient::new_with_host("127.0.0.1", port, None);
-        let right = RpcClient::new_with_host("127.0.0.1", port, Some("right-secret".into()));
+        let client =
+            |secret: Option<&str>| RpcClient::new("127.0.0.1", port, secret.map(str::to_string));
 
-        let wrong_status = wrong.engine_status().await;
-        assert!(matches!(wrong_status, EngineStatus::AuthFailed(_)));
-        assert!(wrong_status.is_present());
-        assert!(wrong_status.problem().is_some());
-        assert!(matches!(
-            missing.engine_status().await,
-            EngineStatus::AuthFailed(_)
-        ));
-        assert_eq!(right.engine_status().await, EngineStatus::Running);
-        server.stop();
+        for secret in [Some("wrong"), None] {
+            let status = client(secret).status().await;
+            assert!(matches!(status, EngineStatus::AuthFailed(_)), "{status:?}");
+        }
+        let right = client(Some("right-secret"));
+        assert_eq!(right.status().await, EngineStatus::Running);
+        let error = right.call("risuko.noSuchMethod", vec![]).await;
+        assert!(error.unwrap_err().to_string().contains("Method not found"));
+        server.stop().await;
     }
 }

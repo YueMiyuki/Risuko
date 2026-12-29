@@ -1,7 +1,9 @@
-#[derive(Debug, thiserror::Error)]
+use std::sync::Arc;
+
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum SlskError {
     #[error("{0}")]
-    Io(#[from] std::io::Error),
+    Io(Arc<std::io::Error>),
     #[error("malformed message: {0}")]
     Malformed(&'static str),
     #[error("login rejected: {0}")]
@@ -28,4 +30,10 @@ pub enum SlskError {
     Cancelled,
     #[error("{0}")]
     Invalid(String),
+}
+
+impl From<std::io::Error> for SlskError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(Arc::new(error))
+    }
 }

@@ -14,7 +14,7 @@ ignored = ["md-5"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["process", "sync", "time", "rt", "net", "macros", "io-util", "fs"] }
 hex = "0.4"
 httpdate = "1"

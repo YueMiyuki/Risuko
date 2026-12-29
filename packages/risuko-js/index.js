@@ -49,4 +49,10 @@ function loadNativeBinding() {
 	}
 }
 
-module.exports = loadNativeBinding();
+const binding = loadNativeBinding();
+
+// Version 2.1.0 exported these two under other spellings than its types declare
+module.exports = Object.assign(binding, {
+	addEd2K: binding.addEd2k,
+	addM3U8: binding.addM3u8,
+});

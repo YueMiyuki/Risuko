@@ -1,4 +1,4 @@
-use risuko_engine::engine::options::{json_bool, parse_seed_ratio, parse_seed_time, SeedGoal};
+use risuko_engine::engine::options::{json_bool, json_u64, parse_seed_ratio, SeedGoal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -68,7 +68,7 @@ impl SeedingRule {
         let time_val = read_option(options, "seed-time", "seedTime");
         let keep_val = read_option(options, "keep-seeding", "keepSeeding");
         let ratio = ratio_val.and_then(parse_seed_ratio).unwrap_or(0.0);
-        let minutes = time_val.and_then(parse_seed_time).unwrap_or(0);
+        let minutes = time_val.and_then(json_u64).unwrap_or(0);
         let keep = keep_val.and_then(json_bool);
         if keep.is_none() {
             return SeedingState {
@@ -163,7 +163,7 @@ pub fn global_seeding_summary(config: &Value) -> GlobalSeedingSummary {
             .and_then(parse_seed_ratio)
             .unwrap_or(0.0),
         option("seed-time", "seedTime")
-            .and_then(parse_seed_time)
+            .and_then(json_u64)
             .unwrap_or(0),
     );
     let (kind, ratio, minutes) = match goal {

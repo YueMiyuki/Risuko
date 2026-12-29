@@ -1,17 +1,16 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use super::routing::{Contact, NodeId, RoutingTable, MAX_PERSISTED_CONTACTS};
+use super::routing::{Contact, NodeId, RoutingTable};
+use crate::partial::write_atomic;
 
-pub const STATE_VERSION: u32 = 1;
-pub const STATE_FILENAME: &str = "ed2k-kad-state.json";
-pub const MAX_STATE_FILE_BYTES: u64 = 256 * 1024;
-
-static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+const STATE_VERSION: u32 = 1;
+const STATE_FILENAME: &str = "ed2k-kad-state.json";
+const MAX_STATE_FILE_BYTES: u64 = 256 * 1024;
+const MAX_PERSISTED_CONTACTS: usize = 200;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedKadState {
@@ -21,52 +20,39 @@ pub struct PersistedKadState {
     pub contacts: Vec<Contact>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StateLoadKind {
-    Existing,
-    Created,
-    Recovered,
-}
-
 #[derive(Debug, Clone)]
 pub struct LoadedKadState {
     pub node_id: NodeId,
     pub contacts: Vec<Contact>,
-    pub kind: StateLoadKind,
+    // false for a new identity, which has to be written before it is used
+    pub is_saved: bool,
 }
 
-pub fn state_path(config_dir: &Path) -> PathBuf {
+fn state_path(config_dir: &Path) -> PathBuf {
     config_dir.join(STATE_FILENAME)
 }
 
 pub fn load(config_dir: &Path) -> io::Result<LoadedKadState> {
     let path = state_path(config_dir);
-    let recovered = || LoadedKadState {
+    // a missing or unreadable file starts over with a new identity
+    let fresh = || LoadedKadState {
         node_id: NodeId::random(),
         contacts: Vec::new(),
-        kind: StateLoadKind::Recovered,
+        is_saved: false,
     };
 
     let metadata = match fs::metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(LoadedKadState {
-                node_id: NodeId::random(),
-                contacts: Vec::new(),
-                kind: StateLoadKind::Created,
-            });
-        }
-        Err(error) if is_recoverable_path_error(&error) => return Ok(recovered()),
+        Err(error) if is_recoverable_path_error(&error) => return Ok(fresh()),
         Err(error) => return Err(error),
     };
     if !metadata.is_file() || metadata.len() > MAX_STATE_FILE_BYTES {
-        return Ok(recovered());
+        return Ok(fresh());
     }
 
     let file = match File::open(&path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(recovered()),
-        Err(error) if is_recoverable_path_error(&error) => return Ok(recovered()),
+        Err(error) if is_recoverable_path_error(&error) => return Ok(fresh()),
         Err(error) => return Err(error),
     };
 
@@ -76,18 +62,18 @@ pub fn load(config_dir: &Path) -> io::Result<LoadedKadState> {
         .read_to_end(&mut bytes);
     match read_result {
         Ok(_) if bytes.len() as u64 <= MAX_STATE_FILE_BYTES => {}
-        Ok(_) => return Ok(recovered()),
-        Err(error) if is_recoverable_path_error(&error) => return Ok(recovered()),
+        Ok(_) => return Ok(fresh()),
+        Err(error) if is_recoverable_path_error(&error) => return Ok(fresh()),
         Err(error) => return Err(error),
     }
 
     let parsed = serde_json::from_slice::<PersistedKadState>(&bytes);
     let Ok(state) = parsed else {
-        return Ok(recovered());
+        return Ok(fresh());
     };
 
     if state.version != STATE_VERSION || state.node_id.is_zero() {
-        return Ok(recovered());
+        return Ok(fresh());
     }
 
     let mut routing = RoutingTable::new(state.node_id);
@@ -97,18 +83,21 @@ pub fn load(config_dir: &Path) -> io::Result<LoadedKadState> {
     Ok(LoadedKadState {
         node_id: state.node_id,
         contacts: routing.contacts(),
-        kind: StateLoadKind::Existing,
+        is_saved: true,
     })
 }
 
 fn is_recoverable_path_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        io::ErrorKind::IsADirectory | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidInput
+        io::ErrorKind::NotFound
+            | io::ErrorKind::IsADirectory
+            | io::ErrorKind::NotADirectory
+            | io::ErrorKind::InvalidInput
     )
 }
 
-pub fn serialize(node_id: NodeId, contacts: &[Contact]) -> Result<Vec<u8>, serde_json::Error> {
+fn serialize(node_id: NodeId, contacts: &[Contact]) -> Result<Vec<u8>, serde_json::Error> {
     let state = PersistedKadState {
         version: STATE_VERSION,
         node_id,
@@ -125,57 +114,29 @@ pub fn serialize(node_id: NodeId, contacts: &[Contact]) -> Result<Vec<u8>, serde
 pub fn save(config_dir: &Path, node_id: NodeId, contacts: &[Contact]) -> io::Result<()> {
     fs::create_dir_all(config_dir)?;
     let path = state_path(config_dir);
-    let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temp_path = config_dir.join(format!(
-        ".{STATE_FILENAME}.{}.{}.tmp",
-        std::process::id(),
-        sequence
-    ));
     let payload = serialize(node_id, contacts).map_err(io::Error::other)?;
+    move_aside_if_not_a_file(&path)?;
+    write_atomic(&path, &payload)
+}
 
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temp_path)?;
-        file.write_all(&payload)?;
-        risuko_util::sync_all(&file)?;
-
-        let quarantined = match fs::symlink_metadata(&path) {
-            Ok(metadata) if !metadata.file_type().is_file() => {
-                let backup = config_dir.join(format!(
-                    ".{STATE_FILENAME}.invalid.{}.{}",
-                    std::process::id(),
-                    sequence
-                ));
-                fs::rename(&path, &backup)?;
-                tracing::warn!(
-                    path = %path.display(),
-                    backup = %backup.display(),
-                    "moved invalid Kad state path aside"
-                );
-                Some(backup)
-            }
-            Ok(_) => None,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        if let Err(error) = fs::rename(&temp_path, &path) {
-            if let Some(backup) = quarantined {
-                let _ = fs::rename(backup, &path);
-            }
-            return Err(error);
+// a folder or a link in the way is kept under another name
+fn move_aside_if_not_a_file(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            let nonce: u32 = rand::random();
+            let backup = path.with_file_name(format!(".{STATE_FILENAME}.invalid.{nonce}"));
+            fs::rename(path, &backup)?;
+            tracing::warn!(
+                path = %path.display(),
+                backup = %backup.display(),
+                "moved invalid Kad state path aside"
+            );
+            Ok(())
         }
-        if let Ok(directory) = File::open(config_dir) {
-            let _ = directory.sync_all();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
-    result
 }
 
 #[cfg(test)]
@@ -199,11 +160,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = load(dir.path()).unwrap();
         assert_ne!(first.node_id, NodeId::ZERO);
-        assert_eq!(first.kind, StateLoadKind::Created);
+        assert!(!first.is_saved);
         save(dir.path(), first.node_id, &[contact(1)]).unwrap();
         let second = load(dir.path()).unwrap();
         assert_eq!(second.node_id, first.node_id);
-        assert_eq!(second.kind, StateLoadKind::Existing);
+        assert!(second.is_saved);
         assert_eq!(second.contacts.len(), 1);
     }
 
@@ -213,7 +174,7 @@ mod tests {
         std::fs::create_dir_all(dir.path()).unwrap();
         std::fs::write(state_path(dir.path()), b"not json").unwrap();
         let recovered = load(dir.path()).unwrap();
-        assert_eq!(recovered.kind, StateLoadKind::Recovered);
+        assert!(!recovered.is_saved);
         let unsupported = PersistedKadState {
             version: STATE_VERSION + 1,
             node_id: NodeId::random(),
@@ -225,7 +186,7 @@ mod tests {
         )
         .unwrap();
         let recovered = load(dir.path()).unwrap();
-        assert_eq!(recovered.kind, StateLoadKind::Recovered);
+        assert!(!recovered.is_saved);
     }
 
     #[test]
@@ -235,7 +196,7 @@ mod tests {
         std::fs::create_dir(&invalid_path).unwrap();
         std::fs::write(invalid_path.join("preserved.txt"), b"invalid path contents").unwrap();
         let recovered = load(dir.path()).unwrap();
-        assert_eq!(recovered.kind, StateLoadKind::Recovered);
+        assert!(!recovered.is_saved);
         assert_ne!(recovered.node_id, NodeId::ZERO);
         assert!(!is_recoverable_path_error(&io::Error::from(
             io::ErrorKind::PermissionDenied
@@ -243,7 +204,7 @@ mod tests {
 
         save(dir.path(), recovered.node_id, &[]).unwrap();
         let persisted = load(dir.path()).unwrap();
-        assert_eq!(persisted.kind, StateLoadKind::Existing);
+        assert!(persisted.is_saved);
         assert_eq!(persisted.node_id, recovered.node_id);
         let backup = std::fs::read_dir(dir.path())
             .unwrap()
@@ -266,7 +227,7 @@ mod tests {
         let oversized = vec![b'{'; (MAX_STATE_FILE_BYTES as usize) + 1];
         std::fs::write(state_path(dir.path()), oversized).unwrap();
         let recovered = load(dir.path()).unwrap();
-        assert_eq!(recovered.kind, StateLoadKind::Recovered);
+        assert!(!recovered.is_saved);
         assert!(recovered.contacts.is_empty());
     }
 

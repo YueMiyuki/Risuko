@@ -1,7 +1,7 @@
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { walkFiles } from "./walk-files.mjs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join, relative } from "node:path";
+import { ROOT, walkFiles } from "./lib/repo.mjs";
+import { isMain } from "./lib/run.mjs";
 
 const SEMVER =
 	/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
@@ -140,26 +140,12 @@ export function setVersion(root, rawVersion) {
 	return { version, changes };
 }
 
-function isDirectExecution(entryPath = process.argv[1]) {
-	if (!entryPath) {
-		return false;
-	}
+if (isMain(import.meta)) {
 	try {
-		return (
-			realpathSync(entryPath) === realpathSync(fileURLToPath(import.meta.url))
-		);
-	} catch {
-		return false;
-	}
-}
-
-if (isDirectExecution()) {
-	try {
-		const root = resolve(import.meta.dirname, "..");
-		const { version, changes } = setVersion(root, process.argv[2]);
+		const { version, changes } = setVersion(ROOT, process.argv[2]);
 		console.log(`Version ${version}`);
 		for (const path of changes) {
-			console.log(`  updated ${path.slice(root.length + 1)}`);
+			console.log(`  updated ${relative(ROOT, path)}`);
 		}
 		if (changes.length === 0) {
 			console.log("  already up to date");

@@ -1,7 +1,10 @@
 {
-	"reload": "Przeładuj",
+	"reload": "Odśwież",
 	"close": "Zamknij",
 	"minimize": "Minimalizuj",
+	"maximize": "Maksymalizuj",
+	"restore": "Przywróć",
 	"zoom": "Powiększ",
-	"front": "Przenieś wszystko na przód"
+	"toggle-fullscreen": "Przełącz tryb pełnoekranowy",
+	"front": "Umieść wszystko na wierzchu"
 }

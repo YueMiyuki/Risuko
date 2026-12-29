@@ -13,7 +13,6 @@ crate-type = ["cdylib"]
 risuko-engine = { workspace = true }
 serde_json = { workspace = true }
 tokio = { version = "1", features = ["sync", "rt"] }
-tracing = "0.1"
 napi = { version = "3", features = ["async", "serde-json"] }
 napi-derive = "3"
 

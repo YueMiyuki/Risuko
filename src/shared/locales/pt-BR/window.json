@@ -2,6 +2,9 @@
 	"reload": "Recarregar",
 	"close": "Fechar",
 	"minimize": "Minimizar",
+	"maximize": "Maximizar",
+	"restore": "Restaurar",
 	"zoom": "Zoom",
-	"front": "Trazer Tudo Para a Frente"
+	"toggle-fullscreen": "Alternar Tela Cheia",
+	"front": "Trazer Todas para a Frente"
 }

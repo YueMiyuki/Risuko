@@ -4,10 +4,16 @@ pub const PROTOCOL: &[u8; 19] = b"BitTorrent protocol";
 pub const HANDSHAKE_LEN: usize = 1 + 19 + 8 + 20 + 20;
 
 pub mod reserved {
-    pub const EXT_PROTOCOL: (usize, u8) = (5, 0x10);
-    pub const V2: (usize, u8) = (7, 0x10);
-    pub const DHT: (usize, u8) = (7, 0x01);
-    pub const FAST: (usize, u8) = (7, 0x04);
+    pub type Bit = (usize, u8);
+
+    pub const EXT_PROTOCOL: Bit = (5, 0x10);
+    pub const V2: Bit = (7, 0x10);
+    pub const DHT: Bit = (7, 0x01);
+    pub const FAST: Bit = (7, 0x04);
+
+    pub fn has(reserved: &[u8; 8], (byte, mask): Bit) -> bool {
+        reserved[byte] & mask != 0
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -37,18 +43,15 @@ impl Handshake {
         advertise_v2: bool,
         advertise_dht: bool,
     ) -> Self {
+        let features = [
+            (reserved::EXT_PROTOCOL, true),
+            (reserved::FAST, true),
+            (reserved::DHT, advertise_dht),
+            (reserved::V2, advertise_v2),
+        ];
         let mut reserved = [0u8; 8];
-        let (b, m) = reserved::EXT_PROTOCOL;
-        reserved[b] |= m;
-        if advertise_dht {
-            let (b, m) = reserved::DHT;
-            reserved[b] |= m;
-        }
-        let (b, m) = reserved::FAST;
-        reserved[b] |= m;
-        if advertise_v2 {
-            let (b, m) = reserved::V2;
-            reserved[b] |= m;
+        for ((byte, mask), _) in features.into_iter().filter(|(_, is_on)| *is_on) {
+            reserved[byte] |= mask;
         }
         Self {
             reserved,
@@ -58,13 +61,11 @@ impl Handshake {
     }
 
     pub fn has_ext_protocol(&self) -> bool {
-        let (b, m) = reserved::EXT_PROTOCOL;
-        self.reserved[b] & m != 0
+        reserved::has(&self.reserved, reserved::EXT_PROTOCOL)
     }
 
     pub fn has_v2(&self) -> bool {
-        let (b, m) = reserved::V2;
-        self.reserved[b] & m != 0
+        reserved::has(&self.reserved, reserved::V2)
     }
 
     pub fn to_bytes(&self) -> [u8; HANDSHAKE_LEN] {

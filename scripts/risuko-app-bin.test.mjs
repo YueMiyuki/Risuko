@@ -5,6 +5,7 @@ import test from "node:test";
 
 const require = createRequire(import.meta.url);
 const {
+	getPlatformEntry,
 	isLegacySignatureRelease,
 	signatureMetadataMismatch,
 	verifySignature,
@@ -49,6 +50,14 @@ function signPayload(payload, trustedComment, keypair) {
 		sig: Buffer.from(rawText, "utf8").toString("base64"),
 	};
 }
+
+test("Windows on ARM downloads the x64 build, which is the one published", () => {
+	const host = { platform: "win32", arch: "arm64" };
+	assert.equal(
+		getPlatformEntry("2.1.0", host).asset,
+		"Risuko_2.1.0_win32_x64.portable.exe",
+	);
+});
 
 test("isLegacySignatureRelease classifies <= 1.3.0 as legacy and > 1.3.0 as strict", () => {
 	assert.equal(isLegacySignatureRelease("1.0.1"), true);

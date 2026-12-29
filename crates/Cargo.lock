@@ -8480,9 +8480,10 @@ name = "risuko"
 version = "2.1.0"
 dependencies = [
  "clap",
+ "risuko-cli",
  "risuko-core",
  "risuko-desktop",
- "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -8555,7 +8556,6 @@ dependencies = [
  "apple-native-keyring-store",
  "base64 0.23.1",
  "chrono",
- "clap",
  "dirs 6.0.0",
  "flate2",
  "futures-lite",
@@ -8567,7 +8567,6 @@ dependencies = [
  "qrcode",
  "rand 0.10.4",
  "risuko-bt",
- "risuko-cli",
  "risuko-cookies",
  "risuko-engine",
  "risuko-http",
@@ -8593,6 +8592,7 @@ dependencies = [
  "ashpd",
  "async-channel",
  "base64 0.23.1",
+ "block2 0.6.2",
  "clipboard-rs",
  "core-foundation 0.10.1",
  "futures-lite",
@@ -8602,9 +8602,11 @@ dependencies = [
  "notify-rust",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "open",
  "plist",
- "resvg",
+ "raw-window-handle",
  "risuko-bt",
  "risuko-core",
  "risuko-engine",
@@ -8612,11 +8614,10 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tiny-skia",
  "tokio",
  "tracing",
  "tray-icon",
- "usvg",
+ "windows 0.62.2",
  "windows-registry 0.6.1",
  "windows-sys 0.61.2",
  "wl-clipboard-rs",
@@ -8745,7 +8746,6 @@ dependencies = [
  "risuko-engine",
  "serde_json",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -8762,7 +8762,6 @@ dependencies = [
  "serde",
  "tempfile",
  "tokio",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

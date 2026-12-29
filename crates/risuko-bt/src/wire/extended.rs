@@ -13,6 +13,7 @@ const EXTENSION_DECODE_LIMITS: DecodeLimits =
     DecodeLimits::new(super::MAX_MESSAGE_BYTES, 32, 65_536);
 
 const MAX_CLIENT_NAME_CHARS: usize = 64;
+const MAX_PEX_PEERS: usize = 50;
 pub const EXT_NAME_UT_METADATA: &[u8] = b"ut_metadata";
 pub const EXT_NAME_UT_PEX: &[u8] = b"ut_pex";
 pub const EXT_NAME_UT_HOLEPUNCH: &[u8] = b"ut_holepunch";
@@ -129,58 +130,31 @@ impl ExtHandshake {
 
     pub fn decode(payload: &[u8]) -> Option<Self> {
         let value = decode_all_external(payload, EXTENSION_DECODE_LIMITS).ok()?;
-        let dict = value.as_dict()?;
-        let mut supported = HashMap::new();
-        if let Some((_, m)) = dict.iter().find(|(k, _)| k == b"m") {
-            if let Some(m_dict) = m.as_dict() {
-                for (k, v) in m_dict {
-                    if let Some(id) = v.as_int() {
-                        if (0..=255).contains(&id) {
-                            supported.insert(k.clone(), id as u8);
-                        }
-                    }
-                }
-            }
-        }
-        let metadata_size = dict
-            .iter()
-            .find(|(k, _)| k == b"metadata_size")
-            .and_then(|(_, v)| v.as_int())
-            .and_then(|n| if n >= 0 { Some(n as u64) } else { None });
-        let client = dict
-            .iter()
-            .find(|(k, _)| k == b"v")
-            .and_then(|(_, v)| v.as_str())
-            .map(|v| v.chars().take(MAX_CLIENT_NAME_CHARS).collect());
-        let yourip = dict
-            .iter()
-            .find(|(k, _)| k == b"yourip")
-            .and_then(|(_, v)| v.as_bytes())
-            .and_then(crate::net::ip_from_bytes);
-        let reqq = dict
-            .iter()
-            .find(|(k, _)| k == b"reqq")
-            .and_then(|(_, v)| v.as_int())
-            .filter(|&n| n > 0)
-            .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
-        let port = dict
-            .iter()
-            .find(|(k, _)| k == b"p")
-            .and_then(|(_, v)| v.as_int())
-            .and_then(|n| u16::try_from(n).ok());
-        let flag = |key: &[u8]| {
-            dict.iter()
-                .find(|(k, _)| k == key)
-                .and_then(|(_, v)| v.as_int())
-                .map(|n| n != 0)
-        };
+        value.as_dict()?;
+        let int = |key: &[u8]| value.get(key).and_then(Value::as_int);
+        let flag = |key: &[u8]| int(key).map(|n| n != 0);
+        let supported = value
+            .get(b"m")
+            .and_then(Value::as_dict)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, id)| Some((name.clone(), u8::try_from(id.as_int()?).ok()?)))
+            .collect();
         Some(Self {
             supported,
-            metadata_size,
-            client,
-            yourip,
-            reqq,
-            port,
+            metadata_size: int(b"metadata_size").and_then(|n| u64::try_from(n).ok()),
+            client: value
+                .get(b"v")
+                .and_then(Value::as_str)
+                .map(|v| v.chars().take(MAX_CLIENT_NAME_CHARS).collect()),
+            yourip: value
+                .get(b"yourip")
+                .and_then(Value::as_bytes)
+                .and_then(crate::net::ip_from_bytes),
+            reqq: int(b"reqq")
+                .filter(|&n| n > 0)
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+            port: int(b"p").and_then(|n| u16::try_from(n).ok()),
             prefers_encryption: flag(b"e"),
             upload_only: flag(b"upload_only"),
         })
@@ -230,24 +204,12 @@ pub struct UtMetadataMsg {
 }
 
 pub fn parse_ut_metadata(payload: Bytes) -> Option<UtMetadataMsg> {
-    let mut p = decode_external(&payload, EXTENSION_DECODE_LIMITS).ok()?;
-    let block = payload.slice(p.span.end..);
-    let dict = match &mut p.value {
-        Value::Dict(d) => std::mem::take(&mut *d),
-        _ => return None,
-    };
-    let msg_type = dict
-        .iter()
-        .find(|(k, _)| k == b"msg_type")
-        .and_then(|(_, v)| v.as_int())?;
-    let piece = dict
-        .iter()
-        .find(|(k, _)| k == b"piece")
-        .and_then(|(_, v)| v.as_int())?;
+    let parsed = decode_external(&payload, EXTENSION_DECODE_LIMITS).ok()?;
+    let int = |key: &[u8]| parsed.value.get(key).and_then(Value::as_int);
     Some(UtMetadataMsg {
-        msg_type,
-        piece,
-        block,
+        msg_type: int(b"msg_type")?,
+        piece: int(b"piece")?,
+        block: payload.slice(parsed.span.end..),
     })
 }
 
@@ -261,87 +223,48 @@ fn valid_pex_endpoint(addr: SocketAddr) -> bool {
     addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast()
 }
 
-fn decode_compact_addr(chunk: &[u8], v6: bool) -> Option<SocketAddr> {
-    let addr = if v6 {
-        let mut octets = [0u8; 16];
-        octets.copy_from_slice(chunk.get(..16)?);
-        SocketAddr::from((
-            std::net::Ipv6Addr::from(octets),
-            u16::from_be_bytes([*chunk.get(16)?, *chunk.get(17)?]),
-        ))
-    } else {
-        SocketAddr::from((
-            std::net::Ipv4Addr::new(
-                *chunk.first()?,
-                *chunk.get(1)?,
-                *chunk.get(2)?,
-                *chunk.get(3)?,
-            ),
-            u16::from_be_bytes([*chunk.get(4)?, *chunk.get(5)?]),
-        ))
-    };
-    valid_pex_endpoint(addr).then_some(addr)
-}
-
-fn parse_compact_pex(bytes: &[u8], v6: bool) -> Vec<SocketAddr> {
-    let width = if v6 { 18 } else { 6 };
-    bytes
-        .chunks_exact(width)
-        .filter_map(|chunk| decode_compact_addr(chunk, v6))
-        .collect()
-}
-
-fn parse_compact_pex_flagged(
-    bytes: &[u8],
-    flags: &[u8],
+fn parse_compact_pex<'a>(
+    bytes: &'a [u8],
+    flags: &'a [u8],
     v6: bool,
-    remaining: usize,
-) -> Vec<(SocketAddr, u8)> {
+    limit: usize,
+) -> impl Iterator<Item = (SocketAddr, u8)> + 'a {
     let width = if v6 { 18 } else { 6 };
     bytes
         .chunks_exact(width)
         .enumerate()
-        .filter_map(|(index, chunk)| {
-            decode_compact_addr(chunk, v6)
-                .map(|addr| (addr, flags.get(index).copied().unwrap_or(0)))
+        .filter_map(move |(index, chunk)| {
+            let (ip, port) = chunk.split_at(width - 2);
+            let port = u16::from_be_bytes([port[0], port[1]]);
+            let addr = SocketAddr::new(crate::net::ip_from_bytes(ip)?, port);
+            valid_pex_endpoint(addr).then(|| (addr, flags.get(index).copied().unwrap_or(0)))
         })
-        .take(remaining)
-        .collect()
+        .take(limit)
 }
 
 pub fn parse_ut_pex_full(payload: &[u8]) -> Option<UtPex> {
     let value = decode_all_external(payload, EXTENSION_DECODE_LIMITS).ok()?;
-    let dict = value.as_dict()?;
-    let bytes = |key: &[u8]| {
-        dict.iter()
-            .find(|(k, _)| k.as_slice() == key)
-            .and_then(|(_, v)| v.as_bytes())
-            .unwrap_or_default()
-    };
-    let flags = |key: &[u8]| {
-        dict.iter()
-            .find(|(k, _)| k.as_slice() == key)
-            .and_then(|(_, v)| v.as_bytes())
-            .unwrap_or_default()
-    };
-    let mut added = Vec::new();
-    added.extend(parse_compact_pex_flagged(
-        bytes(b"added"),
-        flags(b"added.f"),
-        false,
-        50,
+    value.as_dict()?;
+    let bytes = |key: &[u8]| value.get(key).and_then(Value::as_bytes).unwrap_or_default();
+    let mut added: Vec<_> =
+        parse_compact_pex(bytes(b"added"), bytes(b"added.f"), false, MAX_PEX_PEERS).collect();
+    let room = MAX_PEX_PEERS - added.len();
+    added.extend(parse_compact_pex(
+        bytes(b"added6"),
+        bytes(b"added6.f"),
+        true,
+        room,
     ));
-    if added.len() < 50 {
-        added.extend(parse_compact_pex_flagged(
-            bytes(b"added6"),
-            flags(b"added6.f"),
+    let dropped = parse_compact_pex(bytes(b"dropped"), &[], false, MAX_PEX_PEERS)
+        .chain(parse_compact_pex(
+            bytes(b"dropped6"),
+            &[],
             true,
-            50 - added.len(),
-        ));
-    }
-    let mut dropped = parse_compact_pex(bytes(b"dropped"), false);
-    dropped.extend(parse_compact_pex(bytes(b"dropped6"), true));
-    dropped.truncate(50);
+            MAX_PEX_PEERS,
+        ))
+        .take(MAX_PEX_PEERS)
+        .map(|(addr, _)| addr)
+        .collect();
     Some(UtPex { added, dropped })
 }
 
@@ -367,7 +290,7 @@ pub fn build_ut_pex(added: &[(SocketAddr, u8)], dropped: &[SocketAddr]) -> Bytes
         .iter()
         .copied()
         .filter(|(addr, _)| valid_pex_endpoint(*addr))
-        .take(50)
+        .take(MAX_PEX_PEERS)
         .collect();
     let flags = |v6: bool| -> Vec<u8> {
         added
@@ -383,14 +306,14 @@ pub fn build_ut_pex(added: &[(SocketAddr, u8)], dropped: &[SocketAddr]) -> Bytes
         .iter()
         .copied()
         .filter(|addr| valid_pex_endpoint(*addr))
-        .take(50)
+        .take(MAX_PEX_PEERS)
         .collect();
     let (added4, added6) = split(&added);
     let (dropped4, dropped6) = split(&dropped);
     let dict = vec![
-        (b"added".to_vec(), Value::Bytes(added4.clone())),
+        (b"added".to_vec(), Value::Bytes(added4)),
         (b"added.f".to_vec(), Value::Bytes(added_flags4)),
-        (b"added6".to_vec(), Value::Bytes(added6.clone())),
+        (b"added6".to_vec(), Value::Bytes(added6)),
         (b"added6.f".to_vec(), Value::Bytes(added_flags6)),
         (b"dropped".to_vec(), Value::Bytes(dropped4)),
         (b"dropped6".to_vec(), Value::Bytes(dropped6)),

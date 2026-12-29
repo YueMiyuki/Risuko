@@ -5,9 +5,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use common::{loopback_session, wait_until_finished};
+use risuko_bt::core::metainfo::parse_torrent;
 use risuko_bt::core::MetaVersion;
 use risuko_bt::create::{create_torrent, CreateOptions};
-use risuko_bt::session::{AddTorrent, AddTorrentOptions, AddTorrentResponse};
+use risuko_bt::session::{AddTorrentOptions, AddTorrentResponse};
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
@@ -79,12 +80,12 @@ async fn a_created_torrent_seeds_in_place_and_downloads_elsewhere() {
 
         let seed = loopback_session(seed_dir.path(), false).await;
         let seed_handle = added(
-            seed.add_torrent(
-                AddTorrent::TorrentFileBytes(created.bytes.clone().into()),
-                Some(AddTorrentOptions {
+            seed.add_from_meta(
+                parse_torrent(&created.bytes).unwrap(),
+                AddTorrentOptions {
                     output_folder: Some(seed_dir.path().to_string_lossy().into_owned()),
                     ..Default::default()
-                }),
+                },
             )
             .await
             .unwrap(),
@@ -100,9 +101,9 @@ async fn a_created_torrent_seeds_in_place_and_downloads_elsewhere() {
         let leech = loopback_session(leech_dir.path(), false).await;
         let leech_handle = added(
             leech
-                .add_torrent(
-                    AddTorrent::TorrentFileBytes(created.bytes.clone().into()),
-                    Some(AddTorrentOptions::default()),
+                .add_from_meta(
+                    parse_torrent(&created.bytes).unwrap(),
+                    AddTorrentOptions::default(),
                 )
                 .await
                 .unwrap(),
@@ -110,7 +111,7 @@ async fn a_created_torrent_seeds_in_place_and_downloads_elsewhere() {
         .await;
         let seed_addr = format!("127.0.0.1:{}", seed.listen_port()).parse().unwrap();
         leech
-            .add_peer(leech_handle.info_hash(), seed_addr)
+            .add_peer(leech_handle.info_hash, seed_addr)
             .await
             .unwrap();
         wait_until_finished(&leech_handle, Duration::from_secs(30)).await;
@@ -167,13 +168,13 @@ async fn creation_stamps_skip_the_recheck_until_a_file_changes() {
             let session = loopback_session(dir.path(), false).await;
             let handle = added(
                 session
-                    .add_torrent(
-                        AddTorrent::TorrentFileBytes(created.bytes.clone().into()),
-                        Some(AddTorrentOptions {
+                    .add_from_meta(
+                        parse_torrent(&created.bytes).unwrap(),
+                        AddTorrentOptions {
                             output_folder: Some(dir.path().to_string_lossy().into_owned()),
                             known_files: risuko_bt::KnownFiles::Complete(created.stamps.clone()),
                             ..Default::default()
-                        }),
+                        },
                     )
                     .await
                     .unwrap(),

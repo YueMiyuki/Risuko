@@ -80,64 +80,36 @@ test("an area the reference lacks counts every key as extra", () => {
 	});
 });
 
-test("a locale at its baseline passes", () => {
-	const locales = new Map([["zh-CN", areas({ app: ["a"], task: ["x", "y"] })]]);
+test("a required locale may not miss a key, others may", () => {
+	const locales = new Map([
+		["zh-CN", areas({ app: ["a"], task: ["x", "y"] })],
+		["fr", areas({ app: ["a"] })],
+	]);
 	const { rows, failures } = checkLocales({
 		reference,
 		locales,
-		baseline: { "zh-CN": 2 },
+		complete: ["zh-CN", "zh-TW"],
 	});
-	assert.deepEqual(failures, []);
-	assert.equal(rows.length, 1);
-	assert.equal(rows[0].tag, "zh-CN");
-	assert.equal(rows[0].missing, 2);
-	assert.equal(rows[0].extra, 0);
+	assert.deepEqual(failures, [
+		"zh-CN: 2 missing key(s)",
+		"zh-TW: locale not found",
+	]);
+	assert.deepEqual(
+		rows.map((row) => [row.tag, row.missing]),
+		[
+			["zh-CN", 2],
+			["fr", 4],
+		],
+	);
 });
 
-test("a locale above its baseline fails", () => {
-	const locales = new Map([["zh-CN", areas({ app: ["a"], task: ["x"] })]]);
-	const { failures } = checkLocales({
-		reference,
-		locales,
-		baseline: { "zh-CN": 2 },
-	});
-	assert.deepEqual(failures, ["zh-CN: 3 missing key(s), baseline allows 2"]);
-});
-
-test("a locale below its baseline passes", () => {
-	const locales = new Map([["zh-CN", areas({ app: ["a", "b"], task: ["x"] })]]);
-	const { failures } = checkLocales({
-		reference,
-		locales,
-		baseline: { "zh-CN": 2 },
-	});
-	assert.deepEqual(failures, []);
-});
-
-test("extra keys fail even without a baseline entry and only five are listed", () => {
+test("extra keys fail in any locale and only five are listed", () => {
 	const stray = ["k1", "k2", "k3", "k4", "k5", "k6"];
 	const locales = new Map([["fr", areas({ app: ["a", ...stray] })]]);
-	const { failures } = checkLocales({ reference, locales, baseline: {} });
+	const { failures } = checkLocales({ reference, locales, complete: [] });
 	assert.deepEqual(failures, [
 		"fr: 6 key(s) not in en-US: app:k1, app:k2, app:k3, app:k4, app:k5",
 	]);
-});
-
-test("locales missing keys without a baseline entry are reported but not enforced", () => {
-	const locales = new Map([["fr", areas({ app: ["a"] })]]);
-	const { rows, failures } = checkLocales({ reference, locales, baseline: {} });
-	assert.deepEqual(failures, []);
-	assert.equal(rows[0].missing, 4);
-});
-
-test("a baseline tag with no locale folder is reported", () => {
-	const locales = new Map([["fr", areas({ app: ["a"] })]]);
-	const { failures } = checkLocales({
-		reference,
-		locales,
-		baseline: { "zh-TW": 5 },
-	});
-	assert.deepEqual(failures, ["zh-TW: locale not found"]);
 });
 
 test("coverage is the share of reference keys present, with one decimal", () => {
@@ -158,16 +130,6 @@ test("coverage is the share of reference keys present, with one decimal", () => 
 		none: 0,
 	});
 	assert.ok(rows.every((row) => row.total === 5));
-});
-
-test("coverage is rounded to one decimal", () => {
-	const locales = new Map([["fr", areas({ app: ["a"] })]]);
-	const { rows } = checkLocales({
-		reference: areas({ app: ["a", "b", "c"] }),
-		locales,
-		baseline: {},
-	});
-	assert.equal(rows[0].coverage, 33.3);
 });
 
 test("coverage ignores extra keys", () => {
@@ -223,7 +185,7 @@ test("a translation whose placeholders differ from English fails", () => {
 	const { failures } = checkLocales({
 		reference: keysOf(referenceTexts),
 		locales: new Map([["de", keysOf(localeTexts)]]),
-		baseline: {},
+		complete: [],
 		texts: {
 			reference: referenceTexts,
 			locales: new Map([["de", localeTexts]]),
@@ -243,7 +205,7 @@ test("placeholders in a different order or repeated still match", () => {
 	const { failures } = checkLocales({
 		reference: keysOf(referenceTexts),
 		locales: new Map([["de", keysOf(localeTexts)]]),
-		baseline: {},
+		complete: [],
 		texts: {
 			reference: referenceTexts,
 			locales: new Map([["de", localeTexts]]),
@@ -252,12 +214,12 @@ test("placeholders in a different order or repeated still match", () => {
 	assert.deepEqual(failures, []);
 });
 
-test("placeholders are checked for locales with a baseline too", () => {
+test("placeholders are checked for required locales too", () => {
 	const localeTexts = texts({ task: { x: "{{anzahl}} Aufgaben" } });
 	const { failures } = checkLocales({
 		reference: keysOf(referenceTexts),
 		locales: new Map([["zh-CN", keysOf(localeTexts)]]),
-		baseline: { "zh-CN": 3 },
+		complete: [],
 		texts: {
 			reference: referenceTexts,
 			locales: new Map([["zh-CN", localeTexts]]),

@@ -1,6 +1,7 @@
 mod announce;
 mod queue;
 mod session;
+mod slot;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -9,9 +10,9 @@ use std::sync::Arc;
 
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, Duration, Instant};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use risuko_util::limiter::RateLimiter;
 
@@ -19,7 +20,8 @@ use super::kad::KadService;
 use super::server_list::ServerEntry;
 use super::share::{ShareHandle, ShareRegistry, SharedFile};
 use queue::{SessionId, UploadQueue, Waiter};
-use session::{Mode, SessionCmd};
+use session::Mode;
+use slot::SessionCmd;
 
 const MAX_UPLOAD_SLOTS: usize = 4;
 const MAX_WAITING: usize = 500;
@@ -75,6 +77,7 @@ struct Shared {
     upload_limit: Arc<RateLimiter>,
     proxy: risuko_http::ProxyConnector,
     shutdown: CancellationToken,
+    tasks: TaskTracker,
     next_session: AtomicU64,
 }
 
@@ -182,7 +185,7 @@ impl Shared {
     fn spawn_dial(self: &Arc<Self>, addr: SocketAddrV4, mode: Mode) -> Result<(), Refusal> {
         let guard = self.admit(*addr.ip())?;
         let shared = self.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let host = addr.ip().to_string();
             let connected = tokio::select! {
                 _ = shared.shutdown.cancelled() => return,
@@ -218,7 +221,6 @@ impl Shared {
 
 pub struct Ed2kUploader {
     shared: Arc<Shared>,
-    tasks: risuko_util::sync::Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Ed2kUploader {
@@ -237,28 +239,22 @@ impl Ed2kUploader {
             upload_limit: config.upload_limit,
             proxy: config.proxy,
             shutdown: CancellationToken::new(),
+            tasks: TaskTracker::new(),
             next_session: AtomicU64::new(1),
         });
         let kad_udp_port = config
             .kad
             .as_ref()
             .and_then(|kad| kad.advertised_udp_port());
-        let mut tasks = vec![
-            tokio::spawn(accept_loop(listener, shared.clone())),
-            tokio::spawn(housekeeping(shared.clone())),
-            tokio::spawn(announce::run_server_announcer(shared.clone(), kad_udp_port)),
-        ];
+        let tasks = &shared.tasks;
+        tasks.spawn(accept_loop(listener, shared.clone()));
+        tasks.spawn(housekeeping(shared.clone()));
+        tasks.spawn(announce::run_server_announcer(shared.clone(), kad_udp_port));
         if let Some(kad) = config.kad {
-            tasks.push(tokio::spawn(announce::run_kad_publisher(
-                shared.clone(),
-                kad,
-            )));
+            tasks.spawn(announce::run_kad_publisher(shared.clone(), kad));
         }
         tracing::info!("[ed2k] Upload listener on TCP port {port}");
-        Ok(Arc::new(Self {
-            shared,
-            tasks: risuko_util::sync::Mutex::new(tasks),
-        }))
+        Ok(Arc::new(Self { shared }))
     }
 
     pub fn port(&self) -> u16 {
@@ -275,19 +271,14 @@ impl Ed2kUploader {
 
     pub async fn shutdown(&self) {
         self.shared.shutdown.cancel();
-        let tasks: Vec<_> = self.tasks.lock().drain(..).collect();
-        for task in tasks {
-            let _ = task.await;
-        }
+        self.shared.tasks.close();
+        self.shared.tasks.wait().await;
     }
 }
 
 impl Drop for Ed2kUploader {
     fn drop(&mut self) {
         self.shared.shutdown.cancel();
-        for task in self.tasks.lock().drain(..) {
-            task.abort();
-        }
     }
 }
 
@@ -312,7 +303,7 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
             continue;
         };
         let _ = stream.set_nodelay(true);
-        tokio::spawn(session::run(
+        shared.tasks.spawn(session::run(
             stream,
             *addr.ip(),
             shared.clone(),

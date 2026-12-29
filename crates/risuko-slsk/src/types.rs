@@ -2,7 +2,8 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_AL
 
 use crate::error::SlskError;
 use crate::wire::{
-    decompress_max, Reader, Writer, MAX_INFLATED_FOLDER, MAX_INFLATED_SEARCH, MAX_INFLATED_SHARES,
+    decompress_max, Reader, Writer, COMPRESSED_TOO_LARGE, MAX_INFLATED_FOLDER, MAX_INFLATED_SEARCH,
+    MAX_INFLATED_SHARES,
 };
 
 pub const SCHEME: &str = "slsk://";
@@ -181,8 +182,14 @@ pub fn parse_search_response(payload: &[u8]) -> Result<SearchResponse, SlskError
 }
 
 pub fn parse_shared_list(payload: &[u8]) -> Result<Vec<RemoteDir>, SlskError> {
-    let data = decompress_max(payload, MAX_INFLATED_SHARES)?;
-    read_shared_list(&data, MAX_DECODED_SHARES)
+    decompress_max(payload, MAX_INFLATED_SHARES)
+        .and_then(|data| read_shared_list(&data, MAX_DECODED_SHARES))
+        .map_err(|error| match error {
+            SlskError::Malformed(COMPRESSED_TOO_LARGE | LIST_TOO_LARGE) => {
+                SlskError::ShareListTooLarge
+            }
+            _ => SlskError::Malformed("the shared list could not be read"),
+        })
 }
 
 fn read_shared_list(data: &[u8], mut budget: usize) -> Result<Vec<RemoteDir>, SlskError> {
@@ -242,138 +249,10 @@ pub fn parse_folder_contents(payload: &[u8]) -> Result<(u32, String, Vec<RemoteD
     Ok((token, folder, read_dirs(&mut reader, &mut budget)?))
 }
 
-pub fn sanitize_component(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
-    let cleaned = match cleaned.as_str() {
-        "" | "." | ".." => return "_".into(),
-        _ => cap_length(&cap_by(&cleaned, MAX_COMPONENT, |_| 1), MAX_COMPONENT_BYTES),
-    };
-    if is_reserved_device_name(&cleaned) {
-        format!("_{cleaned}")
-    } else {
-        cleaned
-    }
-}
-
-pub const MAX_COMPONENT: usize = 120;
-// Leaves room below the 255 byte limit for numbering and the partial file suffix
-pub const MAX_COMPONENT_BYTES: usize = 200;
-
-pub fn cap_length(name: &str, max_bytes: usize) -> String {
-    let capped = cap_by(name, max_bytes, char::len_utf8);
-    if is_reserved_device_name(&capped) {
-        cap_by(&format!("_{capped}"), max_bytes, char::len_utf8)
-    } else {
-        capped
-    }
-}
-
-fn cap_by(name: &str, max: usize, measure: fn(char) -> usize) -> String {
-    let size = |text: &str| text.chars().map(measure).sum::<usize>();
-    if size(name) <= max {
-        return name.to_string();
-    }
-    let (stem, extension) = match name.rfind('.') {
-        Some(at) if at > 0 && name[at..].chars().count() <= 12 && size(&name[at..]) < max => {
-            (&name[..at], &name[at..])
-        }
-        Some(_) | None => (name, ""),
-    };
-    let mut left = max.saturating_sub(size(extension));
-    let stem: String = stem
-        .chars()
-        .take_while(|c| match left.checked_sub(measure(*c)) {
-            Some(rest) => {
-                left = rest;
-                true
-            }
-            None => false,
-        })
-        .collect();
-    let capped = format!("{}{extension}", stem.trim_end_matches(['.', ' ']));
-    if capped.is_empty() {
-        "_".into()
-    } else {
-        capped
-    }
-}
-
-fn is_reserved_device_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).trim_end();
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|prefix| {
-        upper.strip_prefix(prefix).is_some_and(|digit| {
-            matches!(
-                digit,
-                "1" | "2"
-                    | "3"
-                    | "4"
-                    | "5"
-                    | "6"
-                    | "7"
-                    | "8"
-                    | "9"
-                    | "\u{b9}"
-                    | "\u{b2}"
-                    | "\u{b3}"
-            )
-        })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::wire::compress;
-
-    #[test]
-    fn components_are_safe_on_windows_and_unix() {
-        for (input, expected) in [
-            ("..", "_"),
-            (".", "_"),
-            ("", "_"),
-            ("a:b*c?.mp3", "a_b_c_.mp3"),
-            ("name. . ", "name"),
-            ("CON", "_CON"),
-            ("nul.txt", "_nul.txt"),
-            ("Com1.flac", "_Com1.flac"),
-            ("COM0", "COM0"),
-            ("console", "console"),
-            ("..\\..\\evil", ".._.._evil"),
-        ] {
-            assert_eq!(sanitize_component(input), expected, "{input}");
-        }
-        let long = format!("{}.flac", "x".repeat(400));
-        let capped = sanitize_component(&long);
-        assert_eq!(capped.chars().count(), MAX_COMPONENT);
-        assert!(capped.ends_with(".flac"));
-        let multibyte = "\u{e9}".repeat(300);
-        assert_eq!(
-            sanitize_component(&multibyte).chars().count(),
-            MAX_COMPONENT_BYTES / 2
-        );
-        let wide = format!("{}.flac", "\u{97f3}".repeat(300));
-        let capped = sanitize_component(&wide);
-        assert!(capped.len() <= MAX_COMPONENT_BYTES, "{}", capped.len());
-        assert!(capped.ends_with("\u{97f3}.flac"));
-        assert!(cap_length(&wide, 8).len() <= 8);
-        let truncated_reserved = cap_length("CON_longname.flac", 8);
-        assert!(truncated_reserved.len() <= 8, "{truncated_reserved}");
-        assert!(!is_reserved_device_name(&truncated_reserved));
-    }
 
     #[test]
     fn repeated_folder_names_cannot_exhaust_memory() {
@@ -472,12 +351,5 @@ mod tests {
     fn hostile_counts_do_not_allocate() {
         let packed = compress(&Writer::new().str("x").u32(1).u32(u32::MAX).finish());
         assert!(parse_search_response(&packed).is_err());
-    }
-
-    #[test]
-    fn component_sanitizer_blocks_traversal_and_reserved_characters() {
-        assert_eq!(sanitize_component(".."), "_");
-        assert_eq!(sanitize_component("a:b*c"), "a_b_c");
-        assert_eq!(sanitize_component("name. "), "name");
     }
 }

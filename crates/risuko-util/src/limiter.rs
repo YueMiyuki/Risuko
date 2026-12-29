@@ -125,30 +125,18 @@ impl RateLimiter {
         if bytes == 0 {
             return;
         }
-        'reserve: loop {
-            let epoch = self.epoch();
-            let limit = self.limit_bps.load(Ordering::Acquire);
-            if limit == 0 {
-                return;
+        let mut charge = self.charge(bytes as u64);
+        while let Some(deadline) = charge.deadline {
+            let retuned = self.retuned.notified();
+            tokio::pin!(retuned);
+            retuned.as_mut().enable();
+            if self.epoch() != charge.epoch {
+                charge = self.charge(bytes as u64);
+                continue;
             }
-            let Some(wait_us) = self.reserve(bytes as u64, limit, epoch) else {
-                continue 'reserve;
-            };
-            if wait_us == 0 {
-                return;
-            }
-            let deadline = Instant::now() + Duration::from_micros(wait_us);
-            loop {
-                let notified = self.retuned.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if self.epoch() != epoch {
-                    continue 'reserve;
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => return,
-                    _ = &mut notified => {}
-                }
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => return,
+                () = retuned => {}
             }
         }
     }

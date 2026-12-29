@@ -1,11 +1,8 @@
 #!/usr/bin/env node
-import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
-import { delimiter, dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { canonicalizeCargoTargetDir } from "./android-jni-libs.mjs";
-
-const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+import { dirname, join, resolve } from "node:path";
+import { ROOT } from "./lib/repo.mjs";
+import { capture, handOver, isMain, which } from "./lib/run.mjs";
 
 const SQLITE_TRIM_FLAGS = [
 	"-USQLITE_ENABLE_FTS3",
@@ -20,183 +17,82 @@ const SQLITE_TRIM_FLAGS = [
 	"-DSQLITE_OMIT_LOAD_EXTENSION",
 ].join(" ");
 
-export function targetTripleToEnvKey(triple) {
-	return String(triple ?? "")
-		.trim()
-		.toUpperCase()
-		.replace(/[^A-Z0-9]/g, "_");
+const BUILD_STD = [
+	"-Z",
+	"build-std=std,panic_abort",
+	"-Z",
+	"build-std-features=optimize_for_size",
+];
+
+const SINGLE_SETTINGS =
+	/^(threads|force-unwind-tables|merge-functions|fmt-debug|location-detail|link-arg=-fuse-ld)=/;
+
+function cargoOptions(argv) {
+	const end = argv.indexOf("--");
+	return end < 0 ? argv : argv.slice(0, end);
 }
 
-export function parseTargetsFromArgs(argv) {
-	const targets = [];
-	for (let i = 0; i < argv.length; i += 1) {
-		const arg = argv[i];
-		if (arg === "--") {
-			break;
+function optionValues(argv, name) {
+	const options = cargoOptions(argv);
+	return options.flatMap((arg, index) => {
+		if (arg.startsWith(`${name}=`)) {
+			return [arg.slice(name.length + 1)];
 		}
-		if (arg === "--target" && argv[i + 1]) {
-			targets.push(argv[i + 1]);
-			i += 1;
-		} else if (arg.startsWith("--target=")) {
-			const val = arg.slice("--target=".length).trim();
-			if (val) {
-				targets.push(val);
-			}
-		}
-	}
-	return targets;
+		return arg === name && options[index + 1] ? [options[index + 1]] : [];
+	});
 }
 
-export function isStrictReleaseCargoArgs(argv) {
-	for (let i = 0; i < argv.length; i += 1) {
-		const arg = argv[i];
-		if (arg === "--") {
-			break;
-		}
-		if (arg === "--release") {
-			return true;
-		}
-		if (arg === "--profile" && argv[i + 1]) {
-			if (argv[i + 1].trim() === "release") {
-				return true;
-			}
-			i += 1;
-		} else if (arg.startsWith("--profile=")) {
-			if (arg.slice("--profile=".length).trim() === "release") {
-				return true;
-			}
-		}
+export function cargoProfile(argv) {
+	if (cargoOptions(argv).includes("--release")) {
+		return "release";
 	}
-	return false;
+	return optionValues(argv, "--profile")[0] ?? "dev";
 }
 
-export function prepareCargoArgs({
-	argv = [],
-	host = "",
-	isNightly = false,
-	hasRustSrc = false,
-	baseEnv = process.env,
-} = {}) {
-	if (
-		argv[0] !== "cargo" ||
-		argv[1] !== "build" ||
-		!isStrictReleaseCargoArgs(argv) ||
-		!isNightly ||
-		!hasRustSrc ||
-		baseEnv.RISUKO_NO_BUILD_STD === "1"
-	) {
-		return { argv: [...argv], injectedHostTarget: "" };
-	}
-
-	const sepIdx = argv.indexOf("--");
-	const head = sepIdx >= 0 ? argv.slice(0, sepIdx) : [...argv];
-	const tail = sepIdx >= 0 ? argv.slice(sepIdx) : [];
-
-	let injectedHostTarget = "";
-	if (parseTargetsFromArgs(head).length === 0 && host) {
-		head.push("--target", host);
-		injectedHostTarget = host;
-	}
-	if (!head.some((t) => t.startsWith("build-std="))) {
-		head.push(
-			"-Z",
-			"build-std=std,panic_abort",
-			"-Z",
-			"build-std-features=optimize_for_size",
-		);
-	}
-	return { argv: [...head, ...tail], injectedHostTarget };
+export function cargoTargets(argv) {
+	return optionValues(argv, "--target").map((triple) =>
+		triple.replace(/\.\d+(\.\d+)*$/, ""),
+	);
 }
 
-export function isReleaseCargoArgs(argv) {
-	for (let i = 0; i < argv.length; i += 1) {
-		const arg = argv[i];
-		if (arg === "--") {
-			break;
-		}
-		if (arg === "--release") {
-			return true;
-		}
-		if (arg === "--profile" && argv[i + 1]) {
-			const profile = argv[i + 1].trim();
-			if (profile === "release" || profile === "release-fast") {
-				return true;
-			}
-			i += 1;
-		} else if (arg.startsWith("--profile=")) {
-			const profile = arg.slice("--profile=".length).trim();
-			if (profile === "release" || profile === "release-fast") {
-				return true;
-			}
-		}
-	}
-	return false;
+export function targetEnvKey(triple) {
+	return triple.toUpperCase().replace(/[^A-Z0-9]/g, "_");
 }
 
-export function parseSccacheVersion(text) {
-	const match = String(text ?? "").match(/(\d+)\.(\d+)\.(\d+)/);
-	if (!match) {
-		return null;
-	}
-	return [Number(match[1]), Number(match[2]), Number(match[3])];
-}
-
-export function isWindowsSafeSccacheVersion(version) {
-	if (!version) {
-		return false;
-	}
-	const [major, minor] = version;
-	return major > 0 || minor >= 20;
-}
-
-function defaultWhich(cmd, env = process.env, platform = process.platform) {
-	if (platform === "win32") {
-		const result = spawnSync("where.exe", [cmd], { encoding: "utf8", env });
-		const first = result.stdout?.trim().split(/\r?\n/)[0];
-		if (result.status === 0 && first) {
-			return first;
-		}
-		const exe = cmd.endsWith(".exe") ? cmd : `${cmd}.exe`;
-		for (const dir of (env.PATH || "").split(delimiter)) {
-			if (!dir) {
-				continue;
-			}
-			const candidate = join(dir, exe);
-			if (existsSync(candidate)) {
-				return candidate;
-			}
-		}
-		return "";
-	}
-	const result = spawnSync("which", [cmd], { encoding: "utf8", env });
-	const found = result.stdout?.trim();
-	return result.status === 0 && found ? found : "";
-}
-
-function defaultReadCommand(cmd, args, env = process.env) {
-	const result = spawnSync(cmd, args, { encoding: "utf8", env });
-	if (result.status !== 0) {
-		return "";
-	}
-	return result.stdout?.trim() ?? "";
+export function detectToolchain(read = (args) => capture("rustc", args)) {
+	const verbose = read(["-vV"]);
+	const sysroot = read(["--print", "sysroot"]);
+	const minor = verbose.match(/^release:\s*1\.(\d+)\./m)?.[1];
+	return {
+		host: verbose.match(/^host:\s*(\S+)/m)?.[1] ?? "",
+		isNightly: /nightly/i.test(verbose),
+		sysroot,
+		hasRustSrc:
+			sysroot !== "" &&
+			existsSync(
+				join(sysroot, "lib", "rustlib", "src", "rust", "library", "Cargo.toml"),
+			),
+		// Older cargo rejects the trim-paths profile setting instead of ignoring it
+		canTrimPaths: Number(minor) >= 101,
+	};
 }
 
 export function detectSccache({
 	env = process.env,
 	platform = process.platform,
-	which = (cmd) => defaultWhich(cmd, env, platform),
-	readVersion = (bin) => defaultReadCommand(bin, ["--version"], env),
+	find = (command) => which(command, env, platform),
+	readVersion = (bin) => capture(bin, ["--version"], env),
 } = {}) {
 	if (env.RISUKO_NO_SCCACHE === "1" || env.RUSTC_WRAPPER) {
 		return "";
 	}
-	const bin = which("sccache");
-	if (!bin) {
-		return "";
-	}
-	if (platform === "win32") {
-		const version = parseSccacheVersion(readVersion(bin));
-		if (!isWindowsSafeSccacheVersion(version)) {
+	const bin = find("sccache");
+	if (bin && platform === "win32") {
+		const [major, minor] =
+			readVersion(bin)
+				.match(/(\d+)\.(\d+)\.\d+/)
+				?.slice(1) ?? [];
+		if (!(Number(major) > 0 || Number(minor) >= 20)) {
 			console.warn(
 				"[Risuko] Skipping local sccache on Windows (upgrade to sccache >= 0.20.0 to avoid OS error 206)",
 			);
@@ -206,331 +102,228 @@ export function detectSccache({
 	return bin;
 }
 
-export function detectRustcInfo({
-	env = process.env,
-	readCommand = (cmd, args) => defaultReadCommand(cmd, args, env),
-} = {}) {
-	const verbose = readCommand("rustc", ["-vV"]);
-	const hostMatch = verbose.match(/^host:\s*(\S+)/m);
-	const host = hostMatch?.[1] ?? "";
-	const isNightly = /nightly/i.test(verbose);
-	const sysroot = readCommand("rustc", ["--print", "sysroot"]);
-	// Older cargo rejects the trim-paths profile setting instead of ignoring it
-	const minor = verbose.match(/^release:\s*1\.(\d+)\./m)?.[1];
-	const canTrimPaths = Number(minor) >= 101;
-	return { host, isNightly, sysroot, canTrimPaths };
+export function sccacheEnv(bin, env = process.env) {
+	if (!bin) {
+		return {};
+	}
+	return {
+		RUSTC_WRAPPER: bin,
+		SCCACHE_ALLOW_INCREMENTAL: env.SCCACHE_ALLOW_INCREMENTAL || "1",
+		SCCACHE_DIRECT: env.SCCACHE_DIRECT || "true",
+		SCCACHE_BASEDIRS: env.SCCACHE_BASEDIRS || ROOT,
+	};
 }
 
 export function detectFastLinker({
 	platform = process.platform,
-	target = "",
+	target,
 	host = "",
 	sysroot = "",
-	which = (cmd) => defaultWhich(cmd, process.env, platform),
+	find = (command) => which(command, process.env, platform),
 	fileExists = existsSync,
-} = {}) {
-	if (!target) {
-		return null;
-	}
+}) {
+	const bin = sysroot && host && join(sysroot, "lib", "rustlib", host, "bin");
 	if (platform === "linux" && target.includes("unknown-linux-gnu")) {
-		if (which("clang") && which("mold")) {
+		if (find("clang") && find("mold")) {
 			return { linker: "clang", flags: ["-C", "link-arg=-fuse-ld=mold"] };
 		}
-		if (which("lld") || which("ld.lld")) {
+		const bundled = bin && join(bin, "gcc-ld");
+		if (bundled && !/\s/.test(bundled) && fileExists(join(bundled, "ld.lld"))) {
+			return {
+				linker: "",
+				flags: ["-C", `link-arg=-B${bundled}`, "-C", "link-arg=-fuse-ld=lld"],
+			};
+		}
+		if (find("lld") || find("ld.lld")) {
 			return { linker: "", flags: ["-C", "link-arg=-fuse-ld=lld"] };
 		}
-		if (sysroot && host) {
-			const gccLdDir = join(sysroot, "lib", "rustlib", host, "bin", "gcc-ld");
-			if (!/\s/.test(gccLdDir) && fileExists(join(gccLdDir, "ld.lld"))) {
-				return {
-					linker: "",
-					flags: [
-						"-C",
-						`link-arg=-B${gccLdDir}`,
-						"-C",
-						"link-arg=-fuse-ld=lld",
-					],
-				};
-			}
-		}
-		return null;
 	}
 	if (platform === "win32" && target.includes("pc-windows-msvc")) {
-		const onPath = which("lld-link");
-		if (onPath) {
-			return { linker: onPath, flags: [] };
-		}
-		if (sysroot && host) {
-			const bundled = join(
-				sysroot,
-				"lib",
-				"rustlib",
-				host,
-				"bin",
-				"rust-lld.exe",
-			);
-			if (fileExists(bundled)) {
-				return { linker: bundled, flags: [] };
-			}
-		}
-		const llvmDefault = "C:\\Program Files\\LLVM\\bin\\lld-link.exe";
-		if (fileExists(llvmDefault)) {
-			return { linker: llvmDefault, flags: [] };
-		}
-		return null;
+		const llvm = "C:\\Program Files\\LLVM\\bin\\lld-link.exe";
+		const linker =
+			[bin && join(bin, "rust-lld.exe")].find(
+				(path) => path && fileExists(path),
+			) ||
+			find("lld-link") ||
+			(fileExists(llvm) ? llvm : "");
+		return linker ? { linker, flags: [] } : null;
 	}
 	return null;
 }
 
-export function mergeRustflags(existing, extraFlags) {
-	const parts = String(existing ?? "")
-		.trim()
-		.split(/\s+/)
-		.filter(Boolean);
-	for (let i = 0; i < extraFlags.length; i += 1) {
-		const token = extraFlags[i];
-		if ((token === "-C" || token === "-Z") && extraFlags[i + 1]) {
-			const pair = `${token} ${extraFlags[i + 1]}`;
-			const prefix = extraFlags[i + 1].split("=")[0];
-			const hasConflict =
-				parts.join(" ").includes(pair) ||
-				(prefix === "threads" && parts.some((p) => p.startsWith("threads="))) ||
-				(prefix === "force-unwind-tables" &&
-					parts.some((p) => p.startsWith("force-unwind-tables="))) ||
-				(prefix === "merge-functions" &&
-					parts.some((p) => p.startsWith("merge-functions="))) ||
-				(prefix === "fmt-debug" &&
-					parts.some((p) => p.startsWith("fmt-debug="))) ||
-				(prefix === "location-detail" &&
-					parts.some((p) => p.startsWith("location-detail="))) ||
-				(extraFlags[i + 1].includes("-fuse-ld=") &&
-					parts.some((p) => p.includes("-fuse-ld=")));
-			if (!hasConflict) {
-				parts.push(token, extraFlags[i + 1]);
-			}
-			i += 1;
-		} else if (!parts.includes(token)) {
-			parts.push(token);
+export function sizeFlags(target, { isNightly, canDropSections }) {
+	const flags = [];
+	if (!target.includes("windows")) {
+		flags.push("-C", "force-unwind-tables=no");
+		if (!target.startsWith("i686-")) {
+			flags.push("-C", "llvm-args=-enable-machine-outliner=always");
 		}
 	}
-	return parts.join(" ");
+	if (isNightly) {
+		flags.push(
+			"-Z",
+			"merge-functions=aliases",
+			"-Z",
+			"fmt-debug=shallow",
+			"-Z",
+			"location-detail=none",
+		);
+	}
+	if (target.includes("apple-darwin")) {
+		flags.push("-C", "link-arg=-Wl,-dead_strip");
+	} else if (canDropSections) {
+		flags.push(
+			"-C",
+			"link-arg=-Wl,--gc-sections",
+			"-C",
+			"link-arg=-Wl,--icf=all",
+		);
+	}
+	return flags;
+}
+
+// A flag the caller already set wins over ours, whatever its value
+export function mergeRustflags(existing, extra) {
+	const merged = String(existing ?? "")
+		.split(/\s+/)
+		.filter(Boolean);
+	const settingOf = (value) => value.match(SINGLE_SETTINGS)?.[0];
+	for (let i = 0; i + 1 < extra.length; i += 2) {
+		const [flag, value] = [extra[i], extra[i + 1]];
+		const setting = settingOf(value);
+		const isSet = merged.some(
+			(part) => part === value || (setting && settingOf(part) === setting),
+		);
+		if (!isSet) {
+			merged.push(flag, value);
+		}
+	}
+	return merged.join(" ");
+}
+
+export function withBuildStd(argv, toolchain, env = process.env) {
+	const isWanted =
+		argv[0] === "cargo" &&
+		["build", "zigbuild"].includes(argv[1]) &&
+		cargoProfile(argv) === "release" &&
+		toolchain.isNightly &&
+		toolchain.hasRustSrc &&
+		env.RISUKO_NO_BUILD_STD !== "1";
+	if (!isWanted) {
+		return { argv, injectedTarget: "" };
+	}
+	const head = [...cargoOptions(argv)];
+	const injectedTarget = cargoTargets(head).length ? "" : toolchain.host;
+	if (injectedTarget) {
+		head.push("--target", injectedTarget);
+	}
+	if (!head.some((arg) => arg.startsWith("build-std="))) {
+		head.push(...BUILD_STD);
+	}
+	return {
+		argv: [...head, ...argv.slice(cargoOptions(argv).length)],
+		injectedTarget,
+	};
 }
 
 export function buildCargoEnv({
+	argv,
+	toolchain,
 	baseEnv = process.env,
-	argv = [],
 	cwd = process.cwd(),
-	basedirs = projectRoot,
 	platform = process.platform,
-	host = "",
-	isNightly = false,
-	sysroot = "",
-	sccachePath = "",
-	linkerResolver = detectFastLinker,
-	canTrimPaths = false,
-} = {}) {
-	const env = canonicalizeCargoTargetDir(baseEnv, cwd);
-
-	if (sccachePath && !env.RUSTC_WRAPPER && env.RISUKO_NO_SCCACHE !== "1") {
-		env.RUSTC_WRAPPER = sccachePath;
-		if (!env.SCCACHE_ALLOW_INCREMENTAL) {
-			env.SCCACHE_ALLOW_INCREMENTAL = "1";
-		}
-		if (!env.SCCACHE_DIRECT) {
-			env.SCCACHE_DIRECT = "true";
-		}
-		if (!env.SCCACHE_BASEDIRS && basedirs) {
-			env.SCCACHE_BASEDIRS = basedirs;
-		}
+	sccache = "",
+	findLinker = detectFastLinker,
+}) {
+	const env = { ...baseEnv };
+	if (env.CARGO_TARGET_DIR?.trim()) {
+		env.CARGO_TARGET_DIR = resolve(cwd, env.CARGO_TARGET_DIR.trim());
+	} else {
+		delete env.CARGO_TARGET_DIR;
+	}
+	if (!env.RUSTC_WRAPPER && env.RISUKO_NO_SCCACHE !== "1") {
+		Object.assign(env, sccacheEnv(sccache, baseEnv));
 	}
 
-	const targets = parseTargetsFromArgs(argv);
-	const effectiveTargets = targets.length > 0 ? targets : host ? [host] : [];
-	const hasGlobalRustflags = Boolean(
-		env.RUSTFLAGS?.trim() || env.CARGO_ENCODED_RUSTFLAGS?.trim(),
-	);
-	const releaseBuild = isReleaseCargoArgs(argv);
-
+	const { host, isNightly, sysroot, canTrimPaths } = toolchain;
+	const profile = cargoProfile(argv);
+	const isRelease = profile === "release" || profile === "release-fast";
+	const isSmall = isRelease && env.RISUKO_NO_SIZE_FLAGS !== "1";
 	// Trimmed paths tie sccache entries to one target dir, so release-fast keeps them
-	if (canTrimPaths && isStrictReleaseCargoArgs(argv)) {
+	if (canTrimPaths && profile === "release") {
 		env.CARGO_PROFILE_RELEASE_TRIM_PATHS ||= "all";
 	}
-	if (releaseBuild && env.RISUKO_NO_SIZE_FLAGS !== "1") {
+	if (isSmall) {
 		env.LIBSQLITE3_FLAGS ||= SQLITE_TRIM_FLAGS;
 	}
-
-	for (const target of effectiveTargets) {
-		const envKey = targetTripleToEnvKey(target);
-		if (!envKey) {
-			continue;
-		}
-		const extraFlags = [];
-
+	const hasGlobalFlags = Boolean(
+		env.RUSTFLAGS?.trim() || env.CARGO_ENCODED_RUSTFLAGS?.trim(),
+	);
+	// cargo-zigbuild brings its own linker
+	const canPickLinker =
+		argv[1] !== "zigbuild" && env.RISUKO_NO_FAST_LINKER !== "1";
+	const targets = cargoTargets(argv);
+	for (const target of targets.length ? targets : [host].filter(Boolean)) {
+		const key = `CARGO_TARGET_${targetEnvKey(target)}`;
+		const flags = [];
 		if (isNightly && env.RISUKO_NO_PARALLEL_FRONTEND !== "1") {
-			extraFlags.push("-Z", "threads=0");
+			flags.push("-Z", "threads=0");
 		}
-
-		const linkerVar = `CARGO_TARGET_${envKey}_LINKER`;
-		if (env.RISUKO_NO_FAST_LINKER !== "1" && !env[linkerVar]) {
-			const fastLinker = linkerResolver({ platform, target, host, sysroot });
-			if (fastLinker?.linker) {
-				env[linkerVar] = fastLinker.linker;
+		if (canPickLinker && !env[`${key}_LINKER`]) {
+			const fast = findLinker({ platform, target, host, sysroot });
+			if (fast?.linker) {
+				env[`${key}_LINKER`] = fast.linker;
 			}
-			if (fastLinker?.flags?.length) {
-				extraFlags.push(...fastLinker.flags);
-			}
+			flags.push(...(fast?.flags ?? []));
 		}
-
-		if (releaseBuild && target.endsWith("-windows-msvc")) {
-			extraFlags.push("-C", "target-feature=+crt-static");
+		if (isRelease && target.endsWith("-windows-msvc")) {
+			flags.push("-C", "target-feature=+crt-static");
 		}
-
-		if (releaseBuild && env.RISUKO_NO_SIZE_FLAGS !== "1") {
-			if (!target.includes("windows")) {
-				extraFlags.push("-C", "force-unwind-tables=no");
-				if (!target.startsWith("i686-")) {
-					extraFlags.push("-C", "llvm-args=-enable-machine-outliner=always");
-				}
-			}
-			if (isNightly) {
-				extraFlags.push(
-					"-Z",
-					"merge-functions=aliases",
-					"-Z",
-					"fmt-debug=shallow",
-					"-Z",
-					"location-detail=none",
-				);
-			}
-			if (target.includes("apple-darwin")) {
-				extraFlags.push("-C", "link-arg=-Wl,-dead_strip");
-			} else if (
+		if (isSmall) {
+			const hasOwnLinker = flags.some((flag) => flag.includes("-fuse-ld="));
+			const canDropSections =
 				target.includes("linux-android") ||
-				(target.includes("unknown-linux-gnu") &&
-					extraFlags.some((f) => f.includes("-fuse-ld=")))
-			) {
-				extraFlags.push(
-					"-C",
-					"link-arg=-Wl,--gc-sections",
-					"-C",
-					"link-arg=-Wl,--icf=all",
-				);
-			}
+				(target.includes("unknown-linux-gnu") && hasOwnLinker);
+			flags.push(...sizeFlags(target, { isNightly, canDropSections }));
 		}
-
-		if (!hasGlobalRustflags && extraFlags.length > 0) {
-			const flagsVar = `CARGO_TARGET_${envKey}_RUSTFLAGS`;
-			env[flagsVar] = mergeRustflags(env[flagsVar], extraFlags);
+		if (flags.length && !hasGlobalFlags) {
+			env[`${key}_RUSTFLAGS`] = mergeRustflags(env[`${key}_RUSTFLAGS`], flags);
 		}
 	}
-
 	return env;
 }
 
-function resolveTargetDirFromArgs(argv, env) {
-	if (env.CARGO_TARGET_DIR?.trim()) {
-		return resolve(env.CARGO_TARGET_DIR.trim());
+// build-std needs --target, which moves the binary; copy it where it is expected
+function copyHostBinary(argv, env, target) {
+	const manifest = optionValues(argv, "--manifest-path")[0];
+	const targetDir =
+		env.CARGO_TARGET_DIR ??
+		(manifest
+			? join(dirname(resolve(manifest)), "target")
+			: join(ROOT, "crates", "target"));
+	const name = process.platform === "win32" ? "risuko.exe" : "risuko";
+	const built = join(targetDir, target, "release", name);
+	if (existsSync(built)) {
+		mkdirSync(join(targetDir, "release"), { recursive: true });
+		copyFileSync(built, join(targetDir, "release", name));
 	}
-	for (let i = 0; i < argv.length; i += 1) {
-		const arg = argv[i];
-		if (arg === "--") {
-			break;
-		}
-		if (arg === "--manifest-path" && argv[i + 1]) {
-			return join(dirname(resolve(argv[i + 1])), "target");
-		}
-		if (arg.startsWith("--manifest-path=")) {
-			return join(
-				dirname(resolve(arg.slice("--manifest-path=".length))),
-				"target",
-			);
-		}
-	}
-	return join(projectRoot, "crates", "target");
 }
 
-function main() {
-	const args = process.argv.slice(2);
-	const { host, isNightly, sysroot, canTrimPaths } = detectRustcInfo();
-	const hasRustSrc = Boolean(
-		sysroot &&
-			existsSync(
-				join(sysroot, "lib", "rustlib", "src", "rust", "library", "Cargo.toml"),
-			),
-	);
-	const prepared = prepareCargoArgs({
-		argv: args,
-		host,
-		isNightly,
-		hasRustSrc,
-		baseEnv: process.env,
-	});
-	const sccachePath = detectSccache();
-	const env = buildCargoEnv({
-		baseEnv: process.env,
-		argv: prepared.argv,
-		host,
-		isNightly,
-		sysroot,
-		sccachePath,
-		canTrimPaths,
-	});
-
+function main(args) {
 	if (args.length === 0) {
-		console.log(`HOST=${host}`);
-		console.log(`NIGHTLY=${isNightly}`);
-		if (env.RUSTC_WRAPPER) {
-			console.log("RUSTC_WRAPPER is set");
-		}
-		const hostKey = targetTripleToEnvKey(host);
-		if (env[`CARGO_TARGET_${hostKey}_LINKER`]) {
-			console.log(`CARGO_TARGET_${hostKey}_LINKER is set`);
-		}
-		if (env[`CARGO_TARGET_${hostKey}_RUSTFLAGS`]) {
-			console.log(`CARGO_TARGET_${hostKey}_RUSTFLAGS is set`);
-		}
-		process.exit(0);
+		console.error("Usage: node scripts/cargo-env.mjs <command> [args...]");
+		process.exit(2);
 	}
-
-	const child = spawn(prepared.argv[0], prepared.argv.slice(1), {
-		stdio: "inherit",
-		env,
-		shell:
-			process.platform === "win32" && /\.(cmd|bat)$/i.test(prepared.argv[0]),
-	});
-
-	child.on("error", (err) => {
-		console.error(err instanceof Error ? err.message : err);
-		process.exit(1);
-	});
-
-	child.on("exit", (code, signal) => {
-		if (signal) {
-			process.kill(process.pid, signal);
-			return;
+	const toolchain = detectToolchain();
+	const { argv, injectedTarget } = withBuildStd(args, toolchain);
+	const env = buildCargoEnv({ argv, toolchain, sccache: detectSccache() });
+	handOver(argv[0], argv.slice(1), env, () => {
+		if (injectedTarget) {
+			copyHostBinary(argv, env, injectedTarget);
 		}
-		if (code === 0 && prepared.injectedHostTarget) {
-			const targetDir = resolveTargetDirFromArgs(prepared.argv, env);
-			const exeName = process.platform === "win32" ? "risuko.exe" : "risuko";
-			const srcBin = join(
-				targetDir,
-				prepared.injectedHostTarget,
-				"release",
-				exeName,
-			);
-			if (existsSync(srcBin)) {
-				const dstDir = join(targetDir, "release");
-				mkdirSync(dstDir, { recursive: true });
-				copyFileSync(srcBin, join(dstDir, exeName));
-			}
-		}
-		process.exit(code ?? 1);
 	});
 }
 
-if (
-	process.argv[1] &&
-	import.meta.url === pathToFileURL(resolve(process.argv[1])).href
-) {
-	main();
+if (isMain(import.meta)) {
+	main(process.argv.slice(2));
 }

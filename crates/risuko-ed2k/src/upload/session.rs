@@ -1,91 +1,30 @@
-use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::BytesMut;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, Notify};
-use tokio::task::JoinHandle;
-use tokio::time::{interval, timeout, Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio::time::{interval, timeout, Duration, Instant, MissedTickBehavior};
 
-use risuko_util::limiter::Throttle;
-
-use super::queue::{Admission, SessionId, Waiter};
+use super::queue::SessionId;
+use super::slot::{SessionCmd, Slot};
 use super::{ConnectionGuard, Shared};
 use crate::protocol::*;
 use crate::share::SharedFile;
-use crate::types::*;
+use crate::types::is_high_id;
+
+mod slots;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const IDLE_CHECK: Duration = Duration::from_secs(10);
-const GRANT_TIMEOUT: Duration = Duration::from_secs(40);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_PENDING_BLOCKS: usize = 12;
-const SERVED_MEMORY: usize = 32;
-const PACKET_SIZE: u64 = 10_240;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Mode {
     Inbound,
     Callback,
     Grant { user: [u8; 16], file: [u8; 16] },
-}
-
-type SlotId = u64;
-
-static NEXT_SLOT: AtomicU64 = AtomicU64::new(1);
-
-pub(super) enum SessionCmd {
-    Grant([u8; 16]),
-    Rotate(SlotId),
-    Revoke(SlotId),
-    Failed(SlotId),
-}
-
-struct Blocks {
-    pending: VecDeque<(u64, u64)>,
-    current: Option<(u64, u64)>,
-    served: VecDeque<(u64, u64)>,
-    last_progress: Instant,
-}
-
-impl Blocks {
-    fn knows(&self, range: (u64, u64)) -> bool {
-        self.current == Some(range) || self.pending.contains(&range) || self.served.contains(&range)
-    }
-}
-
-struct BlockQueue {
-    state: risuko_util::sync::Mutex<Blocks>,
-    ready: Notify,
-    busy: AtomicBool,
-}
-
-impl BlockQueue {
-    fn stalled(&self, now: Instant) -> bool {
-        let state = self.state.lock();
-        state.current.is_none()
-            && state.pending.is_empty()
-            && now.saturating_duration_since(state.last_progress) >= GRANT_TIMEOUT
-    }
-}
-
-struct SlotRun {
-    id: SlotId,
-    file: Arc<SharedFile>,
-    blocks: Arc<BlockQueue>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for SlotRun {
-    fn drop(&mut self) {
-        self.task.abort();
-        // a kept handle would hide a deleted or replaced file and hold its disk space
-        self.file.release_handle();
-        self.file.stats().peer_left();
-    }
 }
 
 struct Peer {
@@ -103,7 +42,7 @@ struct Session {
     out: mpsc::Sender<Ed2kPacket>,
     cmd_tx: mpsc::Sender<SessionCmd>,
     peer: Option<Peer>,
-    slot: Option<SlotRun>,
+    slot: Option<Slot>,
     pending_grant: Option<([u8; 16], [u8; 16])>,
 }
 
@@ -119,14 +58,21 @@ pub(super) async fn run<S>(
     let id = shared.next_session_id();
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (out, mut out_rx) = mpsc::channel::<Ed2kPacket>(8);
-    let mut writer_task = tokio::spawn(async move {
-        while let Some(packet) = out_rx.recv().await {
-            if !matches!(
-                timeout(WRITE_TIMEOUT, writer.write_all(&packet.encode())).await,
-                Ok(Ok(()))
-            ) {
-                break;
+    let shutdown = shared.shutdown.clone();
+    let writer_task = tokio::spawn(async move {
+        let writes = async {
+            while let Some(packet) = out_rx.recv().await {
+                if !matches!(
+                    timeout(WRITE_TIMEOUT, writer.write_all(&packet.encode())).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
             }
+        };
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = writes => {}
         }
         drop(out_rx);
         let _ = writer.shutdown().await;
@@ -144,13 +90,12 @@ pub(super) async fn run<S>(
         slot: None,
         pending_grant: match mode {
             Mode::Grant { user, file } => Some((user, file)),
-            _ => None,
+            Mode::Inbound | Mode::Callback => None,
         },
     };
 
     let outbound = !matches!(mode, Mode::Inbound);
-    let opened = !outbound || session.send_hello(false).await;
-    if opened {
+    if !outbound || session.send_hello(false).await {
         session.drive(&mut reader, &mut cmd_rx).await;
     }
 
@@ -167,11 +112,10 @@ pub(super) async fn run<S>(
         shared.dispatch();
     }
     drop(session);
-    if timeout(WRITE_TIMEOUT, &mut writer_task).await.is_err() {
-        writer_task.abort();
-        let _ = writer_task.await;
+    let abort = writer_task.abort_handle();
+    if timeout(WRITE_TIMEOUT, writer_task).await.is_err() {
+        abort.abort();
     }
-    drop(reader);
     drop(guard);
 }
 
@@ -183,28 +127,18 @@ impl Session {
     ) {
         let started = Instant::now();
         let mut last_rx = started;
-        let mut buf = BytesMut::with_capacity(16 * 1024);
+        let mut buf = BytesMut::new();
         let mut idle_check = interval(IDLE_CHECK);
-        idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        idle_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = self.shared.shutdown.cancelled() => return,
                 _ = self.out.closed() => return,
-                read = reader.read_buf(&mut buf) => {
-                    match read {
-                        Ok(0) | Err(_) => return,
-                        Ok(_) => last_rx = Instant::now(),
-                    }
-                    loop {
-                        match Ed2kPacket::decode(&mut buf) {
-                            Ok(Some(packet)) => {
-                                if !self.handle(packet).await {
-                                    return;
-                                }
-                            }
-                            Ok(None) => break,
-                            Err(_) => return,
-                        }
+                packet = read_frame(reader, &mut buf) => {
+                    let Ok(packet) = packet else { return };
+                    last_rx = Instant::now();
+                    if !self.handle(packet).await {
+                        return;
                     }
                 }
                 cmd = cmd_rx.recv() => {
@@ -221,10 +155,7 @@ impl Session {
                     if !self.check_slot(now).await {
                         return;
                     }
-                    let sending = self
-                        .slot
-                        .as_ref()
-                        .is_some_and(|slot| slot.blocks.busy.load(Ordering::Relaxed));
+                    let sending = self.slot.as_ref().is_some_and(Slot::is_sending);
                     if !sending && now - last_rx >= IDLE_TIMEOUT {
                         return;
                     }
@@ -239,18 +170,13 @@ impl Session {
 
     async fn send_hello(&self, answer: bool) -> bool {
         let identity = self.shared.identity();
-        let (server_ip, server_port) = identity
-            .server
-            .map_or((0, 0), |s| (u32::from_le_bytes(s.ip().octets()), s.port()));
-        self.send(build_hello(
-            answer,
-            &self.shared.user_hash,
-            identity.client_id,
-            self.shared.port,
-            server_ip,
-            server_port,
-        ))
-        .await
+        let hello = Hello {
+            user_hash: &self.shared.user_hash,
+            client_id: identity.client_id,
+            port: self.shared.port,
+            server: identity.server,
+        };
+        self.send(hello.build(answer)).await
     }
 
     fn file_hash(payload: &[u8]) -> Option<[u8; 16]> {
@@ -266,7 +192,7 @@ impl Session {
 
     async fn handle(&mut self, packet: Ed2kPacket) -> bool {
         match (packet.protocol, packet.opcode) {
-            (PROTO_EDONKEY, OP_HELLO_CLIENT) => self.on_hello(&packet.payload, false).await,
+            (PROTO_EDONKEY, OP_HELLO) => self.on_hello(&packet.payload, false).await,
             (PROTO_EDONKEY, OP_HELLO_ANSWER) => self.on_hello(&packet.payload, true).await,
             _ if self.peer.is_none() => false,
             (PROTO_EDONKEY, OP_FILE_REQUEST) => {
@@ -284,12 +210,8 @@ impl Session {
                 };
                 match self.shareable(&hash) {
                     Some(file) => {
-                        self.send(Ed2kPacket::new(
-                            PROTO_EDONKEY,
-                            OP_FILE_STATUS,
-                            file.status_payload(),
-                        ))
-                        .await
+                        let status = Ed2kPacket::edonkey(OP_FILE_STATUS, file.status_payload());
+                        self.send(status).await
                     }
                     None => self.send(build_no_file(&hash)).await,
                 }
@@ -351,7 +273,7 @@ impl Session {
                 return false;
             }
         }
-        let ip_allowed = cfg!(test) || crate::kad::routing::is_public_ipv4(self.ip);
+        let ip_allowed = cfg!(test) || crate::kad::is_public_ipv4(self.ip);
         let dial = (is_high_id(hello.client_id) && hello.port != 0 && ip_allowed)
             .then(|| SocketAddrV4::new(self.ip, hello.port));
         self.peer = Some(Peer {
@@ -374,312 +296,5 @@ impl Session {
             return false;
         }
         self.start_slot(file).await
-    }
-
-    async fn on_slot_request(&mut self, hash: [u8; 16]) -> bool {
-        let Some(file) = self.shareable(&hash) else {
-            return self.send(build_no_file(&hash)).await;
-        };
-        let Some(peer) = &self.peer else {
-            return false;
-        };
-        if file.is_large() && !peer.large_files {
-            return true;
-        }
-        let (user, ext, dial) = (peer.user, peer.ext, peer.dial);
-        if let Some(slot) = &self.slot {
-            if slot.file.hash() == hash {
-                return self
-                    .send(Ed2kPacket::new(PROTO_EDONKEY, OP_SLOT_GIVEN, Vec::new()))
-                    .await;
-            }
-            self.end_slot();
-        }
-        let waiter = Waiter {
-            user,
-            file: hash,
-            dial,
-            session: Some(self.id),
-            seen: Instant::now(),
-        };
-        let admission = self.shared.queue.lock().request(waiter);
-        let ok = match admission {
-            Admission::Granted => self.start_slot(hash).await,
-            Admission::Queued(rank) if ext => self.send(build_queue_ranking(rank)).await,
-            Admission::Queued(_) | Admission::Full => true,
-        };
-        self.shared.dispatch();
-        ok
-    }
-
-    async fn command(&mut self, cmd: SessionCmd) -> bool {
-        let Some(peer) = &self.peer else {
-            return false;
-        };
-        match cmd {
-            SessionCmd::Grant(file) => {
-                if !self.shared.queue.lock().holds_slot(&peer.user, self.id) {
-                    return true;
-                }
-                self.start_slot(file).await
-            }
-            SessionCmd::Rotate(id) => self.rotate(id).await,
-            SessionCmd::Revoke(id) => self.revoke(id).await,
-            SessionCmd::Failed(id) => {
-                if !self.is_current_slot(id) {
-                    return true;
-                }
-                self.end_slot();
-                false
-            }
-        }
-    }
-
-    fn is_current_slot(&self, id: SlotId) -> bool {
-        self.slot.as_ref().is_some_and(|slot| slot.id == id)
-    }
-
-    async fn check_slot(&mut self, now: Instant) -> bool {
-        let (Some(slot), Some(peer)) = (&self.slot, &self.peer) else {
-            return true;
-        };
-        let id = slot.id;
-        let (held, expired) = {
-            let mut queue = self.shared.queue.lock();
-            let held = queue.holds_slot(&peer.user, self.id);
-            (held, held && queue.record_sent(&peer.user, 0, now))
-        };
-        if !held || slot.file.is_withdrawn() || slot.blocks.stalled(now) {
-            return self.revoke(id).await;
-        }
-        if expired {
-            return self.rotate(id).await;
-        }
-        true
-    }
-
-    async fn revoke(&mut self, id: SlotId) -> bool {
-        if !self.is_current_slot(id) {
-            return true;
-        }
-        self.end_slot();
-        self.send(Ed2kPacket::new(PROTO_EDONKEY, OP_SLOT_TAKEN, Vec::new()))
-            .await
-    }
-
-    async fn rotate(&mut self, id: SlotId) -> bool {
-        let (Some(slot), Some(peer)) = (&self.slot, &self.peer) else {
-            return true;
-        };
-        if slot.id != id {
-            return true;
-        }
-        let ext = peer.ext;
-        let waiter = Waiter {
-            user: peer.user,
-            file: slot.file.hash(),
-            dial: peer.dial,
-            session: Some(self.id),
-            seen: Instant::now(),
-        };
-        self.slot = None;
-        let rank = self.shared.queue.lock().requeue(waiter);
-        self.shared.dispatch();
-        if !self
-            .send(Ed2kPacket::new(PROTO_EDONKEY, OP_SLOT_TAKEN, Vec::new()))
-            .await
-        {
-            return false;
-        }
-        match rank {
-            Some(rank) if ext => self.send(build_queue_ranking(rank)).await,
-            _ => true,
-        }
-    }
-
-    async fn start_slot(&mut self, hash: [u8; 16]) -> bool {
-        let Some(file) = self.shareable(&hash) else {
-            self.end_slot();
-            return self.send(build_no_file(&hash)).await;
-        };
-        let Some(peer) = &self.peer else {
-            return false;
-        };
-        let id = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
-        let blocks = Arc::new(BlockQueue {
-            state: risuko_util::sync::Mutex::new(Blocks {
-                pending: VecDeque::new(),
-                current: None,
-                served: VecDeque::new(),
-                last_progress: Instant::now(),
-            }),
-            ready: Notify::new(),
-            busy: AtomicBool::new(false),
-        });
-        let task = tokio::spawn(upload_loop(
-            self.shared.clone(),
-            id,
-            self.id,
-            file.clone(),
-            peer.user,
-            blocks.clone(),
-            self.out.clone(),
-            self.cmd_tx.clone(),
-        ));
-        file.stats().peer_joined();
-        self.slot = Some(SlotRun {
-            id,
-            file,
-            blocks,
-            task,
-        });
-        self.send(Ed2kPacket::new(PROTO_EDONKEY, OP_SLOT_GIVEN, Vec::new()))
-            .await
-    }
-
-    fn end_slot(&mut self) {
-        let Some(peer) = &self.peer else {
-            return;
-        };
-        let held = self.shared.queue.lock().holds_slot(&peer.user, self.id);
-        self.slot = None;
-        if held && self.shared.queue.lock().release(&peer.user) {
-            self.shared.dispatch();
-        }
-    }
-
-    async fn on_request_parts(&mut self, payload: &[u8], wide: bool) -> bool {
-        let Some(slot) = &self.slot else {
-            return true;
-        };
-        let Some((hash, ranges)) = parse_request_parts(payload, wide) else {
-            return true;
-        };
-        if hash != slot.file.hash() {
-            return true;
-        }
-        if slot.file.is_withdrawn() {
-            return self.revoke(slot.id).await;
-        }
-        let mut blocks = slot.blocks.state.lock();
-        let mut added = false;
-        for (start, end) in ranges {
-            if end <= start
-                || blocks.pending.len() >= MAX_PENDING_BLOCKS
-                || blocks.knows((start, end))
-                || !slot.file.range_available(start, end)
-            {
-                continue;
-            }
-            blocks.pending.push_back((start, end));
-            blocks.last_progress = Instant::now();
-            added = true;
-        }
-        drop(blocks);
-        if added {
-            slot.blocks.ready.notify_one();
-        }
-        true
-    }
-}
-
-pub(super) fn packet_spans(start: u64, end: u64) -> Vec<(u64, u64)> {
-    let mut spans = Vec::new();
-    let mut togo = end.saturating_sub(start);
-    let mut size = if togo <= PACKET_SIZE + 2600 {
-        togo
-    } else {
-        PACKET_SIZE
-    };
-    while togo > 0 {
-        if togo < size * 2 {
-            size = togo;
-        }
-        togo -= size;
-        let stop = end - togo;
-        spans.push((stop - size, stop));
-    }
-    spans
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn upload_loop(
-    shared: Arc<Shared>,
-    id: SlotId,
-    session: SessionId,
-    file: Arc<SharedFile>,
-    user: [u8; 16],
-    blocks: Arc<BlockQueue>,
-    out: mpsc::Sender<Ed2kPacket>,
-    cmd_tx: mpsc::Sender<SessionCmd>,
-) {
-    let cmd = serve_blocks(&shared, id, session, &file, &user, &blocks, &out).await;
-    blocks.busy.store(false, Ordering::Relaxed);
-    if let Some(cmd) = cmd {
-        let _ = cmd_tx.send(cmd).await;
-    }
-}
-
-async fn serve_blocks(
-    shared: &Shared,
-    id: SlotId,
-    session: SessionId,
-    file: &Arc<SharedFile>,
-    user: &[u8; 16],
-    blocks: &BlockQueue,
-    out: &mpsc::Sender<Ed2kPacket>,
-) -> Option<SessionCmd> {
-    let throttle = Throttle::new(shared.upload_limit.clone(), file.limiter().clone());
-    let hash = file.hash();
-    loop {
-        let next = {
-            let mut state = blocks.state.lock();
-            state.current = state.pending.pop_front();
-            state.current
-        };
-        let Some((start, end)) = next else {
-            blocks.busy.store(false, Ordering::Relaxed);
-            blocks.ready.notified().await;
-            continue;
-        };
-        if file.is_withdrawn() || !shared.queue.lock().holds_slot(user, session) {
-            return Some(SessionCmd::Revoke(id));
-        }
-        blocks.busy.store(true, Ordering::Relaxed);
-        let reader = file.clone();
-        match tokio::task::spawn_blocking(move || reader.read_range(start, end)).await {
-            Ok(Ok(data)) => {
-                for (s, e) in packet_spans(start, end) {
-                    let chunk = &data[(s - start) as usize..(e - start) as usize];
-                    throttle.acquire(chunk.len()).await;
-                    out.send(build_sending_part(&hash, s, chunk)).await.ok()?;
-                    file.stats().add(chunk.len() as u64);
-                }
-            }
-            Ok(Err(e)) => {
-                tracing::warn!("[ed2k] Cannot read {} for upload: {e}", file.name());
-                return Some(SessionCmd::Failed(id));
-            }
-            Err(_) => return Some(SessionCmd::Failed(id)),
-        }
-        {
-            let mut state = blocks.state.lock();
-            state.current = None;
-            state.last_progress = Instant::now();
-            state.served.push_back((start, end));
-            if state.served.len() > SERVED_MEMORY {
-                state.served.pop_front();
-            }
-        }
-        let rotate = {
-            let mut queue = shared.queue.lock();
-            if !queue.holds_slot(user, session) {
-                return Some(SessionCmd::Revoke(id));
-            }
-            queue.record_sent(user, end - start, Instant::now())
-        };
-        if rotate {
-            return Some(SessionCmd::Rotate(id));
-        }
     }
 }

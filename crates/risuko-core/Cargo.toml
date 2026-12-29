@@ -46,9 +46,7 @@ oo7 = { version = "0.6", default-features = false, features = ["async-std", "nat
 futures-lite = "2.6"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-risuko-cli = { workspace = true }
 risuko-cookies = { workspace = true }
-clap = { workspace = true }
 dirs = "6"
 trash = "5"
 open = "5"

@@ -1,11 +1,11 @@
 {
 	"tagline": "En fullverdig nedlastingsbehandler",
 	"engine-version": "Motorversjon",
-	"features": "Funksjoner",
+	"protocols": "Protokoller",
 	"check-updates": "Se etter oppdateringer",
-	"copy-info": "Kopier versjonsinfo",
+	"copy-info": "Kopier versjonsdetaljer",
 	"copied": "Kopiert",
-	"license": "Tillatelse",
+	"license": "Lisens",
 	"release": "Utgivelser",
 	"support": "Brukerstøtte"
 }

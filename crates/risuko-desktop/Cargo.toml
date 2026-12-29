@@ -23,25 +23,54 @@ tempfile = "3"
 async-channel = "2.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 core-foundation = "0.10"
 objc2 = "0.6"
-plist = "1"
-resvg = "0.49"
-tiny-skia = "0.12"
-usvg = "0.49"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
 	"std",
-	"NSWorkspace",
-	"NSRunningApplication",
-	"NSApplication",
-	"NSPasteboard",
+	"block2",
 	"libc",
+	"objc2-core-foundation",
+	"objc2-quartz-core",
+	"NSApplication",
+	"NSAttributedString",
+	"NSBezierPath",
+	"NSButton",
+	"NSControl",
+	"NSFont",
+	"NSFontDescriptor",
+	"NSGraphics",
+	"NSImage",
+	"NSPasteboard",
+	"NSResponder",
+	"NSRunningApplication",
+	"NSScreen",
+	"NSStatusBarButton",
+	"NSStatusItem",
+	"NSStringDrawing",
+	"NSView",
+	"NSWindow",
+	"NSWorkspace",
 ] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+	"std",
+	"NSAttributedString",
+	"NSData",
+	"NSDictionary",
+	"NSGeometry",
+	"NSString",
+	"NSValue",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer"] }
+plist = "1"
+raw-window-handle = "0.6"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 windows-registry = "0.6"
 windows-sys = { version = "0.61", features = [
 	"Win32_Foundation",

@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isMain } from "./lib/run.mjs";
 
 const SKIPPED = /\.(sha256|sig)$|^(latest|manifest)\.json$/;
 
@@ -39,10 +39,7 @@ export function buildDownloadManifest(dir, { tag, name, publishedAt } = {}) {
 	};
 }
 
-if (
-	process.argv[1] &&
-	import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (isMain(import.meta)) {
 	const [dir, out = "manifest.json"] = process.argv.slice(2);
 	if (!dir) {
 		console.error("Usage: build-download-manifest.mjs <assets-dir> [out]");

@@ -11,19 +11,10 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-
-import {
-	bundleDesktop,
-	encodeMinisignSignature,
-	escapeNsis,
-	FILE_ASSOCIATIONS,
-	isSameFile,
-	renderMacInfoPlist,
-	renderNfpmConfig,
-	renderNsisScript,
-	signArtifactWithMinisign,
-	URL_SCHEMES,
-} from "./bundle-desktop.mjs";
+import { FILE_ASSOCIATIONS, URL_SCHEMES } from "./bundle/associations.mjs";
+import { renderNfpmConfig } from "./bundle/linux.mjs";
+import { escapeNsis, isSameFile, renderNsisScript } from "./bundle/windows.mjs";
+import { bundleDesktop, renderMacInfoPlist } from "./bundle-desktop.mjs";
 
 function write(path, contents) {
 	mkdirSync(dirname(path), { recursive: true });
@@ -96,7 +87,7 @@ test("bundleDesktop creates macOS Risuko.app with Info.plist, icon, LICENSE, and
 
 		const res = bundleDesktop({
 			root,
-			cargoTargetDir: targetDir,
+			targetDir,
 			target: "aarch64-apple-darwin",
 			skipSystemTools: true,
 		});
@@ -135,7 +126,7 @@ test("bundleDesktop creates Linux staging tree with binary, desktop file, metain
 
 		const res = bundleDesktop({
 			root,
-			cargoTargetDir: targetDir,
+			targetDir,
 			target: "x86_64-unknown-linux-gnu",
 			skipSystemTools: true,
 		});
@@ -205,14 +196,13 @@ test("bundleDesktop copies Windows executable to Risuko.exe and writes NSIS inst
 
 		const res = bundleDesktop({
 			root,
-			cargoTargetDir: targetDir,
+			targetDir,
 			target: "x86_64-pc-windows-msvc",
 			skipSystemTools: true,
 		});
 
 		assert.equal(res.platform, "win32");
 		assert.equal(existsSync(res.portableDest), true);
-		assert.equal(existsSync(res.setupFallback), true);
 		assert.equal(existsSync(res.nsisScriptPath), true);
 		const nsi = readFileSync(res.nsisScriptPath, "utf8");
 		assert.match(nsi, /SetCompressor \/SOLID lzma/);
@@ -221,19 +211,6 @@ test("bundleDesktop copies Windows executable to Risuko.exe and writes NSIS inst
 			nsi.includes(`File "/oname=LICENSE.txt" "${join(root, "LICENSE")}"`),
 		);
 	});
-});
-
-test("encodeMinisignSignature wraps raw 4-line minisign into single-line base64", () => {
-	const raw = [
-		"untrusted comment: signature from minisign secret key",
-		"RWT6M0g3AAAAAAAAAAAAAAAAAAAAAA==",
-		"trusted comment: file:Risuko_1.4.0_darwin_arm64.app.tar.gz\tversion:1.4.0",
-		"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==",
-	].join("\n");
-	const encoded = encodeMinisignSignature(raw);
-	assert.equal(encoded.trim().includes("\n"), false);
-	assert.equal(Buffer.from(encoded.trim(), "base64").toString("utf8"), raw);
-	assert.throws(() => encodeMinisignSignature("not a signature"));
 });
 
 test("escapeNsis doubles dollar signs and escapes double quotes", () => {
@@ -387,47 +364,6 @@ test("isSameFile checks file identity instead of lowercasing paths", () => {
 		} else {
 			assert.equal(isSameFile(lower, upper), true);
 		}
-	});
-});
-
-test("bundleDesktop updates distinct Windows portable output even when Risuko.exe already exists", () => {
-	withFixture((root) => {
-		const targetDir = join(root, "crates", "target");
-		const profileDir = join(targetDir, "x86_64-pc-windows-msvc", "release");
-		const bin = join(profileDir, "custom-risuko.exe");
-		const existingPortable = join(profileDir, "Risuko.exe");
-		write(bin, "fresh-binary");
-		write(existingPortable, "stale-binary");
-
-		const res = bundleDesktop({
-			root,
-			cargoTargetDir: targetDir,
-			target: "x86_64-pc-windows-msvc",
-			binaryPath: bin,
-			skipSystemTools: true,
-		});
-
-		assert.equal(readFileSync(res.portableDest, "utf8"), "fresh-binary");
-	});
-});
-
-test("signArtifactWithMinisign throws when keyPath is set but missing", () => {
-	withFixture((root) => {
-		const artifact = join(root, "artifact.bin");
-		write(artifact, "data");
-		assert.equal(
-			signArtifactWithMinisign(artifact, "artifact.bin", "1.4.0", {
-				minisignKeyPath: "",
-			}),
-			"",
-		);
-		assert.throws(
-			() =>
-				signArtifactWithMinisign(artifact, "artifact.bin", "1.4.0", {
-					minisignKeyPath: join(root, "nonexistent.key"),
-				}),
-			/Minisign secret key not found/,
-		);
 	});
 });
 

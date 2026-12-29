@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isMain, run } from "./lib/run.mjs";
 
 export function signingIdentity(env = process.env) {
 	return (env.APPLE_SIGNING_IDENTITY ?? "").trim();
@@ -57,16 +57,6 @@ export function parseNotaryResult(output) {
 		}
 	}
 	return { id: "", status: "" };
-}
-
-function run(cmd, args) {
-	const res = spawnSync(cmd, args, { stdio: "inherit" });
-	if (res.error) {
-		throw res.error;
-	}
-	if (res.status !== 0) {
-		throw new Error(`${cmd} ${args[0]} exited with status ${res.status}`);
-	}
 }
 
 export function notarize(path, credentials) {
@@ -168,9 +158,6 @@ function main(argv) {
 	signForDistribution(resolve(argv[0]));
 }
 
-if (
-	process.argv[1] &&
-	import.meta.url === pathToFileURL(resolve(process.argv[1])).href
-) {
+if (isMain(import.meta)) {
 	main(process.argv.slice(2));
 }

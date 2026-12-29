@@ -2,6 +2,9 @@
 	"reload": "Újratöltés",
 	"close": "Bezárás",
 	"minimize": "Kis méret",
-	"zoom": "Zoom",
-	"front": "Minden előre"
+	"maximize": "Teljes méret",
+	"restore": "Előző méret",
+	"zoom": "Nagyítás",
+	"toggle-fullscreen": "Teljes képernyő be/ki",
+	"front": "Összes előtérbe hozása"
 }

@@ -11,432 +11,320 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import app.risuko.mobile.bridge.Api
+import app.risuko.mobile.bridge.Ongoing
+import app.risuko.mobile.bridge.Repository
 import app.risuko.mobile.bridge.RisukoNotifications
-import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.bridge.TaskQuery
+import app.risuko.mobile.bridge.scheduledTitle
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
+// Every member is only used on the main thread
 class RisukoForegroundService : Service() {
-  override fun onBind(intent: Intent?): IBinder? = null
+    override fun onBind(intent: Intent?): IBinder? = null
 
-  private fun promoteToForeground(notification: Notification) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      startForeground(
-        NOTIFICATION_ID,
-        notification,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-      )
-    } else {
-      startForeground(NOTIFICATION_ID, notification)
-    }
-  }
-
-  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    ensureChannels(this)
-    val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
-    val activeCount = intent?.getIntExtra(EXTRA_ACTIVE_COUNT, 0)?.coerceAtLeast(0) ?: 0
-    val detail = intent?.getStringExtra(EXTRA_DETAIL).orEmpty()
-    val idleTitle = intent?.getStringExtra(EXTRA_IDLE_TITLE).orEmpty()
-    deliveredStart = intent?.getIntExtra(EXTRA_START, deliveredStart) ?: deliveredStart
-    val effectiveCount = if (lastActiveCount <= 0) 0 else activeCount
-
-    if (intent == null || effectiveCount <= 0) {
-      if (!isRunningInForeground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        try {
-          promoteToForeground(buildNotification(this, -1, 1, ""))
-        } catch (_: IllegalStateException) {
-        } catch (_: SecurityException) {
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureChannels(this)
+        isStarting = false
+        val action = intent?.action
+        // A service that was asked for has to show itself, even when it stops right away
+        if (!isForeground && !promote(wanted ?: placeholder())) {
+            stopSelf()
+            return START_NOT_STICKY
         }
-      }
-      isRunningInForeground = false
-      stopForeground(STOP_FOREGROUND_REMOVE)
-      stopSelf(startId)
-      return START_NOT_STICKY
-    }
-
-    val normalizedProgress = if (progress < 0) -1 else progress.coerceIn(0, 100)
-    lastProgress = normalizedProgress
-    lastActiveCount = effectiveCount
-    lastDetail = detail
-    lastIdleTitle = idleTitle
-
-    val notification = buildNotification(this, normalizedProgress, effectiveCount, detail, idleTitle)
-    // This intent can be older than the last post, so the next show must not be skipped
-    posted = null
-    if (isRunningInForeground) {
-      try {
-        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification)
-      } catch (e: SecurityException) {
-        Log.w(TAG, "notification update denied", e)
-      }
-      return START_NOT_STICKY
-    }
-
-    if (!runForegroundStart(start = {
-      promoteToForeground(notification)
-      isRunningInForeground = true
-      KeepAwake.setServiceUp(applicationContext, true)
-    })) {
-      isRunningInForeground = false
-      stopSelf()
-      return START_NOT_STICKY
-    }
-    return START_NOT_STICKY
-  }
-
-  override fun onDestroy() {
-    posted = null
-    isRunningInForeground = false
-    KeepAwake.setServiceUp(applicationContext, false)
-    super.onDestroy()
-  }
-
-  override fun onTimeout(startId: Int, fgsType: Int) {
-    Log.w(TAG, "foreground service time limit reached")
-    timedOut = true
-    posted = null
-    isRunningInForeground = false
-    ScheduleAlarm.releaseAwake()
-    stopForeground(STOP_FOREGROUND_REMOVE)
-    stopSelf()
-  }
-
-  companion object {
-    private const val TAG = "RisukoService"
-    private const val CHANNEL_ID = "risuko_downloads"
-    private const val EVENTS_CHANNEL_ID = "risuko_task_events"
-    private const val NOTIFICATION_ID = 4737
-    private const val EXTRA_PROGRESS = "progress"
-    private const val EXTRA_ACTIVE_COUNT = "activeCount"
-    private const val EXTRA_DETAIL = "detail"
-    private const val EXTRA_IDLE_TITLE = "idleTitle"
-    private const val EXTRA_START = "start"
-
-    @Volatile
-    private var isRunningInForeground = false
-
-    @Volatile
-    private var requestedStart = 0
-
-    @Volatile
-    private var deliveredStart = 0
-
-    @Volatile
-    private var timedOut = false
-
-    @Volatile
-    private var lastProgress = -1
-
-    @Volatile
-    private var lastActiveCount = 0
-
-    @Volatile
-    private var lastDetail = ""
-
-    @Volatile
-    private var lastIdleTitle = ""
-
-    @Volatile
-    private var posted: List<Any>? = null
-
-    @Volatile
-    private var namedChannels: Pair<String, String>? = null
-
-    fun resetTimeout() {
-      timedOut = false
-    }
-
-    internal fun isTimedOut(): Boolean = timedOut
-
-    internal fun runForegroundStart(
-      start: () -> Unit,
-      onIllegalState: (IllegalStateException) -> Unit = {
-        Log.w(TAG, "foreground service could not start", it)
-      },
-      onSecurity: (SecurityException) -> Unit = {
-        Log.w(TAG, "foreground service start denied", it)
-      },
-    ): Boolean {
-      return try {
-        start()
-        true
-      } catch (e: IllegalStateException) {
-        timedOut = true
-        onIllegalState(e)
-        false
-      } catch (e: SecurityException) {
-        timedOut = true
-        onSecurity(e)
-        false
-      }
-    }
-
-    fun refreshChannels(context: Context) {
-      ensureChannels(context.applicationContext)
-    }
-
-    fun show(
-      context: Context,
-      progress: Int,
-      activeCount: Int,
-      detail: String,
-      idleTitle: String = "",
-    ) {
-      val appCtx = context.applicationContext
-      ensureChannels(appCtx)
-      val normalizedCount = activeCount.coerceAtLeast(0)
-      if (normalizedCount <= 0) {
-        hide(appCtx)
-        return
-      }
-      val normalizedProgress = if (progress < 0) -1 else progress.coerceIn(0, 100)
-      lastProgress = normalizedProgress
-      lastActiveCount = normalizedCount
-      lastDetail = detail
-      lastIdleTitle = idleTitle
-      if (timedOut) {
-        return
-      }
-      if (isRunningInForeground) {
-        val content = ongoingContent(
-          RisukoNotifications.texts,
-          normalizedProgress,
-          normalizedCount,
-          detail,
-          idleTitle,
-        )
-        if (content == posted) {
-          return
-        }
-        val notification =
-          buildNotification(appCtx, normalizedProgress, normalizedCount, detail, idleTitle)
-        try {
-          appCtx.getSystemService(NotificationManager::class.java)
-            ?.notify(NOTIFICATION_ID, notification)
-          posted = content
-        } catch (e: SecurityException) {
-          Log.w(TAG, "notification update denied", e)
-        }
-        return
-      }
-      val start = requestedStart + 1
-      val intent = Intent(appCtx, RisukoForegroundService::class.java).apply {
-        putExtra(EXTRA_PROGRESS, normalizedProgress)
-        putExtra(EXTRA_ACTIVE_COUNT, normalizedCount)
-        putExtra(EXTRA_DETAIL, detail)
-        putExtra(EXTRA_IDLE_TITLE, idleTitle)
-        putExtra(EXTRA_START, start)
-      }
-      if (runForegroundStart(start = {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-          appCtx.startForegroundService(intent)
+        if (action != null) {
+            act(applicationContext, isPause = action == ACTION_PAUSE)
+        } else if (wanted == null) {
+            isForeground = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
         } else {
-          appCtx.startService(intent)
+            post(applicationContext)
         }
-      })) {
-        requestedStart = start
-      }
+        return START_NOT_STICKY
     }
 
-    fun hide(context: Context) {
-      val appCtx = context.applicationContext
-      timedOut = false
-      lastActiveCount = 0
-      lastProgress = -1
-      lastDetail = ""
-      lastIdleTitle = ""
-      posted = null
-      ScheduleAlarm.releaseAwake()
-      // Stopping a service that has not come to the foreground yet kills the app, so it stops itself
-      if (requestedStart != deliveredStart) return
-      isRunningInForeground = false
-      appCtx.stopService(Intent(appCtx, RisukoForegroundService::class.java))
-      appCtx.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+    private fun promote(ongoing: Ongoing): Boolean = startOrGiveUp {
+        val notification = build(this, ongoing)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(ONGOING_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(ONGOING_ID, notification)
+        }
+        isForeground = true
+        posted = ongoing
+        KeepAwake.setServiceUp(applicationContext, true)
     }
 
-    fun showScheduled(context: Context) {
-      timedOut = false
-      if (isRunningInForeground) return
-      show(context, -1, 1, "", RisukoNotifications.scheduledTitle(1))
+    override fun onDestroy() {
+        posted = null
+        isForeground = false
+        KeepAwake.setServiceUp(applicationContext, false)
+        super.onDestroy()
     }
 
-    fun refreshIfActive(context: Context) {
-      val count = lastActiveCount
-      if (count <= 0) return
-      val appCtx = context.applicationContext
-      ensureChannels(appCtx)
-      val rendered = RisukoNotifications.currentOngoing()
-      val progress = rendered?.progress ?: lastProgress
-      val activeCount = rendered?.count ?: count
-      val detail = rendered?.detail ?: lastDetail
-      val idleTitle = rendered?.idleTitle ?: if (lastIdleTitle.isNotBlank()) {
-        RisukoNotifications.scheduledTitle(activeCount)
-      } else {
-        ""
-      }
-      lastProgress = progress
-      lastActiveCount = activeCount
-      lastDetail = detail
-      lastIdleTitle = idleTitle
-      if (isRunningInForeground) {
-        val notification = buildNotification(appCtx, progress, activeCount, detail, idleTitle)
-        val content = ongoingContent(RisukoNotifications.texts, progress, activeCount, detail, idleTitle)
-        try {
-          appCtx.getSystemService(NotificationManager::class.java)
-            ?.notify(NOTIFICATION_ID, notification)
-          posted = content
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "foreground service time limit reached")
+        isRefused = true
+        posted = null
+        isForeground = false
+        ScheduleAlarm.releaseAwake()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    companion object {
+        private const val TAG = "RisukoService"
+        private const val CHANNEL_ID = "risuko_downloads"
+        private const val EVENTS_CHANNEL_ID = "risuko_task_events"
+        private const val ONGOING_ID = 4737
+        private const val PAUSED_ID = 4738
+        private const val POST_GAP_MS = 1000L
+        private const val ACTION_PAUSE = "app.risuko.mobile.action.PAUSE_ALL"
+        private const val ACTION_RESUME = "app.risuko.mobile.action.RESUME_ALL"
+
+        private var wanted: Ongoing? = null
+        private var posted: Ongoing? = null
+        private var postedAt = 0L
+        private var isPostPending = false
+        private var isForeground = false
+        private var isStarting = false
+        private var isRefused = false
+        private var isPausedByUser = false
+        private var channelNames: Pair<String, String>? = null
+        private val handler by lazy { Handler(Looper.getMainLooper()) }
+
+        // The six hours of a day start over once the app is in front again
+        fun resetTimeout() {
+            isRefused = false
+        }
+
+        private fun startOrGiveUp(start: () -> Unit): Boolean = try {
+            start()
+            true
+        } catch (e: IllegalStateException) {
+            isRefused = true
+            Log.w(TAG, "foreground service could not start", e)
+            false
         } catch (e: SecurityException) {
-          Log.w(TAG, "notification refresh denied", e)
+            isRefused = true
+            Log.w(TAG, "foreground service start denied", e)
+            false
         }
-      } else if (!timedOut) {
-        show(appCtx, progress, activeCount, detail, idleTitle)
-      }
-    }
 
-    fun postTaskEventNotification(context: Context, gid: String, title: String, body: String) {
-      val appCtx = context.applicationContext
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-        ContextCompat.checkSelfPermission(appCtx, Manifest.permission.POST_NOTIFICATIONS) !=
-        PackageManager.PERMISSION_GRANTED
-      ) {
-        return
-      }
-      ensureChannels(appCtx)
-      val notification = NotificationCompat.Builder(appCtx, EVENTS_CHANNEL_ID)
-        .setSmallIcon(R.drawable.ic_notification)
-        .setContentTitle(title)
-        .setContentText(body)
-        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-        .setContentIntent(launchPendingIntent(appCtx))
-        .setAutoCancel(true)
-        .setOngoing(false)
-        .setCategory(NotificationCompat.CATEGORY_STATUS)
-        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-        .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-        .build()
-      try {
-        appCtx.getSystemService(NotificationManager::class.java)
-          ?.notify(eventNotificationId(gid), notification)
-      } catch (e: SecurityException) {
-        Log.w(TAG, "task event notification denied", e)
-      }
-    }
-
-    internal fun eventNotificationId(gid: String): Int {
-      val hash = gid.hashCode() and 0x7fffffff
-      return 10_000 + (hash % 1_000_000)
-    }
-
-    private fun launchPendingIntent(context: Context): PendingIntent {
-      val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
-        ?: Intent(context, MainActivity::class.java)
-      return PendingIntent.getActivity(
-        context,
-        0,
-        launchIntent,
-        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-      )
-    }
-
-    internal fun channelNames(texts: RisukoUiState): Pair<String, String> =
-      texts.t("task.active", "Downloading") to
-        texts.t("sync.category-notifications", "Notifications")
-
-    internal fun ongoingContent(
-      texts: RisukoUiState,
-      progress: Int,
-      activeCount: Int,
-      detail: String,
-      idleTitle: String,
-    ): List<Any> = listOf(
-      progress,
-      ongoingText(texts, progress, activeCount, detail, idleTitle),
-    )
-
-    internal fun ongoingText(
-      texts: RisukoUiState,
-      progress: Int,
-      activeCount: Int,
-      detail: String,
-      idleTitle: String,
-    ): Pair<String, String?> {
-      if (idleTitle.isNotBlank()) return idleTitle to null
-      val downloading = texts.t("task.active", "Downloading")
-      val text = detail.ifBlank { if (progress < 0) downloading else "$progress%" }
-      return "$downloading ($activeCount)" to text
-    }
-
-    private fun ensureChannels(context: Context) {
-      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-        return
-      }
-      val texts = RisukoNotifications.texts
-      val names = channelNames(texts)
-      if (names == namedChannels) {
-        return
-      }
-      val manager = context.getSystemService(NotificationManager::class.java) ?: return
-      // Creating a channel again renames it, so one that exists waits for the translations
-      val translated = texts.strings.isNotEmpty()
-      if (translated || manager.getNotificationChannel(CHANNEL_ID) == null) {
-        val channel = NotificationChannel(
-          CHANNEL_ID,
-          names.first,
-          NotificationManager.IMPORTANCE_LOW,
-        ).apply {
-          setShowBadge(false)
+        fun refreshChannels(context: Context) {
+            ensureChannels(context.applicationContext)
         }
-        manager.createNotificationChannel(channel)
-      }
-      if (translated || manager.getNotificationChannel(EVENTS_CHANNEL_ID) == null) {
-        val eventsChannel = NotificationChannel(
-          EVENTS_CHANNEL_ID,
-          names.second,
-          NotificationManager.IMPORTANCE_DEFAULT,
-        )
-        manager.createNotificationChannel(eventsChannel)
-      }
-      if (translated) {
-        namedChannels = names
-      }
+
+        // What was posted without the permission never showed
+        fun repost(context: Context) {
+            posted = null
+            if (isForeground) post(context.applicationContext)
+        }
+
+        internal fun show(context: Context, ongoing: Ongoing) {
+            val app = context.applicationContext
+            wanted = ongoing
+            ensureChannels(app)
+            if (ongoing.pauseLabel != null) {
+                isPausedByUser = false
+                manager(app)?.cancel(PAUSED_ID)
+            }
+            if (isRefused) return
+            if (isForeground) {
+                post(app)
+            } else if (!isStarting) {
+                val intent = Intent(app, RisukoForegroundService::class.java)
+                isStarting = startOrGiveUp { ContextCompat.startForegroundService(app, intent) }
+            }
+        }
+
+        fun showScheduled(context: Context) {
+            isRefused = false
+            if (isForeground) return
+            val title = scheduledTitle(Repository.texts.value, 1)
+            show(context, Ongoing(title, progress = null))
+        }
+
+        private fun post(context: Context) {
+            val ongoing = wanted ?: return
+            if (ongoing == posted || isPostPending) return
+            val wait = postedAt + POST_GAP_MS - SystemClock.elapsedRealtime()
+            if (wait > 0) {
+                isPostPending = true
+                handler.postDelayed({
+                    isPostPending = false
+                    if (isForeground) post(context)
+                }, wait)
+                return
+            }
+            if (notify(context, ONGOING_ID, build(context, ongoing))) {
+                posted = ongoing
+                postedAt = SystemClock.elapsedRealtime()
+            }
+        }
+
+        fun hide(context: Context) {
+            val app = context.applicationContext
+            isRefused = false
+            wanted = null
+            posted = null
+            ScheduleAlarm.releaseAwake()
+            postPaused(app)
+            // Stopping a service that has not come to the foreground yet kills the app, so it stops itself
+            if (isStarting) return
+            isForeground = false
+            app.stopService(Intent(app, RisukoForegroundService::class.java))
+            manager(app)?.cancel(ONGOING_ID)
+        }
+
+        // Nothing paused is left to resume
+        fun dismissPaused(context: Context) {
+            manager(context.applicationContext)?.cancel(PAUSED_ID)
+        }
+
+        // Pausing stops the service, so the way back needs its own notification
+        private fun postPaused(app: Context) {
+            if (!isPausedByUser) return
+            val paused = RisukoNotifications.paused(Repository.texts.value) ?: return
+            isPausedByUser = false
+            notify(app, PAUSED_ID, build(app, paused, isOngoing = false))
+        }
+
+        private fun act(app: Context, isPause: Boolean) {
+            MainScope().launch {
+                if (!isPause) {
+                    isPausedByUser = false
+                    manager(app)?.cancel(PAUSED_ID)
+                }
+                val result = Repository.boot(app, isOpened = false).mapCatching {
+                    awaitEngine()
+                    (if (isPause) Api.pauseAll() else Api.resumeAll()).getOrThrow()
+                }
+                // Marked after the call, or a progress tick from before it would take the mark away
+                if (isPause && result.isSuccess) isPausedByUser = true
+                result.onFailure { postTaskEvent(app, "action", "Risuko", it.message.orEmpty()) }
+                if (!Repository.sync()) hide(app)
+            }
+        }
+
+        // A tap on a notification can start the process, and the engine starts only after the boot returns
+        private suspend fun awaitEngine() {
+            for (attempt in 0 until 40) {
+                if (Api.listTasks(TaskQuery()).isSuccess) return
+                delay(250)
+            }
+        }
+
+        fun postTaskEvent(context: Context, gid: String, title: String, body: String) {
+            val app = context.applicationContext
+            ensureChannels(app)
+            val notification = NotificationCompat.Builder(app, EVENTS_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setContentIntent(launchIntent(app))
+                .setAutoCancel(true)
+                .setCategory(NotificationCompat.CATEGORY_STATUS)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .build()
+            notify(app, eventNotificationId(gid), notification)
+        }
+
+        internal fun eventNotificationId(gid: String): Int = 10_000 + (gid.hashCode() and 0x7fffffff) % 1_000_000
+
+        private fun manager(context: Context) = context.getSystemService(NotificationManager::class.java)
+
+        private fun notify(context: Context, id: Int, notification: Notification): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return false
+            }
+            return try {
+                manager(context)?.notify(id, notification)
+                true
+            } catch (e: SecurityException) {
+                Log.w(TAG, "notification denied", e)
+                false
+            }
+        }
+
+        private fun launchIntent(context: Context): PendingIntent {
+            val intent = context.packageManager.getLaunchIntentForPackage(context.packageName)
+                ?: Intent(context, MainActivity::class.java)
+            return PendingIntent.getActivity(
+                context,
+                0,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+        }
+
+        private fun actionIntent(context: Context, action: String): PendingIntent {
+            val intent = Intent(context, RisukoForegroundService::class.java).setAction(action)
+            val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            // A resume can come after the service is gone, and only this kind may start it again
+            return if (action == ACTION_RESUME && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                PendingIntent.getForegroundService(context, 0, intent, flags)
+            } else {
+                PendingIntent.getService(context, 0, intent, flags)
+            }
+        }
+
+        private fun placeholder() = Ongoing(Repository.texts.value.t("task.active", "Downloading"))
+
+        private fun ensureChannels(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val texts = Repository.texts.value
+            val names = texts.t("task.active", "Downloading") to
+                texts.t("sync.category-notifications", "Notifications")
+            if (names == channelNames) return
+            val manager = manager(context) ?: return
+            // Creating a channel again renames it, so one that exists waits for the translations
+            val isTranslated = texts.strings.isNotEmpty()
+            if (isTranslated || manager.getNotificationChannel(CHANNEL_ID) == null) {
+                val channel = NotificationChannel(CHANNEL_ID, names.first, NotificationManager.IMPORTANCE_LOW)
+                channel.setShowBadge(false)
+                manager.createNotificationChannel(channel)
+            }
+            if (isTranslated || manager.getNotificationChannel(EVENTS_CHANNEL_ID) == null) {
+                manager.createNotificationChannel(
+                    NotificationChannel(EVENTS_CHANNEL_ID, names.second, NotificationManager.IMPORTANCE_DEFAULT),
+                )
+            }
+            if (isTranslated) channelNames = names
+        }
+
+        private fun build(context: Context, ongoing: Ongoing, isOngoing: Boolean = true): Notification {
+            val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(ongoing.title)
+                .setContentText(ongoing.text)
+                .setContentIntent(launchIntent(context))
+                .setOngoing(isOngoing)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+            ongoing.pauseLabel?.let { builder.addAction(0, it, actionIntent(context, ACTION_PAUSE)) }
+            ongoing.resumeLabel?.let { builder.addAction(0, it, actionIntent(context, ACTION_RESUME)) }
+            ongoing.progress?.let { builder.setProgress(100, it.coerceAtLeast(0), it < 0) }
+            return builder.build()
+        }
     }
-
-    private fun buildNotification(
-      context: Context,
-      progress: Int,
-      activeCount: Int,
-      detail: String,
-      idleTitle: String = "",
-    ): Notification {
-      val indeterminate = progress < 0
-      val clampedProgress = progress.coerceIn(0, 100)
-      val (title, text) =
-        ongoingText(RisukoNotifications.texts, progress, activeCount, detail, idleTitle)
-
-      val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-        .setSmallIcon(R.drawable.ic_notification)
-        .setContentTitle(title)
-        .setContentText(text)
-        .setContentIntent(launchPendingIntent(context))
-        .setOngoing(true)
-        .setOnlyAlertOnce(true)
-        .setShowWhen(false)
-        .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-        .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-        .setPriority(NotificationCompat.PRIORITY_LOW)
-
-      if (idleTitle.isNotBlank()) {
-        return builder.build()
-      }
-      if (indeterminate) {
-        builder.setProgress(0, 0, true)
-      } else {
-        builder.setProgress(100, clampedProgress, false)
-      }
-      return builder.build()
-    }
-  }
 }

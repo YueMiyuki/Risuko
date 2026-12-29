@@ -1,96 +1,24 @@
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
 use std::collections::HashSet;
-use std::net::IpAddr;
 use tokio::time::Instant;
-use url::{Host, Url};
+use url::Url;
 
 use crate::bencode::Value;
 use crate::limiter::Throttle;
-pub const DEFAULT_MAX_RANGE_BYTES: u64 = 16 * 1024 * 1024;
+
+mod destination;
+
+pub(crate) use destination::{
+    has_internal_suffix, is_allowed_announce_destination, is_allowed_host,
+};
+pub use destination::{is_allowed_destination, is_allowed_webseed_url};
+
+pub const DEFAULT_MAX_RANGE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_URL_LIST_ENTRIES: usize = 64;
 const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const BODY_MIN_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(20);
 const BODY_MIN_RATE_BYTES: u64 = 2 * 1024 * 20;
-
-pub fn is_allowed_destination(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            !ip.is_unspecified()
-                && !ip.is_loopback()
-                && !ip.is_private()
-                && !ip.is_link_local()
-                && !ip.is_multicast()
-                && !ip.is_broadcast()
-                && !crate::net::is_shared_cgnat(ip)
-        }
-        IpAddr::V6(ip) => {
-            if ip.is_unspecified() || ip.is_loopback() {
-                return false;
-            }
-            if let Some(ipv4) = ip.to_ipv4() {
-                return is_allowed_destination(IpAddr::V4(ipv4));
-            }
-            let segments = ip.segments();
-            !ip.is_unicast_link_local()
-                && !ip.is_unique_local()
-                && !ip.is_multicast()
-                && (segments[0] & 0xffc0) != 0xfec0
-                && !is_disallowed_ipv6_special_prefix(segments)
-        }
-    }
-}
-
-pub(crate) fn is_disallowed_ipv6_special_prefix(segments: [u16; 8]) -> bool {
-    if segments[0] == 0x0064 && segments[1] == 0xff9b {
-        if segments[2..6] == [0, 0, 0, 0] {
-            let embedded = std::net::Ipv4Addr::new(
-                (segments[6] >> 8) as u8,
-                segments[6] as u8,
-                (segments[7] >> 8) as u8,
-                segments[7] as u8,
-            );
-            return !is_allowed_destination(IpAddr::V4(embedded));
-        }
-        if segments[2] == 0x0001 {
-            return true;
-        }
-    }
-    segments[0] == 0x2002
-        || (segments[0] == 0x2001
-            && (segments[1] == 0x0000 || (segments[1] == 0x0002 && segments[2] == 0x0000)))
-}
-
-const INTERNAL_DOMAIN_SUFFIXES: [&str; 6] = [
-    "localhost",
-    "local",
-    "internal",
-    "localdomain",
-    "lan",
-    "home.arpa",
-];
-
-pub(crate) fn has_internal_suffix(name: &str) -> bool {
-    INTERNAL_DOMAIN_SUFFIXES.iter().any(|suffix| {
-        name.strip_suffix(suffix)
-            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-    })
-}
-
-pub fn is_allowed_webseed_url(url: &Url) -> bool {
-    url.host().is_some_and(|host| is_allowed_host(&host))
-}
-
-pub(crate) fn is_allowed_host<S: AsRef<str>>(host: &Host<S>) -> bool {
-    match host {
-        Host::Ipv4(ip) => is_allowed_destination(IpAddr::V4(*ip)),
-        Host::Ipv6(ip) => is_allowed_destination(IpAddr::V6(*ip)),
-        Host::Domain(name) => {
-            let name = name.as_ref().trim_end_matches('.');
-            name.contains('.') && !has_internal_suffix(name)
-        }
-    }
-}
 
 pub(crate) fn redirect_policy() -> risuko_http::Policy {
     risuko_http::Policy::limited(3).allow_only(is_allowed_webseed_url)
@@ -175,7 +103,7 @@ pub fn parse_url_list(value: &Value) -> Vec<String> {
     out
 }
 
-pub fn parse_base_url(raw: &str) -> Result<Url, WebSeedError> {
+fn parse_base_url(raw: &str) -> Result<Url, WebSeedError> {
     let mut url = Url::parse(raw.trim()).map_err(|e| WebSeedError::InvalidUrl(e.to_string()))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(WebSeedError::UnsupportedScheme);
@@ -242,7 +170,7 @@ pub fn validate_range(
     Ok(range)
 }
 
-pub fn parse_content_range(value: &str) -> Result<ByteRange, WebSeedError> {
+fn parse_content_range(value: &str) -> Result<ByteRange, WebSeedError> {
     let (unit, value) = value
         .trim()
         .split_once(char::is_whitespace)
@@ -276,7 +204,7 @@ pub fn parse_content_range(value: &str) -> Result<ByteRange, WebSeedError> {
     Ok(ByteRange { start, end, total })
 }
 
-pub fn validate_range_response(
+fn validate_range_response(
     status: u16,
     content_range: Option<&str>,
     body_len: u64,

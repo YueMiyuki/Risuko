@@ -1,43 +1,18 @@
+use risuko_engine::engine::is_m3u8_uri;
+use risuko_engine::engine::media::is_youtube_uri;
 use risuko_engine::engine::torrent::decode_thunder_uri;
 use risuko_http::Url;
 use serde::{Deserialize, Serialize};
 
 use super::curl::{is_curl_command, join_curl_lines, parse_curl_command, ParsedCurlCommand};
 
+pub use risuko_engine::engine::media::is_media_uri;
+
 pub const DEFAULT_CLIPBOARD_WATCH_EXTENSIONS: &[&str] = &[
     "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso", "img", "dmg", "pkg", "exe",
     "msi", "apk", "apks", "xapk", "deb", "rpm", "appimage", "bin", "mp4", "mkv", "avi", "mov",
     "webm", "flv", "wmv", "m4v", "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "pdf", "epub",
     "mobi", "azw3", "docx", "xlsx", "pptx", "odt", "jar", "torrent", "meta4", "metalink",
-];
-
-pub const MEDIA_HOST_SUFFIXES: &[&str] = &[
-    "youtube.com",
-    "youtu.be",
-    "youtube-nocookie.com",
-    "twitch.tv",
-    "vimeo.com",
-    "dailymotion.com",
-    "dai.ly",
-    "bilibili.com",
-    "b23.tv",
-    "nicovideo.jp",
-    "tiktok.com",
-    "twitter.com",
-    "x.com",
-    "instagram.com",
-    "facebook.com",
-    "fb.watch",
-    "reddit.com",
-    "redd.it",
-    "soundcloud.com",
-    "bandcamp.com",
-    "streamable.com",
-    "rumble.com",
-    "odysee.com",
-    "bitchute.com",
-    "ted.com",
-    "vk.com",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,59 +23,30 @@ pub struct ParsedTaskLink {
     pub curl: Option<ParsedCurlCommand>,
 }
 
-fn join_backslash_continuations(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
-                out.push(' ');
-                i += 3;
-                continue;
-            }
-            if i + 1 < bytes.len() && (bytes[i + 1] == b'\n' || bytes[i + 1] == b'\r') {
-                out.push(' ');
-                i += 2;
-                continue;
-            }
-        }
-        let ch = raw[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
+// A line may name its file at its end, as in "<link> rename: <name>"
 fn split_inline_rename(line: &str) -> (&str, Option<String>) {
-    let bytes = line.as_bytes();
-    let mut pos = 0;
-    let mut found_idx = None;
-    while pos + 7 < bytes.len() {
-        if bytes[pos].is_ascii_whitespace() {
-            let mut next = pos;
-            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-                next += 1;
-            }
-            if line
-                .get(next..next + 7)
-                .is_some_and(|s| s.eq_ignore_ascii_case("rename:"))
-            {
-                let after = line[next + 7..].trim();
-                if !after.is_empty() && !after.chars().next().is_some_and(char::is_whitespace) {
-                    found_idx = Some((pos, after));
-                }
-            }
-        }
-        pos += 1;
-    }
-    if let Some((split_at, raw_name)) = found_idx {
-        let uri_part = line[..split_at].trim();
-        if !uri_part.is_empty() && is_safe_rename_filename(raw_name) {
-            return (uri_part, Some(raw_name.to_string()));
+    let lower = line.to_ascii_lowercase();
+    let found = lower.rmatch_indices("rename:").find(|(at, mark)| {
+        line[..*at].ends_with(|c: char| c.is_ascii_whitespace())
+            && !line[at + mark.len()..].trim().is_empty()
+    });
+    if let Some((at, mark)) = found {
+        let uri = line[..at].trim();
+        let name = line[at + mark.len()..].trim();
+        if !uri.is_empty() && is_safe_rename_filename(name) {
+            return (uri, Some(name.to_string()));
         }
     }
     (line, None)
+}
+
+fn curl_link(command: &str) -> Option<ParsedTaskLink> {
+    let parsed = parse_curl_command(command)?;
+    Some(ParsedTaskLink {
+        uri: parsed.uri.clone(),
+        out: parsed.out.clone(),
+        curl: Some(parsed),
+    })
 }
 
 pub fn split_task_links_with_renames(raw: &str) -> Vec<ParsedTaskLink> {
@@ -108,18 +54,10 @@ pub fn split_task_links_with_renames(raw: &str) -> Vec<ParsedTaskLink> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let normalized = if trimmed.lines().any(is_curl_command) {
-        join_curl_lines(trimmed)
-    } else {
-        join_backslash_continuations(trimmed)
-    };
+    let normalized = join_curl_lines(trimmed);
     if !normalized.contains('\n') && is_curl_command(&normalized) {
-        if let Some(parsed) = parse_curl_command(&normalized) {
-            return vec![ParsedTaskLink {
-                uri: parsed.uri.clone(),
-                out: parsed.out.clone(),
-                curl: Some(parsed),
-            }];
+        if let Some(link) = curl_link(&normalized) {
+            return vec![link];
         }
     }
 
@@ -130,12 +68,8 @@ pub fn split_task_links_with_renames(raw: &str) -> Vec<ParsedTaskLink> {
             continue;
         }
         if is_curl_command(line) {
-            if let Some(parsed) = parse_curl_command(line) {
-                result.push(ParsedTaskLink {
-                    uri: parsed.uri.clone(),
-                    out: parsed.out.clone(),
-                    curl: Some(parsed),
-                });
+            if let Some(link) = curl_link(line) {
+                result.push(link);
                 continue;
             }
         }
@@ -186,118 +120,67 @@ fn parse_rename_directive(line: &str) -> Option<String> {
     is_safe_rename_filename(raw).then(|| raw.to_string())
 }
 
-fn hostname_of(uri: &str) -> Option<String> {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() {
-        return None;
+const DIRECT_CONNECT: &str = "ADC / Direct Connect";
+const SCHEMES: &[(&str, &str)] = &[
+    ("magnet:", "Magnet"),
+    ("ed2k://", "ED2K"),
+    ("slsk://", "Soulseek"),
+    ("adc://", DIRECT_CONNECT),
+    ("adcs://", DIRECT_CONNECT),
+    ("dchub://", DIRECT_CONNECT),
+    ("nmdc://", DIRECT_CONNECT),
+    ("gnutella:", "Gnutella"),
+    ("gnet:", "Gnutella"),
+    ("g2:", "Gnutella2 (G2)"),
+    ("thunder://", "Thunder"),
+    ("flashget://", "Thunder"),
+    ("qqdl://", "Thunder"),
+    ("sftp://", "SFTP"),
+    ("ftps://", "FTPS"),
+    ("ftp://", "FTP"),
+];
+const WEB_SCHEMES: &[(&str, &str)] = &[("https://", "HTTPS"), ("http://", "HTTP")];
+
+fn name_in(schemes: &[(&str, &'static str)], text: &str) -> Option<&'static str> {
+    let text = text.trim_start();
+    let starts_it = |scheme: &str| {
+        text.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    };
+    let mut names = schemes.iter();
+    names
+        .find(|(scheme, _)| starts_it(scheme))
+        .map(|(_, name)| *name)
+}
+
+// Links of these kinds are a download whatever they end in
+pub fn is_download_link(text: &str) -> bool {
+    name_in(SCHEMES, text).is_some()
+}
+
+pub fn is_link(text: &str) -> bool {
+    is_download_link(text) || name_in(WEB_SCHEMES, text).is_some()
+}
+
+// Whether a line is something New Task takes, to offer what is on the clipboard
+pub fn is_task_link(line: &str) -> bool {
+    is_link(line) || name_in(&[("curl ", "")], line).is_some()
+}
+
+pub fn protocol_name(uri: &str) -> Option<&'static str> {
+    if let Some(name) = name_in(SCHEMES, uri) {
+        return Some(name);
     }
-    let has_scheme = trimmed.split_once("://").is_some_and(|(s, _)| {
-        let mut chars = s.chars();
-        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-    });
-    let with_scheme = if has_scheme {
-        trimmed.to_string()
+    let web = name_in(WEB_SCHEMES, uri)?;
+    Some(if is_youtube_uri(uri) {
+        "YouTube"
+    } else if is_media_uri(uri) {
+        "Media (yt-dlp)"
+    } else if is_m3u8_uri(uri) {
+        "M3U8 / HLS"
     } else {
-        format!("https://{trimmed}")
-    };
-    let parsed = Url::parse(&with_scheme).ok()?;
-    parsed.host_str().map(|h| h.to_ascii_lowercase())
-}
-
-pub fn is_youtube_uri(uri: &str) -> bool {
-    let Some(host) = hostname_of(uri) else {
-        return false;
-    };
-    host == "youtu.be"
-        || host == "youtube.com"
-        || host == "youtube-nocookie.com"
-        || host.ends_with(".youtube.com")
-        || host.ends_with(".youtube-nocookie.com")
-}
-
-pub fn is_media_uri(uri: &str) -> bool {
-    let lower = uri.trim().to_ascii_lowercase();
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        return false;
-    }
-    let Some(host) = hostname_of(uri) else {
-        return false;
-    };
-    MEDIA_HOST_SUFFIXES
-        .iter()
-        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
-}
-
-pub fn is_m3u8_uri(uri: &str) -> bool {
-    let lower = uri.trim().to_ascii_lowercase();
-    let path_only = lower
-        .split('#')
-        .next()
-        .unwrap_or(&lower)
-        .split('?')
-        .next()
-        .unwrap_or(&lower);
-    path_only.ends_with(".m3u8") || path_only.ends_with(".m3u")
-}
-
-pub fn detect_uri_protocol_opt(uri: &str) -> Option<&'static str> {
-    let trimmed = uri.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("magnet:") {
-        return Some("Magnet");
-    }
-    if lower.starts_with("ed2k:") {
-        return Some("ED2K");
-    }
-    if lower.starts_with("slsk://") {
-        return Some("Soulseek");
-    }
-    if lower.starts_with("adc:")
-        || lower.starts_with("adcs:")
-        || lower.starts_with("dchub:")
-        || lower.starts_with("nmdc:")
-    {
-        return Some("ADC / Direct Connect");
-    }
-    if lower.starts_with("gnutella:") || lower.starts_with("gnet:") {
-        return Some("Gnutella");
-    }
-    if lower.starts_with("g2:") {
-        return Some("Gnutella2 (G2)");
-    }
-    if lower.starts_with("thunder:") || lower.starts_with("flashget:") || lower.starts_with("qqdl:")
-    {
-        return Some("Thunder");
-    }
-    if lower.starts_with("sftp://") {
-        return Some("SFTP");
-    }
-    if lower.starts_with("ftps://") {
-        return Some("FTPS");
-    }
-    if lower.starts_with("ftp://") {
-        return Some("FTP");
-    }
-    if is_youtube_uri(trimmed) {
-        return Some("YouTube");
-    }
-    if is_media_uri(trimmed) {
-        return Some("Media (yt-dlp)");
-    }
-    if is_m3u8_uri(trimmed) {
-        return Some("M3U8 / HLS");
-    }
-    if lower.starts_with("https://") {
-        return Some("HTTPS");
-    }
-    if lower.starts_with("http://") {
-        return Some("HTTP");
-    }
-    None
+        web
+    })
 }
 
 pub fn is_clipboard_download_candidate_with_config(
@@ -308,30 +191,10 @@ pub fn is_clipboard_download_candidate_with_config(
     if trimmed.is_empty() || trimmed.contains('\n') || trimmed.len() > 8192 {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("magnet:")
-        || lower.starts_with("ed2k://")
-        || lower.starts_with("slsk://")
-        || lower.starts_with("adc://")
-        || lower.starts_with("adcs://")
-        || lower.starts_with("dchub://")
-        || lower.starts_with("nmdc://")
-        || lower.starts_with("gnutella:")
-        || lower.starts_with("gnet:")
-        || lower.starts_with("g2:")
-        || lower.starts_with("thunder://")
-        || lower.starts_with("flashget://")
-        || lower.starts_with("qqdl://")
-        || lower.starts_with("ftp://")
-        || lower.starts_with("ftps://")
-        || lower.starts_with("sftp://")
-    {
+    if is_download_link(trimmed) {
         return true;
     }
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        return false;
-    }
-    if is_media_uri(trimmed) {
+    if !is_link(trimmed) || is_media_uri(trimmed) {
         return false;
     }
     if is_m3u8_uri(trimmed) {
@@ -375,42 +238,30 @@ mod tests {
 
     #[test]
     fn detects_protocols_and_clipboard_candidates() {
+        assert_eq!(protocol_name("magnet:?xt=urn:btih:abc"), Some("Magnet"));
         assert_eq!(
-            detect_uri_protocol_opt("magnet:?xt=urn:btih:abc"),
-            Some("Magnet")
-        );
-        assert_eq!(
-            detect_uri_protocol_opt("https://x.com/live.m3u8?a=1"),
+            protocol_name("https://x.com/live.m3u8?a=1"),
             Some("Media (yt-dlp)")
         );
         assert_eq!(
-            detect_uri_protocol_opt("https://cdn.example.com/live.m3u8?a=1"),
+            protocol_name("https://cdn.example.com/live.m3u8?a=1"),
             Some("M3U8 / HLS")
         );
+        assert_eq!(protocol_name("https://youtu.be/abc"), Some("YouTube"));
         assert_eq!(
-            detect_uri_protocol_opt("https://youtu.be/abc"),
+            protocol_name("https://www.youtube-nocookie.com/embed/abc"),
             Some("YouTube")
         );
         assert_eq!(
-            detect_uri_protocol_opt("https://www.youtube-nocookie.com/embed/abc"),
-            Some("YouTube")
-        );
-        assert_eq!(
-            detect_uri_protocol_opt("https://vimeo.com/12345"),
+            protocol_name("https://vimeo.com/12345"),
             Some("Media (yt-dlp)")
         );
         assert_eq!(
-            detect_uri_protocol_opt("adc://hub.example:1511"),
+            protocol_name("adc://hub.example:1511"),
             Some("ADC / Direct Connect")
         );
-        assert_eq!(
-            detect_uri_protocol_opt("slsk://bob/Music/a.mp3"),
-            Some("Soulseek")
-        );
-        assert_eq!(
-            detect_uri_protocol_opt("g2:?xt=urn:sha1:abc"),
-            Some("Gnutella2 (G2)")
-        );
+        assert_eq!(protocol_name("slsk://bob/Music/a.mp3"), Some("Soulseek"));
+        assert_eq!(protocol_name("g2:?xt=urn:sha1:abc"), Some("Gnutella2 (G2)"));
         assert!(is_clipboard_download_candidate_with_config(
             "https://example.com/release.tar.gz",
             None

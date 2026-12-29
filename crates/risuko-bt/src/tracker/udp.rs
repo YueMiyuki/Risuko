@@ -1,32 +1,19 @@
-use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use rand::RngExt;
 use risuko_http::ProxyDatagramSource;
 use tokio::net::{lookup_host, UdpSocket};
-use tokio::task::JoinSet;
-use tokio::time::{timeout, timeout_at, Instant};
+use tokio::time::{timeout_at, Instant};
 
-use super::{is_valid_endpoint, AnnounceRequest, AnnounceResponse, TrackerError};
+use super::{compact, is_valid_endpoint, AnnounceRequest, AnnounceResponse, TrackerError};
 
-mod be {
-    pub fn read_u32(b: &[u8]) -> u32 {
-        u32::from_be_bytes(b[..4].try_into().unwrap())
-    }
-    pub fn read_u64(b: &[u8]) -> u64 {
-        u64::from_be_bytes(b[..8].try_into().unwrap())
-    }
-    pub fn write_u16(b: &mut [u8], v: u16) {
-        b[..2].copy_from_slice(&v.to_be_bytes());
-    }
-    pub fn write_u32(b: &mut [u8], v: u32) {
-        b[..4].copy_from_slice(&v.to_be_bytes());
-    }
-    pub fn write_u64(b: &mut [u8], v: u64) {
-        b[..8].copy_from_slice(&v.to_be_bytes());
-    }
+mod race;
+
+use race::{dedupe_endpoints, race_endpoints, ENDPOINT_FAILOVER, ENDPOINT_STAGGER};
+
+fn u32_at(packet: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([packet[at], packet[at + 1], packet[at + 2], packet[at + 3]])
 }
 
 const PROTOCOL_ID: u64 = 0x41727101980;
@@ -34,59 +21,46 @@ const ACTION_CONNECT: u32 = 0;
 const ACTION_ANNOUNCE: u32 = 1;
 const ACTION_ERROR: u32 = 3;
 const RETRANSMIT_ATTEMPTS: u32 = 4;
-const MAX_ENDPOINTS_PER_FAMILY: usize = 4;
-const ENDPOINT_STAGGER: Duration = Duration::from_millis(250);
-const ENDPOINT_FAILOVER: Duration = Duration::from_secs(6);
 const RECV_BUFFER_LEN: usize = 2048;
 
 fn retransmit_timeout(attempt: u32) -> Duration {
     Duration::from_secs(3u64 << attempt.min(3))
 }
 
-pub async fn announce_with_proxy_and_source(
+pub(super) async fn announce_through(
     url: &str,
     req: &AnnounceRequest,
-    proxy: Option<&risuko_http::ProxyConnector>,
-    source: Option<SocketAddr>,
+    proxy: &risuko_http::ProxyConnector,
 ) -> Result<AnnounceResponse, TrackerError> {
     reject_obfuscation(req, url)?;
     let (host, port) = parse_udp_url(url)?;
-    let url_data: Arc<[u8]> = udp_url_data(url).into();
-    let bypasses_proxy = proxy.is_some_and(|proxy| is_bypassed(proxy, &host, port));
-    let source_is_concrete = source.is_some_and(|source| !source.ip().is_unspecified());
-    if let Some(proxy) =
-        proxy.filter(|proxy| proxy.has_proxy() && !(source_is_concrete && bypasses_proxy))
-    {
-        let socket = proxy
-            .bind_udp_with_bypass()
-            .await
-            .map_err(|e| TrackerError::Http(e.to_string()))?;
-        return announce_endpoint_proxy(socket, &host, port, req, &url_data).await;
-    }
-    let targets = dedupe_endpoints(lookup_host((host.as_str(), port)).await?)
-        .into_iter()
-        .filter(|target| {
-            source.is_none_or(|source| {
-                source.ip().is_unspecified() || source.is_ipv4() == target.is_ipv4()
-            })
-        })
-        .collect::<Vec<_>>();
-    race_endpoints(targets, &host, req, source, url_data).await
+    let socket = proxy
+        .bind_udp_with_bypass()
+        .await
+        .map_err(|e| TrackerError::Http(e.to_string()))?;
+    announce_endpoint_proxy(socket, &host, port, req, &udp_url_data(url)).await
 }
 
-pub async fn announce_for_family(
+pub(super) async fn announce(
     url: &str,
     req: &AnnounceRequest,
     family: super::AddressFamily,
 ) -> Result<AnnounceResponse, TrackerError> {
     reject_obfuscation(req, url)?;
     let (host, port) = parse_udp_url(url)?;
-    let url_data: Arc<[u8]> = udp_url_data(url).into();
     let targets = dedupe_endpoints(lookup_host((host.as_str(), port)).await?)
         .into_iter()
         .filter(|target| family.matches(target))
-        .collect::<Vec<_>>();
-    race_endpoints(targets, &host, req, None, url_data).await
+        .collect();
+    race_endpoints(
+        targets,
+        &host,
+        req,
+        udp_url_data(url),
+        ENDPOINT_STAGGER,
+        ENDPOINT_FAILOVER,
+    )
+    .await
 }
 
 pub(super) fn routes_via_proxy(url: &str, proxy: &risuko_http::ProxyConnector) -> bool {
@@ -111,148 +85,6 @@ fn reject_obfuscation(req: &AnnounceRequest, url: &str) -> Result<(), TrackerErr
     Ok(())
 }
 
-async fn race_endpoints(
-    targets: Vec<SocketAddr>,
-    host: &str,
-    req: &AnnounceRequest,
-    source: Option<SocketAddr>,
-    url_data: Arc<[u8]>,
-) -> Result<AnnounceResponse, TrackerError> {
-    race_endpoints_staggered(
-        targets,
-        host,
-        req,
-        source,
-        url_data,
-        ENDPOINT_STAGGER,
-        ENDPOINT_FAILOVER,
-    )
-    .await
-}
-
-async fn race_endpoints_staggered(
-    targets: Vec<SocketAddr>,
-    host: &str,
-    req: &AnnounceRequest,
-    source: Option<SocketAddr>,
-    url_data: Arc<[u8]>,
-    stagger: Duration,
-    failover: Duration,
-) -> Result<AnnounceResponse, TrackerError> {
-    if targets.is_empty() {
-        return Err(TrackerError::Url(format!("no DNS result for {host}")));
-    }
-    let mut pending = limit_per_family(targets).into_iter();
-    let mut attempts = JoinSet::new();
-    let mut last_error = None;
-    let mut give_up = None;
-    loop {
-        if attempts.is_empty() {
-            let Some(target) = pending.next() else { break };
-            attempts.spawn(connect_endpoint(target, source));
-        }
-        let result = tokio::select! {
-            result = attempts.join_next() => result,
-            _ = tokio::time::sleep(stagger), if !pending.as_slice().is_empty() => {
-                if let Some(target) = pending.next() {
-                    attempts.spawn(connect_endpoint(target, source));
-                }
-                continue;
-            }
-            _ = tokio::time::sleep_until(give_up.unwrap_or_else(Instant::now)), if give_up.is_some() => break,
-        };
-        match result {
-            Some(Ok(Ok((sock, conn_id)))) => {
-                let transport = Direct(&sock);
-                let announcing = announce(&transport, conn_id, req, &url_data);
-                let outcome = if attempts.is_empty() && pending.as_slice().is_empty() {
-                    match give_up {
-                        Some(deadline) => timeout_at(deadline, announcing)
-                            .await
-                            .unwrap_or(Err(TrackerError::Timeout)),
-                        None => announcing.await,
-                    }
-                } else {
-                    timeout(failover, announcing)
-                        .await
-                        .unwrap_or(Err(TrackerError::Timeout))
-                };
-                match outcome {
-                    Ok(response) => return Ok(response),
-                    Err(error) => {
-                        keep_tracker_answer(&mut last_error, error);
-                        give_up = Some(Instant::now() + failover);
-                    }
-                }
-            }
-            Some(Ok(Err(error))) => keep_tracker_answer(&mut last_error, error),
-            Some(Err(error)) if error.is_cancelled() => {}
-            Some(Err(error)) => keep_tracker_answer(
-                &mut last_error,
-                TrackerError::Io(std::io::Error::other(format!(
-                    "UDP tracker endpoint task failed: {error}"
-                ))),
-            ),
-            None => {}
-        }
-    }
-    Err(last_error
-        .unwrap_or_else(|| TrackerError::Url(format!("no usable DNS endpoint for {host}"))))
-}
-
-fn keep_tracker_answer(last: &mut Option<TrackerError>, error: TrackerError) {
-    if !matches!(last, Some(TrackerError::Rejected { .. })) {
-        *last = Some(error);
-    }
-}
-
-fn limit_per_family(targets: Vec<SocketAddr>) -> Vec<SocketAddr> {
-    let (mut v4, mut v6) = (0usize, 0usize);
-    targets
-        .into_iter()
-        .filter(|target| {
-            let taken = if target.is_ipv4() { &mut v4 } else { &mut v6 };
-            *taken += 1;
-            *taken <= MAX_ENDPOINTS_PER_FAMILY
-        })
-        .collect()
-}
-
-fn dedupe_endpoints(endpoints: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
-    let mut seen = HashSet::new();
-    endpoints
-        .into_iter()
-        .filter(|endpoint| is_valid_endpoint(*endpoint) && seen.insert(*endpoint))
-        .collect()
-}
-
-async fn connect_endpoint(
-    target: SocketAddr,
-    source: Option<SocketAddr>,
-) -> Result<(UdpSocket, u64), TrackerError> {
-    let sock = UdpSocket::bind(direct_bind_addr(target, source)).await?;
-    sock.connect(target).await?;
-    let conn_id = connect(&Direct(&sock)).await?;
-    Ok((sock, conn_id))
-}
-
-fn direct_bind_addr(target: SocketAddr, source: Option<SocketAddr>) -> SocketAddr {
-    let compatible = source
-        .filter(|source| !source.ip().is_unspecified() && source.is_ipv4() == target.is_ipv4());
-    compatible
-        .map(|mut source| {
-            source.set_port(0);
-            source
-        })
-        .unwrap_or_else(|| {
-            if target.is_ipv6() {
-                SocketAddr::from(([0u16; 8], 0))
-            } else {
-                SocketAddr::from(([0, 0, 0, 0], 0))
-            }
-        })
-}
-
 async fn announce_endpoint_proxy(
     sock: risuko_http::ProxyDatagram,
     host: &str,
@@ -266,7 +98,7 @@ async fn announce_endpoint_proxy(
         port,
     };
     let conn_id = connect(&transport).await?;
-    announce(&transport, conn_id, req, url_data).await
+    announce_on(&transport, conn_id, req, url_data).await
 }
 
 trait Datagrams {
@@ -355,12 +187,12 @@ async fn exchange<T: Datagrams>(
         transport.send(payload).await?;
         let deadline = Instant::now() + retransmit_timeout(attempt);
         while let Ok(Some((n, from))) = timeout_at(deadline, transport.recv(buf)).await {
-            if n < 8 || be::read_u32(&buf[4..8]) != txn {
+            if n < 8 || u32_at(buf, 4) != txn {
                 continue;
             }
-            let reply_action = be::read_u32(&buf[0..4]);
+            let reply_action = u32_at(buf, 0);
             if reply_action == ACTION_ERROR {
-                return Err(TrackerError::rejected(read_error(&buf[8..n])));
+                return Err(TrackerError::rejected(String::from_utf8_lossy(&buf[8..n])));
             }
             if reply_action == action && accept(n, from.as_ref()) {
                 return Ok((n, from));
@@ -373,18 +205,18 @@ async fn exchange<T: Datagrams>(
 async fn connect<T: Datagrams>(transport: &T) -> Result<u64, TrackerError> {
     let txn = rand::rng().random::<u32>();
     let mut req = [0u8; 16];
-    be::write_u64(&mut req[0..8], PROTOCOL_ID);
-    be::write_u32(&mut req[8..12], ACTION_CONNECT);
-    be::write_u32(&mut req[12..16], txn);
+    req[0..8].copy_from_slice(&PROTOCOL_ID.to_be_bytes());
+    req[8..12].copy_from_slice(&ACTION_CONNECT.to_be_bytes());
+    req[12..16].copy_from_slice(&txn.to_be_bytes());
     let mut buf = [0u8; RECV_BUFFER_LEN];
     exchange(transport, &req, ACTION_CONNECT, txn, &mut buf, |n, _| {
         n >= 16
     })
     .await?;
-    Ok(be::read_u64(&buf[8..16]))
+    Ok(u64::from(u32_at(&buf, 8)) << 32 | u64::from(u32_at(&buf, 12)))
 }
 
-async fn announce<T: Datagrams>(
+async fn announce_on<T: Datagrams>(
     transport: &T,
     conn_id: u64,
     req: &AnnounceRequest,
@@ -439,20 +271,22 @@ const OPTION_URL_DATA: u8 = 0x2;
 
 fn build_announce_body(conn_id: u64, req: &AnnounceRequest, url_data: &[u8]) -> (Vec<u8>, u32) {
     let txn = rand::rng().random::<u32>();
-    let mut body = vec![0u8; 98];
-    be::write_u64(&mut body[0..8], conn_id);
-    be::write_u32(&mut body[8..12], ACTION_ANNOUNCE);
-    be::write_u32(&mut body[12..16], txn);
-    body[16..36].copy_from_slice(req.info_hash.as_bytes());
-    body[36..56].copy_from_slice(req.peer_id.as_bytes());
-    be::write_u64(&mut body[56..64], req.downloaded);
-    be::write_u64(&mut body[64..72], req.left);
-    be::write_u64(&mut body[72..80], req.uploaded);
-    be::write_u32(&mut body[80..84], event_code(req));
-    be::write_u32(&mut body[84..88], 0);
-    be::write_u32(&mut body[88..92], req.key);
-    be::write_u32(&mut body[92..96], req.num_want);
-    be::write_u16(&mut body[96..98], req.port);
+    let fields: [&[u8]; 13] = [
+        &conn_id.to_be_bytes(),
+        &ACTION_ANNOUNCE.to_be_bytes(),
+        &txn.to_be_bytes(),
+        req.info_hash.as_bytes(),
+        req.peer_id.as_bytes(),
+        &req.downloaded.to_be_bytes(),
+        &req.left.to_be_bytes(),
+        &req.uploaded.to_be_bytes(),
+        &event_code(req).to_be_bytes(),
+        &[0; 4],
+        &req.key.to_be_bytes(),
+        &req.num_want.to_be_bytes(),
+        &req.port.to_be_bytes(),
+    ];
+    let mut body = fields.concat();
     for chunk in url_data.chunks(u8::MAX as usize) {
         body.push(OPTION_URL_DATA);
         body.push(chunk.len() as u8);
@@ -473,37 +307,14 @@ fn udp_url_data(url: &str) -> Vec<u8> {
 }
 
 fn parse_announce_response(buf: &[u8], is_ipv6: bool) -> AnnounceResponse {
-    let interval = be::read_u32(&buf[8..12]).max(1) as u64;
-    let leechers = be::read_u32(&buf[12..16]);
-    let seeders = be::read_u32(&buf[16..20]);
-    let mut peers = Vec::new();
-    if is_ipv6 {
-        for chunk in buf[20..].as_chunks::<18>().0 {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&chunk[0..16]);
-            let ip = std::net::Ipv6Addr::from(octets);
-            let port = u16::from_be_bytes([chunk[16], chunk[17]]);
-            let endpoint = SocketAddr::new(IpAddr::V6(ip), port);
-            if is_valid_endpoint(endpoint) {
-                peers.push(endpoint);
-            }
-        }
-    } else {
-        for chunk in buf[20..].as_chunks::<6>().0 {
-            let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
-            let port = u16::from_be_bytes([chunk[4], chunk[5]]);
-            let endpoint = SocketAddr::new(IpAddr::V4(ip), port);
-            if is_valid_endpoint(endpoint) {
-                peers.push(endpoint);
-            }
-        }
-    }
     AnnounceResponse {
-        interval: Duration::from_secs(interval),
-        peers,
+        interval: Duration::from_secs(u32_at(buf, 8).max(1).into()),
+        peers: compact::decode_list(&buf[20..], is_ipv6)
+            .filter(|peer| is_valid_endpoint(*peer))
+            .collect(),
         min_interval: None,
-        seeders: Some(seeders),
-        leechers: Some(leechers),
+        leechers: Some(u32_at(buf, 12)),
+        seeders: Some(u32_at(buf, 16)),
         tracker_id: None,
         warning: None,
         external_ip: None,
@@ -517,10 +328,6 @@ fn event_code(req: &AnnounceRequest) -> u32 {
         super::AnnounceEvent::Started => 2,
         super::AnnounceEvent::Stopped => 3,
     }
-}
-
-fn read_error(tail: &[u8]) -> String {
-    String::from_utf8_lossy(tail).to_string()
 }
 
 fn parse_udp_url(url: &str) -> Result<(String, u16), TrackerError> {
@@ -549,7 +356,12 @@ fn parse_udp_url(url: &str) -> Result<(String, u16), TrackerError> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
+    use super::race::{connect_endpoint, keep_tracker_answer, limit_per_family};
     use super::*;
+    use std::sync::Arc;
+    use tokio::time::timeout;
 
     #[test]
     fn url_data_option_carries_path_and_query() {
@@ -658,22 +470,6 @@ mod tests {
 
         let parsed = parse_announce_response(&response, true);
         assert_eq!(parsed.peers, vec!["[::1]:6881".parse().unwrap()]);
-    }
-
-    #[test]
-    fn direct_bind_uses_matching_source_family() {
-        let v4_target: SocketAddr = "192.0.2.1:6969".parse().unwrap();
-        let v4_source: SocketAddr = "192.0.2.7:0".parse().unwrap();
-        assert_eq!(
-            direct_bind_addr(v4_target, Some(v4_source)),
-            "192.0.2.7:0".parse().unwrap()
-        );
-
-        let v6_target: SocketAddr = "[2001:db8::1]:6969".parse().unwrap();
-        assert_eq!(
-            direct_bind_addr(v6_target, Some(v4_source)),
-            "[::]:0".parse().unwrap()
-        );
     }
 
     #[test]
@@ -847,17 +643,18 @@ mod tests {
                 let Ok((n, from)) = socket.recv_from(&mut buf).await else {
                     return;
                 };
-                let (kind, txn, conn_id) = if n == 16 && be::read_u64(&buf[..8]) == PROTOCOL_ID {
-                    (Seen::Connect, be::read_u32(&buf[12..16]), 0)
-                } else if n >= 98 {
-                    (
-                        Seen::Announce,
-                        be::read_u32(&buf[12..16]),
-                        be::read_u64(&buf[..8]),
-                    )
-                } else {
-                    continue;
-                };
+                let (kind, txn, conn_id) =
+                    if n == 16 && u64::from_be_bytes(buf[..8].try_into().unwrap()) == PROTOCOL_ID {
+                        (Seen::Connect, u32_at(&buf, 12), 0)
+                    } else if n >= 98 {
+                        (
+                            Seen::Announce,
+                            u32_at(&buf, 12),
+                            u64::from_be_bytes(buf[..8].try_into().unwrap()),
+                        )
+                    } else {
+                        continue;
+                    };
                 seen.lock().unwrap().push(kind);
                 let wait = delay(kind);
                 for datagram in respond(kind, txn, conn_id, from) {
@@ -944,11 +741,10 @@ mod tests {
     async fn announce_endpoint(
         target: SocketAddr,
         req: &AnnounceRequest,
-        source: Option<SocketAddr>,
         url_data: &[u8],
     ) -> Result<AnnounceResponse, TrackerError> {
-        let (sock, conn_id) = connect_endpoint(target, source).await?;
-        announce(&Direct(&sock), conn_id, req, url_data).await
+        let (sock, conn_id) = connect_endpoint(target).await?;
+        announce_on(&Direct(&sock), conn_id, req, url_data).await
     }
 
     async fn settle() {
@@ -959,12 +755,9 @@ mod tests {
     async fn every_announce_connects_from_its_own_socket() {
         let tracker = mock_tracker(honest).await;
         for _ in 0..2 {
-            let response = within(
-                10,
-                announce_endpoint(tracker.addr, &announce_req(), None, b""),
-            )
-            .await
-            .unwrap();
+            let response = within(10, announce_endpoint(tracker.addr, &announce_req(), b""))
+                .await
+                .unwrap();
             assert_eq!(response.peers.len(), 1);
         }
         assert_eq!(tracker.count(Seen::Connect), 2);
@@ -978,12 +771,9 @@ mod tests {
             Seen::Announce => vec![error_reply(txn, "torrent not registered")],
         })
         .await;
-        let error = within(
-            10,
-            announce_endpoint(tracker.addr, &announce_req(), None, b""),
-        )
-        .await
-        .unwrap_err();
+        let error = within(10, announce_endpoint(tracker.addr, &announce_req(), b""))
+            .await
+            .unwrap_err();
         assert_eq!(rejection(&error), Some("torrent not registered"));
         settle().await;
         assert_eq!(tracker.count(Seen::Connect), 1);
@@ -1033,12 +823,9 @@ mod tests {
             }
         })
         .await;
-        let response = within(
-            10,
-            announce_endpoint(tracker.addr, &announce_req(), None, b""),
-        )
-        .await
-        .unwrap();
+        let response = within(10, announce_endpoint(tracker.addr, &announce_req(), b""))
+            .await
+            .unwrap();
         assert_eq!(response.peers.len(), 1);
     }
 
@@ -1055,12 +842,9 @@ mod tests {
             replies
         })
         .await;
-        let response = within(
-            10,
-            announce_endpoint(tracker.addr, &announce_req(), None, b""),
-        )
-        .await
-        .unwrap();
+        let response = within(10, announce_endpoint(tracker.addr, &announce_req(), b""))
+            .await
+            .unwrap();
         assert_eq!(response.peers.len(), 1);
         settle().await;
         assert_eq!(tracker.count(Seen::Connect), 1);
@@ -1071,12 +855,9 @@ mod tests {
     async fn connect_error_text_is_reported_in_full() {
         let text = "connection rate limited please slow down";
         let tracker = mock_tracker(move |_, txn, _, _| vec![error_reply(txn, text)]).await;
-        let error = within(
-            10,
-            announce_endpoint(tracker.addr, &announce_req(), None, b""),
-        )
-        .await
-        .unwrap_err();
+        let error = within(10, announce_endpoint(tracker.addr, &announce_req(), b""))
+            .await
+            .unwrap_err();
         assert_eq!(rejection(&error), Some(text));
         assert_eq!(tracker.count(Seen::Connect), 1);
     }
@@ -1140,14 +921,13 @@ mod tests {
             trackers.push(mock_tracker(honest).await);
         }
         let targets = trackers.iter().map(|tracker| tracker.addr).collect();
-        let url_data: Arc<[u8]> = Vec::new().into();
+        let url_data: Vec<u8> = Vec::new();
         let response = within(
             10,
-            race_endpoints_staggered(
+            race_endpoints(
                 targets,
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_secs(60),
                 ENDPOINT_FAILOVER,
@@ -1184,14 +964,13 @@ mod tests {
             honest,
         )
         .await;
-        let url_data: Arc<[u8]> = Vec::new().into();
+        let url_data: Vec<u8> = Vec::new();
         let response = within(
             10,
-            race_endpoints_staggered(
+            race_endpoints(
                 vec![slow_connect.addr, slow_announce.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_millis(20),
                 ENDPOINT_FAILOVER,
@@ -1213,14 +992,13 @@ mod tests {
         })
         .await;
         let live = mock_tracker(honest).await;
-        let url_data: Arc<[u8]> = Vec::new().into();
+        let url_data: Vec<u8> = Vec::new();
         let response = within(
             10,
-            race_endpoints_staggered(
+            race_endpoints(
                 vec![rejecting.addr, live.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_secs(60),
                 ENDPOINT_FAILOVER,
@@ -1241,14 +1019,13 @@ mod tests {
         })
         .await;
         let silent = mock_tracker(|_, _, _, _| Vec::new()).await;
-        let url_data: Arc<[u8]> = Vec::new().into();
+        let url_data: Vec<u8> = Vec::new();
         let error = within(
             10,
-            race_endpoints_staggered(
+            race_endpoints(
                 vec![silent.addr, rejecting.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_millis(20),
                 Duration::from_millis(300),
@@ -1271,14 +1048,13 @@ mod tests {
             Seen::Announce => Vec::new(),
         })
         .await;
-        let url_data: Arc<[u8]> = Vec::new().into();
+        let url_data: Vec<u8> = Vec::new();
         let error = within(
             2,
-            race_endpoints_staggered(
+            race_endpoints(
                 vec![rejecting.addr, drops_announce.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_secs(60),
                 Duration::from_millis(300),
@@ -1327,14 +1103,13 @@ mod tests {
             honest,
         )
         .await;
-        let url_data: Arc<[u8]> = Vec::new().into();
+        let url_data: Vec<u8> = Vec::new();
         let response = within(
             10,
-            race_endpoints_staggered(
+            race_endpoints(
                 vec![drops_announce.addr, slow_connect.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_millis(20),
                 Duration::from_millis(300),
@@ -1359,14 +1134,13 @@ mod tests {
             honest,
         )
         .await;
-        let url_data: Arc<[u8]> = Vec::new().into();
+        let url_data: Vec<u8> = Vec::new();
         let response = within(
             10,
-            race_endpoints_staggered(
+            race_endpoints(
                 vec![slow.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
                 Duration::from_millis(20),
                 Duration::from_millis(300),
@@ -1381,15 +1155,16 @@ mod tests {
     async fn a_silent_first_endpoint_does_not_block_the_next_one() {
         let silent = mock_tracker(|_, _, _, _| Vec::new()).await;
         let live = mock_tracker(honest).await;
-        let url_data: Arc<[u8]> = Vec::new().into();
+        let url_data: Vec<u8> = Vec::new();
         let response = within(
             10,
             race_endpoints(
                 vec![silent.addr, live.addr],
                 "tracker.test",
                 &announce_req(),
-                None,
                 url_data,
+                ENDPOINT_STAGGER,
+                ENDPOINT_FAILOVER,
             ),
         )
         .await

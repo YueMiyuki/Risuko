@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use risuko_bt::bencode::{encode_to_vec, Value};
 use risuko_bt::core::metainfo::parse_torrent;
-use risuko_bt::magnet::resolve_with_peers;
+use risuko_bt::magnet::{resolve, Lookup};
 use risuko_bt::peer::EncryptionPolicy;
 use risuko_bt::session::{AddTorrentOptions, AddTorrentResponse, Session};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -79,6 +79,14 @@ async fn seed_with_privacy(name: &str, private: bool) -> Seed {
     }
 }
 
+fn plain_lookup(magnet: &str) -> Lookup<'_> {
+    Lookup::new(
+        magnet,
+        Duration::from_secs(20),
+        EncryptionPolicy::PlaintextOnly,
+    )
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extra_trackers_resolve_peers_but_stay_out_of_the_resolved_trackers() {
     let seed = metadata_seed("extras-stay-out").await;
@@ -86,13 +94,10 @@ async fn extra_trackers_resolve_peers_but_stay_out_of_the_resolved_trackers() {
 
     let resolved = tokio::time::timeout(
         Duration::from_secs(30),
-        resolve_with_peers(
-            &seed.magnet,
-            &[tracker],
-            &[],
-            Duration::from_secs(20),
-            EncryptionPolicy::PlaintextOnly,
-        ),
+        resolve(Lookup {
+            extra_trackers: &[tracker],
+            ..plain_lookup(&seed.magnet)
+        }),
     )
     .await
     .expect("resolve did not finish")
@@ -119,19 +124,10 @@ async fn trackers_named_by_the_magnet_stay_in_the_resolved_trackers() {
         percent_encoding::utf8_percent_encode(&tracker, percent_encoding::NON_ALPHANUMERIC)
     );
 
-    let resolved = tokio::time::timeout(
-        Duration::from_secs(30),
-        resolve_with_peers(
-            &magnet,
-            &[],
-            &[],
-            Duration::from_secs(20),
-            EncryptionPolicy::PlaintextOnly,
-        ),
-    )
-    .await
-    .expect("resolve did not finish")
-    .expect("magnet resolves through its own tracker's peer");
+    let resolved = tokio::time::timeout(Duration::from_secs(30), resolve(plain_lookup(&magnet)))
+        .await
+        .expect("resolve did not finish")
+        .expect("magnet resolves through its own tracker's peer");
 
     assert_eq!(resolved.trackers, [tracker]);
     assert_eq!(resolved.tracker_peers, [seed.addr]);
@@ -242,13 +238,10 @@ async fn resolved_web_seeds(private: bool, name: &str) -> Vec<String> {
     );
     let resolved = tokio::time::timeout(
         Duration::from_secs(30),
-        resolve_with_peers(
-            &magnet,
-            &[],
-            &[seed.addr],
-            Duration::from_secs(20),
-            EncryptionPolicy::PlaintextOnly,
-        ),
+        resolve(Lookup {
+            extra_peers: &[seed.addr],
+            ..plain_lookup(&magnet)
+        }),
     )
     .await
     .expect("resolve did not finish")

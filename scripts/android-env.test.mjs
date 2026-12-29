@@ -3,195 +3,89 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
-	buildAndroidTargetEnv,
-	isDebugAndroidInvocation,
-	prepareAndroidCommandArgs,
+	androidTargetEnv,
+	isDebugInvocation,
+	parseArgs,
+	resolveNdkHome,
 } from "./android-env.mjs";
 
-test("detects debug vs release invocations for Gradle and Cargo commands", () => {
+test("a requested NDK version beats the ANDROID_NDK_HOME of a CI image", () => {
+	const env = {
+		ANDROID_NDK_HOME: "/image/ndk/27.3",
+		ANDROID_NDK_VERSION: "27.2",
+	};
+	const pinned = join("/sdk", "ndk", "27.2");
 	assert.equal(
-		isDebugAndroidInvocation({
-			args: ["./android/gradlew", "-p", "android", ":app:assembleArm64Debug"],
-		}),
-		true,
+		resolveNdkHome(env, "/sdk", () => true),
+		pinned,
 	);
 	assert.equal(
-		isDebugAndroidInvocation({
-			args: ["./android/gradlew", "-p", "android", ":app:assembleArm64Release"],
-		}),
-		false,
+		resolveNdkHome(env, "/sdk", () => false),
+		"/image/ndk/27.3",
 	);
 	assert.equal(
-		isDebugAndroidInvocation({
-			prebuildProfile: "debug",
-			args: ["./android/gradlew", "-p", "android", ":app:assembleArm64Release"],
-		}),
-		true,
-	);
-	assert.equal(
-		isDebugAndroidInvocation({
-			args: [
-				"cargo",
-				"build",
-				"--target",
-				"aarch64-linux-android",
-				"-p",
-				"risuko-cli",
-			],
-		}),
-		true,
-	);
-	assert.equal(
-		isDebugAndroidInvocation({
-			args: [
-				"cargo",
-				"build",
-				"--profile",
-				"release-fast",
-				"--target",
-				"aarch64-linux-android",
-				"-p",
-				"risuko-cli",
-			],
-		}),
-		false,
-	);
-	assert.equal(
-		isDebugAndroidInvocation({
-			args: [
-				"cargo",
-				"build",
-				"--release",
-				"--target",
-				"aarch64-linux-android",
-				"-p",
-				"risuko-cli",
-			],
-		}),
-		false,
+		resolveNdkHome({ ANDROID_NDK_HOME: "/own" }, "/sdk", () => true),
+		"/own",
 	);
 });
 
-test("buildAndroidTargetEnv configures NDK linkers, 16KB pages, and size flags", () => {
-	const rel = buildAndroidTargetEnv({
-		llvmBin: "/ndk/bin",
-		api: "24",
+test("targets get their toolchain, 16 KB pages and release size flags", () => {
+	const env = androidTargetEnv({
+		llvmBin: "/llvm",
 		platform: "linux",
 		isNightly: true,
-		isDebugInvocation: false,
 		baseEnv: {},
 	});
 	assert.equal(
-		rel.CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER,
-		join("/ndk/bin", "aarch64-linux-android24-clang"),
+		env.CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER,
+		join("/llvm", "aarch64-linux-android24-clang"),
 	);
 	assert.equal(
-		rel.CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER,
-		join("/ndk/bin", "armv7a-linux-androideabi24-clang"),
+		env.CC_armv7_linux_androideabi,
+		join("/llvm", "armv7a-linux-androideabi24-clang"),
 	);
-	assert.equal(
-		rel.CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS,
-		"-C link-arg=-Wl,-z,max-page-size=16384 -Z threads=0 -C force-unwind-tables=no -C llvm-args=-enable-machine-outliner=always -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none",
+	assert.match(
+		env.CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS,
+		/max-page-size=16384.*force-unwind-tables=no.*--icf=all/,
 	);
-	assert.equal(
-		rel.CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS,
-		"-Z threads=0 -C force-unwind-tables=no -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none",
+	assert.doesNotMatch(
+		env.CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS,
+		/max-page-size/,
 	);
+	assert.doesNotMatch(env.CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS, /outline/);
 
-	const dbg = buildAndroidTargetEnv({
-		llvmBin: "/ndk/bin",
-		api: "24",
-		platform: "linux",
-		isNightly: true,
-		isDebugInvocation: true,
+	const debug = androidTargetEnv({
+		llvmBin: "/llvm",
+		isDebug: true,
 		baseEnv: {},
 	});
-	assert.equal(
-		dbg.CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS,
-		"-C link-arg=-Wl,-z,max-page-size=16384 -Z threads=0",
-	);
-	assert.equal(dbg.CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS, "-Z threads=0");
+	assert.equal(debug.CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS, undefined);
 });
 
-test("Android builds trim build paths when cargo can", () => {
-	const env = (baseEnv, canTrimPaths = true) =>
-		buildAndroidTargetEnv({ llvmBin: "/ndk/bin", baseEnv, canTrimPaths });
-	assert.equal(env({}, false).CARGO_PROFILE_RELEASE_TRIM_PATHS, undefined);
-	assert.equal(env({}).CARGO_PROFILE_RELEASE_TRIM_PATHS, "all");
+test("debug builds are recognised from the profile and the command", () => {
+	assert.equal(isDebugInvocation(["cargo", "build"], "release"), true);
 	assert.equal(
-		env({ CARGO_PROFILE_RELEASE_TRIM_PATHS: "none" })
-			.CARGO_PROFILE_RELEASE_TRIM_PATHS,
-		"none",
+		isDebugInvocation(["cargo", "build", "--release"], "release"),
+		false,
 	);
+	assert.equal(
+		isDebugInvocation(["gradlew", ":app:assembleArm64Debug"], "release"),
+		true,
+	);
+	assert.equal(isDebugInvocation(["gradlew", ":app:a"], "debug"), true);
 });
 
-test("prepareAndroidCommandArgs adds build-std only for strict release Cargo builds", () => {
-	assert.deepEqual(
-		prepareAndroidCommandArgs({
-			args: [
-				"cargo",
-				"build",
-				"--release",
-				"--target",
-				"aarch64-linux-android",
-				"-p",
-				"risuko-cli",
-			],
-			host: "x86_64-unknown-linux-gnu",
-			isNightly: true,
-			hasRustSrc: true,
-			baseEnv: {},
-		}),
-		[
-			"cargo",
-			"build",
-			"--release",
-			"--target",
-			"aarch64-linux-android",
-			"-p",
-			"risuko-cli",
-			"-Z",
-			"build-std=std,panic_abort",
-			"-Z",
-			"build-std-features=optimize_for_size",
-		],
-	);
-
-	const fastArgs = [
-		"cargo",
-		"build",
-		"--profile",
+test("prebuild options are taken out of the command", () => {
+	const options = parseArgs([
+		"--cargo-targets",
+		"all",
+		"--cargo-profile",
 		"release-fast",
-		"--target",
-		"aarch64-linux-android",
-		"-p",
-		"risuko-cli",
-	];
-	assert.deepEqual(
-		prepareAndroidCommandArgs({
-			args: fastArgs,
-			host: "x86_64-unknown-linux-gnu",
-			isNightly: true,
-			hasRustSrc: true,
-			baseEnv: {},
-		}),
-		fastArgs,
-	);
-
-	const gradleArgs = [
 		"./android/gradlew",
 		"-p",
 		"android",
-		":app:assembleArm64Release",
-	];
-	assert.deepEqual(
-		prepareAndroidCommandArgs({
-			args: gradleArgs,
-			host: "x86_64-unknown-linux-gnu",
-			isNightly: true,
-			hasRustSrc: true,
-			baseEnv: {},
-		}),
-		gradleArgs,
-	);
+	]);
+	assert.equal(options.targets.length, 4);
+	assert.equal(options.profile, "release-fast");
+	assert.deepEqual(options.command, ["./android/gradlew", "-p", "android"]);
 });

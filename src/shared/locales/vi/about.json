@@ -1,11 +1,11 @@
 {
 	"tagline": "Trình quản lý tải xuống đầy đủ tính năng",
 	"engine-version": "Phiên bản engine",
-	"features": "Tính năng",
+	"protocols": "Giao thức",
 	"check-updates": "Kiểm tra cập nhật",
-	"copy-info": "Sao chép thông tin phiên bản",
+	"copy-info": "Sao chép chi tiết phiên bản",
 	"copied": "Đã sao chép",
 	"license": "Giấy phép",
-	"release": "Phát hành",
+	"release": "Các bản phát hành",
 	"support": "Hỗ trợ"
 }

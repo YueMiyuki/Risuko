@@ -2,6 +2,8 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::i18n::I18n;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Connection {
@@ -39,6 +41,18 @@ pub struct Status {
     pub listen_error: Option<String>,
     pub uploads: Vec<Upload>,
     pub downloads: Vec<Download>,
+}
+
+impl Status {
+    pub fn shared_line(&self, t: &I18n) -> String {
+        if !self.sharing || self.shared_files == 0 {
+            return t.t("app.soulseek-not-sharing");
+        }
+        let files = self.shared_files.to_string();
+        let folders = self.shared_folders.to_string();
+        let args = [("files", files.as_str()), ("folders", &folders)];
+        t.t_args("app.soulseek-sharing", &args)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

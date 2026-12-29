@@ -1,3 +1,8 @@
 {
-	"copy": "Copier"
+	"undo": "Annuler",
+	"redo": "Rétablir",
+	"cut": "Couper",
+	"copy": "Copier",
+	"paste": "Coller",
+	"select-all": "Tout sélectionner"
 }

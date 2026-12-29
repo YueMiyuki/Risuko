@@ -1,13 +1,16 @@
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Mutex, OnceLock};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use percent_encoding::{percent_encode, NON_ALPHANUMERIC};
+use risuko_util::sync::Mutex;
 
 use super::super::bencode::{decode_all_external, DecodeLimits, Value};
+use super::compact;
 use super::{
-    is_announce_path, is_valid_endpoint, AnnounceRequest, AnnounceResponse, RetryIn, TrackerError,
+    is_announce_path, is_valid_endpoint, AddressFamily, AnnounceRequest, AnnounceResponse, RetryIn,
+    TrackerError,
 };
 
 const TRACKER_RESPONSE_LIMITS: DecodeLimits = DecodeLimits::new(2 * 1024 * 1024, 64, 262_144);
@@ -38,31 +41,6 @@ impl Destination {
     }
 }
 
-fn is_allowed_announce_destination(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            !ip.is_unspecified()
-                && !ip.is_link_local()
-                && !ip.is_multicast()
-                && !ip.is_broadcast()
-                && !crate::net::is_shared_cgnat(ip)
-        }
-        IpAddr::V6(ip) => {
-            if ip.is_unspecified() {
-                return false;
-            }
-            if let Some(ipv4) = ip.to_ipv4() {
-                return is_allowed_announce_destination(IpAddr::V4(ipv4));
-            }
-            let segments = ip.segments();
-            !ip.is_unicast_link_local()
-                && !ip.is_multicast()
-                && (segments[0] & 0xffc0) != 0xfec0
-                && !crate::webseed::is_disallowed_ipv6_special_prefix(segments)
-        }
-    }
-}
-
 fn redirect_stays_on_announce(url: &url::Url) -> bool {
     url.path().ends_with("/announce") && crate::webseed::is_allowed_webseed_url(url)
 }
@@ -75,7 +53,7 @@ fn client_builder(destination: Destination) -> risuko_http::ClientBuilder {
         .pool_max_idle_per_host(4);
     match destination {
         Destination::Announce => builder
-            .direct_address_filter(is_allowed_announce_destination)
+            .direct_address_filter(crate::webseed::is_allowed_announce_destination)
             .redirect(risuko_http::Policy::limited(3).allow_only(redirect_stays_on_announce)),
         Destination::PublicOnly => {
             builder.direct_address_filter(crate::webseed::is_allowed_destination)
@@ -87,76 +65,44 @@ pub fn probe_client_builder(url: &str) -> risuko_http::ClientBuilder {
     client_builder(Destination::of(url))
 }
 
-fn client(destination: Destination) -> &'static risuko_http::Client {
-    static ANNOUNCE: OnceLock<risuko_http::Client> = OnceLock::new();
-    static PUBLIC_ONLY: OnceLock<risuko_http::Client> = OnceLock::new();
-    let cell = match destination {
-        Destination::Announce => &ANNOUNCE,
-        Destination::PublicOnly => &PUBLIC_ONLY,
-    };
-    cell.get_or_init(|| {
-        client_builder(destination)
-            .build()
-            .expect("build risuko-http client")
-    })
-}
-
-fn source_client(
-    source: SocketAddr,
+fn client_for(
+    proxy: Option<&risuko_http::ProxyConnector>,
+    family: Option<AddressFamily>,
     destination: Destination,
 ) -> Result<risuko_http::Client, TrackerError> {
-    type Clients = HashMap<(SocketAddr, Destination), risuko_http::Client>;
-    static CLIENTS: OnceLock<Mutex<Clients>> = OnceLock::new();
+    type Clients = HashMap<(Option<AddressFamily>, Destination), risuko_http::Client>;
+    static DIRECT: LazyLock<Mutex<Clients>> = LazyLock::new(Mutex::default);
 
-    let key = (tracker_source_addr(source), destination);
-    let mut clients = CLIENTS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .map_err(|_| TrackerError::Http("source client cache lock poisoned".into()))?;
-    if let Some(client) = clients.get(&key) {
+    let key = (family, destination);
+    if let Some(client) = DIRECT.lock().get(&key).filter(|_| proxy.is_none()) {
         return Ok(client.clone());
     }
-
-    let client = client_builder(destination)
-        .local_socket_address(key.0)
+    let mut builder = client_builder(destination);
+    if let Some(route) = proxy.and_then(|proxy| proxy.proxy()) {
+        builder = builder.proxy(route);
+    }
+    if let Some(bypass) = proxy.and_then(|proxy| proxy.no_proxy()) {
+        builder = builder.no_proxy(bypass);
+    }
+    if let Some(family) = family {
+        builder = builder.local_socket_address(family.unspecified());
+    }
+    let client = builder
         .build()
         .map_err(|e| TrackerError::Http(e.to_string()))?;
-    clients.insert(key, client.clone());
+    if proxy.is_none() {
+        DIRECT.lock().insert(key, client.clone());
+    }
     Ok(client)
 }
 
-fn tracker_source_addr(mut source: SocketAddr) -> SocketAddr {
-    source.set_port(0);
-    source
-}
-
-pub async fn announce_with_proxy_and_source(
+pub(super) async fn announce(
     url: &str,
     req: &AnnounceRequest,
     proxy: Option<&risuko_http::ProxyConnector>,
-    source: Option<SocketAddr>,
+    family: Option<AddressFamily>,
 ) -> Result<AnnounceResponse, TrackerError> {
-    let source = source.filter(|source| !source.ip().is_unspecified());
-    let destination = Destination::of(url);
-    let client = match (proxy, source) {
-        (Some(proxy), _) => proxy_client(proxy, source, destination)?,
-        (None, Some(source)) => source_client(source, destination)?,
-        (None, None) => client(destination).clone(),
-    };
-    fetch_announce(&client, url, req).await
-}
-
-pub async fn announce_for_family(
-    url: &str,
-    req: &AnnounceRequest,
-    family: super::AddressFamily,
-    proxy: Option<&risuko_http::ProxyConnector>,
-) -> Result<AnnounceResponse, TrackerError> {
-    let destination = Destination::of(url);
-    let client = match proxy.filter(|proxy| proxy.proxy().is_some()) {
-        Some(proxy) => proxy_client(proxy, Some(family.unspecified()), destination)?,
-        None => source_client(family.unspecified(), destination)?,
-    };
+    let client = client_for(proxy, family, Destination::of(url))?;
     fetch_announce(&client, url, req).await
 }
 
@@ -167,26 +113,6 @@ pub(super) fn routes_via_proxy(url: &str, proxy: &risuko_http::ProxyConnector) -
                 .no_proxy()
                 .is_some_and(|no_proxy| no_proxy.matches_url(&url))
         })
-}
-
-fn proxy_client(
-    proxy: &risuko_http::ProxyConnector,
-    source: Option<SocketAddr>,
-    destination: Destination,
-) -> Result<risuko_http::Client, TrackerError> {
-    let mut builder = client_builder(destination);
-    if let Some(route) = proxy.proxy() {
-        builder = builder.proxy(route);
-    }
-    if let Some(bypass) = proxy.no_proxy() {
-        builder = builder.no_proxy(bypass);
-    }
-    if let Some(source) = source {
-        builder = builder.local_socket_address(tracker_source_addr(source));
-    }
-    builder
-        .build()
-        .map_err(|e| TrackerError::Http(e.to_string()))
 }
 
 const MAX_ANNOUNCE_BYTES: usize = 2 * 1024 * 1024;
@@ -295,6 +221,12 @@ fn reveal_peers<'a>(
     .map(std::borrow::Cow::Owned)
 }
 
+fn listed_peer(entry: &Value) -> Option<SocketAddr> {
+    let ip = entry.get(b"ip")?.as_str()?.parse::<IpAddr>().ok()?;
+    let port = u16::try_from(entry.get(b"port")?.as_int()?).ok()?;
+    Some(SocketAddr::new(ip, port))
+}
+
 fn parse_response(bytes: &[u8], req: &AnnounceRequest) -> Result<AnnounceResponse, TrackerError> {
     let value = decode_all_external(bytes, TRACKER_RESPONSE_LIMITS)?;
     value
@@ -326,69 +258,28 @@ fn parse_response(bytes: &[u8], req: &AnnounceRequest) -> Result<AnnounceRespons
         .and_then(|v| v.as_int())
         .and_then(|n| u32::try_from(n).ok());
 
-    let mut peers = Vec::new();
+    let compact_peers = |key: &[u8], stride| {
+        value
+            .get(key)
+            .and_then(Value::as_bytes)
+            .and_then(|raw| reveal_peers(raw, stride, req, &value))
+    };
+    let v4 = compact_peers(b"peers", compact::V4_LEN);
+    let v6 = compact_peers(b"peers6", compact::V6_LEN);
+    // The long form cannot be obfuscated, so it is not believed when obfuscation was asked for
+    let listed = value
+        .get(b"peers")
+        .and_then(Value::as_list)
+        .filter(|_| v4.is_none() && !req.obfuscate);
     let mut seen = HashSet::new();
-    if let Some(raw) = value
-        .get(b"peers")
-        .and_then(|v| v.as_bytes())
-        .and_then(|raw| reveal_peers(raw, 6, req, &value))
-    {
-        for chunk in raw.as_chunks::<6>().0 {
-            if peers.len() >= MAX_RESPONSE_PEERS {
-                break;
-            }
-            let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
-            let port = u16::from_be_bytes([chunk[4], chunk[5]]);
-            let endpoint = SocketAddr::new(IpAddr::V4(ip), port);
-            if is_valid_endpoint(endpoint) && seen.insert(endpoint) {
-                peers.push(endpoint);
-            }
-        }
-    } else if let Some(list) = value
-        .get(b"peers")
-        .and_then(|v| v.as_list())
-        .filter(|_| !req.obfuscate)
-    {
-        for entry in list {
-            if peers.len() >= MAX_RESPONSE_PEERS {
-                break;
-            }
-            if entry.as_dict().is_some() {
-                let ip = entry.get(b"ip").and_then(|v| v.as_str());
-                let port = entry.get(b"port").and_then(|v| v.as_int());
-                if let (Some(ip), Some(port)) = (ip, port) {
-                    if let Ok(ip) = ip.parse::<IpAddr>() {
-                        if let Ok(port) = u16::try_from(port) {
-                            let endpoint = SocketAddr::new(ip, port);
-                            if is_valid_endpoint(endpoint) && seen.insert(endpoint) {
-                                peers.push(endpoint);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(raw) = value
-        .get(b"peers6")
-        .and_then(|v| v.as_bytes())
-        .and_then(|raw| reveal_peers(raw, 18, req, &value))
-    {
-        for chunk in raw.as_chunks::<18>().0 {
-            if peers.len() >= MAX_RESPONSE_PEERS {
-                break;
-            }
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&chunk[..16]);
-            let ip = Ipv6Addr::from(octets);
-            let port = u16::from_be_bytes([chunk[16], chunk[17]]);
-            let endpoint = SocketAddr::new(IpAddr::V6(ip), port);
-            if is_valid_endpoint(endpoint) && seen.insert(endpoint) {
-                peers.push(endpoint);
-            }
-        }
-    }
+    let peers: Vec<SocketAddr> = v4
+        .iter()
+        .flat_map(|raw| compact::decode_list(raw, false))
+        .chain(listed.into_iter().flatten().filter_map(listed_peer))
+        .chain(v6.iter().flat_map(|raw| compact::decode_list(raw, true)))
+        .filter(|peer| is_valid_endpoint(*peer) && seen.insert(*peer))
+        .take(MAX_RESPONSE_PEERS)
+        .collect();
 
     let min_interval = value
         .get(b"min interval")
@@ -428,6 +319,7 @@ mod tests {
     use super::*;
     use crate::bencode::{encode_to_vec, Value};
     use crate::core::Id20;
+    use std::net::Ipv6Addr;
 
     fn req() -> AnnounceRequest {
         AnnounceRequest {
@@ -542,21 +434,6 @@ mod tests {
     }
 
     #[test]
-    fn tracker_source_keeps_ipv6_scope_id() {
-        let source = SocketAddr::V6(std::net::SocketAddrV6::new(
-            Ipv6Addr::LOCALHOST,
-            43123,
-            0,
-            7,
-        ));
-
-        assert_eq!(
-            tracker_source_addr(source),
-            SocketAddr::V6(std::net::SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 7))
-        );
-    }
-
-    #[test]
     fn parses_compact_peers6_and_deduplicates_response_endpoints() {
         let ip = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7);
         let mut peers6 = ip.octets().to_vec();
@@ -645,15 +522,9 @@ mod tests {
             head
         });
 
-        let response = super::super::announce_with_proxy_and_source(
-            &url,
-            &request,
-            Duration::from_secs(10),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
+        let response = super::super::announce(&url, &request, Duration::from_secs(10), None)
+            .await
+            .unwrap();
         let head = tracker.await.unwrap();
         let expected_sha = percent_encode(sha_ih(&info_hash).as_bytes(), QUERY_SAFE).to_string();
         assert!(head.contains(&format!("sha_ih={expected_sha}")));
@@ -907,13 +778,12 @@ mod tests {
 
     #[tokio::test]
     async fn every_tracker_client_sends_a_user_agent() {
-        let (url, task) = record_requests(3).await;
-        let source: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let (url, task) = record_requests(2).await;
         let destination = Destination::of(&url);
+        let direct = risuko_http::ProxyConnector::direct();
         let clients = [
-            client(destination).clone(),
-            source_client(source, destination).unwrap(),
-            proxy_client(&risuko_http::ProxyConnector::direct(), None, destination).unwrap(),
+            client_for(None, Some(AddressFamily::V4), destination).unwrap(),
+            client_for(Some(&direct), None, destination).unwrap(),
         ];
         for client in &clients {
             fetch_announce(client, &url, &req()).await.unwrap();
@@ -939,26 +809,10 @@ mod tests {
         let url = format!("http://{}/admin", listener.local_addr().unwrap());
         let reached = probe(listener);
         let direct = risuko_http::ProxyConnector::direct();
-        let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
-        let unspecified = SocketAddr::from(([0, 0, 0, 0], 0));
-        for (index, (proxy, source)) in [
-            (None, None),
-            (None, Some(loopback)),
-            (None, Some(unspecified)),
-            (Some(&direct), Some(loopback)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let announced = super::super::announce_with_proxy_and_source(
-                &url,
-                &req(),
-                Duration::from_secs(2),
-                proxy,
-                source,
-            )
-            .await;
-            assert!(announced.is_err(), "route {index}");
+        for proxy in [None, Some(&direct)] {
+            let request = req();
+            let announced = super::super::announce(&url, &request, Duration::from_secs(2), proxy);
+            assert!(announced.await.is_err(), "proxy: {}", proxy.is_some());
         }
         assert!(
             !reached.await.unwrap(),
@@ -992,14 +846,7 @@ mod tests {
             }
         });
 
-        let announced = super::super::announce_with_proxy_and_source(
-            &url,
-            &req(),
-            Duration::from_secs(2),
-            None,
-            None,
-        )
-        .await;
+        let announced = super::super::announce(&url, &req(), Duration::from_secs(2), None).await;
         assert!(
             !reached.await.unwrap(),
             "the redirect left the announce path"

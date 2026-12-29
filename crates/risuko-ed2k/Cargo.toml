@@ -24,7 +24,7 @@ risuko-util = { workspace = true }
 risuko-http = { workspace = true }
 futures-util = "0.3"
 rand = "0.10"
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
 bytes = "1"
 flate2 = "1.1"
 md-5 = "0.11"

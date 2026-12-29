@@ -2,6 +2,9 @@
 	"reload": "Neu laden",
 	"close": "Schließen",
 	"minimize": "Minimieren",
+	"maximize": "Maximieren",
+	"restore": "Wiederherstellen",
 	"zoom": "Zoomen",
-	"front": "Alles in den Vordergrund bringen"
+	"toggle-fullscreen": "Vollbildmodus ein/aus",
+	"front": "Alle nach vorne bringen"
 }

@@ -59,44 +59,31 @@ fn query_windows_space(path: &Path) -> io::Result<(u64, u64)> {
 }
 
 pub fn available_space(path: &Path) -> io::Result<u64> {
-    #[cfg(unix)]
-    {
-        let s = statvfs_path(path)?;
-        let unit = if s.f_frsize > 0 {
-            to_u64(s.f_frsize)
-        } else {
-            to_u64(s.f_bsize)
-        };
-        Ok(to_u64(s.f_bavail).saturating_mul(unit))
-    }
-    #[cfg(windows)]
-    {
-        query_windows_space(path).map(|(avail, _)| avail)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "disk space query unsupported on this platform",
-        ))
-    }
+    space(path).map(|(available, _)| available)
 }
 
 pub fn total_space(path: &Path) -> io::Result<u64> {
+    space(path).map(|(_, total)| total)
+}
+
+// Bytes available to this user and in total
+fn space(path: &Path) -> io::Result<(u64, u64)> {
     #[cfg(unix)]
     {
         let s = statvfs_path(path)?;
-        let unit = if s.f_frsize > 0 {
-            to_u64(s.f_frsize)
+        let unit = to_u64(if s.f_frsize > 0 {
+            s.f_frsize
         } else {
-            to_u64(s.f_bsize)
-        };
-        Ok(to_u64(s.f_blocks).saturating_mul(unit))
+            s.f_bsize
+        });
+        Ok((
+            to_u64(s.f_bavail).saturating_mul(unit),
+            to_u64(s.f_blocks).saturating_mul(unit),
+        ))
     }
     #[cfg(windows)]
     {
-        query_windows_space(path).map(|(_, total)| total)
+        query_windows_space(path)
     }
     #[cfg(not(any(unix, windows)))]
     {

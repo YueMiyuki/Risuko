@@ -16,8 +16,8 @@ struct DontFragment {
 }
 
 impl UdpSender {
-    pub(crate) fn new(udp: Arc<UdpSocket>, exclusive: bool) -> Self {
-        let dont_fragment = exclusive.then(|| DontFragment::for_socket(&udp)).flatten();
+    pub(crate) fn new(udp: Arc<UdpSocket>) -> Self {
+        let dont_fragment = DontFragment::for_socket(&udp);
         Self { udp, dont_fragment }
     }
 
@@ -201,7 +201,7 @@ mod tests {
     async fn toggles_dont_fragment_around_a_send() {
         let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let sender = UdpSender::new(udp, true);
+        let sender = UdpSender::new(udp);
         if !sender.can_probe() {
             return;
         }

@@ -1,7 +1,10 @@
 {
 	"reload": "Muat Ulang",
-	"close": "Keluar",
-	"minimize": "Perkecil",
+	"close": "Tutup",
+	"minimize": "Minimalkan",
+	"maximize": "Maksimalkan",
+	"restore": "Pulihkan",
 	"zoom": "Zoom",
-	"front": "Bawa Semua ke Depan"
+	"toggle-fullscreen": "Alihkan Layar Penuh",
+	"front": "Pindahkan Semua ke Depan"
 }

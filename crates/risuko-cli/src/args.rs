@@ -1,4 +1,33 @@
 #[derive(clap::Args)]
+pub struct RpcArgs {
+    /// RPC port to connect to
+    #[arg(long, default_value_t = 16800)]
+    pub rpc_port: u16,
+
+    /// RPC secret for authentication
+    #[arg(long)]
+    pub rpc_secret: Option<String>,
+}
+
+#[derive(clap::Subcommand)]
+pub enum TaskCommand {
+    /// Download a file from a URL, magnet link, or torrent file
+    Download(Box<DownloadArgs>),
+
+    /// Show status of downloads
+    Status(StatusArgs),
+
+    /// Pause a download
+    Pause(PauseArgs),
+
+    /// Resume a paused download
+    Resume(ResumeArgs),
+
+    /// Remove a download
+    Remove(RemoveArgs),
+}
+
+#[derive(clap::Args)]
 pub struct DownloadArgs {
     /// URL(s), magnet link, or path to a .torrent file
     #[arg(required = true, num_args = 1..)]
@@ -60,13 +89,8 @@ pub struct DownloadArgs {
     #[arg(long)]
     pub seed_time: Option<u64>,
 
-    /// RPC port to connect to
-    #[arg(long, default_value_t = 16800)]
-    pub rpc_port: u16,
-
-    /// RPC secret for authentication
-    #[arg(long)]
-    pub rpc_secret: Option<String>,
+    #[command(flatten)]
+    pub rpc: RpcArgs,
 
     /// Output as JSON
     #[arg(long)]
@@ -79,13 +103,8 @@ pub struct StatusArgs {
     #[arg(long)]
     pub gid: Option<String>,
 
-    /// RPC port to connect to
-    #[arg(long, default_value_t = 16800)]
-    pub rpc_port: u16,
-
-    /// RPC secret for authentication
-    #[arg(long)]
-    pub rpc_secret: Option<String>,
+    #[command(flatten)]
+    pub rpc: RpcArgs,
 
     /// Output as JSON
     #[arg(long)]
@@ -97,13 +116,8 @@ pub struct PauseArgs {
     /// Task GID to pause
     pub gid: String,
 
-    /// RPC port to connect to
-    #[arg(long, default_value_t = 16800)]
-    pub rpc_port: u16,
-
-    /// RPC secret for authentication
-    #[arg(long)]
-    pub rpc_secret: Option<String>,
+    #[command(flatten)]
+    pub rpc: RpcArgs,
 }
 
 #[derive(clap::Args)]
@@ -111,13 +125,8 @@ pub struct ResumeArgs {
     /// Task GID to resume
     pub gid: String,
 
-    /// RPC port to connect to
-    #[arg(long, default_value_t = 16800)]
-    pub rpc_port: u16,
-
-    /// RPC secret for authentication
-    #[arg(long)]
-    pub rpc_secret: Option<String>,
+    #[command(flatten)]
+    pub rpc: RpcArgs,
 }
 
 #[derive(clap::Args)]
@@ -126,13 +135,8 @@ pub struct RemoveArgs {
     #[arg(required = true, num_args = 1..)]
     pub gids: Vec<String>,
 
-    /// RPC port to connect to
-    #[arg(long, default_value_t = 16800)]
-    pub rpc_port: u16,
-
-    /// RPC secret for authentication
-    #[arg(long)]
-    pub rpc_secret: Option<String>,
+    #[command(flatten)]
+    pub rpc: RpcArgs,
 }
 
 #[derive(clap::Args)]

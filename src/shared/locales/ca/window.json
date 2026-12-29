@@ -1,7 +1,10 @@
 {
-	"reload": "Recarregar",
-	"close": "Tancar",
-	"minimize": "Minimitzar",
+	"reload": "Recarrega",
+	"close": "Tanca",
+	"minimize": "Minimitza",
+	"maximize": "Maximitza",
+	"restore": "Restaura",
 	"zoom": "Zoom",
-	"front": "Posar Tot Al Front"
+	"toggle-fullscreen": "Activa/desactiva la pantalla completa",
+	"front": "Porta-ho tot a primer pla"
 }

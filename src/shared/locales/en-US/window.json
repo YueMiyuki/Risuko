@@ -2,6 +2,8 @@
 	"reload": "Reload",
 	"close": "Close",
 	"minimize": "Minimize",
+	"maximize": "Maximize",
+	"restore": "Restore",
 	"zoom": "Zoom",
 	"toggle-fullscreen": "Toggle Full Screen",
 	"front": "Bring All to Front"

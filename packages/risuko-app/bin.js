@@ -101,7 +101,10 @@ const PLATFORM_INFO = {
 	},
 };
 
-function getPlatformEntry(forVersion) {
+function getPlatformEntry(forVersion, host = { platform, arch }) {
+	const { platform } = host;
+	const arch =
+		platform === "win32" && host.arch === "arm64" ? "x64" : host.arch;
 	const info = PLATFORM_INFO[platform];
 	const asset = `Risuko_${forVersion}_${platform}_${arch}.${info.ext}`;
 	const binary =
@@ -604,6 +607,7 @@ if (require.main === module) {
 	});
 } else {
 	module.exports = {
+		getPlatformEntry,
 		isLegacySignatureRelease,
 		signatureMetadataMismatch,
 		verifySignature,

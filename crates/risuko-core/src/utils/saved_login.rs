@@ -15,11 +15,57 @@ pub struct SavedLogin {
     pub account: String,
 }
 
-struct FileLink {
-    scheme: &'static str,
-    host: String,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    Sftp,
+    Ftp,
+    Ftps,
+}
+
+impl Protocol {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sftp => "sftp",
+            Self::Ftp => "ftp",
+            Self::Ftps => "ftps",
+        }
+    }
+}
+
+// The server and user a destination or a link names
+struct Login<'a> {
+    protocol: Protocol,
+    host: &'a str,
     port: u16,
-    names_login: bool,
+    username: &'a str,
+}
+
+// Only FTP and SFTP destinations hold a login a download can use
+fn login_of(config: &SinkConfig) -> Option<Login<'_>> {
+    let (protocol, host, port, default_port, username) = match config {
+        SinkConfig::Sftp(c) => (
+            Protocol::Sftp,
+            &c.host,
+            c.port,
+            DEFAULT_SFTP_PORT,
+            &c.username,
+        ),
+        SinkConfig::Ftp(c) => {
+            let protocol = if c.secure {
+                Protocol::Ftps
+            } else {
+                Protocol::Ftp
+            };
+            (protocol, &c.host, c.port, DEFAULT_FTP_PORT, &c.username)
+        }
+        SinkConfig::Webdav(_) | SinkConfig::S3(_) => return None,
+    };
+    Some(Login {
+        protocol,
+        host,
+        port: if port == 0 { default_port } else { port },
+        username,
+    })
 }
 
 fn bare_host(host: &str) -> String {
@@ -35,122 +81,70 @@ fn same_host(a: &str, b: &str) -> bool {
     !a.is_empty() && a == bare_host(b)
 }
 
-fn is_usual_ftp_port(port: u16) -> bool {
-    port == DEFAULT_FTP_PORT || port == DEFAULT_FTPS_PORT
-}
-
-fn same_ftp_port(saved: u16, link: u16) -> bool {
-    saved == link || (is_usual_ftp_port(saved) && is_usual_ftp_port(link))
-}
-
-fn parse_file_link(link: &str) -> Option<FileLink> {
-    let text = link.trim();
-    let lower = text.to_ascii_lowercase();
-    let scheme = if lower.starts_with("ftps://") {
-        "ftps"
-    } else if lower.starts_with("sftp://") {
-        "sftp"
-    } else if lower.starts_with("ftp://") {
-        "ftp"
-    } else {
-        return None;
-    };
-    let parsed = Url::parse(text).ok()?;
-    let host = parsed.host_str()?.to_string();
-    let default_port = match scheme {
-        "ftps" => DEFAULT_FTPS_PORT,
-        "sftp" => DEFAULT_SFTP_PORT,
-        _ => DEFAULT_FTP_PORT,
-    };
-    let port = parsed.port().unwrap_or(default_port);
-    let names_login = !parsed.username().is_empty() || parsed.password().is_some();
-    Some(FileLink {
-        scheme,
-        host,
-        port,
-        names_login,
-    })
+// Whether the saved login is meant for the server another one names, never a safer one for a weaker
+fn reaches(saved: &Login<'_>, wanted: &Login<'_>) -> bool {
+    let is_usual_ftp_port = |port| port == DEFAULT_FTP_PORT || port == DEFAULT_FTPS_PORT;
+    let same_server = same_host(saved.host, wanted.host);
+    match (saved.protocol, wanted.protocol) {
+        (Protocol::Sftp, Protocol::Sftp) => same_server && saved.port == wanted.port,
+        (Protocol::Ftp, Protocol::Ftp | Protocol::Ftps) | (Protocol::Ftps, Protocol::Ftps) => {
+            let same_port = saved.port == wanted.port
+                || (is_usual_ftp_port(saved.port) && is_usual_ftp_port(wanted.port));
+            same_server && same_port
+        }
+        _ => false,
+    }
 }
 
 pub fn saved_login_fits(config: &SinkConfig, link: &str) -> bool {
-    let Some(parsed) = parse_file_link(link) else {
+    let Some(saved) = login_of(config).filter(|login| !login.username.trim().is_empty()) else {
         return false;
     };
-    if parsed.names_login {
+    let Ok(url) = Url::parse(link.trim()) else {
+        return false;
+    };
+    let (protocol, default_port) = match url.scheme() {
+        "sftp" => (Protocol::Sftp, DEFAULT_SFTP_PORT),
+        "ftp" => (Protocol::Ftp, DEFAULT_FTP_PORT),
+        "ftps" => (Protocol::Ftps, DEFAULT_FTPS_PORT),
+        _ => return false,
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    // A link that brings its own login keeps it
+    if !url.username().is_empty() || url.password().is_some() {
         return false;
     }
-    match config {
-        SinkConfig::Sftp(sftp) => {
-            let saved_port = if sftp.port == 0 {
-                DEFAULT_SFTP_PORT
-            } else {
-                sftp.port
-            };
-            parsed.scheme == "sftp"
-                && !sftp.username.trim().is_empty()
-                && same_host(&sftp.host, &parsed.host)
-                && saved_port == parsed.port
-        }
-        SinkConfig::Ftp(ftp) => {
-            let saved_port = if ftp.port == 0 {
-                DEFAULT_FTP_PORT
-            } else {
-                ftp.port
-            };
-            parsed.scheme != "sftp"
-                && !ftp.username.trim().is_empty()
-                && same_host(&ftp.host, &parsed.host)
-                && same_ftp_port(saved_port, parsed.port)
-                && (!ftp.secure || parsed.scheme == "ftps")
-        }
-        SinkConfig::Webdav(_) | SinkConfig::S3(_) => false,
-    }
+    let wanted = Login {
+        protocol,
+        host,
+        port: url.port().unwrap_or(default_port),
+        username: "",
+    };
+    reaches(&saved, &wanted)
 }
 
 fn describe_sink(sink: &UploadSinkRecord) -> Option<SavedLogin> {
-    match &sink.config {
-        SinkConfig::Sftp(sftp) => {
-            if sftp.username.trim().is_empty() {
-                return None;
-            }
-            let port_suffix = if sftp.port != 0 && sftp.port != DEFAULT_SFTP_PORT {
-                format!(":{}", sftp.port)
-            } else {
-                String::new()
-            };
-            Some(SavedLogin {
-                id: sink.id.clone(),
-                label: if sink.label.trim().is_empty() {
-                    sftp.host.clone()
-                } else {
-                    sink.label.clone()
-                },
-                protocol: "sftp".to_string(),
-                account: format!("{}@{}{port_suffix}", sftp.username, sftp.host),
-            })
-        }
-        SinkConfig::Ftp(ftp) => {
-            if ftp.username.trim().is_empty() {
-                return None;
-            }
-            let port_suffix = if ftp.port != 0 && ftp.port != DEFAULT_FTP_PORT {
-                format!(":{}", ftp.port)
-            } else {
-                String::new()
-            };
-            Some(SavedLogin {
-                id: sink.id.clone(),
-                label: if sink.label.trim().is_empty() {
-                    ftp.host.clone()
-                } else {
-                    sink.label.clone()
-                },
-                protocol: if ftp.secure { "ftps" } else { "ftp" }.to_string(),
-                account: format!("{}@{}{port_suffix}", ftp.username, ftp.host),
-            })
-        }
-        SinkConfig::Webdav(_) | SinkConfig::S3(_) => None,
-    }
+    let login = login_of(&sink.config).filter(|login| !login.username.trim().is_empty())?;
+    let default_port = match login.protocol {
+        Protocol::Sftp => DEFAULT_SFTP_PORT,
+        Protocol::Ftp | Protocol::Ftps => DEFAULT_FTP_PORT,
+    };
+    let port = match login.port {
+        port if port == default_port => String::new(),
+        port => format!(":{port}"),
+    };
+    let label = match sink.label.trim() {
+        "" => login.host,
+        _ => &sink.label,
+    };
+    Some(SavedLogin {
+        id: sink.id.clone(),
+        label: label.to_string(),
+        protocol: login.protocol.name().to_string(),
+        account: format!("{}@{}{port}", login.username, login.host),
+    })
 }
 
 pub fn saved_logins(sinks: &[UploadSinkRecord]) -> Vec<SavedLogin> {
@@ -170,40 +164,10 @@ pub fn saved_logins_for(sinks: &[UploadSinkRecord], links: &[String]) -> Vec<Sav
 }
 
 pub fn same_login_server(saved: &SinkConfig, typed: &SinkConfig) -> bool {
-    match (saved, typed) {
-        (SinkConfig::Sftp(s), SinkConfig::Sftp(t)) => {
-            let sp = if s.port == 0 {
-                DEFAULT_SFTP_PORT
-            } else {
-                s.port
-            };
-            let tp = if t.port == 0 {
-                DEFAULT_SFTP_PORT
-            } else {
-                t.port
-            };
-            same_host(&s.host, &t.host)
-                && sp == tp
-                && (t.username.is_empty() || t.username == s.username)
-        }
-        (SinkConfig::Ftp(s), SinkConfig::Ftp(t)) => {
-            let sp = if s.port == 0 {
-                DEFAULT_FTP_PORT
-            } else {
-                s.port
-            };
-            let tp = if t.port == 0 {
-                DEFAULT_FTP_PORT
-            } else {
-                t.port
-            };
-            same_host(&s.host, &t.host)
-                && same_ftp_port(sp, tp)
-                && (!s.secure || t.secure)
-                && (t.username.is_empty() || t.username == s.username)
-        }
-        _ => false,
-    }
+    let (Some(saved), Some(typed)) = (login_of(saved), login_of(typed)) else {
+        return false;
+    };
+    reaches(&saved, &typed) && (typed.username.is_empty() || typed.username == saved.username)
 }
 
 #[cfg(test)]

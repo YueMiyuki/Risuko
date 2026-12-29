@@ -4,9 +4,9 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::time::timeout;
 
+use super::link::HubInfo;
 use super::net::{self, Security, Stream};
 use super::proto::{self, Message, HASH_LEN};
-use super::types::HubInfo;
 use crate::engine::error_code::HUB_STAY_AWAY;
 
 const MAX_LINE: usize = 64 * 1024;

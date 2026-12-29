@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { isMain } from "./lib/run.mjs";
 
 export const START_MARKER = "<!-- risuko-downloads:start -->";
 export const END_MARKER = "<!-- risuko-downloads:end -->";
@@ -13,156 +13,119 @@ function link(label, repo, tag, file) {
 	return `[${label}](${assetUrl(repo, tag, file)})`;
 }
 
-function findAsset(assets, pattern) {
-	return assets.find((name) => pattern.test(name)) ?? "";
-}
-
 const WINGET_APP = "`winget install -e --id YueMiyuki.Risuko`";
 const LINUX_NOTES =
 	"Also via [APT / DNF](https://risuko.app/download), [Flathub](https://flathub.org/en/apps/app.risuko.Risuko) & [AUR](https://aur.archlinux.org/packages/risuko-bin)";
+const BREW = "`brew install --cask yuemiyuki/risuko/risuko-app`";
+const WINDOWS_FILES = [
+	["Installer", "setup.exe"],
+	["Portable", "portable.exe"],
+];
+
+const desktop = (os, arch, extension, label = extension) => [
+	[label, `${os}_${arch}.${extension}`],
+];
+const windows = (arch) =>
+	WINDOWS_FILES.map(([label, extension]) => [
+		label,
+		`win32_${arch}.${extension}`,
+	]);
+
+const APP_ROWS = [
+	[
+		"**macOS**",
+		"Apple Silicon (arm64)",
+		desktop("darwin", "arm64", "dmg", "DMG"),
+		`Recommended · ${BREW}`,
+	],
+	["**macOS**", "Intel (x64)", desktop("darwin", "x64", "dmg", "DMG"), BREW],
+	[
+		"**Windows**",
+		"64-bit (x64)",
+		windows("x64"),
+		`Recommended · ${WINGET_APP}`,
+	],
+	[
+		"**Windows**",
+		"32-bit (x86)",
+		windows("ia32"),
+		`Legacy 32-bit Windows · ${WINGET_APP}`,
+	],
+	[
+		"**Linux**",
+		"x64 (x86_64)",
+		desktop("linux", "x64", "AppImage"),
+		LINUX_NOTES,
+	],
+	[
+		"**Linux**",
+		"ARM64 (aarch64)",
+		desktop("linux", "arm64", "AppImage"),
+		LINUX_NOTES,
+	],
+	[
+		"**Android**",
+		"ARM64 (arm64-v8a)",
+		desktop("android", "arm64", "apk", "APK"),
+		"Recommended for modern Android devices",
+	],
+	[
+		"**Android**",
+		"ARM 32-bit (armeabi-v7a)",
+		desktop("android", "arm", "apk", "APK"),
+		"Older 32-bit Android devices",
+	],
+	[
+		"**Android**",
+		"x86_64",
+		desktop("android", "x64", "apk", "APK"),
+		"64-bit emulators / Chromebooks",
+	],
+	[
+		"**Android**",
+		"x86",
+		desktop("android", "x86", "apk", "APK"),
+		"32-bit emulators",
+	],
+];
+
+const CLI_ROWS = [
+	["**macOS**", "Apple Silicon (arm64)", "darwin-arm64.tar.gz"],
+	["**macOS**", "Intel (x64)", "darwin-x64.tar.gz"],
+	["**Windows**", "64-bit (x64)", "win32-x64.zip"],
+	["**Linux**", "x64 (x86_64)", "linux-x64.tar.gz"],
+	["**Linux**", "ARM64 (aarch64)", "linux-arm64.tar.gz"],
+	["**Android**", "ARM64 (arm64-v8a)", "android-arm64.tar.gz"],
+	["**Android**", "ARM 32-bit (armeabi-v7a)", "android-arm.tar.gz"],
+	["**Android**", "x86_64", "android-x64.tar.gz"],
+	["**Android**", "x86", "android-x86.tar.gz"],
+];
+
+function table(columns, rows) {
+	return [
+		`| ${columns.join(" | ")} |`,
+		`| ${columns.map(() => "---").join(" | ")} |`,
+		...rows.map((cells) => `| ${cells.join(" | ")} |`),
+		"",
+	];
+}
 
 export function renderDownloadSection({ repo, tag, assets }) {
-	const list = [...assets].sort();
-	const appRows = [];
-
-	const macArm = findAsset(list, /^Risuko_.+_darwin_arm64\.dmg$/);
-	if (macArm) {
-		appRows.push([
-			"**macOS**",
-			"Apple Silicon (arm64)",
-			link("DMG", repo, tag, macArm),
-			"Recommended · `brew install --cask yuemiyuki/risuko/risuko-app`",
-		]);
-	}
-	const macX64 = findAsset(list, /^Risuko_.+_darwin_x64\.dmg$/);
-	if (macX64) {
-		appRows.push([
-			"**macOS**",
-			"Intel (x64)",
-			link("DMG", repo, tag, macX64),
-			"`brew install --cask yuemiyuki/risuko/risuko-app`",
-		]);
-	}
-
-	const winX64Setup = findAsset(list, /^Risuko_.+_win32_x64\.setup\.exe$/);
-	const winX64Portable = findAsset(
-		list,
-		/^Risuko_.+_win32_x64\.portable\.exe$/,
-	);
-	if (winX64Setup || winX64Portable) {
-		const links = [
-			winX64Setup ? link("Installer", repo, tag, winX64Setup) : "",
-			winX64Portable ? link("Portable", repo, tag, winX64Portable) : "",
-		].filter(Boolean);
-		appRows.push([
-			"**Windows**",
-			"64-bit (x64)",
-			links.join(" · "),
-			`Recommended · ${WINGET_APP}`,
-		]);
-	}
-
-	const winIa32Setup = findAsset(list, /^Risuko_.+_win32_ia32\.setup\.exe$/);
-	const winIa32Portable = findAsset(
-		list,
-		/^Risuko_.+_win32_ia32\.portable\.exe$/,
-	);
-	if (winIa32Setup || winIa32Portable) {
-		const links = [
-			winIa32Setup ? link("Installer", repo, tag, winIa32Setup) : "",
-			winIa32Portable ? link("Portable", repo, tag, winIa32Portable) : "",
-		].filter(Boolean);
-		appRows.push([
-			"**Windows**",
-			"32-bit (x86)",
-			links.join(" · "),
-			`Legacy 32-bit Windows · ${WINGET_APP}`,
-		]);
-	}
-
-	const linuxX64 = findAsset(list, /^Risuko_.+_linux_x64\.AppImage$/);
-	if (linuxX64) {
-		appRows.push([
-			"**Linux**",
-			"x64 (x86_64)",
-			link("AppImage", repo, tag, linuxX64),
-			LINUX_NOTES,
-		]);
-	}
-	const linuxArm64 = findAsset(list, /^Risuko_.+_linux_arm64\.AppImage$/);
-	if (linuxArm64) {
-		appRows.push([
-			"**Linux**",
-			"ARM64 (aarch64)",
-			link("AppImage", repo, tag, linuxArm64),
-			LINUX_NOTES,
-		]);
-	}
-
-	const androidArm64 = findAsset(list, /^Risuko_.+_android_arm64\.apk$/);
-	if (androidArm64) {
-		appRows.push([
-			"**Android**",
-			"ARM64 (arm64-v8a)",
-			link("APK", repo, tag, androidArm64),
-			"Recommended for modern Android devices",
-		]);
-	}
-	const androidArm = findAsset(list, /^Risuko_.+_android_arm\.apk$/);
-	if (androidArm) {
-		appRows.push([
-			"**Android**",
-			"ARM 32-bit (armeabi-v7a)",
-			link("APK", repo, tag, androidArm),
-			"Older 32-bit Android devices",
-		]);
-	}
-	const androidX64 = findAsset(list, /^Risuko_.+_android_x64\.apk$/);
-	if (androidX64) {
-		appRows.push([
-			"**Android**",
-			"x86_64",
-			link("APK", repo, tag, androidX64),
-			"64-bit emulators / Chromebooks",
-		]);
-	}
-	const androidX86 = findAsset(list, /^Risuko_.+_android_x86\.apk$/);
-	if (androidX86) {
-		appRows.push([
-			"**Android**",
-			"x86",
-			link("APK", repo, tag, androidX86),
-			"32-bit emulators",
-		]);
-	}
-
-	const cliSpecs = [
-		[
-			"**macOS**",
-			"Apple Silicon (arm64)",
-			/^risuko-cli-darwin-arm64\.tar\.gz$/,
-		],
-		["**macOS**", "Intel (x64)", /^risuko-cli-darwin-x64\.tar\.gz$/],
-		["**Windows**", "64-bit (x64)", /^risuko-cli-win32-x64\.zip$/],
-		["**Linux**", "x64 (x86_64)", /^risuko-cli-linux-x64\.tar\.gz$/],
-		["**Linux**", "ARM64 (aarch64)", /^risuko-cli-linux-arm64\.tar\.gz$/],
-		["**Android**", "ARM64 (arm64-v8a)", /^risuko-cli-android-arm64\.tar\.gz$/],
-		[
-			"**Android**",
-			"ARM 32-bit (armeabi-v7a)",
-			/^risuko-cli-android-arm\.tar\.gz$/,
-		],
-		["**Android**", "x86_64", /^risuko-cli-android-x64\.tar\.gz$/],
-		["**Android**", "x86", /^risuko-cli-android-x86\.tar\.gz$/],
-	];
-	const cliRows = [];
-	for (const [osLabel, archLabel, pattern] of cliSpecs) {
-		const file = findAsset(list, pattern);
-		if (file) {
-			cliRows.push([osLabel, archLabel, link(file, repo, tag, file)]);
-		}
-	}
-
+	const appRows = APP_ROWS.flatMap(([os, arch, files, notes]) => {
+		const links = files.flatMap(([label, ending]) => {
+			const file = assets.find(
+				(name) => name.startsWith("Risuko_") && name.endsWith(`_${ending}`),
+			);
+			return file ? [link(label, repo, tag, file)] : [];
+		});
+		return links.length ? [[os, arch, links.join(" · "), notes]] : [];
+	});
+	const cliRows = CLI_ROWS.flatMap(([os, arch, ending]) => {
+		const file = `risuko-cli-${ending}`;
+		return assets.includes(file)
+			? [[os, arch, link(file, repo, tag, file)]]
+			: [];
+	});
 	if (appRows.length === 0 && cliRows.length === 0) {
 		return "";
 	}
@@ -170,10 +133,7 @@ export function renderDownloadSection({ repo, tag, assets }) {
 	const lines = [START_MARKER, "## Downloads", ""];
 	if (appRows.length > 0) {
 		lines.push(
-			"| Platform | Architecture | Download | Notes |",
-			"| --- | --- | --- | --- |",
-			...appRows.map((cols) => `| ${cols.join(" | ")} |`),
-			"",
+			...table(["Platform", "Architecture", "Download", "Notes"], appRows),
 		);
 	}
 	if (cliRows.length > 0) {
@@ -181,10 +141,7 @@ export function renderDownloadSection({ repo, tag, assets }) {
 			"<details>",
 			"<summary>Standalone CLI (<code>risuko-cli</code>)</summary>",
 			"",
-			"| Platform | Architecture | Archive |",
-			"| --- | --- | --- |",
-			...cliRows.map((cols) => `| ${cols.join(" | ")} |`),
-			"",
+			...table(["Platform", "Architecture", "Archive"], cliRows),
 			"Or install via `brew install yuemiyuki/risuko/risuko-cli` / `winget install -e --id YueMiyuki.Risuko.CLI` / `yay -S risuko-cli-bin` / `npx @risuko/cli`.",
 			"",
 			"</details>",
@@ -215,10 +172,7 @@ export function upsertDownloadSection(body, section) {
 	return normalized ? `${normalized}\n\n${section}` : section;
 }
 
-if (
-	process.argv[1] &&
-	import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+if (isMain(import.meta)) {
 	const [assetsDir, bodyInPath, bodyOutPath] = process.argv.slice(2);
 	const repo = process.env.REPO?.trim();
 	const tag = process.env.TAG?.trim();

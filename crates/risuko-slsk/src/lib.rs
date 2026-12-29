@@ -1,19 +1,29 @@
+mod browse;
+mod connect;
+mod distributed;
+mod download;
 mod error;
 mod handle;
-mod peers;
-pub mod session;
-pub mod shares;
-mod transfer;
-pub mod types;
-mod uploads;
+mod links;
+mod names;
+mod requests;
+mod search;
+mod server;
+mod session;
+mod shares;
+mod types;
+mod upload;
+mod waiters;
 mod wire;
 
+pub use browse::{flatten, BrowseStage};
+pub use download::{DownloadJob, DownloadPhase};
 pub use error::SlskError;
-pub use peers::BrowseStage;
-pub use session::{flatten, SearchStream, Session, SessionConfig, UploadInfo, UploadState};
-pub use shares::{validate_root, ShareCounts, SharedIndex};
-pub use transfer::{DownloadJob, DownloadPhase};
+pub use names::{cap_length, sanitize_component};
+pub use search::SearchStream;
+pub use session::{Session, SessionConfig};
+pub use shares::{ShareCounts, SharedIndex};
 pub use types::{
-    cap_length, is_slsk_uri, parse_slsk_uri, sanitize_component, RemoteDir, RemoteFile,
-    SearchResponse, SlskTarget, SCHEME,
+    is_slsk_uri, parse_slsk_uri, RemoteDir, RemoteFile, SearchResponse, SlskTarget, SCHEME,
 };
+pub use upload::{UploadInfo, UploadState};

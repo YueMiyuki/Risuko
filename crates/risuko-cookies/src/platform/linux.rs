@@ -1,35 +1,29 @@
+use std::path::Path;
+
 use zbus::Connection;
 
-pub fn decrypt_value(encrypted: &[u8], key: &[u8]) -> Result<Vec<u8>, String> {
-    if encrypted.len() < 3 {
-        return Err("encrypted data too short".to_string());
-    }
+use super::Key;
+use crate::chromium::Browser;
 
-    if &encrypted[..3] == b"v10" {
-        super::decrypt_v10_aes128_cbc(encrypted, b"peanuts", 1)
-    } else if &encrypted[..3] == b"v11" {
-        if key.is_empty() {
-            return Err("no keyring secret for v11 cookie".to_string());
-        }
-        super::decrypt_v10_aes128_cbc(encrypted, key, 1)
+pub(crate) fn load_key(browser: &Browser, _local_state: Option<&Path>) -> Key {
+    // Called from a blocking thread of the runtime
+    let handle = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
+    handle
+        .block_on(keyring_secret(browser.secret_app))
+        .map_err(|e| format!("keyring access failed: {e}"))
+}
+
+pub(crate) fn decrypt<'a>(
+    encrypted: &[u8],
+    key: &dyn Fn() -> Result<&'a [u8], String>,
+) -> Result<Vec<u8>, String> {
+    if encrypted.starts_with(b"v10") {
+        super::decrypt_aes128_cbc(encrypted, b"peanuts", 1)
+    } else if encrypted.starts_with(b"v11") {
+        super::decrypt_aes128_cbc(encrypted, key()?, 1)
     } else {
         Ok(encrypted.to_vec())
     }
-}
-
-pub fn extract_master_key(
-    _local_state_path: &std::path::Path,
-    application: &str,
-) -> Result<Vec<u8>, String> {
-    let secret = match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle.block_on(keyring_secret(application)).ok(),
-        Err(_) => tokio::runtime::Builder::new_current_thread()
-            .build()
-            .ok()
-            .and_then(|rt| rt.block_on(keyring_secret(application)).ok()),
-    }
-    .unwrap_or_default();
-    Ok(secret)
 }
 
 async fn keyring_secret(application: &str) -> Result<Vec<u8>, String> {

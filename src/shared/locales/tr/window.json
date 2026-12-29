@@ -1,7 +1,10 @@
 {
-	"reload": "Yenile",
+	"reload": "Yeniden Yükle",
 	"close": "Kapat",
-	"minimize": "Küçült",
-	"zoom": "Yakınlaştır",
+	"minimize": "Simge Durumuna Küçült",
+	"maximize": "Ekranı Kapla",
+	"restore": "Önceki Boyut",
+	"zoom": "Büyüt/Küçült",
+	"toggle-fullscreen": "Tam Ekranı Aç/Kapat",
 	"front": "Tümünü Öne Getir"
 }

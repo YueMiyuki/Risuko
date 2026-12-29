@@ -1,5 +1,10 @@
+mod conn;
 mod dontfrag;
+mod driver;
+mod inbound;
 pub mod packet;
+mod registry;
+mod router;
 pub(crate) mod slots;
 pub mod socket;
 pub mod stream;

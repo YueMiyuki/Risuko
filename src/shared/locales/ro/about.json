@@ -1,11 +1,11 @@
 {
 	"tagline": "Un manager de descărcări complet",
-	"engine-version": "Versiune Motor",
-	"features": "Funcții",
+	"engine-version": "Versiunea motorului",
+	"protocols": "Protocoale",
 	"check-updates": "Caută actualizări",
-	"copy-info": "Copiază informațiile versiunii",
+	"copy-info": "Copiază detaliile versiunii",
 	"copied": "Copiat",
 	"license": "Licență",
 	"release": "Versiuni",
-	"support": "Ajutor"
+	"support": "Asistență"
 }

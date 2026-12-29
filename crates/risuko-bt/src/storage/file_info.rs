@@ -144,7 +144,7 @@ mod tests {
         ValidatedTorrentMetaV1Info {
             name: "root".into(),
             piece_length: 16 * 1024,
-            pieces: vec![0; 20],
+            pieces: vec![0; 20].into(),
             private: false,
             files: vec![
                 TorrentMetaInfo {

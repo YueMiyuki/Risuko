@@ -2,6 +2,9 @@
 	"reload": "Tải lại",
 	"close": "Đóng",
 	"minimize": "Thu nhỏ",
+	"maximize": "Phóng to",
+	"restore": "Khôi phục",
 	"zoom": "Thu phóng",
+	"toggle-fullscreen": "Bật/tắt toàn màn hình",
 	"front": "Đưa tất cả lên phía trước"
 }

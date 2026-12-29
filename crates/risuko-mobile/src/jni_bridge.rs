@@ -9,7 +9,7 @@ use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue, JavaVM};
 use risuko_core::RisukoCore;
 use serde_json::{json, Value};
 
-use crate::dispatch::dispatch_call;
+use crate::Call;
 
 static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
 static ANDROID_RUNTIME_INIT: Once = Once::new();
@@ -134,6 +134,53 @@ pub fn stage_content_uri(uri: &str) -> Result<String, String> {
     staged.ok_or_else(|| format!("failed to stage content URI: {uri}"))
 }
 
+fn wake(core: &Arc<RisukoCore>, is_opened: bool) {
+    let core = core.clone();
+    core.runtime_handle().spawn(async move {
+        if let Err(error) = core.wake(is_opened).await {
+            tracing::error!("Android engine start failed: {error}");
+        }
+    });
+}
+
+fn boot(
+    files_dir: String,
+    cache_dir: String,
+    download_dir: String,
+) -> Result<Arc<RisukoCore>, String> {
+    let download_dir = (!download_dir.is_empty()).then(|| PathBuf::from(download_dir));
+    let core = RisukoCore::boot_android_with_default_dir(
+        files_dir.into(),
+        cache_dir.into(),
+        download_dir,
+    )?;
+    let mut events = core.subscribe();
+    core.runtime_handle().spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let Ok(text) = serde_json::to_string(&event) {
+                emit_core_event_to_kotlin(&text);
+            }
+        }
+    });
+    Ok(core)
+}
+
+fn answer_text(answer: Result<Value, String>) -> String {
+    match answer {
+        Ok(value) => json!({ "ok": value }).to_string(),
+        Err(error) => json!({ "err": error }).to_string(),
+    }
+}
+
+fn run_call(request: &str) -> Result<Value, String> {
+    let core = CORE.get().ok_or("RisukoCore not initialized")?;
+    let mut call: Call = serde_json::from_str(request).map_err(|error| error.to_string())?;
+    for path in call.paths_mut().into_iter().flatten() {
+        *path = stage_content_uri(path)?;
+    }
+    core.runtime_handle().block_on(call.run(core))
+}
+
 #[no_mangle]
 pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'local>(
     mut env: EnvUnowned<'local>,
@@ -141,68 +188,27 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'lo
     app_context: JObject<'local>,
     files_dir: JString<'local>,
     cache_dir: JString<'local>,
-    default_download_dir: JString<'local>,
-    opened: jboolean,
+    download_dir: JString<'local>,
+    is_opened: jboolean,
 ) -> jstring {
     env.with_env(|env| -> jni::errors::Result<jstring> {
         init_android_runtime(env, &class, app_context);
-        let files = files_dir.try_to_string(env)?;
-        let cache = cache_dir.try_to_string(env)?;
-        let dl_dir = if default_download_dir.is_null() {
-            String::new()
-        } else {
-            default_download_dir.try_to_string(env)?
+        let files_dir = files_dir.try_to_string(env)?;
+        let cache_dir = cache_dir.try_to_string(env)?;
+        let download_dir = match download_dir.is_null() {
+            true => String::new(),
+            false => download_dir.try_to_string(env)?,
         };
-
-        if let Some(core) = CORE.get() {
-            let core = core.clone();
-            core.runtime_handle().spawn(async move {
-                if let Err(err) = crate::ensure_warm_engine(&core, opened).await {
-                    tracing::error!("Android engine start failed: {err}");
-                }
-            });
-            return env
-                .new_string(json!({ "ok": true, "alreadyInitialized": true }).to_string())
-                .map(|js| js.into_raw());
-        }
-
-        let default_dir = (!dl_dir.is_empty()).then(|| PathBuf::from(dl_dir));
-        let core = match RisukoCore::boot_android_with_default_dir(
-            PathBuf::from(files),
-            PathBuf::from(cache),
-            default_dir,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                return env
-                    .new_string(json!({ "err": e }).to_string())
-                    .map(|js| js.into_raw());
-            }
+        let core = match CORE.get() {
+            Some(core) => Ok(core),
+            None => boot(files_dir, cache_dir, download_dir).map(|core| CORE.get_or_init(|| core)),
         };
-
-        let _ = CORE.set(core.clone());
-
-        let mut events = core.subscribe_lossless();
-        core.runtime_handle().spawn(async move {
-            while let Some(event) = events.recv().await {
-                if let Ok(text) = serde_json::to_string(&event) {
-                    emit_core_event_to_kotlin(&text);
-                }
-            }
+        let answer = core.map(|core| {
+            wake(core, is_opened);
+            Value::Null
         });
-
-        if !opened {
-            core.hold_resume();
-        }
-        let start_core = core.clone();
-        core.runtime_handle().spawn(async move {
-            if let Err(err) = start_core.start_engine().await {
-                tracing::error!("Android engine start failed: {err}");
-            }
-        });
-
-        env.new_string(json!({ "ok": true }).to_string())
-            .map(|js| js.into_raw())
+        env.new_string(answer_text(answer))
+            .map(|text| text.into_raw())
     })
     .resolve::<LogErrorAndDefault>()
 }
@@ -211,56 +217,16 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'lo
 pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeCall<'local>(
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
-    method: JString<'local>,
-    params_json: JString<'local>,
+    request: JString<'local>,
 ) -> jstring {
     env.with_env(|env| -> jni::errors::Result<jstring> {
-        let method_str = method.try_to_string(env)?;
-        let params_str = params_json.try_to_string(env)?;
-        let Some(core) = CORE.get().cloned() else {
-            return env
-                .new_string(json!({ "err": "RisukoCore not initialized" }).to_string())
-                .map(|js| js.into_raw());
-        };
-        let parsed_params: Value = serde_json::from_str(&params_str).unwrap_or_else(|_| json!({}));
-
-        let effective_params = match method_str.as_str() {
-            "share_start_send" | "add_torrent_files" | "add_nzb_files" | "add_metalink_files" => {
-                match stage_paths_param(parsed_params) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        if env.exception_check() {
-                            env.exception_clear();
-                        }
-                        return env
-                            .new_string(json!({ "err": err }).to_string())
-                            .map(|js| js.into_raw());
-                    }
-                }
-            }
-            _ => parsed_params,
-        };
-
-        let result = core
-            .runtime_handle()
-            .block_on(async move { dispatch_call(&core, &method_str, effective_params).await });
-        let out = match result {
-            Ok(val) => Value::Object(serde_json::Map::from_iter([("ok".to_string(), val)])),
-            Err(err) => json!({ "err": err }),
-        };
-        env.new_string(out.to_string()).map(|js| js.into_raw())
+        let request = request.try_to_string(env)?;
+        let answer = run_call(&request);
+        if env.exception_check() {
+            env.exception_clear();
+        }
+        env.new_string(answer_text(answer))
+            .map(|text| text.into_raw())
     })
     .resolve::<LogErrorAndDefault>()
-}
-
-fn stage_paths_param(mut params: Value) -> Result<Value, String> {
-    if let Some(arr) = params.get_mut("paths").and_then(Value::as_array_mut) {
-        for item in arr.iter_mut() {
-            if let Some(s) = item.as_str() {
-                let staged = stage_content_uri(s)?;
-                *item = Value::String(staged);
-            }
-        }
-    }
-    Ok(params)
 }

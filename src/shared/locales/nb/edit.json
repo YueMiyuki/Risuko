@@ -1,3 +1,8 @@
 {
-	"copy": "Kopier"
+	"undo": "Angre",
+	"redo": "Gjør om",
+	"cut": "Klipp ut",
+	"copy": "Kopier",
+	"paste": "Lim inn",
+	"select-all": "Marker alt"
 }

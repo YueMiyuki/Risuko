@@ -192,8 +192,11 @@ mod tests {
         let hello = wire::build_hello_request(&[3u8; 16], 4672, 4662, 8);
         let reply = answer(&hello, asker(), &me(), &table(0)).unwrap();
         assert_eq!(reply.opcode, wire::OP_HELLO_RES);
-        let (id, tcp_port, version, _) = wire::parse_hello(&reply.payload).unwrap();
-        assert_eq!((id, tcp_port, version), ([7u8; 16], 4662, 8));
+        let parsed = wire::parse_hello(&reply.payload).unwrap();
+        assert_eq!(
+            (parsed.id, parsed.tcp_port, parsed.version),
+            ([7u8; 16], 4662, 8)
+        );
 
         let broken = KadPacket::new(OP_HELLO_REQ, vec![1, 2, 3]);
         assert!(answer(&broken, asker(), &me(), &table(0)).is_none());
@@ -216,19 +219,13 @@ mod tests {
         let target = [4u8; 16];
         let request = wire::build_routing_request(2, &target, &[7u8; 16]);
         let reply = answer(&request, asker(), &me(), &routing).unwrap();
-        let parsed = wire::parse_routing_response(&reply.payload).unwrap();
-        assert_eq!(parsed.target, target);
-        assert_eq!(parsed.contacts.len(), 2);
+        let contacts =
+            |reply: &KadPacket| wire::parse_routing_response(&reply.payload, 32).unwrap();
+        assert_eq!((contacts(&reply).0, contacts(&reply).1.len()), (target, 2));
 
         let wide = wire::build_routing_request(0x1f, &target, &[7u8; 16]);
         let reply = answer(&wide, asker(), &me(), &routing).unwrap();
-        assert_eq!(
-            wire::parse_routing_response(&reply.payload)
-                .unwrap()
-                .contacts
-                .len(),
-            MAX_ROUTING_CONTACTS
-        );
+        assert_eq!(contacts(&reply).1.len(), MAX_ROUTING_CONTACTS);
 
         let stale = wire::build_routing_request(2, &target, &[8u8; 16]);
         assert!(answer(&stale, asker(), &me(), &routing).is_none());

@@ -1,0 +1,49 @@
+name: Check if already run on PR
+description: Skip a push whose pull request already ran the same workflow
+
+inputs:
+  token:
+    description: Token with read access to actions and pull requests
+    required: true
+
+outputs:
+  run:
+    description: Whether the workflow still has to run
+    value: ${{ steps.check.outputs.run }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check PR workflow runs
+      id: check
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        if [[ "$GITHUB_EVENT_NAME" != "push" ]]; then
+          echo "run=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        workflow_file=$(basename "${GITHUB_WORKFLOW_REF%@*}")
+        shas="$GITHUB_SHA"
+        if pr_shas=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+          --jq '.[] | select(.merged_at != null and .base.ref == env.GITHUB_REF_NAME) | .head.sha' 2>/dev/null); then
+          if [[ -n "$pr_shas" ]]; then
+            shas=$(printf '%s\n%s\n' "$shas" "$pr_shas" | sort -u)
+          fi
+        fi
+
+        while IFS= read -r sha; do
+          [[ -z "$sha" ]] && continue
+          ran=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file/runs?head_sha=$sha&event=pull_request&per_page=20" \
+            --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or (.status == "completed" and .conclusion == "success"))] | length' 2>/dev/null || echo 0)
+          if [[ "$ran" -gt 0 ]]; then
+            echo "Skipping: $workflow_file already ran on PR head $sha"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        done <<< "$shas"
+
+        echo "run=true" >> "$GITHUB_OUTPUT"

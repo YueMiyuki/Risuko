@@ -1,3 +1,8 @@
 {
-	"copy": "Copiază"
+	"undo": "Anulează",
+	"redo": "Refă",
+	"cut": "Decupează",
+	"copy": "Copiază",
+	"paste": "Lipește",
+	"select-all": "Selectează tot"
 }

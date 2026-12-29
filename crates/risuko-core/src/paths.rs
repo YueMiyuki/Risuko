@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 use risuko_engine::standalone::gui_config_dir;
-use risuko_engine::traits::ConfigDirProvider;
 
 #[cfg(not(target_os = "android"))]
 const APP_IDENTIFIER: &str = "app.risuko.Risuko";
@@ -60,22 +59,6 @@ impl AppPaths {
                 .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
         }
         Ok(())
-    }
-
-    pub fn config_provider(&self) -> AppConfigDir {
-        AppConfigDir {
-            config_dir: self.config_dir.clone(),
-        }
-    }
-}
-
-pub struct AppConfigDir {
-    config_dir: PathBuf,
-}
-
-impl ConfigDirProvider for AppConfigDir {
-    fn config_dir(&self) -> PathBuf {
-        self.config_dir.clone()
     }
 }
 
@@ -148,6 +131,5 @@ mod tests {
         assert!(paths.data_dir.is_dir());
         assert!(paths.cache_dir.is_dir());
         assert!(paths.log_dir.is_dir());
-        assert_eq!(paths.config_provider().config_dir(), paths.config_dir);
     }
 }
