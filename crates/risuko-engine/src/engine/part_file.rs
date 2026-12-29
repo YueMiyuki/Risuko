@@ -43,5 +43,7 @@ mod tests {
         let shown = ["a.bin.part", "/d/a.part", "/d/.part", ".part", "a.PART"];
         let shown = shown.map(without_part_suffix);
         assert_eq!(shown, ["a.bin", "/d/a", "/d/.part", ".part", "a.PART"]);
+        let shown = ["/d/指南.pdf", "/d/指南.pdf.part", "南"].map(without_part_suffix);
+        assert_eq!(shown, ["/d/指南.pdf", "/d/指南.pdf", "南"]);
     }
 }

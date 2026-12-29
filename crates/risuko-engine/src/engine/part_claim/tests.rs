@@ -163,6 +163,8 @@ fn strip_part_ignores_bare_part_filenames_and_handles_case() {
     assert_eq!(strip_part("/dl/.part"), None);
     assert_eq!(strip_part("C:\\dl\\.part"), None);
     assert_eq!(strip_part("/dl/a.bin.part"), Some("/dl/a.bin"));
+    assert_eq!(strip_part("/dl/指南.pdf"), None);
+    assert_eq!(strip_part("/dl/指南.pdf.part"), Some("/dl/指南.pdf"));
     let upper = strip_part("/dl/a.bin.PART");
     if cfg!(any(target_os = "macos", target_os = "android", windows)) {
         assert_eq!(upper, Some("/dl/a.bin"));
