@@ -22,7 +22,7 @@ use self::approval::Wanted;
 use crate::ui::kit::{switch, text_field, toast, Btn, Group, Row};
 use crate::ui::settings::change;
 use crate::ui::shared::{prefs, tr, AskCore as _};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::system::{pick, Pick};
 use crate::ui::theme::{mono_font_family, sp, Palette};
 
@@ -317,7 +317,7 @@ fn output(report: SharedString, cx: &Context<Script>) -> impl IntoElement {
         .max_h(px(160.))
         .overflow_y_scroll()
         .p(inset::WELL)
-        .rounded(px(7.))
+        .rounded(radius::CONTROL)
         .bg(p.fill)
         .font_family(mono_font_family())
         .text_size(sp(12.))
@@ -342,7 +342,7 @@ impl Render for Script {
         );
         let group = Group::new().child(Row::new(label).control(toggle));
         if is_on {
-            group.children(self.fields(cx))
+            group.under(self.fields(cx))
         } else {
             group
         }

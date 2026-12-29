@@ -15,7 +15,7 @@ use super::look::{line_key, protocol_color, protocol_name, trace_color, trace_na
 use super::StatsPage;
 use crate::ui::kit::{check, icon, meter, DateTimeField, Tabs, TextStyle as _};
 use crate::ui::shared::tr;
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{sp, tabular_nums, Palette};
 
 const PAIR_WIDTH: f32 = 340.;
@@ -23,7 +23,10 @@ const SPEED_MIN_HEIGHT: f32 = 150.;
 const BOTTOM_HEIGHT: f32 = 196.;
 
 fn card(p: &Palette) -> Div {
-    v_flex().rounded(px(10.)).bg(p.surface_1).p(inset::WELL)
+    v_flex()
+        .rounded(radius::CARD)
+        .bg(p.surface_1)
+        .p(inset::WELL)
 }
 
 fn heading(text: String, p: &Palette) -> Div {
@@ -105,7 +108,7 @@ pub fn totals(stats: &Stats, cx: &App) -> impl IntoElement {
         .flex_row_dir(cx)
         .flex_wrap()
         .flex_shrink_0()
-        .rounded(px(10.))
+        .rounded(radius::CARD)
         .bg(p.surface_1)
         .child(pair(first))
         .child(pair(second))
@@ -315,12 +318,16 @@ impl StatsPage {
                 }
             });
         if is_wide {
-            let boxes = [volume, protocols].map(|el| el.flex_1().min_w_0().h(px(BOTTOM_HEIGHT)));
+            let share = |el: Div, part: f32| {
+                let el = el.flex_grow(part).flex_basis(px(0.));
+                el.min_w_0().h(px(BOTTOM_HEIGHT))
+            };
             h_flex()
                 .flex_row_dir(cx)
                 .flex_shrink_0()
                 .gap(gap::SECTION)
-                .children(boxes)
+                .child(share(volume, 3.))
+                .child(share(protocols, 2.))
         } else {
             v_flex()
                 .flex_shrink_0()

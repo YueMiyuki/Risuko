@@ -9,6 +9,7 @@ use gpui_kit::{
 };
 
 use super::detail::DetailPanel;
+use crate::ui::spacing::radius;
 use crate::ui::theme::Palette;
 
 const TIME: Duration = Duration::from_millis(400);
@@ -119,10 +120,10 @@ impl Flight {
             .h(now.size.height)
             .overflow_hidden()
             .occlude()
-            .rounded(px(10.) * (1. - t))
+            .rounded(radius::CARD * (1. - t))
             .bg(p.bg)
             .shadow(vec![BoxShadow {
-                color: hsla(0., 0., 0., 0.28 * lift),
+                color: hsla(0., 0., 0., 0.16 * lift),
                 offset: point(px(0.), px(12.)),
                 blur_radius: px(32.),
                 spread_radius: px(0.),

@@ -18,7 +18,7 @@ use super::motion::{fade_in, FADE};
 use super::text::TextStyle as _;
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{attach_to_window, part_of_window, tr};
-use crate::ui::spacing::{gap, inset, page_inset};
+use crate::ui::spacing::{gap, inset, page_inset, radius};
 use crate::ui::theme::{sp, Palette};
 
 const WIDTH: f32 = 340.;
@@ -267,7 +267,7 @@ impl ToastStack {
             .p(inset::WELL)
             .gap(gap::PEER)
             .items_start()
-            .rounded(px(10.))
+            .rounded(radius::CARD)
             .bg(p.popover)
             .border_1()
             .border_color(p.border_strong)

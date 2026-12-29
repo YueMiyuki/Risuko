@@ -26,8 +26,7 @@ impl EventEmitter<DismissEvent> for Schedule {}
 pub fn open(gid: String, name: String, start_at: Option<u64>, window: &mut Window, cx: &mut App) {
     let dialog = cx.new(|cx| {
         let at = start_at.unwrap_or_else(next_two_am_epoch);
-        let time =
-            cx.new(|cx| DateTimeField::new("schedule-time", Some(at), window, cx).for_later());
+        let time = cx.new(|cx| DateTimeField::new("schedule-time", Some(at), window, cx).in_form());
         Schedule {
             gid,
             name,

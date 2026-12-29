@@ -10,7 +10,7 @@ use gpui_kit::{
 };
 
 use super::button::KeyPress as _;
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{sp, Palette};
 
 type OnSelect<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
@@ -77,7 +77,7 @@ impl<T: Copy + PartialEq + 'static> RenderOnce for Tabs<T> {
                 .aria_selected(on)
                 .relative()
                 .h(px(if segments { 26. } else { 28. }))
-                .rounded(px(6.))
+                .rounded(radius::INNER)
                 .justify_center()
                 .key_press(&p)
                 .cursor_pointer()
@@ -110,7 +110,7 @@ impl<T: Copy + PartialEq + 'static> RenderOnce for Tabs<T> {
             .role(Role::TabList)
             .map(|el| {
                 if segments {
-                    el.p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(p.fill)
+                    el.p(px(2.)).gap(px(2.)).rounded(radius::CONTROL).bg(p.fill)
                 } else {
                     el.gap(gap::PEER).mx(-inset::CHIP)
                 }

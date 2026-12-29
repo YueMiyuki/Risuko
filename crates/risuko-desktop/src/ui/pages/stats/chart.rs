@@ -17,7 +17,7 @@ use super::look::{line_key, protocol_name, trace_color, trace_name};
 use super::paint::Drawing;
 use crate::ui::kit::TextStyle as _;
 use crate::ui::shared::i18n;
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{sp, tabular_nums, Palette};
 
 const RING_ROOM: f32 = 4.;
@@ -95,7 +95,7 @@ impl Tip {
             .top_0()
             .p(inset::CONTROL)
             .gap(gap::BOUND)
-            .rounded(px(10.))
+            .rounded(radius::CONTROL)
             .bg(p.popover)
             .border_1()
             .border_color(p.border)
@@ -265,7 +265,7 @@ impl Render for Chart {
             .aria_label(summary)
             .relative()
             .size_full()
-            .rounded(px(6.))
+            .rounded(radius::INNER)
             // Room between the focus ring and the labels
             .px(px(RING_ROOM))
             // A shadow ring would show through the whole chart

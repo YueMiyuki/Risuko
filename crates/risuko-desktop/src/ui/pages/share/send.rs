@@ -5,7 +5,7 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    div, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     Styled as _, Window,
 };
 use risuko_core::i18n::ltr_value;
@@ -15,7 +15,7 @@ use super::transfers::{badge, progress_text, status_key};
 use super::{qr, SharePage};
 use crate::ui::kit::{icon, spinner, toast, Btn, Meter, TextStyle as _};
 use crate::ui::shared::{i18n, tr, AskCore as _};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::system::{copy, pick, Pick};
 use crate::ui::theme::{mono_font_family, sp, Palette};
 
@@ -103,7 +103,7 @@ impl SharePage {
                 .items_center()
                 .gap(gap::GROUP)
                 .p(inset::EMPTY)
-                .rounded(px(10.))
+                .rounded(radius::CARD)
                 .border_1()
                 .border_dashed()
                 .border_color(p.border_strong)
@@ -153,7 +153,7 @@ impl SharePage {
             .child(
                 div()
                     .py(inset::CHIP)
-                    .rounded(px(10.))
+                    .rounded(radius::CARD)
                     .bg(p.surface_1)
                     .child(list),
             )
@@ -277,7 +277,7 @@ impl SharePage {
             .items_center()
             .gap(gap::SECTION)
             .p(inset::CARD)
-            .rounded(px(10.))
+            .rounded(radius::CARD)
             .bg(p.surface_1)
             .child(
                 v_flex()

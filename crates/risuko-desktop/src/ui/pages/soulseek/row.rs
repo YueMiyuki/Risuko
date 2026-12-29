@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 
 use crate::ui::kit::{fold_mark, icon, TextStyle as _};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::Palette;
 
 pub const ROW_HEIGHT: f32 = 44.;
@@ -133,7 +133,7 @@ pub fn entry(
         .pe(inset::CONTROL, cx)
         .gap(gap::PEER)
         .items_center()
-        .rounded(px(6.))
+        .rounded(radius::CONTROL)
         .border_1()
         .border_color(gpui_kit::transparent_black())
         .when(look.is_at, |el| el.border_color(p.border_strong))

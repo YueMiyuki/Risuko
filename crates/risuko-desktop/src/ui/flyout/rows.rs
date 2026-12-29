@@ -14,7 +14,7 @@ use super::Flyout;
 use crate::shell::TaskAct;
 use crate::ui::kit::{icon, toast, Btn, TIP_DELAY};
 use crate::ui::shared::{i18n, tr, AskCore as _};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::tasks::{
     act_on, delete_label, lines, mark_of, name_of, over_end, speed, toggle_label, toggle_mark,
     ROW_GROUP,
@@ -105,7 +105,7 @@ impl Flyout {
             .flex_shrink_0()
             .size(px(30.))
             .justify_center()
-            .rounded(px(8.))
+            .rounded(radius::INNER)
             .bg(p.fill)
             .text_color(color)
             .child(icon(mark_of(&task), 14., cx));
@@ -125,7 +125,7 @@ impl Flyout {
             .h(px(HEIGHT))
             .px(inset::CONTROL)
             .gap(gap::PEER)
-            .rounded(px(10.))
+            .rounded(radius::CONTROL)
             .hover(move |s| s.bg(p.fill))
             .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
                 if event.click_count() == 2 && opened.state == TaskState::Complete {

@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 
 use crate::ui::paragraph::paragraph;
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{sp, Palette};
 
 // What every dialog lies on, bare for one that arranges its own content
@@ -27,7 +27,7 @@ pub fn dialog_card(
         .max_w_full()
         .max_h_full()
         .min_h_0()
-        .rounded(px(14.))
+        .rounded(radius::DIALOG)
         .bg(p.popover)
         .border_1()
         .border_color(p.border)

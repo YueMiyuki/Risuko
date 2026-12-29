@@ -17,7 +17,7 @@ use risuko_core::utils::format::bytes_to_size;
 
 use super::kit::{fold_mark, icon, Btn, KeyPress as _, TextStyle as _, TIP_DELAY};
 use super::shared::i18n;
-use super::spacing::{gap, inset};
+use super::spacing::{gap, inset, radius};
 use super::theme::{sp, tabular_nums, Palette};
 
 const LINE_HEIGHT: f32 = 30.;
@@ -380,7 +380,7 @@ impl FilePicker {
             .size(px(18.))
             .mx(px(-3.))
             .justify_center()
-            .rounded(px(4.))
+            .rounded(radius::MARK)
             .key_press(&p)
             .on_click(cx.listener(move |picker, _, _, cx| {
                 cx.stop_propagation();
@@ -514,7 +514,7 @@ fn line(depth: usize, cx: &App) -> gpui_kit::Div {
         .h(px(LINE_HEIGHT))
         .ps(inset::CONTROL + px(INDENT * depth as f32), cx)
         .pe(inset::CONTROL, cx)
-        .rounded(px(7.))
+        .rounded(radius::CONTROL)
         .gap(gap::PEER)
         .text_size(sp(12.))
         .text_color(p.text_1)

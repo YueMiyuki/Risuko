@@ -2,7 +2,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    div, px, App, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    div, App, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
     TestSupportExt as _,
 };
 use risuko_core::i18n::ltr_value;
@@ -12,7 +12,7 @@ use super::view::summary;
 use crate::ui::kit::{labelled, problem, Btn, TextStyle as _};
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{i18n, tr};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::system::{copy, reveal};
 use crate::ui::theme::{mono_font_family, sp, Palette};
 
@@ -30,7 +30,7 @@ fn value(label: &str, text: &str, action: Option<Btn>, cx: &App) -> impl IntoEle
                 .truncate()
                 .px(inset::CONTROL)
                 .py(inset::CHIP)
-                .rounded(px(7.))
+                .rounded(radius::CONTROL)
                 .bg(p.fill)
                 .font_family(mono_font_family())
                 .text_size(sp(12.))

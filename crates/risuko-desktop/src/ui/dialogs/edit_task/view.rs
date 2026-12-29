@@ -21,10 +21,12 @@ use crate::ui::kit::{
 };
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{core, i18n, tr};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::Palette;
 
-const BODY_HEIGHT: f32 = 360.;
+// The list of files and the trackers can use more room than a few fields
+const BODY_HEIGHT: f32 = 264.;
+const TORRENT_BODY_HEIGHT: f32 = 320.;
 // Title, name, tabs, warnings, buttons and the margins around the sheet
 const AROUND_BODY: f32 = 268.;
 
@@ -115,7 +117,7 @@ impl EditTask {
             .gap(gap::PEER)
             .px(inset::CONTROL)
             .py(inset::CHIP)
-            .rounded(px(6.))
+            .rounded(radius::CONTROL)
             .bg(p.fill)
             .child(
                 div()
@@ -290,7 +292,12 @@ impl EditTask {
 impl Render for EditTask {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let room = f32::from(window.viewport_size().height) - AROUND_BODY;
-        let height = BODY_HEIGHT.min(room).max(120.);
+        let wanted = if self.facts.is_torrent {
+            TORRENT_BODY_HEIGHT
+        } else {
+            BODY_HEIGHT
+        };
+        let height = wanted.min(room).max(120.);
         let select = cx.listener(|dialog, tab: &Tab, _, cx| {
             dialog.tab = *tab;
             cx.notify();

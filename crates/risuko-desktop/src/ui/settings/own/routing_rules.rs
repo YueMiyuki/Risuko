@@ -324,7 +324,7 @@ impl Render for RoutingRules {
             .enumerate()
             .map(|(index, rule)| self.rule(index, rule, cx).into_any_element())
             .collect();
-        Group::new().child(header).children(rules)
+        Group::new().child(header).under(rules)
     }
 }
 

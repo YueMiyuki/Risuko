@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use super::icon::icon;
 use crate::ui::paragraph::{is_right_to_left, paragraph};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{mono_font_family, sp, Palette};
 
 const FIELD_HEIGHT: f32 = 30.;
@@ -44,7 +44,7 @@ fn starts_on_the_left(state: &Entity<InputState>, cx: &App) -> bool {
 }
 
 // White like paper in a light window, lifted off the ground in a dark one
-fn field_color(p: &Palette) -> Hsla {
+pub(super) fn field_color(p: &Palette) -> Hsla {
     if p.is_dark {
         p.fill
     } else {
@@ -59,7 +59,7 @@ pub fn text_field(state: &Entity<InputState>, cx: &App) -> Input {
         .min_w_0()
         .px(inset::CONTROL)
         .py_0()
-        .rounded(px(7.))
+        .rounded(radius::CONTROL)
         .bg(field_color(&p))
         .border_color(p.border)
         .text_size(sp(13.))
@@ -82,7 +82,7 @@ pub fn text_area(state: &Entity<TextareaState>, cx: &App) -> Textarea {
         .min_w_0()
         .min_h(px(64.))
         .py(inset::CHIP)
-        .rounded(px(7.))
+        .rounded(radius::CONTROL)
         .bg(field_color(&p))
         .border_color(p.border)
         .text_size(sp(13.))

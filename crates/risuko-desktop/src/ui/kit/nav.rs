@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 
 use super::{icon, KeyPress as _, OnClick, TextStyle as _, TIP_DELAY};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{sp, Palette};
 
 #[derive(IntoElement)]
@@ -68,7 +68,7 @@ impl RenderOnce for NavItem {
             .aria_label(self.label.clone())
             .aria_selected(self.is_on)
             .h(px(28.))
-            .rounded(px(7.))
+            .rounded(radius::CONTROL)
             .gap(gap::PEER)
             .text_size(sp(13.))
             .text_color(if self.is_on { p.text_1 } else { p.text_2 })

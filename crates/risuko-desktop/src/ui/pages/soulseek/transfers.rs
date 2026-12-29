@@ -2,8 +2,8 @@ use std::ops::Range;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::component::h_flex;
 use gpui_kit::component::native_menu::NativeMenu;
-use gpui_kit::component::{h_flex, StyledExt as _};
 use gpui_kit::{
     div, px, uniform_list, AnyElement, App, Context, IntoElement, ParentElement as _, Styled as _,
     Window,
@@ -189,8 +189,7 @@ fn heading(key: &str, cx: &App) -> AnyElement {
         .px(inset::CONTROL)
         .items_end()
         .pb(inset::CONTROL)
-        .note(&p)
-        .font_semibold()
+        .heading(&p)
         .child(tr(key, cx))
         .into_any_element()
 }

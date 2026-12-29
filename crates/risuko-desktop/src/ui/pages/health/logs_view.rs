@@ -16,7 +16,7 @@ use super::lines::{Level, Line};
 use super::logs::{Logs, State};
 use crate::ui::kit::{empty, picker, search_field, spinner, Btn, TextStyle as _};
 use crate::ui::shared::tr;
-use crate::ui::spacing::{gap, inset, page_inset};
+use crate::ui::spacing::{gap, inset, page_inset, radius};
 use crate::ui::system;
 use crate::ui::theme::{focus_ring, mono_font_family, sp, tabular_nums, Palette};
 
@@ -212,7 +212,7 @@ impl Logs {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .rounded(px(10.))
+            .rounded(radius::CARD)
             .bg(p.surface_1)
             .py(inset::CONTROL)
             .font_family(mono_font_family())

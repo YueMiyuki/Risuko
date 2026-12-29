@@ -19,7 +19,7 @@ use super::selection::Selection;
 use super::{list_inset, TasksPage};
 use crate::ui::kit::{icon, toast};
 use crate::ui::shared::{tr, AskCore as _};
-use crate::ui::spacing::inset;
+use crate::ui::spacing::{inset, radius};
 use crate::ui::theme::{sp, Palette};
 
 pub const GRIP_GROUP: &str = "task-grip";
@@ -58,7 +58,7 @@ impl Render for DraggedTasks {
             .truncate()
             .px(inset::WELL)
             .py(inset::CONTROL)
-            .rounded(px(8.))
+            .rounded(radius::CONTROL)
             .bg(p.popover)
             .shadow(p.shadow_2())
             .text_size(sp(13.))
@@ -156,7 +156,7 @@ impl Gesture {
                 .top(top + offset)
                 .w(right - left)
                 .h(bottom - top)
-                .rounded(px(4.))
+                .rounded(radius::MARK)
                 .bg(p.primary_soft)
                 .border_1()
                 .border_color(p.primary)

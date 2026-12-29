@@ -2,8 +2,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    div, px, AnyElement, Context, Div, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, SharedString, Styled as _, TestSupportExt as _,
+    div, AnyElement, Context, Div, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, Styled as _, TestSupportExt as _,
 };
 use risuko_core::i18n::ltr_value;
 use risuko_core::utils::format::bytes_to_size;
@@ -17,7 +17,7 @@ use crate::ui::kit::{
 };
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{i18n, tr};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{sp, Palette};
 
 const MOST_LINES: usize = 6;
@@ -181,7 +181,7 @@ impl AddTask {
         let chip = div()
             .flex_shrink_0()
             .px(inset::CHIP)
-            .rounded(px(4.))
+            .rounded(radius::MARK)
             .bg(p.fill)
             .text_size(sp(11.))
             .text_color(p.text_2)
@@ -234,7 +234,7 @@ impl AddTask {
             .w_full()
             .px(inset::WELL)
             .py(inset::CHIP)
-            .rounded(px(10.))
+            .rounded(radius::CARD)
             .bg(p.fill)
             .child(head)
             .children(line)

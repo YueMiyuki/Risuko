@@ -87,6 +87,6 @@ impl Render for SavedLogins {
         let rows: Vec<_> = rows
             .map(|(index, login)| login_row(index, login, cx).into_any_element())
             .collect();
-        Group::new().child(header).children(rows)
+        Group::new().child(header).under(rows)
     }
 }

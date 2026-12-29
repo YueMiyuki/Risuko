@@ -12,7 +12,7 @@ use risuko_core::tasks::TaskFilter;
 use super::Flyout;
 use crate::ui::kit::{icon, KeyPress as _, TIP_DELAY};
 use crate::ui::shared::tr;
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{sp, Palette};
 
 const TABS: [(TaskFilter, &str, &str, IconName); 5] = [
@@ -92,7 +92,7 @@ impl Flyout {
                     .h(px(24.))
                     .justify_center()
                     .gap(gap::BOUND)
-                    .rounded(px(6.))
+                    .rounded(radius::INNER)
                     .key_press(&p)
                     .text_size(sp(11.5))
                     .font_medium()
@@ -112,7 +112,7 @@ impl Flyout {
             .mx(inset::WELL)
             .p(px(2.))
             .gap(px(2.))
-            .rounded(px(8.))
+            .rounded(radius::CONTROL)
             .bg(p.fill)
             .children(tabs)
     }

@@ -6,7 +6,7 @@ use gpui_kit::component::radio::Radio;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, AnyElement, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement as _,
+    div, px, AnyElement, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, Styled as _, Subscription, TestSupportExt as _,
     Window,
 };
@@ -118,13 +118,17 @@ fn global_text(config: &Value, cx: &gpui_kit::App) -> String {
     i18n(cx).t_args(key, &[("ratio", &ratio), ("minutes", &minutes)])
 }
 
+// A longer hint is cut below this width, so the second field moves to its own line
+const PAIRED: f32 = 190.;
+
 pub fn pair(start: impl IntoElement, end: impl IntoElement, cx: &gpui_kit::App) -> Div {
     h_flex()
         .flex_row_dir(cx)
+        .flex_wrap()
         .items_start()
         .gap(gap::GROUP)
-        .child(div().flex_1().min_w_0().child(start))
-        .child(div().flex_1().min_w_0().child(end))
+        .child(div().flex_1().min_w(px(PAIRED)).child(start))
+        .child(div().flex_1().min_w(px(PAIRED)).child(end))
 }
 
 impl OptionsForm {

@@ -305,16 +305,15 @@ impl Render for SettingsPage {
             let groups: Vec<_> = sections
                 .into_iter()
                 .map(|(title, settings)| {
-                    let rows: Vec<_> = settings
-                        .into_iter()
-                        .map(|setting| self.row(setting, window, cx))
-                        .collect();
                     let group = if title.is_empty() {
                         Group::new()
                     } else {
                         Group::new().title(tr(title, cx))
                     };
-                    group.children(rows)
+                    settings.iter().fold(group, |group, setting| {
+                        let row = self.row(setting, window, cx);
+                        group.at_level(setting.level(&settings), row)
+                    })
                 })
                 .collect();
             let list = v_flex().w_full().max_w(px(CONTENT_WIDTH)).gap(gap::REGION);

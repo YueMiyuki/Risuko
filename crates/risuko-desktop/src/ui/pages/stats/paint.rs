@@ -10,7 +10,7 @@ use super::chart::Labels;
 use super::data::{Form, Series, Way};
 use super::look::trace_color;
 use crate::ui::kit::{trace, Stroke, Under};
-use crate::ui::spacing::gap;
+use crate::ui::spacing::{gap, radius};
 use crate::ui::theme::{sp, Palette};
 
 const TOP_ROOM: f32 = 7.;
@@ -282,7 +282,7 @@ impl Drawing {
                 let top = self.y(below).min(base - px(1.));
                 let is_last = part + 1 == parts.len();
                 let radius = if is_last {
-                    (width / 2.).min(px(4.)).min(base - top)
+                    (width / 2.).min(radius::MARK).min(base - top)
                 } else {
                     px(0.)
                 };

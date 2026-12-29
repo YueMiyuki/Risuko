@@ -122,7 +122,7 @@ impl AddTask {
         let start_at = cx.new(|cx| {
             DateTimeField::new("add-task-start-at", None, window, cx)
                 .may_be_empty(tr("task.schedule-start-at-placeholder", cx))
-                .for_later()
+                .in_form()
         });
         let script = Script {
             command: field(

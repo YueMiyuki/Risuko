@@ -11,8 +11,9 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled as _, TestSupportExt as _, Window,
 };
 
+use super::field::field_color;
 use super::icon::{fold_mark, icon, spinner};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{focus_ring, sp, Fill, Palette};
 
 pub type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -26,6 +27,7 @@ enum Look {
     Danger,
     Quiet,
     QuietDanger,
+    Field,
 }
 
 impl Look {
@@ -50,6 +52,10 @@ impl Look {
                 plain(none, p.danger_soft, p.danger_soft, p.text_2),
                 p.danger,
             ),
+            Self::Field => {
+                let paper = field_color(p);
+                (plain(paper, paper, p.fill, p.text_1), p.text_1)
+            }
         }
     }
 
@@ -120,6 +126,14 @@ impl Btn {
             look: Look::Quiet,
             height: 28.,
             ..Self::new(id, label)
+        }
+    }
+
+    // A button that stands among the fields of a form and opens something to choose from
+    pub fn field(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: IconName) -> Self {
+        Self {
+            look: Look::Field,
+            ..Self::new(id, label).with_icon(icon)
         }
     }
 
@@ -241,7 +255,8 @@ impl RenderOnce for Btn {
         let ready = self.state == State::Ready;
         let square = self.shape == Shape::Icon;
         let glyph = if self.height <= 24. { 13. } else { 15. };
-        let side = if self.hang == Hang::None {
+        let is_field = self.look == Look::Field;
+        let side = if self.hang == Hang::None && !is_field {
             inset::WELL
         } else {
             inset::CONTROL
@@ -253,7 +268,7 @@ impl RenderOnce for Btn {
         };
         let ring = match self.look {
             Look::Primary | Look::Danger => paint.label,
-            Look::Fill | Look::Quiet | Look::QuietDanger => p.primary,
+            Look::Fill | Look::Quiet | Look::QuietDanger | Look::Field => p.primary,
         };
         let spin = ElementId::from((self.id.clone(), "spin"));
         let name = match &self.tip {
@@ -267,23 +282,42 @@ impl RenderOnce for Btn {
             State::Ready | State::Busy => (paint.rest, paint.label),
         };
 
+        let mark = match (self.state, self.icon) {
+            (State::Busy, _) => Some(spinner(spin, glyph, text, cx)),
+            (State::Ready | State::Off, Some(name)) => {
+                let mark = icon(name, glyph, cx).when(is_field, |mark| mark.text_color(p.text_3));
+                Some(mark.into_any_element())
+            }
+            (State::Ready | State::Off, None) => None,
+        };
+        let words = (!square).then(|| div().min_w_0().truncate().child(self.label));
+
         h_flex()
             .id(self.id)
             .flex_row_dir(cx)
             .role(Role::Button)
             .aria_label(name)
             .h(px(self.height))
-            .rounded(px(7.))
+            .rounded(if self.height <= 24. {
+                radius::INNER
+            } else {
+                radius::CONTROL
+            })
             .flex_shrink_0()
             .items_center()
             .justify_center()
             .gap(gap::BOUND)
             .bg(rest)
             .text_size(sp(if self.height <= 24. { 12. } else { 13. }))
-            .font_medium()
+            .when(!is_field, |el| el.font_medium())
             .text_color(text)
+            .when(is_field, |el| {
+                let el = el.w_full().justify_between();
+                el.border_1().border_color(p.border)
+            })
             .when(square, |el| el.w(px(self.height)))
-            .when_some(self.tip, |el, tip| {
+            // An open popover or menu needs no tip over it
+            .when_some(self.tip.filter(|_| !self.selected), |el, tip| {
                 el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .tooltip_show_delay(TIP_DELAY)
             })
@@ -315,13 +349,12 @@ impl RenderOnce for Btn {
                         })
                     })
             })
-            .map(|el| match (self.state, self.icon) {
-                (State::Busy, _) => el.child(spinner(spin, glyph, text, cx)),
-                (State::Ready | State::Off, Some(name)) => el.child(icon(name, glyph, cx)),
-                (State::Ready | State::Off, None) => el,
-            })
-            .when(!square, |el| {
-                el.child(div().min_w_0().truncate().child(self.label))
+            .map(|el| {
+                if is_field {
+                    el.children(words).children(mark)
+                } else {
+                    el.children(mark).children(words)
+                }
             })
             .test_support()
     }

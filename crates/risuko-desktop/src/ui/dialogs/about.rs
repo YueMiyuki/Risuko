@@ -13,7 +13,7 @@ use crate::ui::kit::modal::{self, Dialog, Leave};
 use crate::ui::kit::{dialog_card, Btn, Group, NavItem, Row, TextStyle as _};
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{core, i18n, tr};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::system::{copy, open_url};
 use crate::ui::theme::{sp, Palette};
 
@@ -179,7 +179,7 @@ impl About {
         let value = |text: String| div().body(&p).text_color(p.text_2).child(text);
         let engine = self.engine.rsplit('/').next().unwrap_or_default();
         let protocols = self.features.iter().map(|name| {
-            let tag = div().px(inset::CHIP).rounded(px(4.)).bg(p.fill);
+            let tag = div().px(inset::CHIP).rounded(radius::MARK).bg(p.fill);
             tag.note(&p).text_color(p.text_2).child(name.clone())
         });
         let protocols = h_flex()
@@ -234,7 +234,7 @@ impl Render for About {
                 .w(px(SIDE))
                 .p(inset::DIALOG)
                 .bg(p.surface_1)
-                .rounded_s(px(13.), cx);
+                .rounded_s(radius::DIALOG - px(1.), cx);
             let content = content.flex_1().min_w_0().child(facts).child(links);
             card.child(
                 h_flex()

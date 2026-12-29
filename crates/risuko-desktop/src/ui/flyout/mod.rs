@@ -26,7 +26,7 @@ use crate::ui::kit::motion::page_slot;
 use crate::ui::kit::toast::ToastStack;
 use crate::ui::kit::{empty, is_composing, search_field, Btn, TextStyle as _, TIP_DELAY};
 use crate::ui::shared::{prefs, speed_limit, speed_text, tr, AskCore as _};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::tasks::{run_batch, Answer, Batch, TaskFeed};
 use crate::ui::theme::{self, tabular_nums, Palette};
 
@@ -303,7 +303,7 @@ impl Render for Flyout {
             .relative()
             .size_full()
             .overflow_hidden()
-            .rounded(px(10.))
+            .rounded(radius::CARD)
             .border_1()
             .border_color(p.border)
             .bg(p.bg)

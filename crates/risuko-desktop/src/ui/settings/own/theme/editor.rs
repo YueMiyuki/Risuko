@@ -10,7 +10,7 @@ use risuko_core::theme::{ColorRole, CustomColorScheme, SchemePolarity};
 use super::{label_of, Theme};
 use crate::ui::kit::{labelled, Btn};
 use crate::ui::shared::{i18n, tr};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::Palette;
 
 pub struct Editor {
@@ -99,7 +99,7 @@ impl Editor {
             .w_full()
             .p(inset::WELL)
             .gap(gap::GROUP)
-            .rounded(px(7.))
+            .rounded(radius::CONTROL)
             .bg(p.fill)
             .child(row().gap(gap::GROUP).children(fields))
             .child(row().gap(gap::PEER).child(reset).child(delete))

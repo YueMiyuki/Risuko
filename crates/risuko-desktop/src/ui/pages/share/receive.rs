@@ -5,7 +5,7 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    div, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Stateful, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::share_service::ResolvedShareSession;
@@ -17,7 +17,7 @@ use super::SharePage;
 use crate::ui::folder::FolderField;
 use crate::ui::kit::{problem, text_field, Btn, TextStyle as _};
 use crate::ui::shared::{core, prefs, tr, AskCore as _};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{mono_font_family, Palette};
 
 pub(super) enum Receive {
@@ -210,7 +210,7 @@ impl SharePage {
             .id("share-resolved-card")
             .gap(gap::GROUP)
             .py(inset::WELL)
-            .rounded(px(10.))
+            .rounded(radius::CARD)
             .bg(p.surface_1)
             .child(
                 div()

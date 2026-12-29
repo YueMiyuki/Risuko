@@ -8,7 +8,7 @@ use gpui_kit::{
 use crate::ui::kit::modal::{self, Dialog, Leave};
 use crate::ui::kit::{check, Btn, Sheet};
 use crate::ui::shared::tr;
-use crate::ui::spacing::inset;
+use crate::ui::spacing::{inset, radius};
 use crate::ui::theme::{mono_font_family, sp, Palette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,7 +181,7 @@ impl Render for Confirm {
                 .max_h(px(160.))
                 .overflow_y_scroll()
                 .p(inset::WELL)
-                .rounded(px(7.))
+                .rounded(radius::CONTROL)
                 .bg(p.fill)
                 .font_family(mono_font_family())
                 .text_size(sp(12.))

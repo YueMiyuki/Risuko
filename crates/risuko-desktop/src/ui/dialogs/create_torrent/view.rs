@@ -17,7 +17,7 @@ use crate::ui::kit::{
 };
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{i18n, tr};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::system::Pick;
 use crate::ui::theme::Palette;
 
@@ -63,7 +63,7 @@ impl CreateTorrent {
             .gap(gap::PEER)
             .h(px(SOURCE_HEIGHT))
             .px(inset::WELL)
-            .rounded(px(10.))
+            .rounded(radius::CARD)
             .bg(p.surface_1)
             .border_1()
             .border_color(gpui_kit::transparent_black())

@@ -19,7 +19,7 @@ use crate::ui::frame::reference_of;
 use crate::ui::kit::{line_chart, Btn, KeyPress as _, Line, TextStyle as _};
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::i18n;
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::system;
 use crate::ui::theme::{mono_font_family, sp, tabular_nums, Palette};
 
@@ -114,7 +114,7 @@ impl Fact {
                 el.cursor_pointer()
                     .role(Role::Button)
                     .aria_label(label)
-                    .rounded(px(6.))
+                    .rounded(radius::INNER)
                     .hover(move |s| s.text_color(p.primary))
                     .key_press(&p)
                     .on_click(move |_, window, cx| act(window, cx))
@@ -357,7 +357,7 @@ fn problem(task: &TaskView, t: &I18n, cx: &App) -> Option<impl IntoElement> {
             .items_start()
             .gap(gap::PEER)
             .p(inset::WELL)
-            .rounded(px(10.))
+            .rounded(radius::CARD)
             .bg(color.opacity(0.1))
             .body(&p)
             .text_size(sp(12.))
@@ -392,7 +392,7 @@ fn mirror(index: usize, mirror: &MirrorView, t: &I18n, cx: &App) -> impl IntoEle
         .gap(gap::SECTION)
         .p(inset::CHIP)
         .mx(-inset::CHIP)
-        .rounded(px(6.))
+        .rounded(radius::INNER)
         .key_press(&p)
         .text_size(sp(12.))
         .cursor_pointer()

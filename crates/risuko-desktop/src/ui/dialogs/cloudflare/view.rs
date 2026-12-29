@@ -15,7 +15,7 @@ use crate::ui::kit::{
 };
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{i18n, tr};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::system::open_url;
 use crate::ui::theme::{mono_font_family, sp, Palette};
 
@@ -42,7 +42,7 @@ impl Cloudflare {
             .child(if self.challenge.was_retried {
                 explain
                     .p(inset::WELL)
-                    .rounded(px(10.))
+                    .rounded(radius::CARD)
                     .bg(p.danger_soft)
                     .text_color(p.text_1)
             } else {
@@ -80,7 +80,7 @@ impl Cloudflare {
                         .max_h(px(64.))
                         .overflow_y_scroll()
                         .p(inset::CONTROL)
-                        .rounded(px(7.))
+                        .rounded(radius::CONTROL)
                         .bg(p.fill)
                         .font_family(mono_font_family())
                         .text_size(sp(11.))

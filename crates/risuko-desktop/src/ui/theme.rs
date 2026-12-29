@@ -13,6 +13,7 @@ use risuko_core::theme::{ActiveColorScheme, PaletteSeed, SchemePolarity};
 
 use super::prefs::Prefs;
 use super::shared::prefs;
+use super::spacing::radius;
 
 const SYSTEM_FONT: &str = if cfg!(target_os = "macos") {
     ".AppleSystemUIFont"
@@ -239,7 +240,7 @@ impl Palette {
     }
 
     pub fn shadow_3(&self) -> Vec<BoxShadow> {
-        self.shadow(16., 48., 0.22)
+        self.shadow(12., 40., 0.16)
     }
 
     fn shadow(&self, drop: f32, blur: f32, strength: f32) -> Vec<BoxShadow> {
@@ -351,8 +352,8 @@ pub fn apply(prefs: &Prefs, system: WindowAppearance, cx: &mut App) {
         paint_library(theme, &palette);
         theme.font_family = font;
         theme.font_size = px(size);
-        theme.radius = px(7.);
-        theme.radius_lg = px(10.);
+        theme.radius = radius::CONTROL;
+        theme.radius_lg = radius::CARD;
     });
 
     let locale = i18n::match_supported_locale(prefs.text("locale"));

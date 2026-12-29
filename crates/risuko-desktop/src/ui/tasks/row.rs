@@ -21,7 +21,7 @@ use crate::ui::files::Kind;
 use crate::ui::kit::{icon, menu_button, Btn, Meter, TextStyle as _, TIP_DELAY};
 use crate::ui::prefs::RowStyle;
 use crate::ui::shared::i18n;
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{sp, Palette};
 
 pub const ROW_GROUP: &str = "task-row";
@@ -109,27 +109,27 @@ fn amount(task: &TaskView) -> Option<String> {
     }
 }
 
+fn state_text(task: &TaskView, t: &I18n) -> Option<String> {
+    Some(match task.state {
+        TaskState::Active if is_connecting(task) => t.t("share.status-connecting"),
+        TaskState::Checking => t.t("task.checking-files"),
+        TaskState::Waiting => t.t("task.waiting"),
+        TaskState::Paused => t.t("task.paused"),
+        TaskState::Seeding => t.t("task.seeding"),
+        TaskState::Scheduled => format_local_datetime(task.start_at.unwrap_or_default()),
+        TaskState::Removed => t.t_args("task.stopped", &[("count", "1")]),
+        TaskState::Active | TaskState::Complete | TaskState::Error => return None,
+    })
+}
+
 pub fn caption(task: &TaskView, t: &I18n) -> (String, bool) {
     if let Some(error) = task.error.as_ref().and_then(|error| error_text(error, t)) {
         return (error, true);
     }
-    let mut parts = Vec::new();
-    match task.state {
-        TaskState::Active if is_connecting(task) => parts.push(t.t("share.status-connecting")),
-        TaskState::Active if task.total == 0 => {}
-        TaskState::Active => parts.push(format_progress_percent(task.total, task.completed)),
-        TaskState::Checking => {
-            parts.push(t.t("task.checking-files"));
-            parts.push(format_progress_percent(task.total, task.completed));
-        }
-        TaskState::Waiting => parts.push(t.t("task.waiting")),
-        TaskState::Paused => parts.push(t.t("task.paused")),
-        TaskState::Seeding => parts.push(t.t("task.seeding")),
-        TaskState::Scheduled => {
-            parts.push(format_local_datetime(task.start_at.unwrap_or_default()));
-        }
-        TaskState::Removed => parts.push(t.t_args("task.stopped", &[("count", "1")])),
-        TaskState::Complete | TaskState::Error => {}
+    let mut parts = Vec::from_iter(state_text(task, t));
+    let is_moving = task.state == TaskState::Active && !is_connecting(task) && task.total > 0;
+    if is_moving || task.state == TaskState::Checking {
+        parts.push(format_progress_percent(task.total, task.completed));
     }
     if task.state != TaskState::Checking {
         parts.extend(amount(task));
@@ -175,7 +175,11 @@ fn tile(task: &TaskView, side: f32, cx: &App) -> impl IntoElement {
         .relative()
         .flex_shrink_0()
         .size(px(side))
-        .rounded(px(side * 0.25))
+        .rounded(if side < 32. {
+            radius::INNER
+        } else {
+            radius::CONTROL
+        })
         .bg(p.fill)
         .text_color(color)
         .hover(move |s| s.bg(p.fill_press).text_color(p.text_1))
@@ -240,15 +244,29 @@ fn progress(task: &TaskView, cx: &App) -> Option<Meter> {
     has_meter(task).then(|| Meter::new(id, task.progress() as f32, color, 3.))
 }
 
-fn caption_line(task: &TaskView, cx: &App) -> Div {
+fn note_line(text: String, is_error: bool, cx: &App) -> Div {
     let p = Palette::current(cx);
-    let (text, is_error) = caption(task, &i18n(cx));
     div()
         .min_w_0()
         .truncate()
         .note(&p)
         .when(is_error, |el| el.text_color(p.danger))
         .child(text)
+}
+
+fn caption_line(task: &TaskView, cx: &App) -> Div {
+    let (text, is_error) = caption(task, &i18n(cx));
+    note_line(text, is_error, cx)
+}
+
+// A narrow compact row has no caption, so its end says what the task is doing
+fn state_line(task: &TaskView, cx: &App) -> Option<Div> {
+    let t = i18n(cx);
+    let error = task.error.as_ref().and_then(|error| error_text(error, &t));
+    let is_error = error.is_some();
+    let text = error.or_else(|| state_text(task, &t))?;
+    let line = note_line(text, is_error, cx).max_w(px(TRAILING));
+    Some(line.group_hover(ROW_GROUP, |s| s.invisible()))
 }
 
 pub fn lines(task: &TaskView, speed: Option<Div>, cx: &App) -> Div {
@@ -289,7 +307,7 @@ pub fn over_end(buttons: impl IntoElement, cx: &App) -> Div {
         .group_hover(ROW_GROUP, |s| s.visible())
         .child(
             div()
-                .rounded(px(8.))
+                .rounded(radius::CONTROL)
                 .bg(p.popover)
                 .shadow(p.shadow_1())
                 .child(buttons),
@@ -334,18 +352,20 @@ fn actions(task: &TaskView, cx: &App) -> impl IntoElement {
         ))
 }
 
-fn trailing(task: &TaskView, cx: &App) -> Div {
+const TRAILING: f32 = 92.;
+
+fn trailing(task: &TaskView, note: Option<Div>, cx: &App) -> Div {
     div()
         .relative()
         .flex_shrink_0()
         .h_full()
-        .min_w(px(92.))
+        .min_w(px(TRAILING))
         .child(
             h_flex()
                 .flex_row_dir(cx)
                 .h_full()
                 .justify_flex_end()
-                .children(speed(task, cx)),
+                .children(note),
         )
         .child(
             h_flex()
@@ -368,7 +388,10 @@ pub fn row(task: &TaskView, style: RowStyle, is_selected: bool, is_tight: bool, 
         .size_full()
         .px(inset::WELL)
         .gap(gap::GROUP)
-        .rounded(px(10.))
+        .rounded(match style {
+            RowStyle::Card => radius::CARD,
+            RowStyle::Compact => radius::CONTROL,
+        })
         .map(|el| {
             if is_selected {
                 el.bg(p.primary_soft)
@@ -381,14 +404,22 @@ pub fn row(task: &TaskView, style: RowStyle, is_selected: bool, is_tight: bool, 
             .relative()
             .child(face(task, speed(task, cx), cx))
             .child(over_end(actions(task, cx), cx)),
-        RowStyle::Card => base.child(face(task, None, cx)).child(trailing(task, cx)),
-        RowStyle::Compact => base
-            .child(tile(task, 26., cx))
-            .child(name(task, cx))
-            .when(!is_tight, |el| {
-                el.child(caption_line(task, cx).max_w(relative(0.5)))
-            })
-            .children(progress(task, cx).map(|meter| div().w(px(72.)).flex_shrink_0().child(meter)))
-            .child(trailing(task, cx)),
+        RowStyle::Card => {
+            let end = trailing(task, speed(task, cx), cx);
+            base.child(face(task, None, cx)).child(end)
+        }
+        RowStyle::Compact => {
+            let state = || is_tight.then(|| state_line(task, cx)).flatten();
+            let end = trailing(task, speed(task, cx).or_else(state), cx);
+            base.child(tile(task, 26., cx))
+                .child(name(task, cx))
+                .when(!is_tight, |el| {
+                    el.child(caption_line(task, cx).max_w(relative(0.5)))
+                })
+                .children(
+                    progress(task, cx).map(|meter| div().w(px(72.)).flex_shrink_0().child(meter)),
+                )
+                .child(end)
+        }
     }
 }

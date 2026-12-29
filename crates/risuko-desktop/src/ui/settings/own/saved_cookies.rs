@@ -177,7 +177,7 @@ impl Render for SavedCookies {
                 .h(px(ROW * total.min(ROWS_SHOWN) as f32));
                 Group::new()
                     .child(header.control(clear))
-                    .child(div().pb(inset::CHIP).child(list))
+                    .at_level(1, div().pb(inset::CHIP).child(list))
             }
         }
     }

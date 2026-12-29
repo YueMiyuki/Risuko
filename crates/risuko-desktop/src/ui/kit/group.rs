@@ -2,21 +2,23 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, IntoElement, ParentElement, RenderOnce, SharedString, Styled as _,
-    Window,
+    div, px, AnyElement, App, IntoElement, ParentElement, Pixels, RenderOnce, SharedString,
+    Styled as _, Window,
 };
 
 use super::text::TextStyle as _;
 use crate::ui::paragraph::paragraph;
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{sp, Palette};
 
 const LEAST_LABEL: f32 = 180.;
 
+const LEVEL: Pixels = inset::CARD;
+
 #[derive(IntoElement, Default)]
 pub struct Group {
     title: Option<SharedString>,
-    rows: Vec<AnyElement>,
+    rows: Vec<(usize, AnyElement)>,
 }
 
 impl Group {
@@ -28,24 +30,37 @@ impl Group {
         self.title = Some(title.into());
         self
     }
+
+    // A row that depends on one above it stands further in
+    pub fn at_level(mut self, level: usize, row: impl IntoElement) -> Self {
+        self.rows.push((level, row.into_any_element()));
+        self
+    }
+
+    pub fn under<E: IntoElement>(self, rows: impl IntoIterator<Item = E>) -> Self {
+        rows.into_iter()
+            .fold(self, |group, row| group.at_level(1, row))
+    }
 }
 
 impl ParentElement for Group {
     fn extend(&mut self, rows: impl IntoIterator<Item = AnyElement>) {
-        self.rows.extend(rows);
+        self.rows.extend(rows.into_iter().map(|row| (0, row)));
     }
 }
 
 impl RenderOnce for Group {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
-        let mut card = v_flex().w_full().rounded(px(10.)).bg(p.surface_1);
-        for (index, row) in self.rows.into_iter().enumerate() {
+        let mut card = v_flex().w_full().rounded(radius::CARD).bg(p.surface_1);
+        for (index, (level, row)) in self.rows.into_iter().enumerate() {
+            let further_in = LEVEL * level as f32;
             card = card
                 .when(index > 0, |el| {
-                    el.child(div().mx(inset::WELL).h(px(1.)).bg(p.border))
+                    let line = div().h(px(1.)).bg(p.border).me(inset::WELL, cx);
+                    el.child(line.ms(inset::WELL + further_in, cx))
                 })
-                .child(row);
+                .child(div().w_full().ps(further_in, cx).child(row));
         }
         v_flex()
             .w_full()

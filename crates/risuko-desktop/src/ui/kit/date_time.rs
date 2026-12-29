@@ -16,7 +16,7 @@ use risuko_core::utils::format::{epoch_from_local_parts, format_local_datetime, 
 
 use super::{text_field, Btn, Tabs, TextStyle as _};
 use crate::ui::shared::{core, i18n, tr};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{focus_ring, sp, tabular_nums, Palette};
 
 const DAY_SIZE: f32 = 32.;
@@ -63,7 +63,7 @@ pub struct DateTimeField {
     at: Option<u64>,
     shown: (i32, u32),
     is_24h: bool,
-    is_for_later: bool,
+    is_in_form: bool,
     clock: Entity<InputState>,
     _watched: [Subscription; 2],
 }
@@ -94,7 +94,7 @@ impl DateTimeField {
             at,
             shown: month_of(at),
             is_24h: Clock::of(cx).is_24h,
-            is_for_later: false,
+            is_in_form: false,
             clock,
             _watched: [typed, clocks],
         };
@@ -108,8 +108,9 @@ impl DateTimeField {
         self
     }
 
-    pub fn for_later(mut self) -> Self {
-        self.is_for_later = true;
+    // Looks like the fields around it and only takes a time to come
+    pub fn in_form(mut self) -> Self {
+        self.is_in_form = true;
         self
     }
 
@@ -222,7 +223,7 @@ struct Calendar {
     chosen: Option<(i32, u32, u32)>,
     clock: Entity<InputState>,
     is_24h: bool,
-    is_for_later: bool,
+    is_in_form: bool,
     can_clear: bool,
 }
 
@@ -239,7 +240,7 @@ impl Calendar {
     fn day(&self, day: Day, p: Palette) -> impl IntoElement {
         let field = self.field.clone();
         let is_chosen = self.chosen == Some((day.year, day.month, day.day));
-        let is_off = self.is_for_later && day.is_past;
+        let is_off = self.is_in_form && day.is_past;
         let color = match (is_chosen, day.is_today) {
             (true, _) => p.primary_fill.label,
             (false, true) => p.primary,
@@ -311,7 +312,7 @@ impl Calendar {
             .tab_stop(true)
             .p(inset::CHIP)
             .m(-inset::CHIP)
-            .rounded(px(7.))
+            .rounded(radius::CONTROL)
             .focus_visible(move |s| focus_ring(s, p.primary))
             .on_key_down(move |event, window, cx| {
                 let _ = field.update(cx, |field, cx| field.on_key(event, window, cx));
@@ -366,10 +367,15 @@ impl Render for DateTimeField {
             }),
             clock: self.clock.clone(),
             is_24h: self.is_24h,
-            is_for_later: self.is_for_later,
+            is_in_form: self.is_in_form,
             can_clear: self.at.is_some() && !self.empty.is_empty(),
         };
-        let trigger = Btn::new(self.id, self.label(cx)).with_icon(IconName::CalendarClock);
+        let label = self.label(cx);
+        let trigger = if self.is_in_form {
+            Btn::field(self.id, label, IconName::CalendarClock)
+        } else {
+            Btn::new(self.id, label).with_icon(IconName::CalendarClock)
+        };
         Popover::new(SharedString::from(format!("{}-calendar", self.id)))
             .trigger(trigger)
             .content(move |state, _, cx| {

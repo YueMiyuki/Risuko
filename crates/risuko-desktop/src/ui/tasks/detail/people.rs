@@ -16,7 +16,7 @@ use risuko_engine::engine::task::PeerInfo;
 use super::DetailPanel;
 use crate::ui::kit::{empty, KeyPress as _, TextStyle as _};
 use crate::ui::shared::{i18n, tr};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::system;
 use crate::ui::theme::{sp, tabular_nums, Palette};
 
@@ -33,7 +33,7 @@ pub fn trackers(detail: &TaskDetail, cx: &App) -> impl IntoElement {
             .aria_label(tracker.clone())
             .p(inset::CHIP)
             .mx(-inset::CHIP)
-            .rounded(px(6.))
+            .rounded(radius::INNER)
             .key_press(&p)
             .truncate()
             .text_size(sp(12.))

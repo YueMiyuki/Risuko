@@ -2,13 +2,13 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::{
-    div, px, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
+    div, Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, Render, Styled as _, Subscription, Window, WindowControlArea,
 };
 
 use super::kit::{Btn, TextStyle as _};
 use super::shared::tr;
-use super::spacing::{gap, inset};
+use super::spacing::{gap, inset, radius};
 use super::theme::{self, sp, tabular_nums, Palette};
 use crate::shell::{clipboard_watcher, Command};
 
@@ -85,7 +85,7 @@ impl Render for ClipPrompt {
             .size_full()
             .justify_between()
             .p(inset::CARD)
-            .rounded(px(12.))
+            .rounded(radius::CARD)
             .border_1()
             .border_color(p.border)
             .bg(p.popover)

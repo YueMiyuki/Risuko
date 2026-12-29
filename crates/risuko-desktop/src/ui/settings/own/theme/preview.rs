@@ -9,12 +9,12 @@ use gpui_kit::{
 
 use crate::ui::kit::KeyPress as _;
 use crate::ui::paragraph::paragraph;
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{sp, Palette};
 
 // A tiny window painted with the colors of one palette
 // A rounded frame does not clip what is in it, so the picture is rounded itself
-const INNER: Pixels = px(4.);
+const PICTURE: Pixels = px(3.);
 
 pub fn window_of(p: &Palette, width: f32, height: f32, cx: &App) -> impl IntoElement {
     let line = |share: f32, color| div().h(px(3.)).w(relative(share)).rounded(px(2.)).bg(color);
@@ -23,7 +23,7 @@ pub fn window_of(p: &Palette, width: f32, height: f32, cx: &App) -> impl IntoEle
         .h_full()
         .p(inset::CHIP)
         .gap(gap::BOUND)
-        .rounded_s(INNER, cx)
+        .rounded_s(PICTURE, cx)
         .bg(p.surface_2)
         .child(line(1., p.text_3))
         .child(line(0.7, p.text_3));
@@ -40,7 +40,7 @@ pub fn window_of(p: &Palette, width: f32, height: f32, cx: &App) -> impl IntoEle
         .w(px(width))
         .h(px(height))
         .items_start()
-        .rounded(INNER)
+        .rounded(PICTURE)
         .bg(p.bg)
         .child(side)
         .child(main)
@@ -60,7 +60,7 @@ pub fn tile(
     let label: SharedString = label.into();
     let frame = div()
         .p(px(2.))
-        .rounded(px(9.))
+        .rounded(radius::CONTROL)
         .border_2()
         .border_color(if is_on {
             p.primary
@@ -69,7 +69,7 @@ pub fn tile(
         })
         .child(
             div()
-                .rounded(INNER + px(1.))
+                .rounded(radius::inside(radius::CONTROL, px(4.)))
                 .border_1()
                 .border_color(p.border_strong)
                 .child(picture),
@@ -80,7 +80,7 @@ pub fn tile(
         .w(px(width + 10.))
         .items_center()
         .gap(gap::BOUND)
-        .rounded(px(9.))
+        .rounded(radius::CONTROL)
         .cursor_pointer()
         .role(Role::RadioButton)
         .aria_label(label.clone())

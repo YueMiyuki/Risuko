@@ -1,6 +1,6 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, AnyElement, App, Context, Div, Hsla, InteractiveElement as _, IntoElement,
@@ -16,7 +16,7 @@ use crate::ui::kit::{
 };
 use crate::ui::paragraph::paragraph;
 use crate::ui::shared::{i18n, tr};
-use crate::ui::spacing::{gap, inset, page_inset};
+use crate::ui::spacing::{gap, inset, page_inset, radius};
 use crate::ui::theme::{sp, Palette};
 
 // Check rows start under the name of their group
@@ -96,13 +96,20 @@ impl Checks {
             .px(inset::CHIP)
             .mx(-inset::CHIP)
             .gap(gap::PEER)
-            .rounded(px(6.))
+            .rounded(radius::CONTROL)
             .cursor_pointer()
             .hover(move |s| s.bg(p.fill))
             .key_press(&p)
             .on_click(cx.listener(move |checks, _, _, cx| checks.toggle(index, cx)))
             .child(icon(fold_mark(is_open), 14., cx).text_color(p.text_3))
-            .child(div().min_w_0().truncate().heading(&p).child(name))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .body(&p)
+                    .font_medium()
+                    .child(name),
+            )
             .child(div().flex_1())
             .child(h_flex().flex_row_dir(cx).gap(gap::GROUP).children(counts))
             .test_support();

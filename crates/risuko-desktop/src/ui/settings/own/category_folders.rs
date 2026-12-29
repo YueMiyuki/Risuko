@@ -111,6 +111,6 @@ impl Render for CategoryFolders {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = Row::new(tr(self.setting.label, cx)).hint(tr(self.setting.hint, cx));
         let rows = CATEGORIES.map(|category| self.row(category, cx));
-        Group::new().child(header).children(rows)
+        Group::new().child(header).under(rows)
     }
 }

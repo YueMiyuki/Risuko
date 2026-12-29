@@ -14,7 +14,7 @@ use risuko_core::preferences::MAX_HISTORY_DIRECTORIES;
 
 use crate::ui::kit::{problem, text_field, Btn, KeyPress as _, TextStyle as _};
 use crate::ui::shared::{prefs, tr, AskCore as _};
-use crate::ui::spacing::{gap, inset};
+use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::system::{pick, Pick};
 use crate::ui::theme::Palette;
 
@@ -189,7 +189,7 @@ fn known_folder(
         .min_w_0()
         .h(px(28.))
         .px(inset::CONTROL)
-        .rounded(px(7.))
+        .rounded(radius::CONTROL)
         .key_press(&p)
         .on_click(move |_, window, cx| {
             choose(window, cx);
@@ -208,7 +208,7 @@ fn known_folder(
     h_flex()
         .flex_row_dir(cx)
         .w_full()
-        .rounded(px(7.))
+        .rounded(radius::CONTROL)
         .hover(move |s| s.bg(p.fill))
         .child(name)
         .children(star)
