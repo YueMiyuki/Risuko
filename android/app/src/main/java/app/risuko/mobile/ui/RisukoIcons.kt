@@ -21,6 +21,18 @@ object RisukoIcons {
     val ArrowBack by lazy {
         icon("ArrowBack", "M20 11H7.83l5.59-5.59L12 4l-8 8l8 8l1.41-1.41L7.83 13H20v-2Z", autoMirror = true)
     }
+    val CheckCircle by lazy {
+        icon("CheckCircle", "M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10s10-4.48 10-10S17.52 2 12 2ZM10 17l-5-5l1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9Z")
+    }
+    val Warning by lazy {
+        icon("Warning", "M1 21h22L12 2L1 21ZM13 18h-2v-2h2v2ZM13 14h-2v-4h2v4Z")
+    }
+    val Cancel by lazy {
+        icon("Cancel", "M12 2C6.47 2 2 6.47 2 12s4.47 10 10 10s10-4.47 10-10S17.53 2 12 2ZM17 15.59L15.59 17L12 13.41L8.41 17L7 15.59L10.59 12L7 8.41L8.41 7L12 10.59L15.59 7L17 8.41L13.41 12L17 15.59Z")
+    }
+    val Skipped by lazy {
+        icon("Skipped", "M7 11v2h10v-2H7ZM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10s10-4.48 10-10S17.52 2 12 2ZM12 20c-4.41 0-8-3.59-8-8s3.59-8 8-8s8 3.59 8 8s-3.59 8-8 8Z")
+    }
     val Close by lazy {
         icon("Close", "M19 6.41L17.59 5L12 10.59L6.41 5L5 6.41L10.59 12L5 17.59L6.41 19L12 13.41L17.59 19L19 17.59L13.41 12Z")
     }

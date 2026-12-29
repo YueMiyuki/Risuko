@@ -229,6 +229,7 @@ internal fun parseSettings(json: JSONArray) = json.objects { section ->
                 hint = setting.text("hint"),
                 text = setting.text("text"),
                 isShown = setting.optBoolean("shown", true),
+                level = setting.optInt("level"),
                 options = List(options?.length() ?: 0) { index ->
                     val option = options!!.getJSONArray(index)
                     option.getString(0) to option.getString(1)

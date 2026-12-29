@@ -13,20 +13,15 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.triStateToggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
@@ -38,9 +33,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,7 +70,7 @@ internal fun Field(
         maxLines = lines.last,
         keyboardOptions = KeyboardOptions(keyboardType = keyboard),
         trailingIcon = trailing,
-        shape = MaterialTheme.shapes.small,
+        shape = MaterialTheme.shapes.medium,
         colors = TextFieldDefaults.colors(
             focusedIndicatorColor = Color.Transparent,
             unfocusedIndicatorColor = Color.Transparent,
@@ -108,34 +103,6 @@ internal fun FolderField(
             }
         },
     )
-}
-
-@Composable
-internal fun BusyButton(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    isBusy: Boolean = false,
-    enabled: Boolean = true,
-    // A step on the way to the sheet's own action does not compete with it
-    isSecondary: Boolean = false,
-) {
-    val content: @Composable RowScope.() -> Unit = {
-        if (isBusy) {
-            CircularProgressIndicator(
-                modifier = Modifier.padding(end = Gap.Peer).size(16.dp),
-                strokeWidth = 2.dp,
-                color = LocalContentColor.current,
-            )
-        }
-        Text(text)
-    }
-    val sized = modifier.heightIn(min = TouchTarget)
-    if (isSecondary) {
-        OutlinedButton(onClick = onClick, enabled = enabled && !isBusy, modifier = sized, content = content)
-    } else {
-        Button(onClick = onClick, enabled = enabled && !isBusy, modifier = sized, content = content)
-    }
 }
 
 @Composable

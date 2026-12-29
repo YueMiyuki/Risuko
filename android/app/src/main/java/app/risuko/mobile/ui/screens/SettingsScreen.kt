@@ -2,7 +2,6 @@ package app.risuko.mobile.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -35,11 +34,11 @@ import app.risuko.mobile.ui.theme.Field
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.GroupTitle
 import app.risuko.mobile.ui.theme.Inset
+import app.risuko.mobile.ui.theme.PageSlot
 import app.risuko.mobile.ui.theme.Panel
 import app.risuko.mobile.ui.theme.RowItem
 import app.risuko.mobile.ui.theme.ScreenBar
 import app.risuko.mobile.ui.theme.groupShape
-import app.risuko.mobile.ui.theme.PageSlot
 
 // The settings that need their own block and have one here
 private val OwnBlocks = setOf(
@@ -103,7 +102,7 @@ fun SettingsScreen(env: SettingsEnv, target: String?, onTargetShown: () -> Unit)
             onChange = { query = it },
             label = "",
             placeholder = texts.t("preferences.search-placeholder"),
-            modifier = Modifier.padding(horizontal = Inset.Page, vertical = Gap.Peer),
+            modifier = Modifier.padding(start = Inset.Page, end = Inset.Page, top = Gap.Peer, bottom = Gap.Section),
             trailing = {
                 if (query.isNotEmpty()) {
                     IconButton(onClick = { query = "" }) {
@@ -153,12 +152,7 @@ private fun CategoryPage(
                     }
                 }
                 itemsIndexed(group.settings, key = { _, it -> it.key }, contentType = { _, it -> it.kind }) { at, setting ->
-                    val isLast = at == group.settings.lastIndex
-                    val hasAlarm = setting.hasAlarmSwitch()
-                    Column(verticalArrangement = Arrangement.spacedBy(Gap.Bound)) {
-                        Panel(shape = groupShape(at == 0, isLast && !hasAlarm)) { SettingEntry(env, setting) }
-                        if (hasAlarm) Panel(shape = groupShape(false, isLast)) { ExactAlarmItem(env) }
-                    }
+                    SettingEntry(env, setting, Place(at == 0, at == group.settings.lastIndex))
                 }
             }
         }

@@ -2,16 +2,16 @@ package app.risuko.mobile.ui.dialogs
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import app.risuko.mobile.bridge.MissedTask
 import app.risuko.mobile.bridge.Texts
-import app.risuko.mobile.ui.tasks.BusyButton
 import app.risuko.mobile.ui.tasks.TaskSheet
 import app.risuko.mobile.ui.tasks.startTime
+import app.risuko.mobile.ui.theme.BusyButton
+import app.risuko.mobile.ui.theme.TextButton
 
 @Composable
 fun MissedSchedulesSheet(

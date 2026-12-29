@@ -10,7 +10,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -22,7 +21,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -48,6 +46,8 @@ import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
+import app.risuko.mobile.ui.theme.Menu
+import app.risuko.mobile.ui.theme.TextButton
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -121,7 +121,7 @@ private fun ListMenu(texts: Texts, viewModel: RisukoViewModel, query: TaskQuery)
     IconButton(onClick = { isOpen = true }) {
         Icon(RisukoIcons.MoreVert, contentDescription = texts.t("task.more-actions"))
     }
-    DropdownMenu(expanded = isOpen, onDismissRequest = { isOpen = false }) {
+    Menu(isOpen, onDismiss = { isOpen = false }) {
         DropdownMenuItem(
             text = { Text(texts.t("task.resume-all-task")) },
             leadingIcon = { Icon(RisukoIcons.PlayArrow, contentDescription = null) },

@@ -6,14 +6,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -39,10 +38,13 @@ import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.ui.theme.Field
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.KeepInList
+import app.risuko.mobile.ui.theme.Panel
 import app.risuko.mobile.ui.theme.RadioItem
 import app.risuko.mobile.ui.theme.RowItem
 import app.risuko.mobile.ui.theme.Segmented
+import app.risuko.mobile.ui.theme.TextButton
 import app.risuko.mobile.ui.theme.ToggleItem
+import app.risuko.mobile.ui.theme.groupShape
 import app.risuko.mobile.ui.theme.rememberTick
 import app.risuko.mobile.ui.theme.wordsAtStart
 import java.security.SecureRandom
@@ -58,8 +60,21 @@ class SettingsEnv(
     val onOpenAbout: () -> Unit,
 )
 
+// Where an entry stands in its group, which rounds only its outer corners
+internal class Place(val isFirst: Boolean, val isLast: Boolean)
+
 @Composable
-internal fun SettingEntry(env: SettingsEnv, setting: Setting) {
+internal fun Rows(place: Place, vararg rows: (@Composable () -> Unit)?) {
+    val shown = rows.filterNotNull()
+    Column(verticalArrangement = Arrangement.spacedBy(Gap.Bound)) {
+        for ((at, row) in shown.withIndex()) {
+            Panel(shape = groupShape(place.isFirst && at == 0, place.isLast && at == shown.lastIndex)) { row() }
+        }
+    }
+}
+
+@Composable
+internal fun SettingEntry(env: SettingsEnv, setting: Setting, place: Place) {
     val texts = env.texts
     val scope = rememberCoroutineScope()
 
@@ -74,27 +89,40 @@ internal fun SettingEntry(env: SettingsEnv, setting: Setting) {
     when (setting.kind) {
         "switch", "either" -> {
             val hint = if (setting.key == KEEP_AWAKE) texts.t("app.mobile.prevent-sleep-hint") else hintOf(texts, setting)
-            ToggleItem(texts.t(setting.label), setting.text == "true", hint = hint) { change(it.toString()) }
+            val alarm: @Composable () -> Unit = { ExactAlarmItem(env) }
+            Rows(
+                place,
+                {
+                    ToggleItem(texts.t(setting.label), setting.text == "true", hint = hint, level = setting.level) {
+                        change(it.toString())
+                    }
+                },
+                alarm.takeIf { setting.hasAlarmSwitch() },
+            )
         }
-        "choice" -> ChoiceItem(env, setting, setting.options.map { (value, label) -> value to texts.t(label) }, ::change)
+        "choice" -> {
+            val options = setting.options.map { (value, label) -> value to texts.t(label) }
+            Rows(place, { ChoiceItem(env, setting, options, ::change) })
+        }
         "language" -> {
             val current = texts.languages.find { it.tag == texts.locale }?.label ?: texts.locale
             val auto = "auto" to "${texts.t("preferences.theme-auto")} (${texts.isolate(current)})"
-            ChoiceItem(env, setting, listOf(auto) + texts.languages.map { it.tag to it.label }, ::change)
+            val options = listOf(auto) + texts.languages.map { it.tag to it.label }
+            Rows(place, { ChoiceItem(env, setting, options, ::change) })
         }
-        "own" -> OwnEntry(env, setting)
-        "folders" -> SharedFoldersItem(env, setting)
-        else -> TypedItem(env, setting)
+        "own" -> OwnEntry(env, setting, place)
+        "folders" -> SharedFolders(env, setting, place)
+        else -> Rows(place, { TypedItem(env, setting) })
     }
 }
 
 private const val KEEP_AWAKE = "prevent-sleep-while-downloading"
 
 // The switch of the system for alarms has its place under the one for keeping awake
-internal fun Setting.hasAlarmSwitch() = key == KEEP_AWAKE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+private fun Setting.hasAlarmSwitch() = key == KEEP_AWAKE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
 @Composable
-internal fun ExactAlarmItem(env: SettingsEnv) {
+private fun ExactAlarmItem(env: SettingsEnv) {
     val context = LocalContext.current
     var startsOnTime by remember { mutableStateOf(ScheduleAlarm.canSchedule(context)) }
     LifecycleResumeEffect(Unit) {
@@ -126,6 +154,7 @@ private fun ChoiceItem(
         title = env.texts.t(setting.label),
         value = selected?.second ?: setting.text,
         hint = hintOf(env.texts, setting),
+        level = setting.level,
         onClick = { isOpen = true },
     )
     if (!isOpen) return
@@ -177,6 +206,7 @@ private fun TypedItem(env: SettingsEnv, setting: Setting) {
         title = texts.t(setting.label),
         value = shownValue(texts, setting),
         hint = hintOf(texts, setting),
+        level = setting.level,
         onClick = { isOpen = true },
     )
     if (isOpen) {
@@ -193,24 +223,28 @@ private fun TypedItem(env: SettingsEnv, setting: Setting) {
 }
 
 @Composable
-private fun SharedFoldersItem(env: SettingsEnv, setting: Setting) {
+private fun SharedFolders(env: SettingsEnv, setting: Setting, place: Place) {
     val scope = rememberCoroutineScope()
     var isScanning by remember { mutableStateOf(false) }
-    Column {
-        TypedItem(env, setting)
-        TextButton(
-            enabled = !isScanning,
-            onClick = {
-                isScanning = true
-                scope.launch {
-                    val shared = env.viewModel.settings.soulseekRescan()
-                    env.viewModel.showToast(shared.getOrElse { it.message.orEmpty() })
-                    isScanning = false
-                }
-            },
-            modifier = Modifier.padding(horizontal = Gap.Bound),
-        ) { Text(env.texts.t("app.soulseek-rescan")) }
+
+    fun rescan() {
+        if (isScanning) return
+        isScanning = true
+        scope.launch {
+            val shared = env.viewModel.settings.soulseekRescan()
+            env.viewModel.showToast(shared.getOrElse { it.message.orEmpty() })
+            isScanning = false
+        }
     }
+
+    Rows(
+        place,
+        { TypedItem(env, setting) },
+        {
+            RowItem(env.texts.t("app.soulseek-rescan"), onClick = ::rescan)
+            if (isScanning) LinearProgressIndicator(Modifier.fillMaxWidth())
+        },
+    )
 }
 
 internal enum class Input { Text, Digits, Decimal, Address, Secret, Lines, Speed }

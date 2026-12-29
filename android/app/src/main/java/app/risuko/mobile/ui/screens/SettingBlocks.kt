@@ -16,7 +16,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -46,45 +45,47 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 @Composable
-internal fun OwnEntry(env: SettingsEnv, setting: Setting) {
+internal fun OwnEntry(env: SettingsEnv, setting: Setting, place: Place) {
     when (setting.own) {
-        "theme" -> ThemeBlock(env, setting)
-        "download-folder" -> FolderBlock(env, setting)
-        "proxy" -> ProxyBlock(env)
-        "user-agent" -> UserAgentBlock(env, setting)
-        "trackers" -> TrackersBlock(env, setting)
-        "slsk-password" -> SoulseekPasswordBlock(env, setting)
-        "usenet-profiles" -> UsenetTestBlock(env)
-        "usenet-limits" -> UsenetLimitsBlock(env)
-        "account" -> AccountBlock(env)
-        "reset" -> ResetBlock(env)
+        "theme" -> ThemeBlock(env, setting, place)
+        "download-folder" -> FolderBlock(env, setting, place)
+        "proxy" -> ProxyBlock(env, place)
+        "user-agent" -> UserAgentBlock(env, setting, place)
+        "trackers" -> TrackersBlock(env, setting, place)
+        "slsk-password" -> SoulseekPasswordBlock(env, setting, place)
+        "usenet-profiles" -> UsenetTestBlock(env, place)
+        "usenet-limits" -> UsenetLimitsBlock(env, place)
+        "account" -> AccountBlock(env, place)
+        "reset" -> ResetBlock(env, place)
     }
 }
 
 @Composable
-private fun ThemeBlock(env: SettingsEnv, setting: Setting) {
+private fun ThemeBlock(env: SettingsEnv, setting: Setting, place: Place) {
     val texts = env.texts
     val scope = rememberCoroutineScope()
     val palettes by Repository.palettes.collectAsState()
     val isDynamic by env.viewModel.dynamicColor.collectAsState()
     val canBeDynamic = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-    Column(Modifier.padding(top = Inset.Control)) {
-        Segmented(
-            listOf("auto", "light", "dark").map { it to texts.t("preferences.theme-$it") },
-            setting.text,
-            Modifier.padding(horizontal = Inset.Card, vertical = Inset.Control),
-        ) { mode -> scope.launch { env.viewModel.settings.change(setting.key, mode) } }
-        if (canBeDynamic) {
-            ToggleItem(texts.t("app.mobile.dynamic-color"), isDynamic) { env.viewModel.setDynamicColor(it) }
-        }
-        val shown = palettes
-        if (shown != null && !(isDynamic && canBeDynamic)) {
-            Column(Modifier.padding(bottom = Inset.Control)) {
-                Schemes(env, "color-scheme-light", shown.light)
-                Schemes(env, "color-scheme-dark", shown.dark)
-            }
-        }
+    val dynamic: (@Composable () -> Unit)? = if (canBeDynamic) {
+        { ToggleItem(texts.t("app.mobile.dynamic-color"), isDynamic) { env.viewModel.setDynamicColor(it) } }
+    } else {
+        null
     }
+    val shown = palettes?.takeIf { !(isDynamic && canBeDynamic) }
+    Rows(
+        place,
+        {
+            Segmented(
+                listOf("auto", "light", "dark").map { it to texts.t("preferences.theme-$it") },
+                setting.text,
+                Modifier.padding(Inset.Card),
+            ) { mode -> scope.launch { env.viewModel.settings.change(setting.key, mode) } }
+        },
+        dynamic,
+        shown?.let { { Schemes(env, "color-scheme-light", it.light) } },
+        shown?.let { { Schemes(env, "color-scheme-dark", it.dark) } },
+    )
 }
 
 @Composable
@@ -92,11 +93,13 @@ private fun Schemes(env: SettingsEnv, key: String, side: ThemeSide) {
     val texts = env.texts
     Text(
         texts.t("preferences.$key"),
-        modifier = Modifier.padding(horizontal = Inset.Card, vertical = Inset.Control),
+        modifier = Modifier.padding(start = Inset.Card, end = Inset.Card, top = Inset.Well, bottom = Inset.Chip),
         style = MaterialTheme.typography.bodyLarge,
     )
     Row(
-        Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Inset.Well),
+        Modifier
+            .horizontalScroll(rememberScrollState())
+            .padding(start = Inset.Control, end = Inset.Control, bottom = Inset.Control),
         horizontalArrangement = Arrangement.spacedBy(Gap.Bound),
     ) {
         for (scheme in side.choices) {
@@ -137,20 +140,23 @@ private fun Schemes(env: SettingsEnv, key: String, side: ThemeSide) {
 }
 
 @Composable
-private fun FolderBlock(env: SettingsEnv, setting: Setting) {
+private fun FolderBlock(env: SettingsEnv, setting: Setting, place: Place) {
     val texts = env.texts
     var isOpen by rememberSaveable { mutableStateOf(false) }
-    Column {
-        RowItem(texts.t(setting.label), value = texts.isolate(setting.text), onClick = { isOpen = true })
-        RowItem(
-            texts.t("app.mobile.storage-access"),
-            onClick = {
-                if (env.onRequestStorageAccess()) {
-                    env.viewModel.showToast(texts.t("app.mobile.storage-access-granted"))
-                }
-            },
-        )
-    }
+    Rows(
+        place,
+        { RowItem(texts.t(setting.label), value = texts.isolate(setting.text), onClick = { isOpen = true }) },
+        {
+            RowItem(
+                texts.t("app.mobile.storage-access"),
+                onClick = {
+                    if (env.onRequestStorageAccess()) {
+                        env.viewModel.showToast(texts.t("app.mobile.storage-access-granted"))
+                    }
+                },
+            )
+        },
+    )
     if (isOpen) {
         ValueDialog(
             env,
@@ -165,7 +171,7 @@ private fun FolderBlock(env: SettingsEnv, setting: Setting) {
 private enum class ProxyField { Server, Bypass }
 
 @Composable
-private fun ProxyBlock(env: SettingsEnv) {
+private fun ProxyBlock(env: SettingsEnv, place: Place) {
     val texts = env.texts
     val config by env.viewModel.config.collectAsState()
     val proxy = config.json.optJSONObject("proxy") ?: JSONObject()
@@ -179,19 +185,26 @@ private fun ProxyBlock(env: SettingsEnv) {
 
     val server = http.optString("server")
     val bypass = http.optString("bypass").split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
-    Column {
-        ToggleItem(texts.t("preferences.enable-proxy"), http.optBoolean("enable")) { save("enable", it) }
-        RowItem(
-            texts.t("preferences.proxy-http-profile"),
-            value = texts.isolate(server),
-            onClick = { editing = ProxyField.Server },
-        )
-        RowItem(
-            texts.t("preferences.proxy-bypass-input-tips"),
-            value = bypass.joinToString { texts.isolate(it) },
-            onClick = { editing = ProxyField.Bypass },
-        )
-    }
+    Rows(
+        place,
+        { ToggleItem(texts.t("preferences.enable-proxy"), http.optBoolean("enable")) { save("enable", it) } },
+        {
+            RowItem(
+                texts.t("preferences.proxy-http-profile"),
+                value = texts.isolate(server),
+                level = 1,
+                onClick = { editing = ProxyField.Server },
+            )
+        },
+        {
+            RowItem(
+                texts.t("preferences.proxy-bypass-input-tips"),
+                value = bypass.joinToString { texts.isolate(it) },
+                level = 1,
+                onClick = { editing = ProxyField.Bypass },
+            )
+        },
+    )
     val field = editing ?: return
     val isServer = field == ProxyField.Server
     ValueDialog(
@@ -211,10 +224,10 @@ private fun ProxyBlock(env: SettingsEnv) {
 }
 
 @Composable
-private fun UserAgentBlock(env: SettingsEnv, setting: Setting) {
+private fun UserAgentBlock(env: SettingsEnv, setting: Setting, place: Place) {
     var isOpen by rememberSaveable { mutableStateOf(false) }
     val title = env.texts.t(setting.label)
-    RowItem(title, value = env.texts.isolate(setting.text), onClick = { isOpen = true })
+    Rows(place, { RowItem(title, value = env.texts.isolate(setting.text), onClick = { isOpen = true }) })
     if (isOpen) {
         ValueDialog(
             env,
@@ -227,41 +240,42 @@ private fun UserAgentBlock(env: SettingsEnv, setting: Setting) {
 }
 
 @Composable
-private fun TrackersBlock(env: SettingsEnv, setting: Setting) {
+private fun TrackersBlock(env: SettingsEnv, setting: Setting, place: Place) {
     val texts = env.texts
     val scope = rememberCoroutineScope()
     val config by env.viewModel.config.collectAsState()
     var isOpen by rememberSaveable { mutableStateOf(false) }
     var isSyncing by remember { mutableStateOf(false) }
     val trackers = setting.text.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
-    Column {
-        RowItem(
-            texts.t(setting.label),
-            value = texts.tArgs("app.mobile.server-count", "count" to trackers.size),
-            onClick = { isOpen = true },
-            trailing = {
-                BusyButton(
-                    texts.t("preferences.sync-tracker-tips"),
-                    onClick = {
-                        isSyncing = true
-                        scope.launch {
-                            val result = env.viewModel.settings.syncTrackers()
-                            isSyncing = false
-                            env.viewModel.showToast(
-                                result.exceptionOrNull()?.message ?: texts.t("preferences.save-success-message"),
-                            )
-                        }
-                    },
-                    isBusy = isSyncing,
-                    isTonal = true,
-                )
-            },
-        )
-        ToggleItem(
-            texts.t("preferences.auto-sync-tracker"),
-            config.json.optBoolean("auto-sync-tracker", true),
-        ) { env.viewModel.settings.save("auto-sync-tracker", it) }
+
+    fun sync() {
+        isSyncing = true
+        scope.launch {
+            val failure = env.viewModel.settings.syncTrackers().exceptionOrNull()?.message
+            isSyncing = false
+            env.viewModel.showToast(failure ?: texts.t("preferences.save-success-message"))
+        }
     }
+
+    Rows(
+        place,
+        {
+            RowItem(
+                texts.t(setting.label),
+                value = texts.tArgs("app.mobile.server-count", "count" to trackers.size),
+                onClick = { isOpen = true },
+                trailing = {
+                    BusyButton(texts.t("preferences.sync-tracker-tips"), ::sync, isBusy = isSyncing, isTonal = true)
+                },
+            )
+        },
+        {
+            ToggleItem(
+                texts.t("preferences.auto-sync-tracker"),
+                config.json.optBoolean("auto-sync-tracker", true),
+            ) { env.viewModel.settings.save("auto-sync-tracker", it) }
+        },
+    )
     if (isOpen) {
         ValueDialog(
             env,
@@ -277,22 +291,23 @@ private fun TrackersBlock(env: SettingsEnv, setting: Setting) {
 }
 
 @Composable
-private fun SoulseekPasswordBlock(env: SettingsEnv, setting: Setting) {
+private fun SoulseekPasswordBlock(env: SettingsEnv, setting: Setting, place: Place) {
     val texts = env.texts
     val scope = rememberCoroutineScope()
     var isOpen by rememberSaveable { mutableStateOf(false) }
-    Column {
-        RowItem(texts.t(setting.label), hint = texts.t(setting.hint), onClick = { isOpen = true })
-        TextButton(
-            onClick = {
-                scope.launch {
-                    val failure = env.viewModel.settings.soulseekPassword(null).exceptionOrNull()?.message
-                    env.viewModel.showToast(failure ?: texts.t("preferences.slsk-password-forgotten"))
-                }
-            },
-            modifier = Modifier.padding(horizontal = Gap.Bound),
-        ) { Text(texts.t("preferences.slsk-password-forget")) }
+
+    fun forget() {
+        scope.launch {
+            val failure = env.viewModel.settings.soulseekPassword(null).exceptionOrNull()?.message
+            env.viewModel.showToast(failure ?: texts.t("preferences.slsk-password-forgotten"))
+        }
     }
+
+    Rows(
+        place,
+        { RowItem(texts.t(setting.label), hint = texts.t(setting.hint), onClick = { isOpen = true }) },
+        { RowItem(texts.t("preferences.slsk-password-forget"), onClick = ::forget) },
+    )
     if (isOpen) {
         ValueDialog(
             env,

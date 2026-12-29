@@ -14,8 +14,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -23,7 +21,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScrollableTabRow
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -37,7 +34,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.DetailState
@@ -63,13 +59,17 @@ import app.risuko.mobile.ui.tasks.deleteRequest
 import app.risuko.mobile.ui.tasks.isTorrent
 import app.risuko.mobile.ui.tasks.mainAction
 import app.risuko.mobile.ui.tasks.open
-import app.risuko.mobile.ui.tasks.showsProgress
 import app.risuko.mobile.ui.tasks.openLabel
+import app.risuko.mobile.ui.tasks.showsProgress
 import app.risuko.mobile.ui.tasks.speedText
 import app.risuko.mobile.ui.tasks.summary
+import app.risuko.mobile.ui.theme.BusyButton
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
+import app.risuko.mobile.ui.theme.Menu
 import app.risuko.mobile.ui.theme.PageSlot
+import app.risuko.mobile.ui.theme.Toasts
+import app.risuko.mobile.ui.theme.controlsWidth
 
 private enum class DetailTab(val label: String) {
     General("task.detail-tab-general"),
@@ -138,7 +138,7 @@ fun TaskDetailScreen(
             )
         },
         bottomBar = { if (task != null) DetailActions(task, texts, viewModel) },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = { Toasts(snackbarHostState) },
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
             if (task == null) {
@@ -157,7 +157,12 @@ fun TaskDetailScreen(
                     divider = {},
                 ) {
                     for (entry in tabs) {
-                        Tab(selected = shown == entry, onClick = { tab = entry }, text = { Text(texts.t(entry.label)) })
+                        Tab(
+                            selected = shown == entry,
+                            onClick = { tab = entry },
+                            text = { Text(texts.t(entry.label)) },
+                            unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }
@@ -222,7 +227,7 @@ private fun DetailMenu(
         IconButton(onClick = { isOpen = true }) {
             Icon(RisukoIcons.MoreVert, contentDescription = texts.t("task.more-actions"))
         }
-        DropdownMenu(expanded = isOpen, onDismissRequest = { isOpen = false }) {
+        Menu(isOpen, onDismiss = { isOpen = false }) {
             for (entry in entries) {
                 DropdownMenuItem(
                     text = { Text(entry.label) },
@@ -243,9 +248,9 @@ private fun DetailActions(task: TaskView, texts: Texts, viewModel: RisukoViewMod
     val main = mainAction(context, task, viewModel, texts)
     Row(
         modifier = Modifier
-            .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = Inset.Page, vertical = Gap.Peer),
+            .padding(horizontal = Inset.Page, vertical = Gap.Peer)
+            .controlsWidth(),
         horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -255,13 +260,10 @@ private fun DetailActions(task: TaskView, texts: Texts, viewModel: RisukoViewMod
                 onClick = { open(context, task, viewModel, texts) },
                 modifier = Modifier.size(56.dp).background(
                     MaterialTheme.colorScheme.surfaceContainerHigh,
-                    MaterialTheme.shapes.large,
+                    MaterialTheme.shapes.medium,
                 ),
             ) { Icon(RisukoIcons.FolderOpen, contentDescription = openLabel(task, texts)) }
         }
-        Button(onClick = main.run, modifier = Modifier.weight(1f).heightIn(min = 56.dp)) {
-            Icon(main.icon, contentDescription = null, modifier = Modifier.padding(end = Gap.Peer))
-            Text(main.label, textAlign = TextAlign.Center)
-        }
+        BusyButton(main.label, main.run, Modifier.weight(1f).heightIn(min = 56.dp), icon = main.icon)
     }
 }

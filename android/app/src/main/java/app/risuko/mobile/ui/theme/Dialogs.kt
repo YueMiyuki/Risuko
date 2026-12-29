@@ -12,12 +12,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -75,6 +78,25 @@ fun Sheet(title: String, onDismiss: () -> Unit, content: @Composable ColumnScope
     }
 }
 
+// The cards under it have the color a menu has by default
+@Composable
+fun Menu(isOpen: Boolean, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    DropdownMenu(
+        expanded = isOpen,
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        content = content,
+    )
+}
+
+// Lines up with the edges of the page under it
+@Composable
+fun Toasts(host: SnackbarHostState) {
+    SnackbarHost(host) { Snackbar(it, Modifier.padding(horizontal = Inset.Page - SnackbarMargin)) }
+}
+
+private val SnackbarMargin = 12.dp
+
 @Composable
 fun Problem(text: String?) {
     if (text != null) {
@@ -83,7 +105,12 @@ fun Problem(text: String?) {
 }
 
 @Composable
-fun EmptyState(icon: ImageVector, title: String, modifier: Modifier = Modifier) {
+fun EmptyState(
+    icon: ImageVector,
+    title: String,
+    modifier: Modifier = Modifier,
+    action: @Composable () -> Unit = {},
+) {
     Column(
         modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(Inset.Empty),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -91,6 +118,7 @@ fun EmptyState(icon: ImageVector, title: String, modifier: Modifier = Modifier) 
     ) {
         Icon(icon, contentDescription = null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.outline)
         Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+        action()
         Spacer(Modifier.height(Gap.Region))
     }
 }

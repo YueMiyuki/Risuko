@@ -6,14 +6,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import app.risuko.mobile.bridge.Texts
+import app.risuko.mobile.ui.theme.BusyButton
 import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.TextButton
 import app.risuko.mobile.ui.theme.wordsAtStart
 
 @Composable
@@ -51,9 +51,7 @@ fun LegalGateDialog(
             }
         },
         confirmButton = {
-            Button(onClick = onAccept) {
-                Text(texts.t("app.legal-agree"))
-            }
+            BusyButton(texts.t("app.legal-agree"), onAccept)
         },
         dismissButton = {
             TextButton(onClick = onDecline) {

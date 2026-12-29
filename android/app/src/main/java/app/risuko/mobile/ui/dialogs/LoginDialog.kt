@@ -7,7 +7,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -28,6 +27,7 @@ import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.PageSlot
 import app.risuko.mobile.ui.theme.Problem
 import app.risuko.mobile.ui.theme.Sheet
+import app.risuko.mobile.ui.theme.TextButton
 import app.risuko.mobile.ui.theme.rememberTick
 import kotlinx.coroutines.launch
 

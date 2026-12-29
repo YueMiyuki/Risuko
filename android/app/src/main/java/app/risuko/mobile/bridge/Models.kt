@@ -228,6 +228,7 @@ data class Setting(
     val random: IntRange? = null,
     val canGenerate: Boolean = false,
     val isFolder: Boolean = false,
+    val level: Int = 0,
 )
 
 data class SettingsSection(val tab: String, val tabLabel: String, val title: String, val settings: List<Setting>)

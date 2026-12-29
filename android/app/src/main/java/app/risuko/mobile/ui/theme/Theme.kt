@@ -27,7 +27,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
-import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.Palette
 import app.risuko.mobile.bridge.Repository
 
@@ -51,13 +50,13 @@ private val StartDark = StartLight.copy(
     danger = 0xEF4444, onDanger = 0x111111, success = 0x22C55E, warning = 0xF59E0B, upload = 0xA6A6B5,
 )
 
-val CardRadius = 20.dp
-
+// Material draws menus and snackbars with the smallest shape and chips with the next one
 private val RisukoShapes = Shapes(
-    small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(CardRadius),
-    extraLarge = RoundedCornerShape(28.dp),
+    extraSmall = RoundedCornerShape(Radius.Card),
+    small = RoundedCornerShape(Radius.Inner),
+    medium = RoundedCornerShape(Radius.Control),
+    large = RoundedCornerShape(Radius.Card),
+    extraLarge = RoundedCornerShape(Radius.Dialog),
 )
 
 fun opaque(rgb: Int) = Color(0xFF000000.toInt() or rgb)
@@ -91,7 +90,7 @@ private fun schemeOf(palette: Palette, isDark: Boolean): ColorScheme {
         onSurfaceVariant = muted,
         surfaceTint = accent,
         surfaceContainerLowest = bg,
-        surfaceContainerLow = surface1,
+        surfaceContainerLow = bg,
         surfaceContainer = surface1,
         surfaceContainerHigh = surface2,
         surfaceContainerHighest = lerp(surface2, text, 0.05f),

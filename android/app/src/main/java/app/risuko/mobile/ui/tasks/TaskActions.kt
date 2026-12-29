@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -24,6 +23,7 @@ import app.risuko.mobile.openFile
 import app.risuko.mobile.revealFolder
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.TextButton
 import java.io.File
 
 internal class TaskAction(val icon: ImageVector, val label: String, val run: () -> Unit)

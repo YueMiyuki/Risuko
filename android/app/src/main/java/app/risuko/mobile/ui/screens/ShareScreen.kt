@@ -47,12 +47,13 @@ import app.risuko.mobile.ui.theme.EmptyState
 import app.risuko.mobile.ui.theme.Field
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
+import app.risuko.mobile.ui.theme.PageSlot
 import app.risuko.mobile.ui.theme.Problem
 import app.risuko.mobile.ui.theme.RowItem
 import app.risuko.mobile.ui.theme.ScreenBar
 import app.risuko.mobile.ui.theme.Segmented
 import app.risuko.mobile.ui.theme.Sheet
-import app.risuko.mobile.ui.theme.PageSlot
+import app.risuko.mobile.ui.theme.controlsWidth
 import app.risuko.mobile.ui.theme.rememberTick
 import kotlinx.coroutines.launch
 
@@ -73,9 +74,8 @@ fun ShareScreen(
     val account by viewModel.account.account.collectAsState()
     ScreenBar(texts.t("share.title"))
     if (!account.isLoggedIn) {
-        Column(Modifier.padding(Inset.Page), verticalArrangement = Arrangement.spacedBy(Gap.Group)) {
-            EmptyState(RisukoIcons.Share, texts.t("share.login-required-title"), Modifier.weight(1f))
-            BusyButton(texts.t("sync.login"), onOpenLogin, Modifier.fillMaxWidth())
+        EmptyState(RisukoIcons.Share, texts.t("share.login-required-title")) {
+            BusyButton(texts.t("sync.login"), onOpenLogin)
         }
         return
     }
@@ -114,7 +114,7 @@ fun ShareScreen(
 
     val actions: @Composable (ShareMode, Modifier) -> Unit = { shown, modifier ->
         Column(
-            modifier.padding(horizontal = Inset.Page, vertical = Gap.Group),
+            modifier.padding(horizontal = Inset.Page, vertical = Gap.Group).controlsWidth(),
             verticalArrangement = Arrangement.spacedBy(Gap.Peer),
         ) {
             if (shown == ShareMode.Send) {
@@ -154,7 +154,7 @@ fun ShareScreen(
             } else {
                 Column {
                     Transfers(texts, viewModel, shown == ShareMode.Send, Modifier.weight(1f))
-                    actions(shown, Modifier.fillMaxWidth())
+                    actions(shown, Modifier)
                 }
             }
         }

@@ -17,7 +17,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -37,8 +36,10 @@ import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.bridge.formatBytes
 import app.risuko.mobile.openFile
 import app.risuko.mobile.ui.RisukoIcons
+import app.risuko.mobile.ui.theme.BusyButton
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
+import app.risuko.mobile.ui.theme.TextButton
 import app.risuko.mobile.ui.theme.looseRow
 import java.util.Locale
 import kotlinx.coroutines.launch

@@ -25,7 +25,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import app.risuko.mobile.ui.theme.CardRadius
+import app.risuko.mobile.ui.theme.Radius
 
 const val TASK_FLIGHT_MILLIS = 400
 private const val FADE_MILLIS = 120
@@ -43,7 +43,7 @@ class TaskFlight(
 )
 
 enum class TaskFlightEnd(val radius: Dp) {
-    Card(CardRadius),
+    Card(Radius.Card),
     Page(0.dp),
 }
 

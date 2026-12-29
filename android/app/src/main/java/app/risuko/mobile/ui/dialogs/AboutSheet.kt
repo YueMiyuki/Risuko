@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +34,7 @@ import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Panel
 import app.risuko.mobile.ui.theme.RowItem
 import app.risuko.mobile.ui.theme.Sheet
+import app.risuko.mobile.ui.theme.TextButton
 import app.risuko.mobile.ui.theme.groupShape
 import app.risuko.mobile.ui.theme.rememberTick
 

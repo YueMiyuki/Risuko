@@ -8,7 +8,6 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -28,7 +27,6 @@ import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.bridge.TorrentContent
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.tasks.AdvancedOptions
-import app.risuko.mobile.ui.tasks.BusyButton
 import app.risuko.mobile.ui.tasks.CheckRow
 import app.risuko.mobile.ui.tasks.ChosenFiles
 import app.risuko.mobile.ui.tasks.Field
@@ -36,7 +34,9 @@ import app.risuko.mobile.ui.tasks.FolderField
 import app.risuko.mobile.ui.tasks.MagnetFiles
 import app.risuko.mobile.ui.tasks.TaskSheet
 import app.risuko.mobile.ui.tasks.clipboardText
+import app.risuko.mobile.ui.theme.BusyButton
 import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.TextButton
 import kotlinx.coroutines.launch
 
 private fun String.lineList() = lines().map { it.trim() }.filter { it.isNotEmpty() }
@@ -241,7 +241,7 @@ fun AddTaskSheet(
                 texts.t("app.mobile.preview-magnet"),
                 onClick = { resolve(magnet) },
                 isBusy = isResolving,
-                isSecondary = true,
+                isTonal = true,
             )
         }
         FolderField(options.dir, { options = options.copy(dir = it) }, texts, onPickDirectory)

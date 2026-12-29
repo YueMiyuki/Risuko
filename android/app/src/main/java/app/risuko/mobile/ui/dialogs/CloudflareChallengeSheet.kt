@@ -1,25 +1,22 @@
 package app.risuko.mobile.ui.dialogs
 
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.CoreEvent
 import app.risuko.mobile.bridge.Repository
 import app.risuko.mobile.bridge.Texts
-import app.risuko.mobile.ui.tasks.BusyButton
 import app.risuko.mobile.ui.tasks.CheckRow
 import app.risuko.mobile.ui.tasks.Field
 import app.risuko.mobile.ui.tasks.TaskSheet
+import app.risuko.mobile.ui.theme.BusyButton
+import app.risuko.mobile.ui.theme.TextButton
 
 @Composable
 fun CloudflareChallengeSheet(
@@ -67,10 +64,12 @@ fun CloudflareChallengeSheet(
             Text(texts.t("task.task-cloudflare-rejected"), color = MaterialTheme.colorScheme.error)
         }
         if (challenge.url.isNotBlank()) {
-            OutlinedButton(
+            BusyButton(
+                texts.t("task.task-cloudflare-open-browser"),
                 onClick = { onOpenUrl(challenge.url) },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            ) { Text(texts.t("task.task-cloudflare-open-browser")) }
+                modifier = Modifier.fillMaxWidth(),
+                isTonal = true,
+            )
         }
         Field(cookie, { cookie = it }, texts.t("task.task-cookie"), lines = 2..4)
         Field(userAgent, { userAgent = it }, texts.t("task.task-user-agent"))

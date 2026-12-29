@@ -1,6 +1,5 @@
 package app.risuko.mobile.ui.screens
 
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.LinearProgressIndicator
@@ -30,9 +29,9 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 @Composable
-internal fun UsenetTestBlock(env: SettingsEnv) {
+internal fun UsenetTestBlock(env: SettingsEnv, place: Place) {
     var isOpen by rememberSaveable { mutableStateOf(false) }
-    RowItem(env.texts.t("app.mobile.usenet-test-provider"), onClick = { isOpen = true })
+    Rows(place, { RowItem(env.texts.t("app.mobile.usenet-test-provider"), onClick = { isOpen = true }) })
     if (isOpen) UsenetTestSheet(env) { isOpen = false }
 }
 
@@ -127,13 +126,13 @@ internal fun limitsWith(stored: JSONObject, changed: ArchiveLimit, value: Long):
 }
 
 @Composable
-internal fun UsenetLimitsBlock(env: SettingsEnv) {
+internal fun UsenetLimitsBlock(env: SettingsEnv, place: Place) {
     val texts = env.texts
     val config by env.viewModel.config.collectAsState()
     val stored = config.json.optJSONObject("usenet-archive-limits") ?: JSONObject()
     var editing by rememberSaveable { mutableStateOf<String?>(null) }
-    Column {
-        for (limit in ArchiveLimits) {
+    val rows = ArchiveLimits.map<ArchiveLimit, @Composable () -> Unit> { limit ->
+        {
             val value = limitOf(stored, limit)
             RowItem(
                 texts.t(limit.label),
@@ -142,6 +141,7 @@ internal fun UsenetLimitsBlock(env: SettingsEnv) {
             )
         }
     }
+    Rows(place, *rows.toTypedArray())
     val limit = ArchiveLimits.find { it.key == editing } ?: return
     ValueDialog(
         env,
@@ -157,43 +157,49 @@ internal fun UsenetLimitsBlock(env: SettingsEnv) {
 }
 
 @Composable
-internal fun AccountBlock(env: SettingsEnv) {
+internal fun AccountBlock(env: SettingsEnv, place: Place) {
     val texts = env.texts
     val account by env.viewModel.account.account.collectAsState()
     val config by env.viewModel.config.collectAsState()
     var isSyncing by remember { mutableStateOf(false) }
-    Column {
-        RowItem(
-            texts.t(if (account.isLoggedIn) "sync.cloud-sync" else "sync.login"),
-            value = if (account.isLoggedIn) texts.isolate(account.label.orEmpty()) else "",
-            hint = if (account.isLoggedIn) "" else texts.t("sync.cloud-sync-login-required"),
-            onClick = env.onOpenLogin,
-            trailing = if (account.isLoggedIn) {
-                {
-                    BusyButton(
-                        texts.t("subnav.sync"),
-                        onClick = {
-                            isSyncing = true
-                            env.viewModel.account.syncNow { isSyncing = false }
-                        },
-                        isBusy = isSyncing,
-                        isTonal = true,
-                    )
-                }
-            } else {
-                null
-            },
-        )
-        ToggleItem(texts.t("sync.cloud-sync-auto"), config.json.optBoolean("cloud-sync-auto")) {
-            env.viewModel.settings.save("cloud-sync-auto", it)
+    val sync: (@Composable () -> Unit)? = if (account.isLoggedIn) {
+        {
+            BusyButton(
+                texts.t("subnav.sync"),
+                onClick = {
+                    isSyncing = true
+                    env.viewModel.account.syncNow { isSyncing = false }
+                },
+                isBusy = isSyncing,
+                isTonal = true,
+            )
         }
+    } else {
+        null
     }
+    Rows(
+        place,
+        {
+            RowItem(
+                texts.t(if (account.isLoggedIn) "sync.cloud-sync" else "sync.login"),
+                value = if (account.isLoggedIn) texts.isolate(account.label.orEmpty()) else "",
+                hint = if (account.isLoggedIn) "" else texts.t("sync.cloud-sync-login-required"),
+                onClick = env.onOpenLogin,
+                trailing = sync,
+            )
+        },
+        {
+            ToggleItem(texts.t("sync.cloud-sync-auto"), config.json.optBoolean("cloud-sync-auto")) {
+                env.viewModel.settings.save("cloud-sync-auto", it)
+            }
+        },
+    )
 }
 
 private enum class Engine { Idle, Restarting, Resetting }
 
 @Composable
-internal fun ResetBlock(env: SettingsEnv) {
+internal fun ResetBlock(env: SettingsEnv, place: Place) {
     val texts = env.texts
     val scope = rememberCoroutineScope()
     var engine by remember { mutableStateOf(Engine.Idle) }
@@ -208,24 +214,28 @@ internal fun ResetBlock(env: SettingsEnv) {
         }
     }
 
-    Column {
-        RowItem(
-            texts.t("health.fixes.restart-engine"),
-            onClick = {
-                if (engine == Engine.Idle) {
-                    run(Engine.Restarting, "app.mobile.engine-restarted") { env.viewModel.settings.restartEngine() }
-                }
-            },
-        )
-        RowItem(
-            texts.t("preferences.session-reset"),
-            titleColor = MaterialTheme.colorScheme.error,
-            onClick = { if (engine == Engine.Idle) isAsking = true },
-        )
-        if (engine != Engine.Idle) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-        }
-    }
+    Rows(
+        place,
+        {
+            RowItem(
+                texts.t("health.fixes.restart-engine"),
+                onClick = {
+                    if (engine == Engine.Idle) {
+                        run(Engine.Restarting, "app.mobile.engine-restarted") { env.viewModel.settings.restartEngine() }
+                    }
+                },
+            )
+            if (engine == Engine.Restarting) LinearProgressIndicator(Modifier.fillMaxWidth())
+        },
+        {
+            RowItem(
+                texts.t("preferences.session-reset"),
+                titleColor = MaterialTheme.colorScheme.error,
+                onClick = { if (engine == Engine.Idle) isAsking = true },
+            )
+            if (engine == Engine.Resetting) LinearProgressIndicator(Modifier.fillMaxWidth())
+        },
+    )
     if (isAsking) {
         ConfirmDialog(
             title = texts.t("preferences.session-reset"),

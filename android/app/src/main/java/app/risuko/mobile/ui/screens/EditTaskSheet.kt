@@ -1,7 +1,6 @@
 package app.risuko.mobile.ui.screens
 
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -16,11 +15,12 @@ import app.risuko.mobile.bridge.Repository
 import app.risuko.mobile.bridge.TaskView
 import app.risuko.mobile.bridge.TasksState
 import app.risuko.mobile.bridge.Texts
-import app.risuko.mobile.ui.tasks.BusyButton
 import app.risuko.mobile.ui.tasks.Field
 import app.risuko.mobile.ui.tasks.FolderField
 import app.risuko.mobile.ui.tasks.TaskSheet
 import app.risuko.mobile.ui.tasks.isTorrent
+import app.risuko.mobile.ui.theme.BusyButton
+import app.risuko.mobile.ui.theme.TextButton
 import kotlinx.coroutines.launch
 
 private const val DOWNLOAD_LIMIT = "max-download-limit"

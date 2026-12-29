@@ -84,9 +84,9 @@ internal fun TaskRow(
     ) {
         Surface(
             color = if (isSelected == true) {
-                lerp(MaterialTheme.colorScheme.surfaceContainerLow, MaterialTheme.colorScheme.primary, 0.16f)
+                lerp(MaterialTheme.colorScheme.surfaceContainer, MaterialTheme.colorScheme.primary, 0.16f)
             } else {
-                MaterialTheme.colorScheme.surfaceContainerLow
+                MaterialTheme.colorScheme.surfaceContainer
             },
             shape = MaterialTheme.shapes.large,
             modifier = Modifier

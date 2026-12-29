@@ -10,7 +10,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -23,6 +22,7 @@ import app.risuko.mobile.bridge.Texts
 import app.risuko.mobile.bridge.TorrentContentFile
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.TextButton
 import app.risuko.mobile.ui.theme.wordsAtStart
 import java.io.File
 

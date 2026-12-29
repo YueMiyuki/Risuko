@@ -10,23 +10,25 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonColors
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -37,6 +39,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -151,8 +154,8 @@ fun BackPage(onBack: () -> Unit, modifier: Modifier = Modifier, content: @Compos
 }
 
 fun groupShape(isFirst: Boolean, isLast: Boolean): Shape {
-    val top = if (isFirst) CardRadius else 4.dp
-    val bottom = if (isLast) CardRadius else 4.dp
+    val top = if (isFirst) Radius.Card else Radius.Mark
+    val bottom = if (isLast) Radius.Card else Radius.Mark
     return RoundedCornerShape(top, top, bottom, bottom)
 }
 
@@ -183,7 +186,7 @@ fun Modifier.looseRow(touch: Modifier): Modifier = layout { row, room ->
     val out = Inset.Control.roundToPx()
     val wide = row.measure(room.offset(horizontal = out * 2))
     layout(wide.width - out * 2, wide.height) { wide.place(-out, 0) }
-}.clip(MaterialTheme.shapes.small).then(touch).padding(horizontal = Inset.Control)
+}.clip(MaterialTheme.shapes.medium).then(touch).padding(horizontal = Inset.Control)
 
 // For text buttons at the start of a column: their words start where the text around them does
 fun Modifier.wordsAtStart(): Modifier = layout { buttons, room ->
@@ -198,6 +201,7 @@ fun RowItem(
     modifier: Modifier = Modifier,
     hint: String = "",
     value: String = "",
+    level: Int = 0,
     titleColor: Color = Color.Unspecified,
     onClick: (() -> Unit)? = null,
     leading: (@Composable () -> Unit)? = null,
@@ -208,7 +212,8 @@ fun RowItem(
             .fillMaxWidth()
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .heightIn(min = 56.dp)
-            .padding(horizontal = Inset.Card, vertical = Inset.Well),
+            .padding(horizontal = Inset.Card, vertical = Inset.Well)
+            .padding(start = Inset.Card * level),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Gap.Section),
     ) {
@@ -238,12 +243,14 @@ fun ToggleItem(
     isOn: Boolean,
     modifier: Modifier = Modifier,
     hint: String = "",
+    level: Int = 0,
     onChange: (Boolean) -> Unit,
 ) {
     val tick = rememberTick()
     RowItem(
         title = title,
         hint = hint,
+        level = level,
         modifier = modifier.toggleable(value = isOn, role = Role.Switch) {
             tick()
             onChange(it)
@@ -254,20 +261,27 @@ fun ToggleItem(
 
 @Composable
 fun RadioItem(title: String, isSelected: Boolean, onSelect: () -> Unit) {
-    RowItem(
-        title = title,
-        modifier = Modifier.selectable(selected = isSelected, role = Role.RadioButton, onClick = onSelect),
-        leading = { androidx.compose.material3.RadioButton(selected = isSelected, onClick = null) },
-    )
+    val touch = Modifier.selectable(selected = isSelected, role = Role.RadioButton, onClick = onSelect)
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).looseRow(touch).padding(vertical = Inset.Chip),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Gap.Group),
+    ) {
+        RadioButton(selected = isSelected, onClick = null)
+        Text(title, style = MaterialTheme.typography.bodyLarge)
+    }
 }
+
+fun Modifier.controlsWidth(): Modifier = widthIn(max = ControlsWidth).fillMaxWidth()
 
 // A filled track with the chosen part raised out of it
 @Composable
 fun <T> Segmented(options: List<Pair<T, String>>, selected: T, modifier: Modifier = Modifier, onSelect: (T) -> Unit) {
+    val inner = RoundedCornerShape(Radius.inside(Radius.Control, Inset.Chip))
     Row(
         modifier
-            .fillMaxWidth()
-            .clip(CircleShape)
+            .controlsWidth()
+            .clip(MaterialTheme.shapes.medium)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .padding(Inset.Chip)
             .selectableGroup(),
@@ -282,7 +296,7 @@ fun <T> Segmented(options: List<Pair<T, String>>, selected: T, modifier: Modifie
                 Modifier
                     .weight(1f)
                     .heightIn(min = 40.dp)
-                    .clip(CircleShape)
+                    .clip(inner)
                     .background(fill)
                     .selectable(selected = isSelected, role = Role.Tab) { onSelect(value) }
                     .padding(horizontal = Inset.Chip),
@@ -340,11 +354,24 @@ fun BusyButton(
     }
     val sized = modifier.heightIn(min = 48.dp)
     val padding = ButtonDefaults.ContentPadding
+    val shape = MaterialTheme.shapes.medium
     if (isTonal) {
-        FilledTonalButton(onClick, sized, enabled && !isBusy, contentPadding = padding) { label() }
+        FilledTonalButton(onClick, sized, enabled && !isBusy, shape, contentPadding = padding) { label() }
     } else {
-        Button(onClick, sized, enabled && !isBusy, contentPadding = padding) { label() }
+        Button(onClick, sized, enabled && !isBusy, shape, contentPadding = padding) { label() }
     }
+}
+
+@Composable
+fun TextButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    colors: ButtonColors = ButtonDefaults.textButtonColors(),
+    content: @Composable RowScope.() -> Unit,
+) {
+    val shape = MaterialTheme.shapes.medium
+    androidx.compose.material3.TextButton(onClick, modifier, enabled, shape, colors, content = content)
 }
 
 @Composable
@@ -382,7 +409,7 @@ fun Field(
         keyboardActions = actions,
         visualTransformation = transformation,
         trailingIcon = trailing,
-        shape = MaterialTheme.shapes.small,
+        shape = MaterialTheme.shapes.medium,
         colors = TextFieldDefaults.colors(
             focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
             unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,

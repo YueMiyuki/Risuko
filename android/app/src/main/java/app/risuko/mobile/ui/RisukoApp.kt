@@ -7,7 +7,6 @@ import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -24,7 +23,6 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -56,6 +54,7 @@ import app.risuko.mobile.ui.theme.EnterWithPage
 import app.risuko.mobile.ui.theme.ExitWithPage
 import app.risuko.mobile.ui.theme.OneLine
 import app.risuko.mobile.ui.theme.PageSlot
+import app.risuko.mobile.ui.theme.Toasts
 import kotlinx.coroutines.flow.update
 
 internal enum class Tab(val label: String, val icon: ImageVector) {
@@ -128,7 +127,7 @@ fun RisukoApp(
 
     // Without its texts the app would show their keys
     if (texts.strings.isEmpty()) {
-        Surface(Modifier.fillMaxSize()) { Box { SnackbarHost(snackbar) } }
+        Surface(Modifier.fillMaxSize()) { Box { Toasts(snackbar) } }
         return
     }
 
@@ -265,7 +264,7 @@ private fun Home(
             val sides = WindowInsetsSides.Bottom + if (isWide) WindowInsetsSides.End else WindowInsetsSides.Horizontal
             Scaffold(
                 contentWindowInsets = WindowInsets.safeDrawing.only(sides),
-                snackbarHost = { SnackbarHost(snackbar) },
+                snackbarHost = { Toasts(snackbar) },
                 bottomBar = {
                     AnimatedVisibility(!isWide && !nav.isHealthOpen, enter = EnterWithPage, exit = ExitWithPage) {
                         NavigationBar {

@@ -26,6 +26,7 @@ import app.risuko.mobile.bridge.DetailState
 import app.risuko.mobile.bridge.Peer
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.Texts
+import app.risuko.mobile.ui.theme.BusyButton
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
 import kotlinx.coroutines.launch
@@ -90,6 +91,7 @@ internal fun TrackersTab(trackers: List<String>, state: DetailState, texts: Text
                 )
                 BusyButton(
                     texts.t("task.edit-mirror-add"),
+                    modifier = Modifier.heightIn(min = 56.dp),
                     isBusy = isAdding,
                     enabled = input.isNotBlank(),
                     onClick = {
