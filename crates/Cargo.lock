@@ -8477,7 +8477,7 @@ dependencies = [
 
 [[package]]
 name = "risuko"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "clap",
  "risuko-cli",
@@ -8488,7 +8488,7 @@ dependencies = [
 
 [[package]]
 name = "risuko-bt"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "bytes",
  "dunce",
@@ -8514,7 +8514,7 @@ dependencies = [
 
 [[package]]
 name = "risuko-cli"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -8529,7 +8529,7 @@ dependencies = [
 
 [[package]]
 name = "risuko-cookies"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -8551,7 +8551,7 @@ dependencies = [
 
 [[package]]
 name = "risuko-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "apple-native-keyring-store",
  "base64 0.23.1",
@@ -8587,7 +8587,7 @@ dependencies = [
 
 [[package]]
 name = "risuko-desktop"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "ashpd",
  "async-channel",
@@ -8626,7 +8626,7 @@ dependencies = [
 
 [[package]]
 name = "risuko-ed2k"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -8648,7 +8648,7 @@ dependencies = [
 
 [[package]]
 name = "risuko-engine"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aes 0.9.4",
  "base64 0.23.1",
@@ -8695,7 +8695,7 @@ dependencies = [
 
 [[package]]
 name = "risuko-http"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -8724,7 +8724,7 @@ dependencies = [
 
 [[package]]
 name = "risuko-mobile"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "jni 0.22.4",
  "ndk-context",
@@ -8738,7 +8738,7 @@ dependencies = [
 
 [[package]]
 name = "risuko-napi"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "napi",
  "napi-build",
@@ -8750,7 +8750,7 @@ dependencies = [
 
 [[package]]
 name = "risuko-share"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "iroh",
@@ -8766,7 +8766,7 @@ dependencies = [
 
 [[package]]
 name = "risuko-slsk"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "flate2",
  "libc",
@@ -8785,7 +8785,7 @@ dependencies = [
 
 [[package]]
 name = "risuko-util"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aes 0.9.4",
  "cbc 0.2.1",
