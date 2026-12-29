@@ -53,7 +53,7 @@ runs:
         SECRET: ${{ github.event_name == 'pull_request' && inputs.sccache-read-only-secret-access-key || github.event_name != 'pull_request' && inputs.sccache-secret-access-key || '' }}
       run: echo "enabled=$([[ -n "$KEY_ID" && -n "$SECRET" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
-    - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926
+    - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026
       with:
         workspaces: crates -> target
         key: ${{ inputs.cache-key }}
