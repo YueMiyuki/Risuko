@@ -182,15 +182,15 @@ If you are interested in participating in joint development, PR and Forks are we
 Risuko is a much smaller download than the original, and uses less memory and CPU while idle  
 All measurements were captured while idle using the command `psrecord <PID> --plot memory.png --include-children --duration 60`  
 Application info provided by Finder  
-Compared to the original, Risuko v2.0.0 (measured on Apple Silicon in December 2026, with the window visible) has:
-  - ~92% less bundle size (219.3 MB -> 17.8 MB)
-  - ~71% less memory usage (~425MB -> 122.0MB flat). With native GPUI rendering, macOS no longer spawns external WebKit helper processes, so `psrecord` captures the entire application footprint
-  - ~98% less peak CPU usage (~145% -> 2.6% peak, 0.007% average while idle)
+Compared to the original, Risuko v2.2.0 (measured on Apple Silicon in December 2026, with the window visible and the start-up work finished, median of three runs) has:
+  - ~91% less bundle size (219.3 MB -> 20.2 MB)
+  - ~74% less memory usage (~425MB -> 111.3MB flat). With native GPUI rendering, macOS no longer spawns external WebKit helper processes, so `psrecord` captures the entire application footprint
+  - ~99% less peak CPU usage (~145% -> 0.7% peak, 0.007% average while idle)
 
-| Risuko v0.3.0 | Risuko v2.0.0 |
+| Risuko v0.3.0 | Risuko v2.2.0 |
 | ----------- | ----------- |
-| ![0.3.0_mem](./static/readme/v0.3.0_Memory.png) | ![2.0.0_mem](./static/readme/v2.0.0_Memory.png) |
-| ![0.3.0_appinfo](./static/readme/v0.3.0_AppInfo.png) | ![2.0.0_appinfo](./static/readme/v2.0.0_AppInfo.png) |
+| ![0.3.0_mem](./static/readme/v0.3.0_Memory.png) | ![2.2.0_mem](./static/readme/v2.2.0_Memory.png) |
+| ![0.3.0_appinfo](./static/readme/v0.3.0_AppInfo.png) | ![2.2.0_appinfo](./static/readme/v2.2.0_AppInfo.png) |
 
 This is generated with [psrecord](https://github.com/astrofrog/psrecord)
 
