@@ -194,6 +194,12 @@ impl Setting {
             Self::find(key).is_some_and(|setting| setting.text(all) == *wanted)
         })
     }
+
+    // How many settings of its own group this one waits for
+    pub fn level(&self, group: &[&Self]) -> usize {
+        let is_here = |key: &str| group.iter().any(|other| other.key == key);
+        self.when.iter().filter(|(key, _)| is_here(key)).count()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -209,6 +215,7 @@ pub struct SettingState {
     setting: &'static Setting,
     text: String,
     shown: bool,
+    level: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -221,21 +228,21 @@ pub struct SettingsSection {
 }
 
 pub fn sections(all: &serde_json::Value) -> Vec<SettingsSection> {
-    let state = |setting: &'static Setting| SettingState {
-        setting,
-        text: setting.text(all),
-        shown: setting.is_shown(all),
-    };
-    let here = SECTIONS.iter().map(|section| SettingsSection {
-        tab: section.tab,
-        tab_label: section.tab.label(),
-        title: section.title,
-        settings: section
-            .settings
-            .iter()
-            .filter(|setting| setting.is_here())
-            .map(state)
-            .collect(),
+    let here = SECTIONS.iter().map(|section| {
+        let settings = section.settings.iter().filter(|setting| setting.is_here());
+        let settings: Vec<&'static Setting> = settings.collect();
+        let state = |setting: &&'static Setting| SettingState {
+            setting,
+            text: setting.text(all),
+            shown: setting.is_shown(all),
+            level: setting.level(&settings),
+        };
+        SettingsSection {
+            tab: section.tab,
+            tab_label: section.tab.label(),
+            title: section.title,
+            settings: settings.iter().map(state).collect(),
+        }
     });
     here.filter(|section| !section.settings.is_empty())
         .collect()
