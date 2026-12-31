@@ -122,6 +122,8 @@
 	"flyout-empty": "沒有任務",
 	"flyout-no-match": "沒有符合的任務",
 	"total-transfer-speed": "總速度",
+	"speed-mode-max": "全速",
+	"speed-mode-limit": "限速",
 	"quit": "結束 Risuko",
 	"quit-confirm": "要結束 Risuko 嗎？",
 	"quit-confirm-active": "還有 {{count}} 個下載項目正在進行，仍要結束嗎？",

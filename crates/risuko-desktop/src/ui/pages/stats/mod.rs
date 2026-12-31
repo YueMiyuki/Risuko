@@ -20,7 +20,7 @@ use crate::ui::dialogs::confirm::{Answer, Confirm};
 use crate::ui::frame::Page;
 use crate::ui::kit::{empty, problem, toast, Btn, Clock, DateTimeField, Header, TimeChosen};
 use crate::ui::shared::{core_events, i18n, tr, AskCore as _, CoreEvents, Turn};
-use crate::ui::spacing::{gap, page_inset};
+use crate::ui::spacing::{gap, inset, page_inset};
 
 // A live range is asked for again this long after the last time, the samples are per minute
 const STALE_AFTER: Duration = Duration::from_secs(60);
@@ -252,6 +252,7 @@ impl Render for StatsPage {
             .w_full()
             .min_h_full()
             .px(side)
+            .pt(inset::WELL)
             .pb(side.min(gap::REGION))
             .gap(gap::SECTION)
             .child(self.range_row(is_wide, cx))

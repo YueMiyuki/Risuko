@@ -206,12 +206,14 @@ impl SharePage {
             .primary()
             .busy(found.is_waiting)
             .on_click(cx.listener(|page, _, window, cx| page.accept(window, cx)));
+        let bordered = prefs(cx).ui_layout().chrome_borders;
         v_flex()
             .id("share-resolved-card")
             .gap(gap::GROUP)
             .py(inset::WELL)
             .rounded(radius::CARD)
             .bg(p.surface_1)
+            .when(bordered, |el| el.border_1().border_color(p.border))
             .child(
                 div()
                     .px(inset::WELL)

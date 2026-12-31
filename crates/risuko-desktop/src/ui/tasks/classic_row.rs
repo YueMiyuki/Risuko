@@ -3,12 +3,13 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, hsla, px, AnyElement, App, AppContext as _, Div, Hsla, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _,
+    div, hsla, px, rgb, AnyElement, App, AppContext as _, Div, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Rgba, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
 };
 use risuko_core::i18n::{ltr_value, I18n};
 use risuko_core::tasks::{TaskState, TaskView};
+use risuko_core::theme::contrast::{legible, TEXT};
 use risuko_core::utils::format::{
     bytes_to_size, format_duration_localized, format_local_datetime, format_progress_percent,
     format_speed,
@@ -23,7 +24,7 @@ use crate::ui::kit::{icon, menu_button, Btn, Meter, TextStyle as _};
 use crate::ui::prefs::RowStyle;
 use crate::ui::shared::i18n;
 use crate::ui::spacing::{gap, inset, radius};
-use crate::ui::theme::{sp, tabular_nums, Palette};
+use crate::ui::theme::{mix, sp, tabular_nums, Palette};
 
 const LEADING_SIDE: f32 = 16.;
 
@@ -40,24 +41,33 @@ pub fn classic_row_height(style: RowStyle) -> f32 {
     }
 }
 
-fn tag_colors(tag: &str, is_dark: bool) -> (Hsla, Hsla) {
+fn rgb_u32(color: Hsla) -> u32 {
+    let rgba = Rgba::from(color);
+    let ch = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+    (ch(rgba.r) << 16) | (ch(rgba.g) << 8) | ch(rgba.b)
+}
+
+fn tag_colors(tag: &str, p: &Palette) -> (Hsla, Hsla) {
     let mut hash: i32 = 0;
     for unit in tag.encode_utf16() {
         hash = i32::from(unit).wrapping_add(hash.wrapping_shl(5).wrapping_sub(hash));
     }
     let hue = (hash.unsigned_abs() % 360) as f32 / 360.0;
-    if is_dark {
+    let (fg_seed, tint) = if p.is_dark {
         (hsla(hue, 0.72, 0.72, 1.0), hsla(hue, 0.60, 0.50, 0.18))
     } else {
-        (hsla(hue, 0.65, 0.32, 1.0), hsla(hue, 0.60, 0.50, 0.14))
-    }
+        (hsla(hue, 0.65, 0.34, 1.0), hsla(hue, 0.60, 0.50, 0.14))
+    };
+    let ground = mix(p.surface_1, hsla(hue, 0.60, 0.50, 1.0), tint.a);
+    let fg = rgb(legible(rgb_u32(fg_seed), rgb_u32(ground), TEXT)).into();
+    (fg, tint)
 }
 
 fn badge(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
-    div()
+    h_flex()
         .flex_shrink_0()
+        .h(sp(18.))
         .px(inset::CHIP)
-        .py(px(1.))
         .rounded(radius::MARK)
         .bg(bg)
         .text_size(sp(10.5))
@@ -170,7 +180,9 @@ fn compact_actions(task: &TaskView, cx: &App) -> Div {
         .child(toggle_btn(task, &t))
         .child(delete_btn(task, &t))
         .child(menu_button(
-            Btn::icon(more_id, IconName::Ellipsis, t.t("task.more-actions")).small(),
+            Btn::icon(more_id, IconName::Ellipsis, t.t("task.more-actions"))
+                .small()
+                .last(),
             move |_, cx| task_menu(&menu, cx),
         ))
 }
@@ -221,13 +233,16 @@ fn full_actions(task: &TaskView, cx: &App) -> Div {
             TaskAct::ShowInFolder,
         ))
         .children(copy)
-        .child(action_btn(
-            "detail",
-            gid,
-            IconName::Info,
-            t.t("task.task-detail-title"),
-            TaskAct::Details,
-        ))
+        .child(
+            action_btn(
+                "detail",
+                gid,
+                IconName::Info,
+                t.t("task.task-detail-title"),
+                TaskAct::Details,
+            )
+            .last(),
+        )
 }
 
 fn meta_right(task: &TaskView, is_wide: bool, t: &I18n, cx: &App) -> Div {
@@ -345,6 +360,13 @@ fn meta_line(task: &TaskView, width: ClassicWidth, cx: &App) -> Div {
     }
     if let Some(error) = task.error.as_ref().and_then(|err| error_text(err, &t)) {
         left = left.child(div().min_w_0().truncate().text_color(p.danger).child(error));
+    } else if task.state == TaskState::Error {
+        left = left.child(
+            div()
+                .flex_shrink_0()
+                .text_color(p.danger)
+                .child(t.t("health.statuses.fail")),
+        );
     }
     if let Some(warning) = &task.warning {
         left = left.child(
@@ -398,7 +420,7 @@ pub fn classic_row(
         .when(!width.is_tight, |el| {
             el.child(badge(task.protocol, p.text_2, p.surface_2))
                 .when_some(task.tag.clone(), |el, tag| {
-                    let (fg, bg) = tag_colors(&tag, p.is_dark);
+                    let (fg, bg) = tag_colors(&tag, &p);
                     el.child(badge(tag, fg, bg))
                 })
         });
@@ -467,4 +489,49 @@ pub fn make_drag(
     cx: &App,
 ) -> Option<DraggedTasks> {
     dragged_tasks(task, selection, tasks, cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use risuko_core::theme::SchemePolarity;
+    use serde_json::json;
+
+    use super::*;
+
+    fn luminance(rgb: u32) -> f32 {
+        let ch = |shift: u32| {
+            let v = ((rgb >> shift) & 0xff) as f32 / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
+    }
+
+    fn ratio(a: u32, b: u32) -> f32 {
+        let (hi, lo) = (
+            luminance(a).max(luminance(b)),
+            luminance(a).min(luminance(b)),
+        );
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn tag_badges_keep_wcag_aa_contrast_across_all_hues_and_polarities() {
+        let empty = json!({});
+        for polarity in [SchemePolarity::Light, SchemePolarity::Dark] {
+            let p = Palette::from_scheme(polarity.active_from_config(&empty));
+            for index in 0..120 {
+                let tag = format!("tag-{index}");
+                let (fg, bg) = tag_colors(&tag, &p);
+                let ground = mix(p.surface_1, hsla(bg.h, bg.s, bg.l, 1.0), bg.a);
+                assert!(
+                    ratio(rgb_u32(fg), rgb_u32(ground)) >= TEXT,
+                    "low contrast for {tag} in {polarity:?}"
+                );
+            }
+        }
+    }
 }

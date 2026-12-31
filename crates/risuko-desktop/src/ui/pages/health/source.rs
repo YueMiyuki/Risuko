@@ -8,7 +8,7 @@ pub(super) type Stamp = (String, u64, u64);
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct FileName {
     pub name: String,
-    pub label: String,
+    pub size: String,
 }
 
 pub(super) struct Fresh {
@@ -54,7 +54,7 @@ pub(super) fn read(
         read_lines(core, stamp).map(Some)
     };
     let files = files.into_iter().map(|file| FileName {
-        label: format!("{} · {}", file.name, bytes_to_size(file.size)),
+        size: bytes_to_size(file.size),
         name: file.name,
     });
     Ok(Reading {

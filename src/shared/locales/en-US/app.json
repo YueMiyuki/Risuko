@@ -127,6 +127,8 @@
 	"flyout-empty": "No tasks",
 	"flyout-no-match": "No matching tasks",
 	"total-transfer-speed": "Total speed",
+	"speed-mode-max": "MAX",
+	"speed-mode-limit": "LIMIT",
 	"quit": "Quit Risuko",
 	"quit-confirm": "Quit Risuko?",
 	"quit-confirm-active": "{{count}} downloads are still running. Quit anyway?",

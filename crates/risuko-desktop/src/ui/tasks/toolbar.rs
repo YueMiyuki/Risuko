@@ -176,10 +176,11 @@ pub fn classic_header(spec: ClassicHeaderSpec<'_>, window: &Window, cx: &App) ->
     header
 }
 
-pub fn page_size_button(page_size: usize, cx: &App) -> impl IntoElement {
+pub fn page_size_button(page_size: usize, small: bool, cx: &App) -> impl IntoElement {
     let t = i18n(cx);
     let label = t.t_args("task.tasks-per-page", &[("count", &page_size.to_string())]);
-    let btn = Btn::field("toolbar-pagesize-btn", label, IconName::ChevronDown).small();
+    let btn = Btn::field("toolbar-pagesize-btn", label, IconName::ChevronDown);
+    let btn = if small { btn.small() } else { btn };
     menu_button(btn, move |_, cx| {
         let t = i18n(cx);
         PAGE_SIZES
@@ -215,7 +216,7 @@ pub fn classic_toolbar(
         } else {
             query.tag.clone()
         };
-        let btn = Btn::field("toolbar-tag-btn", label, IconName::ChevronDown).small();
+        let btn = Btn::field("toolbar-tag-btn", label, IconName::ChevronDown);
         menu_button(btn, move |_, cx| {
             let all = NativeMenu::new()
                 .choice(
@@ -239,8 +240,7 @@ pub fn classic_toolbar(
             "toolbar-sort-btn",
             t.t(sort_label(current_sort)),
             IconName::ChevronDown,
-        )
-        .small(),
+        ),
         move |_, cx| {
             let t = i18n(cx);
             SORTS
@@ -262,18 +262,32 @@ pub fn classic_toolbar(
             (IconName::ArrowUpNarrowWide, "task.sort-ascending")
         };
         Btn::icon("toolbar-sort-dir", mark, t.t(tip))
-            .small()
+            .height(30.)
             .on_click(move |_, _, cx| Command::List(ListAct::TurnOrder(!descending)).send(cx))
     });
+    let is_narrow = window.viewport_size().width < px(640.);
     let controls = h_flex()
         .flex_row_dir(cx)
         .flex_wrap()
         .items_center()
         .gap(gap::PEER)
-        .children(tag_btn.map(|el| div().min_w(px(108.)).child(el)))
-        .child(div().min_w(px(132.)).child(sort_btn))
+        .children(tag_btn.map(|el| div().min_w(px(116.)).child(el)))
+        .child(div().min_w(px(140.)).child(sort_btn))
         .children(sort_dir)
-        .children(paginated.then(|| div().min_w(px(124.)).child(page_size_button(page_size, cx))));
+        .children(paginated.then(|| {
+            div()
+                .min_w(px(132.))
+                .child(page_size_button(page_size, false, cx))
+        }));
+    let search_box = if is_narrow {
+        div().w_full().child(search_field(search, cx))
+    } else {
+        div()
+            .w(px(200.))
+            .min_w(px(140.))
+            .flex_shrink(1.)
+            .child(search_field(search, cx))
+    };
     h_flex()
         .id("task-classic-toolbar")
         .flex_row_dir(cx)
@@ -281,16 +295,12 @@ pub fn classic_toolbar(
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(gap::PEER)
+        .gap_x(gap::REGION)
+        .gap_y(gap::PEER)
         .px(side)
-        .py(inset::CONTROL)
-        .child(
-            div()
-                .w(px(200.))
-                .min_w(px(140.))
-                .flex_shrink(1.)
-                .child(search_field(search, cx)),
-        )
+        .pt(inset::WELL)
+        .pb(inset::CONTROL)
+        .child(search_box)
         .child(controls)
         .test_support()
 }
@@ -332,6 +342,7 @@ pub fn pagination_bar(
         .child(prev)
         .child(counter)
         .child(next);
+    let balance = show_page_size && window.viewport_size().width >= px(560.);
     h_flex()
         .id("task-pagination")
         .flex_row_dir(cx)
@@ -344,10 +355,14 @@ pub fn pagination_bar(
         .justify_center()
         .gap(gap::GROUP)
         .when(show_page_size, |el| el.justify_between())
-        .when(show_page_size, |el| el.child(div().w(px(124.))))
+        .when(balance, |el| el.child(div().w(px(124.))))
         .child(nav)
         .when(show_page_size, |el| {
-            el.child(div().min_w(px(124.)).child(page_size_button(page_size, cx)))
+            el.child(
+                div()
+                    .min_w(px(124.))
+                    .child(page_size_button(page_size, true, cx)),
+            )
         })
         .test_support()
 }

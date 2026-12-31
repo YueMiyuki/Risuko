@@ -14,7 +14,7 @@ use risuko_core::share_service::{ShareStatus, ShareTransfer};
 use super::transfers::{badge, progress_text, status_key};
 use super::{qr, SharePage};
 use crate::ui::kit::{icon, spinner, toast, Btn, Meter, TextStyle as _};
-use crate::ui::shared::{i18n, tr, AskCore as _};
+use crate::ui::shared::{i18n, prefs, tr, AskCore as _};
 use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::system::{copy, pick, Pick};
 use crate::ui::theme::{mono_font_family, sp, Palette};
@@ -148,6 +148,7 @@ impl SharePage {
             .busy(self.sending > 0)
             .disabled(self.sending == 0 && self.active_send().is_some())
             .on_click(cx.listener(|page, _, window, cx| page.send(window, cx)));
+        let bordered = prefs(cx).ui_layout().chrome_borders;
         v_flex()
             .gap(gap::GROUP)
             .child(
@@ -155,6 +156,7 @@ impl SharePage {
                     .py(inset::CHIP)
                     .rounded(radius::CARD)
                     .bg(p.surface_1)
+                    .when(bordered, |el| el.border_1().border_color(p.border))
                     .child(list),
             )
             .child(
@@ -272,6 +274,7 @@ impl SharePage {
         let cancel = Btn::new("share-cancel-active", tr("share.cancel", cx))
             .busy(self.cancelling.contains(&send.id))
             .on_click(cx.listener(move |page, _, window, cx| page.cancel(id.clone(), window, cx)));
+        let bordered = prefs(cx).ui_layout().chrome_borders;
         v_flex()
             .id("share-live")
             .items_center()
@@ -279,6 +282,7 @@ impl SharePage {
             .p(inset::CARD)
             .rounded(radius::CARD)
             .bg(p.surface_1)
+            .when(bordered, |el| el.border_1().border_color(p.border))
             .child(
                 v_flex()
                     .items_center()

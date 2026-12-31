@@ -1,8 +1,9 @@
 use std::ops::Range;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::base::{ElementExt as _, LogicalStyledExt as _};
 use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarAxis};
+use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -13,18 +14,55 @@ use gpui_kit::{
 };
 
 use super::lines::{Level, Line};
-use super::logs::{Logs, State};
+use super::logs::{level_choices, Logs, State};
 use crate::ui::kit::{empty, picker, search_field, spinner, Btn, TextStyle as _};
-use crate::ui::shared::tr;
+use crate::ui::shared::{prefs, tr};
 use crate::ui::spacing::{gap, inset, page_inset, radius};
 use crate::ui::system;
 use crate::ui::theme::{focus_ring, mono_font_family, sp, tabular_nums, Palette};
 
-const FILE_WIDTH: f32 = 206.;
-const LEVEL_WIDTH: f32 = 156.;
+const FILE_MIN_WIDTH: f32 = 180.;
+const FILE_MAX_TRIGGER: f32 = 320.;
+const LEVEL_MIN_WIDTH: f32 = 104.;
+const LEVEL_MAX_TRIGGER: f32 = 180.;
+const SEARCH_MIN_WIDTH: f32 = 160.;
 const SEARCH_WIDTH: f32 = 200.;
-// The filters take a row of their own rather than squeeze in beside the tabs
-const FILTERS_WIDTH: f32 = 520.;
+// Horizontal chrome around picker text: trigger (border + inset + caret) and dropdown (+ check + scrollbar)
+const TRIGGER_CHROME: Pixels = px(46.);
+const MENU_CHROME: Pixels = px(64.);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FilterLayout {
+    Inline { search: Pixels },
+    Stacked,
+    Compact,
+}
+
+pub(super) struct FilterBar {
+    pub inline: bool,
+    pub element: AnyElement,
+}
+
+pub(super) fn choose_filter_layout(
+    avail: Pixels,
+    tabs_w: Pixels,
+    file_w: Pixels,
+    level_w: Pixels,
+) -> FilterLayout {
+    let pickers = file_w + gap::PEER + level_w;
+    let min_filters = pickers + gap::PEER + px(SEARCH_MIN_WIDTH);
+    let inline_room = avail - tabs_w - gap::REGION - pickers - gap::PEER;
+    if inline_room >= px(SEARCH_MIN_WIDTH) {
+        return FilterLayout::Inline {
+            search: inline_room.min(px(SEARCH_WIDTH)),
+        };
+    }
+    if avail >= min_filters {
+        FilterLayout::Stacked
+    } else {
+        FilterLayout::Compact
+    }
+}
 
 fn color_of(level: Level, p: &Palette) -> Hsla {
     match level {
@@ -34,6 +72,28 @@ fn color_of(level: Level, p: &Palette) -> Hsla {
     }
 }
 
+fn measure_text(text: &str, font: &Font, size: Pixels, window: &mut Window) -> Pixels {
+    let run = TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text.to_string().into(), size, &[run], None)
+        .width
+}
+
+fn ui_text_font(window: &Window, cx: &App) -> Font {
+    let mut style = window.text_style();
+    style.font_family = Theme::global(cx).font_family.clone();
+    style.font_features = tabular_nums();
+    style.font()
+}
+
 fn level_column(labels: &[SharedString], window: &mut Window) -> Pixels {
     let size = sp(11.).to_pixels(window.rem_size());
     let font = Font {
@@ -41,18 +101,7 @@ fn level_column(labels: &[SharedString], window: &mut Window) -> Pixels {
         ..font(mono_font_family())
     };
     labels.iter().fold(px(40.), |widest, label| {
-        let run = TextRun {
-            len: label.len(),
-            font: font.clone(),
-            color: Hsla::default(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let line = window
-            .text_system()
-            .shape_line(label.clone(), size, &[run], None);
-        widest.max(line.width)
+        widest.max(measure_text(label, &font, size, window))
     })
 }
 
@@ -140,36 +189,114 @@ impl Logs {
         actions
     }
 
-    pub fn filters(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        h_flex()
-            .flex_row_dir(cx)
-            .flex_wrap()
-            .justify_flex_end()
-            .flex_grow(1.)
-            .flex_basis(px(FILTERS_WIDTH))
-            .min_w_0()
-            .gap(gap::PEER)
-            .child(
-                // Fills the line once the search has moved to one of its own
-                div().flex_grow(1.).flex_basis(px(FILE_WIDTH)).child(
-                    picker(&self.file_picker, cx)
-                        .disabled(self.files.is_empty())
-                        .placeholder(tr("health.logs-no-files", cx)),
-                ),
-            )
-            .child(
-                div()
-                    .w(px(LEVEL_WIDTH))
-                    .child(picker(&self.level_picker, cx)),
-            )
-            .child(
-                div()
-                    .flex_grow(1000.)
-                    .flex_basis(px(0.))
-                    .min_w(px(SEARCH_WIDTH))
-                    .child(search_field(&self.query, cx).id("log-search")),
-            )
-            .into_any_element()
+    fn file_picker_widths(&self, window: &mut Window, cx: &App) -> (Pixels, Pixels) {
+        let font = ui_text_font(window, cx);
+        let size = sp(13.).to_pixels(window.rem_size());
+        let widest = if self.files.is_empty() {
+            measure_text(&tr("health.logs-no-files", cx), &font, size, window)
+        } else {
+            self.files.iter().fold(px(0.), |widest, file| {
+                let name = measure_text(&file.name, &font, size, window);
+                let bytes = measure_text(&format!("· {}", file.size), &font, size, window);
+                widest.max(name + gap::BOUND + bytes)
+            })
+        };
+        let max_menu = (window.viewport_size().width - inset::CARD).max(px(FILE_MIN_WIDTH));
+        let trigger = (widest + TRIGGER_CHROME).clamp(px(FILE_MIN_WIDTH), px(FILE_MAX_TRIGGER));
+        let menu = (widest + MENU_CHROME).max(trigger).min(max_menu);
+        (trigger, menu)
+    }
+
+    fn level_picker_widths(&self, window: &mut Window, cx: &App) -> (Pixels, Pixels) {
+        let font = ui_text_font(window, cx);
+        let size = sp(13.).to_pixels(window.rem_size());
+        let widest = level_choices(cx)
+            .into_iter()
+            .fold(px(0.), |widest, choice| {
+                widest.max(measure_text(&choice.0, &font, size, window))
+            });
+        let max_menu = (window.viewport_size().width - inset::CARD).max(px(LEVEL_MIN_WIDTH));
+        let trigger = (widest + TRIGGER_CHROME).clamp(px(LEVEL_MIN_WIDTH), px(LEVEL_MAX_TRIGGER));
+        let menu = (widest + MENU_CHROME).max(trigger).min(max_menu);
+        (trigger, menu)
+    }
+
+    pub fn filters(
+        &mut self,
+        avail: Pixels,
+        tabs_w: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> FilterBar {
+        let (file_trigger, file_menu) = self.file_picker_widths(window, cx);
+        let (level_trigger, level_menu) = self.level_picker_widths(window, cx);
+        let layout = choose_filter_layout(avail, tabs_w, file_trigger, level_trigger);
+        let seen_file = self.file_trigger_width.clone();
+        let seen_level = self.level_trigger_width.clone();
+        let file_select = picker(&self.file_picker, cx)
+            .id("log-file-picker")
+            .disabled(self.files.is_empty())
+            .placeholder(tr("health.logs-no-files", cx))
+            .when(file_menu > self.file_trigger_width.get(), |el| {
+                el.menu_width(file_menu)
+            });
+        let level_select = picker(&self.level_picker, cx)
+            .id("log-level-picker")
+            .when(level_menu > self.level_trigger_width.get(), |el| {
+                el.menu_width(level_menu)
+            });
+        let file_box = div()
+            .on_prepaint(move |bounds, _, _| seen_file.set(bounds.size.width))
+            .child(file_select);
+        let level_box = div()
+            .flex_shrink_0()
+            .w(level_trigger)
+            .on_prepaint(move |bounds, _, _| seen_level.set(bounds.size.width))
+            .child(level_select);
+        let search_box = search_field(&self.query, cx).id("log-search");
+        match layout {
+            FilterLayout::Inline { search } => FilterBar {
+                inline: true,
+                element: h_flex()
+                    .flex_row_dir(cx)
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(gap::PEER)
+                    .child(file_box.w(file_trigger))
+                    .child(level_box)
+                    .child(div().w(search).child(search_box))
+                    .into_any_element(),
+            },
+            FilterLayout::Stacked => FilterBar {
+                inline: false,
+                element: h_flex()
+                    .flex_row_dir(cx)
+                    .w_full()
+                    .items_center()
+                    .gap(gap::PEER)
+                    .child(file_box.flex_shrink_0().w(file_trigger))
+                    .child(level_box)
+                    .child(div().flex_1().min_w(px(SEARCH_MIN_WIDTH)).child(search_box))
+                    .into_any_element(),
+            },
+            FilterLayout::Compact => FilterBar {
+                inline: false,
+                element: v_flex()
+                    .w_full()
+                    .gap(gap::PEER)
+                    .child(
+                        h_flex()
+                            .flex_row_dir(cx)
+                            .w_full()
+                            .items_center()
+                            .gap(gap::PEER)
+                            .child(file_box.flex_1().min_w_0())
+                            .child(level_box),
+                    )
+                    .child(div().w_full().child(search_box))
+                    .into_any_element(),
+            },
+        }
     }
 
     fn list(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -198,6 +325,7 @@ impl Logs {
         .with_width_from_item(Some(self.shown.widest))
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .size_full();
+        let bordered = prefs(cx).ui_layout().chrome_borders;
         div()
             .id("log-list")
             .role(Role::List)
@@ -214,6 +342,7 @@ impl Logs {
             .overflow_hidden()
             .rounded(radius::CARD)
             .bg(p.surface_1)
+            .when(bordered, |el| el.border_1().border_color(p.border))
             .py(inset::CONTROL)
             .font_family(mono_font_family())
             .child(rows)

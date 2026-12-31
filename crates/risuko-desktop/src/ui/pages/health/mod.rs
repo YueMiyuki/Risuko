@@ -8,11 +8,15 @@ mod source;
 #[cfg(test)]
 mod tests;
 
-use gpui_kit::base::LogicalStyledExt as _;
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui_kit::base::{ElementExt as _, LogicalStyledExt as _};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    div, AppContext as _, Axis, Context, Entity, Focusable as _, IntoElement, ParentElement as _,
-    Render, Styled as _, Subscription, Window,
+    div, px, AppContext as _, Axis, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, Styled as _, Subscription,
+    TestSupportExt as _, Window,
 };
 
 use checks::Checks;
@@ -41,6 +45,8 @@ pub struct HealthPage {
     visibility: Visibility,
     checks: Entity<Checks>,
     logs: Entity<Logs>,
+    toolbar_width: Rc<Cell<Pixels>>,
+    tabs_width: Rc<Cell<Pixels>>,
     _watched: [Subscription; 2],
 }
 
@@ -57,6 +63,8 @@ impl HealthPage {
             visibility: Visibility::Hidden,
             checks,
             logs,
+            toolbar_width: Rc::default(),
+            tabs_width: Rc::default(),
             _watched: watched,
         }
     }
@@ -133,12 +141,59 @@ impl Render for HealthPage {
                 header.children(logs.update(cx, |logs, cx| logs.actions(cx)))
             }
         };
-        let tabs = self.tabs(cx);
-        let beside = match self.tab {
-            Tab::Checks => self.checks.read(cx).summary(cx).into_any_element(),
+        let side = page_inset(window);
+        let seen_bar = self.toolbar_width.clone();
+        let seen_tabs = self.tabs_width.clone();
+        let tabs_box = div()
+            .flex_shrink_0()
+            .on_prepaint(move |bounds, window, _| {
+                if seen_tabs.replace(bounds.size.width) != bounds.size.width {
+                    window.refresh();
+                }
+            })
+            .child(self.tabs(cx));
+        let toolbar = match self.tab {
+            Tab::Checks => h_flex()
+                .flex_row_dir(cx)
+                .flex_wrap()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_x(gap::REGION)
+                .gap_y(gap::GROUP)
+                .child(tabs_box)
+                .child(self.checks.read(cx).summary(cx))
+                .into_any_element(),
             Tab::Logs => {
-                let filters = self.logs.update(cx, |logs, cx| logs.filters(cx));
-                filters.into_any_element()
+                let avail = self.toolbar_width.get();
+                let avail = if avail > px(0.) {
+                    avail
+                } else {
+                    (window.viewport_size().width - side * 2.).max(px(0.))
+                };
+                let tabs_w = self.tabs_width.get().max(px(96.));
+                let bar = self
+                    .logs
+                    .update(cx, |logs, cx| logs.filters(avail, tabs_w, window, cx));
+                if bar.inline {
+                    h_flex()
+                        .flex_row_dir(cx)
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(gap::REGION)
+                        .child(tabs_box)
+                        .child(bar.element)
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .w_full()
+                        .items_start()
+                        .gap(gap::GROUP)
+                        .child(tabs_box)
+                        .child(bar.element)
+                        .into_any_element()
+                }
             }
         };
         let (tab, slot) = page_slot("health-slot", self.tab, Axis::Horizontal, window, cx);
@@ -147,17 +202,20 @@ impl Render for HealthPage {
             .size_full()
             .child(header)
             .child(
-                h_flex()
-                    .flex_row_dir(cx)
+                div()
+                    .id("health-toolbar")
                     .flex_shrink_0()
-                    .flex_wrap()
-                    .items_start()
-                    .justify_between()
-                    .gap(gap::GROUP)
-                    .px(page_inset(window))
-                    .pb(inset::WELL)
-                    .child(div().flex_shrink_0().child(tabs))
-                    .child(beside),
+                    .w_full()
+                    .px(side)
+                    .py(inset::WELL)
+                    .on_prepaint(move |bounds, window, _| {
+                        let inner = (bounds.size.width - side * 2.).max(px(0.));
+                        if seen_bar.replace(inner) != inner {
+                            window.refresh();
+                        }
+                    })
+                    .child(toolbar)
+                    .test_support(),
             )
             .child(match tab {
                 Tab::Checks => slot.child(self.checks.clone()),

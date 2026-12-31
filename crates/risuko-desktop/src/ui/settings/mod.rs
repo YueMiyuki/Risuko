@@ -260,10 +260,12 @@ impl SettingsPage {
             NavItem::new(id, tr(tab.label(), cx), mark_of(tab), open)
                 .on(!is_searching && tab == self.tab)
         });
+        let bordered = prefs(cx).ui_layout().chrome_borders;
         let list = v_flex()
             .flex_shrink_0()
             .min_w(px(TABS_WIDTH))
             .max_w(px(TABS_MOST))
+            .when(bordered, |el| el.pt(inset::WELL))
             .gap(gap::BOUND);
         list.ps(inset::PAGE - inset::CONTROL, cx).children(tabs)
     }
@@ -327,7 +329,13 @@ impl SettingsPage {
         v_flex()
             .w_full()
             .flex_shrink_0()
-            .child(div().w_full().px(side).py(inset::CONTROL).child(bar))
+            .child(
+                div()
+                    .w_full()
+                    .px(side - inset::CONTROL)
+                    .py(inset::CONTROL)
+                    .child(bar),
+            )
             .when(bordered, |el| {
                 el.child(div().mx(side).h(px(1.)).bg(p.border))
             })
@@ -363,10 +371,12 @@ impl SettingsPage {
         } else {
             CONTENT_WIDTH
         };
+        let bordered = prefs(cx).ui_layout().chrome_borders;
         v_flex()
             .w_full()
             .max_w(px(width))
             .when(centered, |el| el.mx_auto().pt(inset::WELL))
+            .when(!centered && bordered, |el| el.pt(inset::WELL))
             .gap(gap::REGION)
             .pb(inset::PAGE)
             .children(groups)
@@ -425,7 +435,12 @@ impl Render for SettingsPage {
             let menu = picker(&self.menu, cx).id("pref-tabs");
             let menu = menu.accessibility_label(tr("app.nav-settings", cx));
             let menu = div().w_full().max_w(px(CONTENT_WIDTH)).child(menu);
-            div().px(page_inset(window)).py(inset::WELL).child(menu)
+            let box_el = div().px(page_inset(window)).pt(inset::WELL);
+            if nav == SettingsNav::Tabs || prefs(cx).ui_layout().chrome_borders {
+                box_el.child(menu)
+            } else {
+                box_el.pb(inset::WELL).child(menu)
+            }
         });
         v_flex()
             .size_full()

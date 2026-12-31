@@ -1,12 +1,16 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::select::{SelectEvent, SelectState};
+use gpui_kit::component::select::{SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::IndexPath;
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, KeyDownEvent, ScrollStrategy, Subscription,
-    Task, UniformListScrollHandle, Window,
+    div, AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement, KeyDownEvent,
+    ParentElement as _, Pixels, ScrollStrategy, SharedString, Styled as _, Subscription, Task,
+    UniformListScrollHandle, Window,
 };
 use risuko_core::policies::CoreEvent;
 
@@ -15,8 +19,10 @@ use super::source::{read, FileName, Fresh, Reading, Stamp};
 use crate::ui::kit::motion::PAGE_OUT;
 use crate::ui::kit::Choice;
 use crate::ui::shared::{core_events, i18n, tr, AskCore as _};
+use crate::ui::spacing::gap;
 use crate::ui::system;
 use crate::ui::tasks::may_follow;
+use crate::ui::theme::{sp, tabular_nums, Palette};
 
 const POLL_EVERY: Duration = Duration::from_secs(1);
 const PAGE_ROWS: isize = 20;
@@ -28,7 +34,57 @@ pub(super) enum State {
     Failed(String),
 }
 
-type Picker<T> = Entity<SelectState<Vec<Choice<Option<T>>>>>;
+#[derive(Clone)]
+pub(super) struct FileChoice {
+    pub name: String,
+    pub size: String,
+    pub value: Option<String>,
+}
+
+impl SelectItem for FileChoice {
+    type Value = Option<String>;
+
+    fn title(&self) -> SharedString {
+        format!("{} · {}", self.name, self.size).into()
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap(gap::BOUND)
+                .font_features(tabular_nums())
+                .child(div().min_w_0().truncate().child(self.name.clone()))
+                .child(div().flex_shrink_0().child(format!("· {}", self.size)))
+                .into_any_element(),
+        )
+    }
+
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = Palette::current(cx);
+        h_flex()
+            .min_w_0()
+            .items_center()
+            .gap(gap::BOUND)
+            .text_size(sp(13.))
+            .font_features(tabular_nums())
+            .child(div().min_w_0().truncate().child(self.name.clone()))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(p.text_2)
+                    .child(format!("· {}", self.size)),
+            )
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+
+type FilePicker = Entity<SelectState<Vec<FileChoice>>>;
+type LevelPicker = Entity<SelectState<Vec<Choice<Option<Level>>>>>;
 
 pub(super) struct Logs {
     pub(super) files: Vec<FileName>,
@@ -37,8 +93,10 @@ pub(super) struct Logs {
     picked: Option<String>,
     level: Option<Level>,
     pub(super) query: Entity<InputState>,
-    pub(super) file_picker: Picker<String>,
-    pub(super) level_picker: Picker<Level>,
+    pub(super) file_picker: FilePicker,
+    pub(super) level_picker: LevelPicker,
+    pub(super) file_trigger_width: Rc<Cell<Pixels>>,
+    pub(super) level_trigger_width: Rc<Cell<Pixels>>,
     pub(super) lines: Arc<Vec<Line>>,
     pub(super) shown: Filtered,
     pub(super) state: State,
@@ -56,7 +114,7 @@ pub(super) struct Logs {
     _watched: [Subscription; 4],
 }
 
-fn level_choices(cx: &gpui_kit::App) -> Vec<Choice<Option<Level>>> {
+pub(super) fn level_choices(cx: &gpui_kit::App) -> Vec<Choice<Option<Level>>> {
     let t = i18n(cx);
     let mut choices = vec![Choice(t.t("health.logs-all-levels"), None)];
     let levels = Level::ALL.into_iter().filter(|l| *l != Level::Unknown);
@@ -82,7 +140,7 @@ impl Logs {
             cx.subscribe_in(
                 &file_picker,
                 window,
-                |logs, _, event: &SelectEvent<Vec<Choice<Option<String>>>>, window, cx| {
+                |logs, _, event: &SelectEvent<Vec<FileChoice>>, window, cx| {
                     let SelectEvent::Confirm(Some(file)) = event else {
                         return;
                     };
@@ -116,6 +174,8 @@ impl Logs {
             query,
             file_picker,
             level_picker,
+            file_trigger_width: Rc::default(),
+            level_trigger_width: Rc::default(),
             lines: Arc::default(),
             shown: Filtered::default(),
             state: State::Loading,
@@ -301,12 +361,13 @@ impl Logs {
         if !is_asked && picked == self.picked && names.eq(self.files.iter().map(|f| &f.name)) {
             return;
         }
-        let choices: Vec<Choice<Option<String>>> = files
+        let choices: Vec<FileChoice> = files
             .iter()
             .enumerate()
-            .map(|(index, file)| {
-                let name = (index > 0).then(|| file.name.clone());
-                Choice(file.label.clone(), name)
+            .map(|(index, file)| FileChoice {
+                name: file.name.clone(),
+                size: file.size.clone(),
+                value: (index > 0).then(|| file.name.clone()),
             })
             .collect();
         self.file_picker.update(cx, |picker, cx| {

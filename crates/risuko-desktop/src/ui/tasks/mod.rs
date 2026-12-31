@@ -745,6 +745,8 @@ impl TasksPage {
         .track_scroll(&self.rows)
         .size_full();
         let p = Palette::current(cx);
+        let layout = prefs(cx).ui_layout();
+        let pad_top = layout.chrome_borders && layout.task_toolbar == TaskToolbarStyle::Inline;
         let has_cursor = !self.selection.is_empty();
         let area = div()
             .id("task-list-area")
@@ -755,6 +757,7 @@ impl TasksPage {
             .flex_1()
             .min_h_0()
             .w_full()
+            .when(pad_top, |el| el.pt(inset::CONTROL))
             .child(list)
             .child(scroll_edge(&self.rows.0.borrow().base_handle, cx));
         gesture::follow_pointer(area, cx)

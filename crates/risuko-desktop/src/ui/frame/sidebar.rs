@@ -28,6 +28,8 @@ use crate::ui::theme::{sp, Palette};
 
 const WIDTH: f32 = 208.;
 const CLASSIC_WIDTH: f32 = 240.;
+// Clears macOS traffic lights at (18, 18) while keeping the logo aligned below them
+const TRAFFIC_LIGHTS_TOP: f32 = 40.;
 // Below these heights the places move closer together
 const WIDE_NEEDS: f32 = 468.;
 const RAIL_NEEDS: f32 = 564.;
@@ -132,7 +134,9 @@ fn brand_header(is_rail: bool, window: &mut Window, cx: &mut App) -> impl IntoEl
         .w_full()
         .items_center()
         .gap(gap::PEER)
-        .when(under_traffic_lights, |el| el.pt(px(40.)).pb(inset::WELL))
+        .when(under_traffic_lights, |el| {
+            el.pt(px(TRAFFIC_LIGHTS_TOP)).pb(inset::WELL)
+        })
         .when(!under_traffic_lights, |el| el.h(HEADER_HEIGHT))
         .when(is_rail, |el| el.justify_center())
         .when(!is_rail, |el| el.px(inset::CARD))
@@ -257,11 +261,12 @@ impl Sidebar {
         let stat = |mark: IconName, bps: u64| {
             h_flex()
                 .flex_row_dir(cx)
-                .flex_1()
+                .w_full()
                 .min_w_0()
                 .items_center()
                 .gap(gap::BOUND)
                 .note(&p)
+                .line_height(sp(16.))
                 .text_color(p.text_2)
                 .child(icon(mark, 12., cx).text_color(p.text_3))
                 .child(
@@ -271,15 +276,23 @@ impl Sidebar {
                         .child(ltr_value(locale, &format_speed(bps))),
                 )
         };
+        let mode_label = tr(
+            if is_limited {
+                "app.speed-mode-limit"
+            } else {
+                "app.speed-mode-max"
+            },
+            cx,
+        );
         let mode_pill = h_flex()
             .id("toggle-max-speed")
             .role(Role::Button)
             .aria_label(tip.clone())
             .aria_selected(is_limited)
             .min_w(px(44.))
-            .h(px(22.))
+            .h(px(24.))
             .px(inset::CONTROL)
-            .rounded(radius::MARK)
+            .rounded(radius::inside(radius::CONTROL, inset::CHIP))
             .flex_shrink_0()
             .items_center()
             .justify_center()
@@ -303,22 +316,27 @@ impl Sidebar {
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .tooltip_show_delay(TIP_DELAY)
             .on_click(|_, _, cx| Command::ToggleSpeedLimit.send(cx))
-            .child(if is_limited { "LIMIT" } else { "MAX" })
+            .child(mode_label)
             .test_support();
         h_flex()
             .id("sidebar-speed-card")
             .flex_row_dir(cx)
             .w_full()
             .px(inset::CONTROL)
-            .py(inset::CONTROL)
+            .py(inset::CHIP)
             .rounded(radius::CONTROL)
             .bg(p.bg)
             .border_1()
             .border_color(p.border)
             .items_center()
             .gap(gap::PEER)
-            .child(stat(IconName::ArrowDown, self.download_speed))
-            .child(stat(IconName::ArrowUp, self.upload_speed))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(stat(IconName::ArrowDown, self.download_speed))
+                    .child(stat(IconName::ArrowUp, self.upload_speed)),
+            )
             .child(mode_pill)
             .test_support()
     }
@@ -423,10 +441,7 @@ impl Sidebar {
                 .child(self.more(room.style, cx))
                 .child(settings)
         } else if room.style == SidebarStyle::Classic {
-            v_flex()
-                .gap(gap::BOUND)
-                .items_center()
-                .children([stats, settings, about])
+            self.classic_bottom(room, cx).items_center()
         } else {
             v_flex()
                 .gap(gap::BOUND)

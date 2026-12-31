@@ -14,7 +14,7 @@ use super::data::{Direction, Range, Split, Stats, Way};
 use super::look::{line_key, protocol_color, protocol_name, trace_color, trace_name};
 use super::StatsPage;
 use crate::ui::kit::{check, icon, meter, DateTimeField, Tabs, TextStyle as _};
-use crate::ui::shared::tr;
+use crate::ui::shared::{prefs, tr};
 use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{sp, tabular_nums, Palette};
 
@@ -22,10 +22,12 @@ const PAIR_WIDTH: f32 = 340.;
 const SPEED_MIN_HEIGHT: f32 = 150.;
 const BOTTOM_HEIGHT: f32 = 196.;
 
-fn card(p: &Palette) -> Div {
+fn card(p: &Palette, cx: &App) -> Div {
+    let bordered = prefs(cx).ui_layout().chrome_borders;
     v_flex()
         .rounded(radius::CARD)
         .bg(p.surface_1)
+        .when(bordered, |el| el.border_1().border_color(p.border))
         .p(inset::WELL)
 }
 
@@ -103,6 +105,7 @@ pub fn totals(stats: &Stats, cx: &App) -> impl IntoElement {
         let pair = h_flex().flex_row_dir(cx).flex_1().min_w(px(PAIR_WIDTH));
         pair.children(boxes)
     };
+    let bordered = prefs(cx).ui_layout().chrome_borders;
     h_flex()
         .id("stats-totals")
         .flex_row_dir(cx)
@@ -110,6 +113,7 @@ pub fn totals(stats: &Stats, cx: &App) -> impl IntoElement {
         .flex_shrink_0()
         .rounded(radius::CARD)
         .bg(p.surface_1)
+        .when(bordered, |el| el.border_1().border_color(p.border))
         .child(pair(first))
         .child(pair(second))
         .test_support()
@@ -259,7 +263,7 @@ impl StatsPage {
         } else {
             stats.has_few_speeds().then_some("stats.speed-few")
         };
-        card(&p)
+        card(&p, cx)
             .id("stats-speed-card")
             .flex_1()
             .gap(gap::PEER)
@@ -292,7 +296,7 @@ impl StatsPage {
     pub(super) fn bottom_row(&self, stats: &Stats, is_wide: bool, cx: &App) -> Div {
         let p = Palette::current(cx);
         let has_received = stats.received > 0;
-        let volume = card(&p)
+        let volume = card(&p, cx)
             .gap(gap::PEER)
             .child(heading(tr("stats.volume-chart-label", cx), &p))
             .map(|el| {
@@ -307,7 +311,7 @@ impl StatsPage {
                     el.child(nothing(tr("stats.empty", cx), &p))
                 }
             });
-        let protocols = card(&p)
+        let protocols = card(&p, cx)
             .gap(gap::PEER)
             .child(heading(tr("stats.protocol", cx), &p))
             .map(|el| {

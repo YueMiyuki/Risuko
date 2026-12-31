@@ -61,7 +61,7 @@ fn default_preview(p: &Palette, cx: &App) -> Div {
         .justify_between()
         .rounded_s(PICTURE, cx)
         .bg(p.surface_1)
-        .child(v_flex().gap(px(4.)).child(brand).child(nav))
+        .child(v_flex().gap(gap::BOUND).child(brand).child(nav))
         .child(corner);
     let header = h_flex()
         .flex_row_dir(cx)
@@ -73,7 +73,7 @@ fn default_preview(p: &Palette, cx: &App) -> Div {
         h_flex()
             .flex_row_dir(cx)
             .items_center()
-            .gap(px(4.))
+            .gap(gap::BOUND)
             .child(div().size(px(10.)).rounded(px(2.)).bg(p.fill))
             .child(
                 v_flex()
@@ -137,7 +137,7 @@ fn classic_preview_sidebar(p: &Palette, cx: &App) -> Div {
         .bg(p.surface_1)
         .border_e(px(1.), cx)
         .border_color(p.border)
-        .child(v_flex().gap(px(4.)).child(brand).child(nav))
+        .child(v_flex().gap(gap::BOUND).child(brand).child(nav))
         .child(bottom)
 }
 
@@ -167,7 +167,7 @@ fn classic_preview(p: &Palette, cx: &App) -> Div {
     let card = |fill: f32, dot: gpui_kit::Hsla| {
         v_flex()
             .w_full()
-            .p(px(4.))
+            .p(inset::CHIP)
             .gap(px(3.))
             .rounded(px(3.))
             .bg(p.surface_1)
@@ -189,7 +189,7 @@ fn classic_preview(p: &Palette, cx: &App) -> Div {
         .border_t_1()
         .border_color(p.border)
         .justify_center()
-        .gap(px(4.))
+        .gap(gap::BOUND)
         .child(div().w(px(10.)).h(px(3.)).rounded(px(1.)).bg(p.surface_2))
         .child(
             div()
@@ -207,7 +207,7 @@ fn classic_preview(p: &Palette, cx: &App) -> Div {
         .justify_between()
         .child(
             v_flex()
-                .gap(px(4.))
+                .gap(gap::BOUND)
                 .child(header)
                 .child(toolbar)
                 .child(card(1., p.success))

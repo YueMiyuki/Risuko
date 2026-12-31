@@ -28,6 +28,10 @@ impl<T: Clone + PartialEq> SelectItem for Choice<T> {
         self.0.clone().into()
     }
 
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div().text_size(sp(13.)).child(self.0.clone())
+    }
+
     fn value(&self) -> &T {
         &self.1
     }
