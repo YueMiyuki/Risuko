@@ -16,7 +16,7 @@ use risuko_core::tasks::{TaskFilter, TaskSort, TaskState, TaskView};
 use super::acts::name_of;
 use super::feed::TaskFeed;
 use super::selection::Selection;
-use super::{list_inset, TasksPage};
+use super::{page_slice, TasksPage};
 use crate::ui::kit::{icon, toast};
 use crate::ui::shared::{tr, AskCore as _};
 use crate::ui::spacing::{inset, radius};
@@ -77,15 +77,13 @@ pub fn group_of(task: &TaskView) -> Option<u8> {
     }
 }
 
-pub fn grip(
+pub fn dragged_tasks(
     task: &TaskView,
     selection: &Selection,
     tasks: &[TaskView],
-    side: Pixels,
     cx: &App,
-) -> impl IntoElement {
-    let p = Palette::current(cx);
-    let group = group_of(task).unwrap_or_default();
+) -> Option<DraggedTasks> {
+    let group = group_of(task)?;
     let gids: Vec<String> = if selection.has(&task.gid) {
         let chosen = tasks.iter().filter(|other| selection.has(&other.gid));
         let same = chosen.filter(|other| group_of(other) == Some(group));
@@ -97,27 +95,40 @@ pub fn grip(
         1 => name_of(task, cx),
         count => format!("{} ({count})", name_of(task, cx)),
     };
-    let dragged = DraggedTasks {
+    Some(DraggedTasks {
         gids: gids.into(),
         group,
         label: label.into(),
-    };
-    h_flex()
-        .id(SharedString::from(format!("drag-{}", task.gid)))
-        .aria_label(tr("task.reorder-handle", cx))
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .inset_s(px(0.), cx)
-        .w(side.max(inset::CARD))
-        .justify_center()
-        .text_color(p.text_3)
-        .invisible()
-        .group_hover(GRIP_GROUP, |s| s.visible())
-        .cursor_grab()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-        .child(icon(IconName::GripVertical, 12., cx))
+    })
+}
+
+pub fn grip(
+    task: &TaskView,
+    selection: &Selection,
+    tasks: &[TaskView],
+    side: Pixels,
+    cx: &App,
+) -> Option<impl IntoElement> {
+    let p = Palette::current(cx);
+    let dragged = dragged_tasks(task, selection, tasks, cx)?;
+    Some(
+        h_flex()
+            .id(SharedString::from(format!("drag-{}", task.gid)))
+            .aria_label(tr("task.reorder-handle", cx))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .inset_s(px(0.), cx)
+            .w(side.max(inset::CARD))
+            .justify_center()
+            .text_color(p.text_3)
+            .invisible()
+            .group_hover(GRIP_GROUP, |s| s.visible())
+            .cursor_grab()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+            .child(icon(IconName::GripVertical, 12., cx)),
+    )
 }
 
 pub fn follow_pointer(el: Stateful<Div>, cx: &mut Context<TasksPage>) -> Stateful<Div> {
@@ -162,11 +173,12 @@ impl Gesture {
                 .border_color(p.primary)
         });
         let line = self.drop_at.map(|place| {
+            let side = page.row_side(window, cx);
             div()
                 .absolute()
                 .top(offset + page.height(window, cx) * place as f32 - px(1.))
-                .left(list_inset(window))
-                .right(list_inset(window))
+                .left(side)
+                .right(side)
                 .h(px(2.))
                 .rounded_full()
                 .bg(p.primary)
@@ -227,7 +239,9 @@ impl TasksPage {
         let place = |y: Pixels| (f32::from(y.max(px(0.))) / f32::from(height)) as usize;
         let (top, bottom) = (area.from.y.min(to.y), area.from.y.max(to.y));
         let covered: RangeInclusive<usize> = place(top)..=place(bottom);
-        let tasks = self.feed.read(cx).tasks().iter().enumerate();
+        let tasks = page_slice(&self.drawn.list.tasks, self.drawn_page, cx)
+            .iter()
+            .enumerate();
         let covered = tasks.filter(|(place, _)| covered.contains(place) && bottom > px(0.));
         let gids: HashSet<String> = covered.map(|(_, task)| task.gid.clone()).collect();
         self.selection.set(area.before.union(&gids).cloned());
@@ -238,7 +252,7 @@ impl TasksPage {
     fn release(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(area) = self.gesture.area.take() {
             self.gesture.skips_click = area.is_drawn;
-            let end = self.height(window, cx) * self.feed.read(cx).tasks().len() as f32;
+            let end = self.height(window, cx) * self.page_tasks(cx).len() as f32;
             if !area.is_drawn && area.from.y > end {
                 self.selection.clear();
             }
@@ -249,7 +263,7 @@ impl TasksPage {
 
     // The first place of the group and the place behind its last task
     fn places_of(&self, group: u8, cx: &App) -> Option<(usize, usize)> {
-        let tasks = self.feed.read(cx).tasks();
+        let tasks = self.page_tasks(cx);
         let is_same = |task: &TaskView| group_of(task) == Some(group);
         let first = tasks.iter().position(is_same)?;
         Some((first, tasks.iter().rposition(is_same)? + 1))
@@ -291,7 +305,7 @@ impl TasksPage {
         let Some((first, end)) = self.places_of(group, cx) else {
             return;
         };
-        let tasks = self.feed.read(cx).tasks();
+        let tasks = self.page_tasks(cx);
         let stays = |task: &&TaskView| !gids.contains(&task.gid);
         let next = tasks[place.clamp(first, end)..end].iter().find(stays);
         let last = tasks[first..place.clamp(first, end)]
@@ -320,7 +334,7 @@ impl TasksPage {
     }
 
     pub fn move_by_key(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let tasks = self.feed.read(cx).tasks();
+        let tasks = self.page_tasks(cx);
         let Some(gid) = self.selection.last() else {
             return;
         };

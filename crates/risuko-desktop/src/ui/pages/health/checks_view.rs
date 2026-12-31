@@ -211,7 +211,7 @@ impl Render for Checks {
                     .pb(inset::PAGE)
                     .gap(gap::GROUP)
                     .when_some(error, |el, error| el.child(error))
-                    .child(Group::new().children(rows)),
+                    .child(Group::new().framed().children(rows)),
             )
             .test_support();
         div()

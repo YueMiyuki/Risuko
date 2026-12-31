@@ -91,8 +91,10 @@ mod tests {
             stage.wait_for("page-title");
         }
         let sidebar = stage.wait_for("sidebar-add-task");
+        let brand = stage.wait_for("sidebar-brand");
         let title = stage.wait_for("page-title");
         assert!(sidebar.left() > title.right());
+        assert!(brand.left() > title.right());
     }
 
     #[gpui_kit::test]
@@ -183,5 +185,101 @@ mod tests {
             stage.setting("auto-retry") == json!(true)
         });
         stage.until("told", |stage| stage.last_toast().is_some());
+    }
+
+    #[gpui_kit::test]
+    fn the_sidebar_logo_stays_visible_in_modern_and_rail(cx: &mut TestAppContext) {
+        let mut stage = Stage::new(&json!({}), 1100., cx);
+        let brand = stage.wait_for("sidebar-brand");
+        let add = stage.wait_for("sidebar-add-task");
+        assert!(brand.bottom() <= add.top());
+        if cfg!(target_os = "macos") {
+            assert!(brand.size.height >= px(68.));
+        }
+        stage.app(|cx| Command::FindSetting("Narrow sidebar".to_string()).send(cx));
+        stage.click("pref-sidebar-collapsed");
+        stage.until("rail sidebar", |stage| {
+            stage.wait_for("sidebar-brand").size.width <= px(80.)
+        });
+    }
+
+    #[gpui_kit::test]
+    fn classic_preset_applies_classic_layout_and_customization_tracks_custom(
+        cx: &mut TestAppContext,
+    ) {
+        let mut stage = Stage::new(&json!({}), 1100., cx);
+        stage.app(|cx| Command::FindSetting("ui".to_string()).send(cx));
+        stage.wait_for("layout-preset-default");
+        stage.wait_for("layout-preset-classic");
+        assert!(stage.find("layout-preset-custom-note").is_none());
+        assert!(stage.find("sidebar-speed-card").is_none());
+        assert!(stage.find("pref-top-tabs").is_none());
+
+        stage.click("layout-preset-classic");
+        stage.wait_for("sidebar-speed-card");
+        stage.wait_for("pref-top-tabs");
+        stage.until("classic preset saved", |stage| {
+            stage.setting("ui-sidebar-style") == json!("classic")
+                && stage.setting("ui-task-toolbar") == json!("classic")
+                && stage.setting("ui-task-row-layout") == json!("classic")
+                && stage.setting("ui-task-pagination") == json!(true)
+                && stage.setting("ui-settings-nav") == json!("tabs")
+                && stage.setting("ui-chrome-borders") == json!(true)
+        });
+        assert!(stage.find("layout-preset-custom-note").is_none());
+
+        stage.click("pref-ui-chrome-borders");
+        stage.wait_for("layout-preset-custom-note");
+        stage.until("custom border saved", |stage| {
+            stage.setting("ui-chrome-borders") == json!(false)
+        });
+
+        stage.click("layout-preset-default");
+        stage.until("default preset restored", |stage| {
+            stage.setting("ui-sidebar-style") == json!("modern")
+                && stage.setting("ui-task-pagination") == json!(false)
+                && stage.setting("ui-settings-nav") == json!("sidebar")
+                && stage.find("sidebar-speed-card").is_none()
+                && stage.find("pref-top-tabs").is_none()
+                && stage.find("layout-preset-custom-note").is_none()
+        });
+    }
+
+    #[gpui_kit::test]
+    fn classic_tasks_show_toolbar_pagination_and_open_details(cx: &mut TestAppContext) {
+        let classic = json!({
+            "ui-sidebar-style": "classic",
+            "ui-task-toolbar": "classic",
+            "ui-task-row-layout": "classic",
+            "ui-task-pagination": true,
+            "ui-task-page-size": 10,
+            "ui-settings-nav": "tabs",
+            "ui-chrome-borders": true,
+        });
+        let mut stage = Stage::new(&classic, 1200., cx);
+        let names: Vec<String> = (1..=12).map(|i| format!("archive-{i:02}.iso")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let gids = stage.add_paused(&refs);
+
+        stage.wait_for("sidebar-speed-card");
+        stage.wait_for("task-classic-toolbar");
+        stage.wait_for("toolbar-sort-btn");
+        stage.wait_for("toolbar-pagesize-btn");
+        stage.wait_for("task-pagination");
+        stage.wait_for(&format!("task-row-{}", gids[0]));
+        assert!(stage.find(&format!("task-row-{}", gids[10])).is_none());
+
+        stage.click("pagination-next");
+        stage.wait_for(&format!("task-row-{}", gids[10]));
+        assert!(stage.find(&format!("task-row-{}", gids[0])).is_none());
+
+        stage.click("pagination-prev");
+        stage.wait_for(&format!("task-row-{}", gids[0]));
+
+        let gid = gids[0].clone();
+        stage.app(|cx| Command::Task(TaskAct::Details, gid).send(cx));
+        stage.wait_for("detail-gid");
+        stage.press("escape");
+        stage.until("closed details", |stage| stage.find("detail-gid").is_none());
     }
 }

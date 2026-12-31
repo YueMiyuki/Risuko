@@ -1,4 +1,5 @@
 mod acts;
+mod classic_row;
 mod detail;
 mod feed;
 mod flight;
@@ -6,6 +7,7 @@ mod gesture;
 mod menu;
 mod row;
 mod selection;
+mod toolbar;
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -33,11 +35,14 @@ use crate::shell::{Command, ListAct, TaskAct};
 use crate::ui::frame::place_of;
 use crate::ui::kit::motion::page_slot;
 use crate::ui::kit::{empty, menu_button, scroll_edge, search_field, Btn, Header};
+use crate::ui::prefs::{RowStyle, TaskRowLayout, TaskToolbarStyle};
+use crate::ui::settings;
 use crate::ui::shared::{core, i18n, prefs, tr};
 use crate::ui::spacing::{gap, inset, page_inset};
 use crate::ui::theme::{list_ring, Palette};
 
 pub use acts::{delete, delete_label, name_of, run as act_on, run_batch, toggle_label, Batch};
+use classic_row::{classic_row, classic_row_height, make_drag, ClassicWidth};
 use detail::DetailPanel;
 pub use feed::{may_follow, Answer, TaskFeed};
 use flight::Flight;
@@ -45,9 +50,11 @@ use gesture::Gesture;
 pub use row::{error_text, lines, mark_of, over_end, speed, toggle_mark, ROW_GROUP};
 use row::{row, row_height};
 use selection::Selection;
+use toolbar::{classic_header, classic_toolbar, pagination_bar, ClassicHeaderSpec};
 
 // Narrower lists have no room of their own for the speed and the buttons
 const TIGHT: Pixels = px(560.);
+const WIDE_META: Pixels = px(740.);
 
 // The rows add a padding of their own
 fn list_inset(window: &Window) -> Pixels {
@@ -60,6 +67,8 @@ pub struct TasksPage {
     selection: Selection,
     rows: UniformListScrollHandle,
     drawn: Rc<Answer>,
+    page: usize,
+    drawn_page: usize,
     gesture: Gesture,
     flight: Option<Flight>,
     area: Rc<Cell<Bounds<Pixels>>>,
@@ -106,6 +115,19 @@ impl SavedSort {
     }
 }
 
+pub(super) fn page_slice<'a>(tasks: &'a [TaskView], page: usize, cx: &App) -> &'a [TaskView] {
+    let layout = prefs(cx).ui_layout();
+    if !layout.task_pagination {
+        return tasks;
+    }
+    let size = layout.task_page_size.max(1);
+    let total_pages = tasks.len().div_ceil(size).max(1);
+    let page = page.clamp(1, total_pages);
+    let start = (page - 1) * size;
+    let end = start.saturating_add(size).min(tasks.len());
+    tasks.get(start..end).unwrap_or_default()
+}
+
 impl TasksPage {
     pub fn new(saved: SavedList, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hint = tr("task.filter-placeholder", cx);
@@ -150,6 +172,8 @@ impl TasksPage {
             selection: Selection::default(),
             rows: UniformListScrollHandle::new(),
             drawn,
+            page: 1,
+            drawn_page: 1,
             gesture: Gesture::default(),
             flight: None,
             area: Rc::default(),
@@ -187,7 +211,36 @@ impl TasksPage {
 
     fn start_over(&mut self) {
         self.selection.clear();
+        self.page = 1;
         self.rows.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    pub(super) fn page_tasks<'a>(&'a self, cx: &App) -> &'a [TaskView] {
+        page_slice(&self.drawn.list.tasks, self.drawn_page, cx)
+    }
+
+    pub(super) fn row_side(&self, window: &Window, cx: &App) -> Pixels {
+        let prefs = prefs(cx);
+        if prefs.ui_layout().task_row == TaskRowLayout::Classic
+            && prefs.row_style() == RowStyle::Card
+        {
+            page_inset(window)
+        } else {
+            list_inset(window)
+        }
+    }
+
+    fn go_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        let total = self.drawn.list.tasks.len();
+        let size = prefs(cx).ui_layout().task_page_size.max(1);
+        let total_pages = total.div_ceil(size).max(1);
+        let clamped = page.clamp(1, total_pages);
+        if clamped != self.page {
+            self.page = clamped;
+            self.selection.clear();
+            self.rows.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+        }
     }
 
     pub fn show(&mut self, filter: TaskFilter, window: &mut Window, cx: &mut Context<Self>) {
@@ -196,6 +249,7 @@ impl TasksPage {
             self.start_over();
         } else {
             self.selection.clear();
+            self.page = 1;
         }
         let change = |query: &mut TaskQuery| {
             query.view = filter;
@@ -245,10 +299,16 @@ impl TasksPage {
             ListAct::ClearFinished => run_batch(Batch::Clear, None, window, cx),
             ListAct::SortBy(sort) => self.sort(|query| query.sort = sort, cx),
             ListAct::TurnOrder(descending) => self.sort(|query| query.descending = descending, cx),
+            ListAct::SetPageSize(size) => {
+                settings::change_one("ui-task-page-size", size as u64, cx);
+                self.start_over();
+                cx.notify();
+            }
         }
     }
 
     fn sort(&mut self, change: impl FnOnce(&mut TaskQuery), cx: &mut Context<Self>) {
+        self.page = 1;
         self.feed.update(cx, |feed, cx| feed.ask(change, cx));
         let query = self.feed.read(cx).query();
         let sort = SavedSort {
@@ -265,9 +325,12 @@ impl TasksPage {
     }
 
     fn select_all(&mut self, cx: &mut Context<Self>) {
-        let tasks = self.feed.read(cx).tasks();
-        let gids: Vec<String> = tasks.iter().map(|task| task.gid.clone()).collect();
-        if self.selection.len() == gids.len() {
+        let gids: Vec<String> = self
+            .page_tasks(cx)
+            .iter()
+            .map(|task| task.gid.clone())
+            .collect();
+        if !gids.is_empty() && gids.iter().all(|gid| self.selection.has(gid)) {
             self.selection.clear();
         } else {
             self.selection.set(gids.into_iter());
@@ -333,20 +396,23 @@ impl TasksPage {
     }
 
     fn height(&self, window: &Window, cx: &App) -> Pixels {
-        window.rem_size() * (row_height(prefs(cx).row_style()) / 16.)
+        let prefs = prefs(cx);
+        let base = match prefs.ui_layout().task_row {
+            TaskRowLayout::Modern => row_height(prefs.row_style()),
+            TaskRowLayout::Classic => classic_row_height(prefs.row_style()),
+        };
+        window.rem_size() * (base / 16.)
     }
 
     // Where the row is when no detail takes room from the list, if any of it shows
     fn row_bounds(&self, gid: &str, window: &Window, cx: &App) -> Option<Bounds<Pixels>> {
         let place = self
-            .feed
-            .read(cx)
-            .tasks()
+            .page_tasks(cx)
             .iter()
             .position(|task| task.gid == gid)?;
         let list = self.rows.0.borrow().base_handle.clone();
         let (height, view) = (self.height(window, cx), list.bounds());
-        let (area, side) = (self.area.get(), list_inset(window));
+        let (area, side) = (self.area.get(), self.row_side(window, cx));
         let top = view.top() + list.offset().y + height * place as f32;
         let row = Bounds::from_corners(
             gpui_kit::point(area.left() + side, top),
@@ -383,8 +449,8 @@ impl TasksPage {
             self.act(act, gid, window, cx);
             return;
         }
-        self.selection
-            .click(gid, event.modifiers(), self.feed.read(cx).tasks(), cx);
+        let tasks = page_slice(&self.drawn.list.tasks, self.drawn_page, cx);
+        self.selection.click(gid, event.modifiers(), tasks, cx);
         self.follow_in_detail(window, cx);
         cx.notify();
     }
@@ -432,9 +498,8 @@ impl TasksPage {
                 self.move_by_key(key == "down", window, cx);
             }
             ("up" | "down" | "home" | "end", _) if !keys.secondary(cx) && !keys.alt => {
-                let place = self
-                    .selection
-                    .step(key, keys.shift, self.feed.read(cx).tasks());
+                let tasks = page_slice(&self.drawn.list.tasks, self.drawn_page, cx);
+                let place = self.selection.step(key, keys.shift, tasks);
                 let Some(place) = place else {
                     return;
                 };
@@ -453,11 +518,29 @@ impl TasksPage {
         cx.notify();
     }
 
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = i18n(cx);
+    fn header(&self, window: &Window, cx: &mut Context<Self>) -> Header {
         let feed = self.feed.read(cx);
         let (list, query) = (feed.list(), feed.query().clone());
         let count = self.selection.len();
+        let is_empty = feed.is_loaded() && feed.tasks().is_empty();
+        if prefs(cx).ui_layout().task_toolbar == TaskToolbarStyle::Classic {
+            let shown = self.page_tasks(cx);
+            let all_selected =
+                !shown.is_empty() && shown.iter().all(|task| self.selection.has(&task.gid));
+            return classic_header(
+                ClassicHeaderSpec {
+                    list,
+                    query: &query,
+                    selected: count,
+                    all_selected,
+                    is_empty,
+                    answers_query: feed.answers_query(),
+                },
+                window,
+                cx,
+            );
+        }
+        let t = i18n(cx);
         let caption = if count > 0 {
             Some(t.t_args("app.soulseek-selected", &[("count", &count.to_string())]))
         } else {
@@ -467,7 +550,6 @@ impl TasksPage {
                 ltr_value(t.locale(), &format!("{done} / {total}"))
             })
         };
-        let is_empty = feed.is_loaded() && feed.tasks().is_empty();
         let tags = list.tags.clone();
         let can_clear = matches!(query.view, TaskFilter::Completed | TaskFilter::Stopped);
         let (resume, pause) = if count > 0 {
@@ -552,18 +634,41 @@ impl TasksPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let (height, side) = (self.height(window, cx), list_inset(window));
-        let style = prefs(cx).row_style();
+        let (height, side) = (self.height(window, cx), self.row_side(window, cx));
+        let prefs = prefs(cx);
+        let style = prefs.row_style();
+        let row_layout = prefs.ui_layout().task_row;
         let away = self.flight.as_ref().and_then(|flight| flight.row_away(cx));
         let width = self.rows.0.borrow().base_handle.bounds().size.width;
         let is_tight = width > px(0.) && width < TIGHT;
+        let is_wide = width == px(0.) || width >= WIDE_META;
         let can_move = self.can_move(cx);
-        let all = &self.drawn.list.tasks;
+        let all = self.page_tasks(cx).to_vec();
         let tasks: Vec<TaskView> = all.get(range).unwrap_or_default().to_vec();
+        let py = match (row_layout, style) {
+            (TaskRowLayout::Classic, RowStyle::Card) => gap::BOUND,
+            (TaskRowLayout::Classic, RowStyle::Compact) => px(0.),
+            (TaskRowLayout::Modern, _) => gap::BOUND / 2.,
+        };
         let build = |task: TaskView| {
             let is_selected = self.selection.has(&task.gid);
-            let grip = (can_move && gesture::group_of(&task).is_some())
-                .then(|| gesture::grip(&task, &self.selection, all, side, cx));
+            let outer_grip = (row_layout == TaskRowLayout::Modern
+                && can_move
+                && gesture::group_of(&task).is_some())
+            .then(|| gesture::grip(&task, &self.selection, &all, side, cx))
+            .flatten();
+            let content = match row_layout {
+                TaskRowLayout::Modern => {
+                    row(&task, style, is_selected, is_tight, cx).into_any_element()
+                }
+                TaskRowLayout::Classic => {
+                    let drag = can_move
+                        .then(|| make_drag(&task, &self.selection, &all, cx))
+                        .flatten();
+                    let w = ClassicWidth { is_tight, is_wide };
+                    classic_row(&task, style, is_selected, w, drag, cx)
+                }
+            };
             let (clicked, pressed) = (task.gid.clone(), task.gid.clone());
             div()
                 .id(SharedString::from(format!("task-row-{}", task.gid)))
@@ -575,7 +680,7 @@ impl TasksPage {
                 .w_full()
                 .h(height)
                 .px(side)
-                .py(gap::BOUND / 2.)
+                .py(py)
                 .when(away.as_ref() == Some(&task.gid), |el| el.opacity(0.))
                 .on_click(cx.listener(move |page, event, window, cx| {
                     page.click_row(&clicked, event, window, cx);
@@ -586,8 +691,8 @@ impl TasksPage {
                         page.open_row_menu(&pressed, event.position, window, cx);
                     }),
                 )
-                .child(row(&task, style, is_selected, is_tight, cx))
-                .children(grip)
+                .child(content)
+                .children(outer_grip)
                 .test_support()
                 .into_any_element()
         };
@@ -603,14 +708,32 @@ impl TasksPage {
         if at == next {
             if filter != self.drawn.query.view {
                 self.rows.scroll_to_item(0, ScrollStrategy::Top);
+                self.page = 1;
+                self.drawn_page = 1;
             }
             self.drawn = answer;
         }
         slot
     }
 
+    fn page_slot(&mut self, window: &mut Window, cx: &mut Context<Self>) -> (Div, usize, usize) {
+        let layout = prefs(cx).ui_layout();
+        let total = self.drawn.list.tasks.len();
+        if !layout.task_pagination {
+            self.page = 1;
+            self.drawn_page = 1;
+            return (div(), 1, 1);
+        }
+        let size = layout.task_page_size.max(1);
+        let total_pages = total.div_ceil(size).max(1);
+        self.page = self.page.clamp(1, total_pages);
+        let (at, slot) = page_slot("task-page-slot", self.page, Axis::Horizontal, window, cx);
+        self.drawn_page = at.clamp(1, total_pages);
+        (slot, self.page, total_pages)
+    }
+
     fn body(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.drawn.list.tasks.len();
+        let count = self.page_tasks(cx).len();
         if count == 0 {
             return self.nothing_here(cx);
         }
@@ -649,6 +772,7 @@ impl Focusable for TasksPage {
 impl Render for TasksPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(cx);
+        let layout = prefs(cx).ui_layout();
         let is_rtl = LayoutDirection::global(cx).is_rtl();
         let area = self.area.clone();
         let shown = self
@@ -660,6 +784,34 @@ impl Render for TasksPage {
         }
         let (room, detail) = shown.unzip();
         let list = self.slot(window, cx);
+        let (page_anim, current_page, total_pages) = self.page_slot(window, cx);
+        let toolbar = (layout.task_toolbar == TaskToolbarStyle::Classic).then(|| {
+            let feed = self.feed.read(cx);
+            classic_toolbar(
+                &self.search,
+                feed.query(),
+                &feed.list().tags,
+                layout.task_pagination,
+                layout.task_page_size,
+                window,
+                cx,
+            )
+        });
+        let pagination = (layout.task_pagination && !self.drawn.list.tasks.is_empty()).then(|| {
+            let show_size = layout.task_toolbar == TaskToolbarStyle::Inline;
+            let weak = cx.weak_entity();
+            pagination_bar(
+                current_page,
+                total_pages,
+                layout.task_page_size,
+                show_size,
+                window,
+                cx,
+                move |next, _, cx| {
+                    let _ = weak.update(cx, |page, cx| page.go_page(next, cx));
+                },
+            )
+        });
         div()
             .id("tasks-page")
             .relative()
@@ -676,16 +828,21 @@ impl Render for TasksPage {
                 v_flex()
                     .size_full()
                     .pe(room.unwrap_or_default(), cx)
-                    .child(self.header(cx))
+                    .child(self.header(window, cx))
+                    .children(toolbar)
                     .child(
                         v_flex().flex_1().min_h_0().overflow_hidden().child(
-                            list.flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_h_0()
-                                .child(self.body(window, cx)),
+                            list.flex().flex_col().flex_1().min_h_0().child(
+                                page_anim
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(self.body(window, cx)),
+                            ),
                         ),
-                    ),
+                    )
+                    .children(pagination),
             )
             .children(detail)
     }

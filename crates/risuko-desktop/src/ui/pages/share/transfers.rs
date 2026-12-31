@@ -269,7 +269,7 @@ impl SharePage {
         if rows.is_empty() {
             return None;
         }
-        let mut group = Group::new().title(i18n(cx).t("share.transfers"));
+        let mut group = Group::new().framed().title(i18n(cx).t("share.transfers"));
         group.extend(rows);
         Some(group)
     }

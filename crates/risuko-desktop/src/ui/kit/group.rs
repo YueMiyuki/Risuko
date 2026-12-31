@@ -8,6 +8,7 @@ use gpui_kit::{
 
 use super::text::TextStyle as _;
 use crate::ui::paragraph::paragraph;
+use crate::ui::shared::prefs;
 use crate::ui::spacing::{gap, inset, radius};
 use crate::ui::theme::{sp, Palette};
 
@@ -18,12 +19,18 @@ const LEVEL: Pixels = inset::CARD;
 #[derive(IntoElement, Default)]
 pub struct Group {
     title: Option<SharedString>,
+    framed: bool,
     rows: Vec<(usize, AnyElement)>,
 }
 
 impl Group {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn framed(mut self) -> Self {
+        self.framed = true;
+        self
     }
 
     pub fn title(mut self, title: impl Into<SharedString>) -> Self {
@@ -52,7 +59,12 @@ impl ParentElement for Group {
 impl RenderOnce for Group {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
-        let mut card = v_flex().w_full().rounded(radius::CARD).bg(p.surface_1);
+        let bordered = self.framed && prefs(cx).ui_layout().chrome_borders;
+        let mut card = v_flex()
+            .w_full()
+            .rounded(radius::CARD)
+            .bg(p.surface_1)
+            .when(bordered, |el| el.border_1().border_color(p.border));
         for (index, (level, row)) in self.rows.into_iter().enumerate() {
             let further_in = LEVEL * level as f32;
             card = card

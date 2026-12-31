@@ -1,5 +1,5 @@
 mod editor;
-mod preview;
+pub(in crate::ui::settings::own) mod preview;
 #[cfg(test)]
 mod tests;
 

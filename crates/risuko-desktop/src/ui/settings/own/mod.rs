@@ -3,6 +3,7 @@ mod category_folders;
 mod download_folder;
 mod engine_overrides;
 mod font;
+mod layout_preset;
 mod parts;
 mod protocols;
 mod proxy;
@@ -40,6 +41,7 @@ pub fn view(own: Own, setting: &'static Setting, window: &mut Window, cx: &mut A
     match own {
         Own::Updates => made(updates::Updates::new, setting, window, cx),
         Own::Theme => made(theme::Theme::new, setting, window, cx),
+        Own::LayoutPreset => made(layout_preset::LayoutPresetPicker::new, setting, window, cx),
         Own::Font => made(font::Font::new, setting, window, cx),
         Own::DownloadFolder => made(download_folder::DownloadFolder::new, setting, window, cx),
         Own::CategoryFolders => made(category_folders::CategoryFolders::new, setting, window, cx),

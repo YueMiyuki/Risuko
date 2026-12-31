@@ -20,6 +20,7 @@ pub struct NavItem {
     count: usize,
     is_on: bool,
     is_rail: bool,
+    accent_fill: bool,
     on_click: OnClick,
 }
 
@@ -37,6 +38,7 @@ impl NavItem {
             count: 0,
             is_on: false,
             is_rail: false,
+            accent_fill: false,
             on_click: Box::new(on_click),
         }
     }
@@ -55,12 +57,22 @@ impl NavItem {
         self.is_rail = is_rail;
         self
     }
+
+    pub fn accent_fill(mut self, accent_fill: bool) -> Self {
+        self.accent_fill = accent_fill;
+        self
+    }
 }
 
 impl RenderOnce for NavItem {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
         let tip = self.label.clone();
+        let active_bg = if self.accent_fill {
+            p.primary_soft
+        } else {
+            p.fill_hover
+        };
         h_flex()
             .id(self.id)
             .flex_row_dir(cx)
@@ -74,7 +86,7 @@ impl RenderOnce for NavItem {
             .text_color(if self.is_on { p.text_1 } else { p.text_2 })
             .key_press(&p)
             .on_click(self.on_click)
-            .when(self.is_on, |el| el.bg(p.fill_hover).font_medium())
+            .when(self.is_on, |el| el.bg(active_bg).font_medium())
             // Always there: one that comes and goes stays hovered until the pointer moves
             .hover(move |s| {
                 if self.is_on {

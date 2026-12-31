@@ -322,5 +322,10 @@
 	"create-torrent-done": "完成",
 	"task-cloudflare-persist": "為此網域儲存 Cookie",
 	"task-cloudflare-rejected": "Cloudflare 拒絕了這些 Cookie。請重新完成驗證並貼上新的 Cookie。",
-	"cookie-unreadable": "這不是 Cookie 標頭，請重新從瀏覽器複製。"
+	"cookie-unreadable": "這不是 Cookie 標頭，請重新從瀏覽器複製。",
+	"deselect-all-task": "取消全選",
+	"tasks-per-page": "{{count}} 個任務/頁",
+	"pagination-prev": "上一頁",
+	"pagination-next": "下一頁",
+	"remaining-prefix": "剩下"
 }

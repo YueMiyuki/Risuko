@@ -1,6 +1,7 @@
 use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
-use gpui_kit::component::h_flex;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, AnyElement, App, InteractiveElement as _, IntoElement, ParentElement, Pixels,
     RenderOnce, SharedString, Styled as _, TestSupportExt as _, Window,
@@ -8,6 +9,7 @@ use gpui_kit::{
 
 use super::drag::drag_area;
 use super::text::TextStyle as _;
+use crate::ui::shared::prefs;
 use crate::ui::spacing::{gap, page_inset};
 use crate::ui::theme::{sp, Palette};
 
@@ -63,15 +65,17 @@ impl ParentElement for Header {
 impl RenderOnce for Header {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = Palette::current(cx);
+        let bordered = prefs(cx).ui_layout().chrome_borders;
+        let side = page_inset(window);
         let line = sp(32.);
         let title = drag_area("page-drag", window, cx);
-        h_flex()
+        let bar = h_flex()
             .id("page-header")
             .flex_row_dir(cx)
             .w_full()
             .h(HEADER_HEIGHT)
             .flex_shrink_0()
-            .ps(page_inset(window), cx)
+            .ps(side, cx)
             .pe(top_row_end(window, cx), cx)
             .gap(gap::PEER)
             .child(
@@ -119,6 +123,13 @@ impl RenderOnce for Header {
                             })),
                     ),
             )
-            .children(self.actions)
+            .children(self.actions);
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .child(bar)
+            .when(bordered, |el| {
+                el.child(div().mx(side).h(px(1.)).bg(p.border))
+            })
     }
 }

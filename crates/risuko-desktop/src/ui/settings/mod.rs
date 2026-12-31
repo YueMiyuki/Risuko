@@ -8,11 +8,13 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{IndexPath, LogicalStyledExt as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, point, px, AnyView, AppContext as _, Axis, ClickEvent, Context, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    Window,
 };
 use risuko_core::policies::CoreEvent;
 use risuko_core::settings::{search, Kind, Setting, Tab, SECTIONS};
@@ -23,15 +25,21 @@ pub use save::{change, change_one, take_unsaved};
 
 use super::frame::Page;
 use super::kit::motion::page_slot;
-use super::kit::{empty, picker, scroll_edge, search_field, Choice, Group, Header, NavItem};
+use super::kit::{
+    empty, icon, picker, scroll_edge, search_field, Choice, Group, Header, KeyPress as _, NavItem,
+};
+use super::prefs::SettingsNav;
 use super::shared::{core_events, i18n, prefs, tr, AskCore as _};
-use super::spacing::{gap, inset, page_inset};
+use super::spacing::{gap, inset, page_inset, radius};
+use super::theme::{sp, Palette};
 
 const TABS_WIDTH: f32 = 192.;
 const TABS_MOST: f32 = 240.;
 const CONTENT_WIDTH: f32 = 680.;
+const TOP_CONTENT_WIDTH: f32 = 740.;
 // A narrower window offers the tabs in a menu above the settings
 const TABS_FROM: f32 = 900.;
+const TOP_TABS_FROM: f32 = 640.;
 const MOST_HITS: usize = 40;
 const UPLOADS: &[&str] = &["upload-rules", "upload-jobs"];
 
@@ -239,7 +247,7 @@ impl SettingsPage {
         row.clone()
     }
 
-    fn tabs(&self, is_searching: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn side_tabs(&self, is_searching: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = Tab::ALL.map(|tab| {
             let id = SharedString::from(format!("pref-tab-{tab:?}"));
             let open = cx.listener(move |page, click: &ClickEvent, window, cx| {
@@ -258,6 +266,111 @@ impl SettingsPage {
             .max_w(px(TABS_MOST))
             .gap(gap::BOUND);
         list.ps(inset::PAGE - inset::CONTROL, cx).children(tabs)
+    }
+
+    fn top_tabs(
+        &self,
+        is_searching: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = Palette::current(cx);
+        let bordered = prefs(cx).ui_layout().chrome_borders;
+        let side = page_inset(window);
+        let tabs = Tab::ALL.map(|tab| {
+            let on = !is_searching && tab == self.tab;
+            let id = SharedString::from(format!("pref-tab-{tab:?}"));
+            let label = tr(tab.label(), cx);
+            let open = cx.listener(move |page, click: &ClickEvent, window, cx| {
+                if !matches!(click, ClickEvent::Keyboard(_)) {
+                    page.leave_field(window, cx);
+                }
+                page.open(tab, window, cx);
+            });
+            h_flex()
+                .id(id)
+                .flex_row_dir(cx)
+                .role(Role::Tab)
+                .aria_label(label.clone())
+                .aria_selected(on)
+                .h(px(28.))
+                .px(inset::CONTROL)
+                .rounded(radius::CONTROL)
+                .gap(gap::BOUND)
+                .cursor_pointer()
+                .text_size(sp(12.5))
+                .whitespace_nowrap()
+                .text_color(if on { p.text_1 } else { p.text_2 })
+                .key_press(&p)
+                .on_click(open)
+                .when(on, |el| el.bg(p.primary_soft).font_medium())
+                .hover(move |s| {
+                    if on {
+                        s
+                    } else {
+                        s.bg(p.fill).text_color(p.text_1)
+                    }
+                })
+                .child(icon(mark_of(tab), 14., cx).when(on, |el| el.text_color(p.primary)))
+                .child(label)
+                .test_support()
+        });
+        let bar = h_flex()
+            .id("pref-top-tabs")
+            .flex_row_dir(cx)
+            .role(Role::TabList)
+            .flex_wrap()
+            .w_full()
+            .gap(gap::BOUND)
+            .children(tabs)
+            .test_support();
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .child(div().w_full().px(side).py(inset::CONTROL).child(bar))
+            .when(bordered, |el| {
+                el.child(div().mx(side).h(px(1.)).bg(p.border))
+            })
+    }
+
+    fn content(
+        &mut self,
+        sections: Vec<Titled>,
+        centered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        if sections.is_empty() {
+            let text = tr("preferences.search-no-results", cx);
+            return empty(IconName::Search, text, None, cx).into_any_element();
+        }
+        let groups: Vec<_> = sections
+            .into_iter()
+            .map(|(title, settings)| {
+                let group = if title.is_empty() {
+                    Group::new().framed()
+                } else {
+                    Group::new().framed().title(tr(title, cx))
+                };
+                settings.iter().fold(group, |group, setting| {
+                    let row = self.row(setting, window, cx);
+                    group.at_level(setting.level(&settings), row)
+                })
+            })
+            .collect();
+        let width = if centered {
+            TOP_CONTENT_WIDTH
+        } else {
+            CONTENT_WIDTH
+        };
+        v_flex()
+            .w_full()
+            .max_w(px(width))
+            .when(centered, |el| el.mx_auto().pt(inset::WELL))
+            .gap(gap::REGION)
+            .pb(inset::PAGE)
+            .children(groups)
+            .into_any_element()
     }
 }
 
@@ -279,10 +392,15 @@ impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.query(cx);
         let is_searching = !query.is_empty();
+        let nav = prefs(cx).ui_layout().settings_nav;
+        let axis = match nav {
+            SettingsNav::Sidebar => Axis::Vertical,
+            SettingsNav::Tabs => Axis::Horizontal,
+        };
         let (shown, slot) = if is_searching {
             (None, div())
         } else {
-            let (tab, slot) = page_slot("pref-slot", self.tab, Axis::Vertical, window, cx);
+            let (tab, slot) = page_slot("pref-slot", self.tab, axis, window, cx);
             (Some(tab), slot)
         };
         if shown != self.drawn {
@@ -298,33 +416,16 @@ impl Render for SettingsPage {
             shown.any(|setting| setting.key == key)
         };
         self.rows.retain(|key, _| is_shown(key));
-        let content = if sections.is_empty() {
-            let text = tr("preferences.search-no-results", cx);
-            empty(IconName::Search, text, None, cx).into_any_element()
-        } else {
-            let groups: Vec<_> = sections
-                .into_iter()
-                .map(|(title, settings)| {
-                    let group = if title.is_empty() {
-                        Group::new()
-                    } else {
-                        Group::new().title(tr(title, cx))
-                    };
-                    settings.iter().fold(group, |group, setting| {
-                        let row = self.row(setting, window, cx);
-                        group.at_level(setting.level(&settings), row)
-                    })
-                })
-                .collect();
-            let list = v_flex().w_full().max_w(px(CONTENT_WIDTH)).gap(gap::REGION);
-            list.pb(inset::PAGE).children(groups).into_any_element()
-        };
-        let has_tabs = window.viewport_size().width >= px(TABS_FROM);
-        let menu = (!has_tabs).then(|| {
+        let width = window.viewport_size().width;
+        let show_side = nav == SettingsNav::Sidebar && width >= px(TABS_FROM);
+        let show_top = nav == SettingsNav::Tabs && width >= px(TOP_TABS_FROM);
+        let show_menu = !show_side && !show_top;
+        let content = self.content(sections, nav == SettingsNav::Tabs, window, cx);
+        let menu = show_menu.then(|| {
             let menu = picker(&self.menu, cx).id("pref-tabs");
             let menu = menu.accessibility_label(tr("app.nav-settings", cx));
             let menu = div().w_full().max_w(px(CONTENT_WIDTH)).child(menu);
-            div().px(page_inset(window)).pb(inset::WELL).child(menu)
+            div().px(page_inset(window)).py(inset::WELL).child(menu)
         });
         v_flex()
             .size_full()
@@ -332,6 +433,7 @@ impl Render for SettingsPage {
                 Header::new(tr("app.nav-settings", cx))
                     .search(220., search_field(&self.query, cx).id("pref-search")),
             )
+            .children(show_top.then(|| self.top_tabs(is_searching, window, cx)))
             .children(menu)
             .child(
                 h_flex()
@@ -340,7 +442,7 @@ impl Render for SettingsPage {
                     .flex_1()
                     .min_h_0()
                     .items_start()
-                    .children(has_tabs.then(|| self.tabs(is_searching, cx)))
+                    .children(show_side.then(|| self.side_tabs(is_searching, cx)))
                     .child(
                         div().flex_1().min_w_0().h_full().overflow_hidden().child(
                             slot.size_full().child(

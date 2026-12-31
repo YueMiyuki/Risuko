@@ -169,7 +169,7 @@ fn links(cx: &App) -> Group {
                     "/blob/main/LICENSE",
                 )),
         );
-    Group::new().child(grid)
+    Group::new().framed().child(grid)
 }
 
 impl About {
@@ -192,6 +192,7 @@ impl About {
             .gap(gap::PEER)
             .child(
                 Group::new()
+                    .framed()
                     .child(Row::new(t.t("about.engine-version")).control(value(engine.into())))
                     .child(Row::new(t.t("health.categories.system")).control(value(system())))
                     .child(Row::new(t.t("about.protocols")).below(protocols)),

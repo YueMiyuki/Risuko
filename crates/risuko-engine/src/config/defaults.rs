@@ -219,6 +219,13 @@ pub fn user_defaults() -> Map<String, Value> {
         );
     }
     m.insert("theme".into(), json!("auto"));
+    m.insert("ui-sidebar-style".into(), json!("modern"));
+    m.insert("ui-task-toolbar".into(), json!("inline"));
+    m.insert("ui-task-row-layout".into(), json!("modern"));
+    m.insert("ui-task-pagination".into(), json!(false));
+    m.insert("ui-task-page-size".into(), json!(20));
+    m.insert("ui-settings-nav".into(), json!("sidebar"));
+    m.insert("ui-chrome-borders".into(), json!(false));
     m.insert("color-scheme-light".into(), json!("default"));
     m.insert("color-scheme-dark".into(), json!("default"));
     m.insert(

@@ -44,6 +44,7 @@ pub enum ListAct {
     ClearFinished,
     SortBy(risuko_core::tasks::TaskSort),
     TurnOrder(bool),
+    SetPageSize(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Action)]

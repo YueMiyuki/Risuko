@@ -205,8 +205,55 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         tab: Tab::Appearance,
-        title: "preferences.appearance-window",
+        title: "preferences.appearance-layout",
         settings: &[
+            own(
+                "ui-layout-preset",
+                Own::LayoutPreset,
+                "preferences.layout-preset",
+                &[
+                    "preferences.layout-preset-default",
+                    "preferences.layout-preset-classic",
+                    "preferences.layout-preset-custom",
+                ],
+            )
+            .on(Desktop),
+            set(
+                "ui-sidebar-style",
+                "preferences.ui-sidebar-style",
+                Choice {
+                    options: &[
+                        ("modern", "preferences.ui-style-modern"),
+                        ("classic", "preferences.ui-style-classic"),
+                    ],
+                },
+            )
+            .or("modern")
+            .on(Desktop),
+            set(
+                "ui-task-toolbar",
+                "preferences.ui-task-toolbar",
+                Choice {
+                    options: &[
+                        ("inline", "preferences.ui-task-toolbar-inline"),
+                        ("classic", "preferences.ui-task-toolbar-classic"),
+                    ],
+                },
+            )
+            .or("inline")
+            .on(Desktop),
+            set(
+                "ui-task-row-layout",
+                "preferences.ui-task-row-layout",
+                Choice {
+                    options: &[
+                        ("modern", "preferences.ui-style-modern"),
+                        ("classic", "preferences.ui-style-classic"),
+                    ],
+                },
+            )
+            .or("modern")
+            .on(Desktop),
             set(
                 "task-list-style",
                 "preferences.task-list-style",
@@ -219,6 +266,47 @@ pub const SECTIONS: &[Section] = &[
             )
             .or("card")
             .on(Desktop),
+            set(
+                "ui-task-pagination",
+                "preferences.ui-task-pagination",
+                Switch,
+            )
+            .on(Desktop),
+            set(
+                "ui-task-page-size",
+                "preferences.ui-task-page-size",
+                Choice {
+                    options: &[
+                        ("10", "10"),
+                        ("20", "20"),
+                        ("30", "30"),
+                        ("40", "40"),
+                        ("50", "50"),
+                    ],
+                },
+            )
+            .or("20")
+            .when(&[("ui-task-pagination", "true")])
+            .on(Desktop),
+            set(
+                "ui-settings-nav",
+                "preferences.ui-settings-nav",
+                Choice {
+                    options: &[
+                        ("sidebar", "preferences.ui-settings-nav-sidebar"),
+                        ("tabs", "preferences.ui-settings-nav-tabs"),
+                    ],
+                },
+            )
+            .or("sidebar")
+            .on(Desktop),
+            set("ui-chrome-borders", "preferences.ui-chrome-borders", Switch).on(Desktop),
+        ],
+    },
+    Section {
+        tab: Tab::Appearance,
+        title: "preferences.appearance-window",
+        settings: &[
             set("sidebar-collapsed", "preferences.sidebar-collapsed", Switch).on(Desktop),
             set(
                 "refresh-in-background",

@@ -77,6 +77,7 @@ impl Place {
 pub enum Own {
     Updates,
     Theme,
+    LayoutPreset,
     Font,
     DownloadFolder,
     CategoryFolders,

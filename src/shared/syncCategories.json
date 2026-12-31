@@ -63,6 +63,13 @@
 				"show-progress-bar",
 				"task-list-style",
 				"sidebar-collapsed",
+				"ui-sidebar-style",
+				"ui-task-toolbar",
+				"ui-task-row-layout",
+				"ui-task-pagination",
+				"ui-task-page-size",
+				"ui-settings-nav",
+				"ui-chrome-borders",
 				"refresh-in-background"
 			]
 		},

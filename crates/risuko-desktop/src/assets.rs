@@ -4,6 +4,8 @@ use gpui_kit::{AssetSource, Result, SharedString};
 
 const APP_ICON: &str = "app-icon.svg";
 const APP_ICON_SVG: &[u8] = include_bytes!("../../icons/icon.svg");
+const LOGO: &str = "logo.svg";
+const LOGO_SVG: &[u8] = include_bytes!("../../../static/logo.svg");
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
@@ -20,6 +22,7 @@ gpui_kit::assets::icon_assets!(
         CloudUpload,
         Dices,
         Download,
+        Eraser,
         FilePlus,
         Film,
         FolderDown,
@@ -65,6 +68,9 @@ impl AssetSource for RisukoAssets {
         if path == APP_ICON {
             return Ok(Some(Cow::Borrowed(APP_ICON_SVG)));
         }
+        if path == LOGO {
+            return Ok(Some(Cow::Borrowed(LOGO_SVG)));
+        }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
         }
@@ -73,8 +79,10 @@ impl AssetSource for RisukoAssets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = gpui_kit::assets::Assets.list(path)?;
-        if APP_ICON.starts_with(path) {
-            items.push(APP_ICON.into());
+        for asset in [APP_ICON, LOGO] {
+            if asset.starts_with(path) {
+                items.push(asset.into());
+            }
         }
         for extra in ExtraIcons.list(path)? {
             if !items.contains(&extra) {

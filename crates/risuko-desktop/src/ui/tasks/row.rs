@@ -109,7 +109,7 @@ fn amount(task: &TaskView) -> Option<String> {
     }
 }
 
-fn state_text(task: &TaskView, t: &I18n) -> Option<String> {
+pub fn state_text(task: &TaskView, t: &I18n) -> Option<String> {
     Some(match task.state {
         TaskState::Active if is_connecting(task) => t.t("share.status-connecting"),
         TaskState::Checking => t.t("task.checking-files"),
